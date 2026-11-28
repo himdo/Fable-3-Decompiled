@@ -4193,7 +4193,7 @@ static int __stdcall ApplyDisplaySettings(int windowed)
         ReadXmlNamedValue(&g_dword_20FC8E0, &stream, &value);
         value = g_dword_1D9E1A0;
         ReadXmlNamedValue(&g_dword_20FC8E4, &stream, &value);
-        WriteXmlStreamAdvance(&stream);
+        WriteXmlStreamAdvance(&stream, 0);
     }
 
     F3SharedBuffer *path2 = 0;

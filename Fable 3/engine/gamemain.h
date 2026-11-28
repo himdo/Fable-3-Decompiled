@@ -288,7 +288,7 @@ char WriteStreamEnterElement(void *stream, const char *name);
 // previous section is returned (the writer-side analogue of XmlAdvance,
 // 0x17DC3A0). __thiscall in the original (stream in ECX, plain `ret`);
 // declared as a plain free function in gamemain.cpp ([NOT byte-identical]).
-int WriteXmlStreamAdvance(F3XmlStream *obj);
+int __fastcall  WriteXmlStreamAdvance(F3XmlStream *obj, int /*edx_unused*/);
 
 // WriteXmlStreamToFile (0x17DB2C0) -- serialize the write stream to a file.
 // The LHXML serializer is a remaining stub, so the file gets only the XML

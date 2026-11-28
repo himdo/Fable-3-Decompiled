@@ -950,7 +950,7 @@ __declspec(naked) int XmlAdvance(F3XmlStream *obj)
 //  this build declares it as a plain free function so it can be called from
 //  the worker module (worker.cpp) -- the body is pure pointer arithmetic
 //  either way.
-int WriteXmlStreamAdvance(F3XmlStream *obj)
+int __fastcall  WriteXmlStreamAdvance(F3XmlStream *obj, int /*edx_unused*/)
 {
     int result = obj->section;
     obj->section = *(DWORD *)((DWORD *)result + 4);   // node + 0x10
@@ -2024,18 +2024,18 @@ const char *GetSlotString(F3SharedBuffer **slot)
 // (the placeholder g_CXMLReadStreamVtable keeps them zeroed in this build).
 typedef struct F3CXMLReadStreamVT
 {
-    void *                                    vt0;
-    char (*enterElement)(void *stream, const char *name);  // +0x04
-    void *                                    vt2;
-    void (__thiscall *nextSibling)(void *stream);           // +0x0C (thiscall, stream in ECX)
-    void (*readPath)(void *stream, void *out);              // +0x10
-    void (*readBool)(void *stream, BYTE *out);              // +0x14
-    void *                                    vt6;
-    void (*readFloat)(void *stream, float *out);            // +0x1C
-    void (*readInt2)(void *stream, int *out);               // +0x20
-    void (*readInt)(void *stream, int *out);                // +0x24
-    void *                                    vt10[10];
-    void *(*currentNode)(void *stream);                     // +0x50
+    void *vt0;
+    char (*enterElement)(void *stream, const char *name);
+    void *vt2;
+    void (__thiscall *nextSibling)(void *stream);
+    void (*readPath)(void *stream, void *out);
+    void (__thiscall *readBool)(void *stream, BYTE *out);
+    void *vt6;
+    void (*readFloat)(void *stream, float *out);
+    void (*readInt2)(void *stream, int *out);
+    void (*readInt)(void *stream, int *out);
+    void *vt10[10];
+    void *(*currentNode)(void *stream);
 } F3CXMLReadStreamVT;
 
 // The 12-byte reader region: the 4-byte key slot + the 8-byte interned
