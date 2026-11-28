@@ -43,6 +43,7 @@
 #include <time.h>                  // clock() / clock_t (the VfsQueryTableBuild timeout check)
 #include <direct.h>               // _chdir / _mkdir
 #include <stdexcept>              // std::length_error (F3ListSizeAdd overflow path)
+#include <d3d9.h>
 
 // ============================================================
 //  Globals referenced by RunFrontEnd (kept at their original IDs)
@@ -4144,14 +4145,14 @@ static void *g_CSurfaceVtable[13] = {
 // ============================================================
 DWORD QueryCsurfaceFormat(int *fmt, void *surface)
 {
-    int desc[8] = { 0 };
+    D3DSURFACE_DESC desc = { };
     if (surface != 0)   // null-guard; the original would fault pre-device
-        ((void (*)(void *, int *))(*(void ***)surface)[12])(surface, desc);
+        ((IDirect3DSurface9 *)surface)->GetDesc(&desc);
 
     int index = 0;
     for (DWORD *row = g_dword_1D9AF60; row < &g_dword_1D9AF60[110 * 28]; row += 28)
     {
-        if (row[0] == (DWORD)desc[0])
+        if (row[0] == (DWORD)desc.Format)
             break;
         ++index;
     }
@@ -4159,11 +4160,11 @@ DWORD QueryCsurfaceFormat(int *fmt, void *surface)
         index = 0;
 
     fmt[0] = index;
-    fmt[1] = desc[6];
-    fmt[2] = desc[7];
-    fmt[3] = desc[4];
-    fmt[4] = desc[2];
-    return (DWORD)desc[6];
+    fmt[1] = desc.Width;             // was desc[6]
+    fmt[2] = desc.Height;            // was desc[7]
+    fmt[3] = desc.MultiSampleType;   // was desc[4]
+    fmt[4] = desc.Usage;             // was desc[2]
+    return desc.Width;               // was desc[6]
 }
 
 static F3CsurfaceSlot *RefreshCsurfaceSlot(F3CsurfaceSlot *obj, const void *src, int slot)
