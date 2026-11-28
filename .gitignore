@@ -55,3 +55,4 @@ node_modules/
 *.exe
 *.txt
 *.log
+.tmp_work/

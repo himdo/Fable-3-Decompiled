@@ -7189,6 +7189,49 @@ static double KoreArgNumberValue(int vmcore, int idx)
     return 0.0;
 }
 
+// ---- sub_408200 (0x408200 - 0x4082BB): the Nth Lua-number argument off a
+// VM stack (0.0 when the slot is absent).  cdecl, two stack args (the vmcore
+// pointer, the idx).  Positive idx counts from the frame base (arg 1 at the
+// vmcore + 32 cell); negative idx from the top; the -10000 / -10001 / -10002
+// specials address the VM buffer's +0xCC cell, the callee function slot's
+// type word staged at vmcore + 56/+60 as {type, 5} and aliased as a cell at
+// vmcore + 56, and the vmcore + 48 cell respectively; any other -1000x value
+// indexes the callee function object's payload (fn - 8*idx - 80012).
+// [NOT byte-identical] placement-dependent (the body is a conditional tree of
+// `jmp KorePopNumberValue` tails + one `fldz; retn` -- the jmp displacements
+// depend on where the function lands, so naked asm cannot match the original
+// bytes).
+static double KoreGetNumberArg(int vmcore, int idx)
+{
+    int *vm = (int *)vmcore;
+    if (idx <= -10000)
+    {
+        if (idx == -10000)
+            return KorePopNumberValue(vmcore, vm[0] + 204);
+        if (idx == -10002)
+            return KorePopNumberValue(vmcore, vmcore + 48);
+        int base = vm[8];
+        if (idx == -10001)
+        {
+            vm[14] = *(int *)(*(int *)(base - 8) + 4);
+            vm[15] = 5;
+            return KorePopNumberValue(vmcore, vmcore + 56);
+        }
+        return KorePopNumberValue(vmcore, *(int *)(base - 8) - 8 * idx - 80012);
+    }
+    if (idx < 0)
+    {
+        int cell = vm[7] + 8 * idx;
+        return (unsigned int)cell >= (unsigned int)vm[8] ? KorePopNumberValue(vmcore, cell) : 0.0;
+    }
+    if (idx > 0)
+    {
+        int cell = vm[8] + 8 * idx - 8;
+        return (unsigned int)cell < (unsigned int)vm[7] ? KorePopNumberValue(vmcore, cell) : 0.0;
+    }
+    return 0.0;
+}
+
 // ---- sub_408140 (0x408140 - 0x4081FB): is the Nth Lua argument a number?
 // 1/0 (0 when the slot is absent).  Same index rules as KoreArgNumberValue;
 // in-range slots go through KoreValueIsNumber (which converts a parseable
@@ -11980,32 +12023,179 @@ static void EngineLuaPermanentsLoadTable(DWORD *pair, DWORD *Size)
     pair[1] = 0;
 }
 // sub_408200 (0x408200) -- pull the Nth Lua number argument off a VM stack.
-// 1236 callers; VM-internal.  Stub: 0.0f.
-static float KoreGetNumberArg(int vm, int idx)
-{ (void)vm; (void)idx; return 0.0f; }
-// sub_4072D0 (0x4072D0) -- pull the Nth Lua argument (a value-slot pointer)
-// off a VM stack.  3323 callers; VM-internal.  Stub: 0 (no slot).
-static void *KoreGetArgSlot(int vm, int idx)
-{ (void)vm; (void)idx; return 0; }
-// sub_407370 (0x407370) -- pull the Nth Lua string argument (raw byte
-// pointer) off a VM stack.  591 callers; VM-internal.  Stub: 0.
+// Implemented above as KoreGetNumberArg (the earlier 0.0f stub replaced).
+// sub_4072D0 (0x4072D0 - 0x40736E) -- pull the Nth Lua argument (a value-slot
+// pointer) off a VM stack.  3323 callers; VM-internal.  Positive idx counts
+// from the frame base (arg 1 at the vmcore + 32 cell); negative idx from the
+// top; the -10000 / -10001 / -10002 specials address the VM buffer's +0xCC
+// cell, the callee function slot's type word staged at vmcore + 56/+60 as
+// {type, 5} and aliased as a cell at vmcore + 56, and the vmcore + 48 cell
+// respectively; any other -1000x value indexes the callee function object's
+// payload (fn - 8*idx - 80012).  Returns 0 when the slot is absent or carries
+// a tag neither 7 (table: data+16) nor 2 (string: data+0).  [NOT byte-
+// identical] placement-dependent (the epilogue is a tag-dispatching tail of
+// jumps rather than a straight-line body).
+static void *KoreGetArgSlot(int vmcore, int idx)
+{
+    int *vm = (int *)vmcore;
+    int *v2;
+    if (idx <= -10000)
+    {
+        if (idx == -10000)
+        {
+            v2 = (int *)(*(int *)vmcore + 204);
+        }
+        else if (idx == -10002)
+        {
+            v2 = vm + 12;
+        }
+        else if (idx == -10001)
+        {
+            int base = vm[8];
+            vm[14] = *(int *)(*(int *)(base - 8) + 4);
+            vm[15] = 5;
+            v2 = vm + 14;
+        }
+        else
+        {
+            int base = vm[8];
+            v2 = (int *)(*(int *)(base - 8) - 8 * idx - 80012);
+        }
+    }
+    else if (idx < 0)
+    {
+        int cell = vm[7] + 8 * idx;
+        if ((unsigned int)cell < (unsigned int)vm[8])
+            return 0;
+        v2 = (int *)cell;
+    }
+    else if (idx > 0)
+    {
+        int cell = vm[8] + 8 * idx - 8;
+        if ((unsigned int)cell >= (unsigned int)vm[7])
+            return 0;
+        v2 = (int *)cell;
+    }
+    else
+    {
+        return 0;
+    }
+    int tag = v2[1];
+    if (tag == 7)
+        return (void *)(int)(v2[0] + 16);
+    if (tag != 2)
+        return 0;
+    return (void *)(int)v2[0];
+}
+// sub_407370 (0x407370 - 0x40742B) -- pull the Nth Lua string argument off
+// a VM stack (raw byte pointer via KoreFormatValue).  cdecl, two stack args
+// (the VM core, the index).  Computes the value-slot cell exactly like
+// KoreGetArgSlot (sub_4072D0, implemented just above) -- positive idx counts
+// from the frame base (arg 1 at the vmcore + 32 cell), negative idx from the
+// top; the -10000 / -10001 / -10002 specials address the VM buffer's +0xCC
+// cell, the callee function slot's type word staged at vmcore + 56/+60 as
+// {type, 5} and aliased as a cell at vmcore + 56, and the vmcore + 48 cell
+// respectively; any other -1000x value indexes the callee function object's
+// payload (fn - 8*idx - 80012); out-of-range slots yield 0.  The cell is
+// then handed to KoreFormatValue (sub_5EF090), which formats a float (tag 3)
+// slot with "%0.14g" and interns it and returns the interned string's byte
+// pointer, and for a string slot (tag 2) / other tags returns 0.
+//  [NOT byte-identical] placement-dependent (the E8 calls to KoreFormatValue
+//  and the tag-dispatching tail are not straight-line code).
 static const char *KoreGetArgStringBytes(int vm, int idx)
-{ (void)vm; (void)idx; return 0; }
-// sub_62AF90 (0x62AF90) -- 3-byte value-slot getter (mov eax,[ecx]; retn);
-// converts a VM value slot to its scalar value.  229 callers; VM-internal.
-// Stub: 0.
-static int KoreSlotToValue(int slot)
-{ (void)slot; return 0; }
-// sub_62AFF0 (0x62AFF0) -- 3-byte int-slot getter (mov eax,[ecx]; retn);
-// converts a VM value slot to its int value.  3 callers; VM-internal.
-// Stub: 0.
-static int KoreSlotToInt(int slot)
-{ (void)slot; return 0; }
-// sub_18982A0 (0x18982A0) -- push a C string onto a VM value stack (the
-// 24-byte thiscall with a scratch slot in ECX).  254 callers; VM-internal.
-// Stub: no-op.
-static void KorePushString(void *local, const char *s)
-{ (void)local; (void)s; }
+{
+    int *vmv = (int *)vm;
+    if (idx <= -10000)
+    {
+        if (idx == -10000)
+        {
+            return (const char *)KoreFormatValue(vm, *(int *)vmv + 204, 0);
+        }
+        else if (idx == -10002)
+        {
+            return (const char *)KoreFormatValue(vm, (int)(vmv + 12), 0);
+        }
+        else
+        {
+            int base = vmv[8];
+            if (idx == -10001)
+            {
+                vmv[14] = *(int *)(*(int *)(base - 8) + 4);
+                vmv[15] = 5;
+                return (const char *)KoreFormatValue(vm, (int)(vmv + 14), 0);
+            }
+            return (const char *)KoreFormatValue(vm, *(int *)(base - 8) - 8 * idx - 80012, 0);
+        }
+    }
+    else
+    {
+        if (idx < 0)
+        {
+            int cell = vmv[7] + 8 * idx;
+            if ((unsigned int)cell >= (unsigned int)vmv[8])
+                return (const char *)KoreFormatValue(vm, cell, 0);
+        }
+        else if (idx > 0)
+        {
+            int cell = vmv[8] + 8 * idx - 8;
+            if ((unsigned int)cell < (unsigned int)vmv[7])
+                return (const char *)KoreFormatValue(vm, cell, 0);
+        }
+        return 0;
+    }
+}
+// <KoreSlotToValue>  (0x62AF90 - 0x62AF93) -- convert a VM value slot to its
+// scalar value.  thiscall (the slot in ECX); returns the slot unchanged.  229
+// callers; VM-internal.  Byte-identical: __declspec(naked) inline asm of the
+// original's exact 3 bytes (mov eax, ecx; retn) -- no calls, no jumps, no
+// data refs, so the bytes match at any placement.
+static int __declspec(naked) KoreSlotToValue(int obj)
+{
+    (void)obj;
+    __asm
+    {
+        mov     eax, ecx
+        ret
+    }
+}
+// The thiscall dispatch (the slot in ECX) used at the direct call sites below.
+typedef int (__thiscall *KoreSlotToValueFn)(int);
+// <KoreSlotToInt>  (0x62AFF0 - 0x62AFF3) -- convert a VM value slot to its
+// int value.  thiscall (the slot in ECX); returns the slot unchanged.  3
+// callers; VM-internal.  Byte-identical: __declspec(naked) inline asm of the
+// original's exact 3 bytes (mov eax, ecx; retn) -- no calls, no jumps, no
+// data refs, so the bytes match at any placement.
+static int __declspec(naked) KoreSlotToInt(int obj)
+{
+    (void)obj;
+    __asm
+    {
+        mov     eax, ecx
+        ret
+    }
+}
+// The thiscall dispatch (the slot in ECX) used at the direct call site below.
+typedef int (__thiscall *KoreSlotToIntFn)(int);
+// sub_18982A0 (0x18982A0 - 0x18982B8) -- push a C string onto a VM value
+// stack: the 24-byte thiscall (the scratch slot in ECX, SrcBuf on the stack,
+// retn 4).  254 callers; VM-internal.  *this = hash(F3WString(SrcBuf));
+// the string's own heap buffer is freed before the hash is stored.  The body
+// is the sub_180B300 idiom: build the 36-byte F3WString from SrcBuf (F3WStringFromAnsi),
+// hash it (sub_18A9880 -> GetWideStringHash), LHFree the heap buffer when the
+// string is heap-allocated (cap >= 8), and return the hash; the caller then
+// stores the hash into the scratch slot.  [NOT byte-identical] placement-dependent
+// (relative E8 calls to the F3WStringFromAnsi / GetWideStringHash / LHFree
+// callees).
+static DWORD *KorePushString(DWORD *obj, const char *s)
+{
+    F3WString temp;
+    F3WStringFromAnsi(&temp, s);                       // sub_4358A0
+    int hash = GetWideStringHash(&temp);               // sub_18A9880
+    if (temp.cap >= 8)                                 // the "if (cap >= 8) LHFree" idiom
+        LHFree((void *)temp.u.ptr);
+    *obj = (DWORD)hash;
+    return obj;
+}
 // sub_19E23D0 (0x19E23D0) -- the VM material-parameter-FLOAT update op
 // ((scratch, slot2, slot3, value, scratch, 1)).  2 callers; VM-internal.
 // Stub: 0.
@@ -12155,7 +12345,7 @@ static int EngineTestAddMistInstance(const void *a1, const void *a2, const void 
 // first slot's string onto the VM stack and run the material FLOAT update.
 static F3SharedBuffer **EngineTestUpdateMaterialParameterFloat(F3SharedBuffer **slot1, F3SharedBuffer **slot2, F3SharedBuffer **slot3, float value)
 {
-    F3SharedBuffer *scratch;
+    DWORD scratch;
     const char *s = GetSlotString(slot1);
     KorePushString(&scratch, s);                   // sub_18982A0
     return (F3SharedBuffer **)KoreMaterialUpdateFloat(&scratch, (int)slot2, (int)slot3, value, &scratch, 1);   // sub_19E23D0
@@ -12165,7 +12355,7 @@ static F3SharedBuffer **EngineTestUpdateMaterialParameterFloat(F3SharedBuffer **
 // first slot's string onto the VM stack and run the material VEC4 update.
 static F3SharedBuffer **EngineTestUpdateMaterialParameterVec4(F3SharedBuffer **slot1, F3SharedBuffer **slot2, F3SharedBuffer **slot3, F3SharedBuffer **slot4)
 {
-    F3SharedBuffer *scratch;
+    DWORD scratch;
     const char *s = GetSlotString(slot1);
     KorePushString(&scratch, s);                   // sub_18982A0
     return (F3SharedBuffer **)KoreMaterialUpdateVec4(&scratch, (int)slot2, (int)slot3, (int)slot4, &scratch, 1);   // sub_19E2370
@@ -12202,11 +12392,11 @@ static int EngineTestDispatchSlotString(int fn, int vm, int base)
 {
     KoreGetNumberArg(vm, base + 3);                // sub_408200 (discarded)
     void *s3 = KoreGetArgSlot(vm, base + 2);       // sub_4072D0
-    KoreSlotToValue(*(int *)s3);                   // sub_62AF90
+    ((KoreSlotToValueFn)KoreSlotToValue)(*(int *)s3);   // sub_62AF90
     void *s2 = KoreGetArgSlot(vm, base + 1);       // sub_4072D0
-    KoreSlotToValue(*(int *)s2);                   // sub_62AF90
+    ((KoreSlotToValueFn)KoreSlotToValue)(*(int *)s2);   // sub_62AF90
     void *s1 = KoreGetArgSlot(vm, base);           // sub_4072D0
-    int v = KoreSlotToValue(*(int *)s1);           // sub_62AF90
+    int v = ((KoreSlotToValueFn)KoreSlotToValue)(*(int *)s1);   // sub_62AF90
     ((void (*)(int))fn)(v);
     return 0;
 }
@@ -12231,7 +12421,7 @@ static int EngineTestAddMistInstanceUpvalue(int vm)
 // shared slots), call the wrapper, release the slots.
 static int EngineTestDispatchFloatStrings(int fn, int vm, int base)
 {
-    float f = KoreGetNumberArg(vm, base + 3);              // sub_408200
+    float f = (float)KoreGetNumberArg(vm, base + 3);        // sub_408200
     F3SharedBuffer *s3 = 0, *s2 = 0, *s1 = 0;
     SetSharedSlot(&s3, KoreGetArgStringBytes(vm, base + 2), -1);  // sub_407370
     SetSharedSlot(&s2, KoreGetArgStringBytes(vm, base + 1), -1);
@@ -12263,7 +12453,7 @@ static int EngineTestUpdateMaterialParameterFloatUpvalue(int vm)
 static int EngineTestDispatchIntStrings(int fn, int vm, int base)
 {
     void *n = KoreGetArgSlot(vm, base + 3);                // sub_4072D0
-    int i = KoreSlotToInt(*(int *)n);                      // sub_62AFF0
+    int i = ((KoreSlotToIntFn)KoreSlotToInt)(*(int *)n);   // sub_62AFF0
     F3SharedBuffer *s3 = 0, *s2 = 0, *s1 = 0;
     SetSharedSlot(&s3, KoreGetArgStringBytes(vm, base + 2), -1);  // sub_407370
     SetSharedSlot(&s2, KoreGetArgStringBytes(vm, base + 1), -1);
