@@ -638097,15 +638097,15 @@
     },
     "0x018a36b0": {
       "size": 4,
-      "name": "sub_18A36B0"
+      "name": "Win32FileGetWidePathPointer"
     },
     "0x018a36c0": {
       "size": 103,
-      "name": "sub_18A36C0"
+      "name": "Win32FileSeekAndTruncate"
     },
     "0x018a3730": {
       "size": 61,
-      "name": "sub_18A3730"
+      "name": "Win32FileGetFileSize"
     },
     "0x018a3790": {
       "size": 4,
@@ -638113,7 +638113,7 @@
     },
     "0x018a37a0": {
       "size": 28,
-      "name": "sub_18A37A0"
+      "name": "Win32FileGetSubobject"
     },
     "0x018a37c0": {
       "size": 303,

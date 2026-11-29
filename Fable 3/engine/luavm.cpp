@@ -1,4 +1,4 @@
-// Fable 3 — engine Lua / KoreVM module implementation: the engine's
+﻿// Fable 3 — engine Lua / KoreVM module implementation: the engine's
 // "Fable 3" Lua environment.  CreateLuaModule (sub_629570) / DestroyLuaModule
 // (sub_6281B0) + the 1032-byte KoreVM host and its sub_5xxxxx VM-internals
 // family (Kore* heap / string-table / record-table internals), the
@@ -12196,52 +12196,426 @@ static DWORD *KorePushString(DWORD *obj, const char *s)
     *obj = (DWORD)hash;
     return obj;
 }
-// sub_19E23D0 (0x19E23D0) -- the VM material-parameter-FLOAT update op
-// ((scratch, slot2, slot3, value, scratch, 1)).  2 callers; VM-internal.
-// Stub: 0.
-static int KoreMaterialUpdateFloat(void *scratch, int slot2, int slot3, float value, void *scratch2, int flag)
-{ (void)scratch; (void)slot2; (void)slot3; (void)value; (void)scratch2; (void)flag; return 0; }
-// sub_19E2370 (0x19E2370) -- the VM material-parameter-VEC4 update op
-// ((scratch, slot2, slot3, slot4, scratch, 1)).  1 caller; VM-internal.
-// Stub: 0.
-static int KoreMaterialUpdateVec4(void *scratch, int slot2, int slot3, int slot4, void *scratch2, int flag)
-{ (void)scratch; (void)slot2; (void)slot3; (void)slot4; (void)scratch2; (void)flag; return 0; }
-// sub_19DE1E0 (0x19DE1E0) -- read the selected primitive's resource id into
-// a 4-byte local (14 bytes; the caller reads the value back from the local).
-// 1 caller; VM-internal.  Stub: writes 0.
-static void KoreReadSelectedPrimitiveID(int *local)
-{ *local = 0; }
-// sub_19DE1B0 (0x19DE1B0) -- store the selected primitive resource id (the
-// 34-byte VM op the SetSelectedPrimitive thunk jmps to).  1 caller;
-// VM-internal.  Stub: 0.
+// sub_19D8250 (0x19D8250 - 0x19D8317) -- the a5<=0 path's wait/flush step
+// (GetCurrentThreadId + the dword_20B6BB8 walk -- the thread-id match + the
+// byte_1E2E7B8 capture + sub_19C0660 -- the 0x20B68B0 lock + the 0x19D63F0
+// dispatch (a5<=0 path) or the GetEngineTime / sub_19D1570 follow).  [remaining
+// stub] the deep chain (sub_19C0660 / sub_19D63F0 / sub_19D1570 / dword_20B6BB8)
+// is not implemented in this build.
+static void sub_19D8250(void) { }
+// sub_19D1CB0 (0x19D1CB0 - 0x19D1D54) -- the a5<=0 path's material-FLOAT store
+// (char a1, int a2, int a3, ... -- variadic; va_start + sub_19C1690 + a
+// sub_1980490 query + the _InterlockedDecrement refcount idiom + the dispatch
+// + the sub_431FF0 string path).  [remaining stub] the deep chain
+// (sub_19C1690 / sub_1980490 / sub_431FF0) is not implemented in this build.
+static int sub_19D1CB0(int a1, int a2, int a3, float a4)
+{ (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+// sub_19D0DC0 (0x19D0DC0 - 0x19D0E27) -- the a5<=0 path's commit (LeaveCriticalSection
+// + the dword_20B6BB8 thread walk + the byte_1E2E7B8 capture + the sub_19C0400
+// dispatch).  [remaining stub] the deep chain (sub_19C0400 / dword_20B6BB8 /
+// byte_1E2E7B8) is not implemented in this build.
+static int sub_19D0DC0(void) { return 0; }
+// sub_19D1070 (0x19D1070 - 0x19D1103) -- the a5>0 path's material-FLOAT update
+// (usercall: arg1 in esi, (a2..a5) on the stack): v5 = dword_20B6BB8[a5];
+// v5[14] = v5[12]; the 0x19C0020 allocator chain (the fresh slot + the value /
+// refcount stores); the esi / ebx (a2 / a3) dispatches; and the float-into-
+// slot write.  [remaining stub] the deep chain (sub_19C0020 / sub_19C0350 /
+// dword_20B6BB8) is not implemented in this build.
+static int sub_19D1070(int a1, int a2, int a3, float a4, int a5)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+// sub_19E23D0 (0x19E23D0 - 0x19E2427) -- the VM material-parameter-FLOAT update op
+// (a1 = the string hash/scratch, a2 = slot2, a3 = slot3, a4 = the float value,
+// a5 = the update flag; cdecl: int (int, int, int, float, int).  2 callers;
+// VM-internal.  a5 > 0: esi = a2, the stack args (a1, a3, LODWORD(a4), a5) -- the
+// sub_19D1070 material-FLOAT path.  a5 <= 0: sub_19D8250() (the wait/flush step),
+// sub_19D1CB0(a1, a2, a3, a4) (the variadic store path), then sub_19D0DC0() (the
+// commit).  Both the a5>0 path (sub_19D1070) and the a5<=0 path (sub_19D8250 /
+// sub_19D1CB0 / sub_19D0DC0) are [remaining stubs] in this build.
+// [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
+// chain) and the x87 fld/fstp sequence for the float argument.
+static int KoreMaterialUpdateFloat(int a1, int a2, int a3, float a4, int a5)
+{
+    if (a5 > 0)
+        return sub_19D1070(a1, a2, a3, a4, a5);
+    sub_19D8250();
+    sub_19D1CB0(a1, a2, a3, a4);
+    return sub_19D0DC0();
+}
+// sub_19D0FC0 (0x19D0FC0 - 0x19D1063) -- the a5>0 path's material-VEC4 update
+// (usercall: esi = a1, (a2..a5) on the stack): v5 = dword_20B6BB8[a5];
+// v5[14] = v5[12]; the 0x19C0020 allocator chain (the fresh slot + the value /
+// refcount stores); the esi / ebx (a1 / a3) dispatches; and the 16-byte
+// vector-4 write.  [remaining stub] the deep chain (sub_19C0020 / sub_19C0350
+// / dword_20B6BB8) is not implemented in this build.
+static int sub_19D0FC0(int a1, int a2, int a3, int a4, int a5)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+// sub_19D1C00 (0x19D1C00 - 0x19D1CA9) -- the a5<=0 path's material-VEC4 store
+// (char a1, int a2, int a3; the implicit ECX arg (a4/slot4) read from a frame
+// slot).  [remaining stub] the deep chain (sub_19C1690 / sub_1980490 /
+// sub_4320D0) is not implemented in this build.
+static int sub_19D1C00(int a1, int a2, int a3)
+{ (void)a1; (void)a2; (void)a3; return 0; }
+// sub_19E2370 (0x19E2370 - 0x19E23C1) -- the VM material-parameter-VEC4 update op
+// (a1 = the string hash/scratch, a2 = slot2, a3 = slot3, a4 = slot4, a5 = the
+// update flag; cdecl: int (int, int, int, int, int).  1 caller; VM-internal.
+// a5 > 0: esi = a2, the stack args (a1, a3, a4, a5) -- the sub_19D0FC0
+// material-VEC4 path.  a5 <= 0: sub_19D8250() (the wait/flush step),
+// sub_19D1C00(a1, a2, a3) (the store path), then sub_19D0DC0() (the commit).
+// [remaining stub] the deep chain (sub_19C0020 / sub_19C0350 / sub_19C1690 /
+// sub_1980490 / dword_20B6BB8 / byte_1E2E7B8) is not implemented in this build.
+// [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
+// chain).
+static int KoreMaterialUpdateVec4(int a1, int a2, int a3, int a4, int a5)
+{
+    if (a5 > 0)
+        return sub_19D0FC0(a2, a1, a3, a4, a5);   // esi = a2; stack: a1, a3, a4, a5
+    sub_19D8250();
+    sub_19D1C00(a1, a2, a3);
+    return sub_19D0DC0();
+}
+// 0x20B6554: the selected-primitive read/write critical section (zeroed;
+// lazily initialized by the read path).
+static CRITICAL_SECTION g_cs_20B6554 = { 0 };
+static DWORD g_cs_20B6554_inited = 0;
+// 0x1DADB40: the selected-primitive table index (int; -1 = none selected).
+static int g_dword_1DADB40 = 0;      // 0x1DADB40
+// 0x20B685C / 0x20B6860: the two region cells -- the table base pointer / the
+// table end pointer (both contents are zero in a fresh process; BSS).
+static int g_unk_20B685C = 0;        // 0x20B685C: the table base
+static int g_unk_20B6860 = 0;        // 0x20B6860: the table end
+
+// sub_19DD840 (0x19DD840 - 0x19DD8BA) -- the selected-primitive read path
+// (usercall in the original: ESI = the local pointer; *a1 is written in
+// place and the pointer is returned).  1 caller (KoreReadSelectedPrimitiveID).
+// VM-internal.  [NOT byte-identical] placement-dependent (relative calls to
+// the EnterCriticalSection / LeaveCriticalSection callees and the 32-bit
+// globals).
+static int *KoreReadSelectedPrimitiveEntry(int *local)
+{
+    if (g_cs_20B6554_inited == 0)
+    {
+        InitializeCriticalSection(&g_cs_20B6554);
+        g_cs_20B6554_inited = 1;
+    }
+    EnterCriticalSection(&g_cs_20B6554);
+    int index = g_dword_1DADB40;
+    if (index != -1 && index >= 0)
+    {
+        int count = (g_unk_20B6860 - g_unk_20B685C) >> 2;
+        if (index < count)
+        {
+            int entry = *(int *)(g_unk_20B685C + 4 * index);
+            if (entry != 0)
+            {
+                int v2 = *(int *)(entry + 4);
+                if (v2 == 2 || v2 == 5 || v2 == 3)
+                {
+                    *local = *(int *)(*(int *)(entry + 560) + 40);
+                    LeaveCriticalSection(&g_cs_20B6554);
+                    return local;
+                }
+            }
+        }
+    }
+    *local = 0;
+    LeaveCriticalSection(&g_cs_20B6554);
+    return local;
+}
+// sub_19DE1E0 (0x19DE1E0 - 0x19DE1EE) -- read the selected primitive's
+// resource id into a 4-byte local (the caller re-reads the value from the
+// local after the call; the original's return value is the local pointer).
+// 1 caller; VM-internal.  [NOT byte-identical] placement-dependent (the
+// relative E8 call into the read-path callee).
+static int *KoreReadSelectedPrimitiveID(int *local)
+{
+    return KoreReadSelectedPrimitiveEntry(local);
+}
+// sub_19DD760 (0x19DD760 - 0x19DD7CB) -- the selected-primitive store
+// helper: clear the 0x8000 flag on the currently-selected entry, store the
+// new index into dword_1DADB40, then set the 0x8000 flag on the newly-
+// selected entry (when the new index is in range and its entry is non-null).
+// Returns the new entry pointer (the table base pointer when the new index
+// is out of range / null).  3 callers; VM-internal.  [NOT byte-identical]
+// placement-dependent (relative E8 calls into the EnterCriticalSection /
+// LeaveCriticalSection callees and the 32-bit high-VA globals).
+static int KoreStoreSelectedPrimitiveImpl(int a1)
+{
+    int old_index = g_dword_1DADB40;
+    int result = g_unk_20B685C;
+    if (old_index >= 0)
+    {
+        int count = (g_unk_20B6860 - g_unk_20B685C) >> 2;
+        if (old_index < count)
+        {
+            int entry = *(int *)(g_unk_20B685C + 4 * old_index);
+            if (entry != 0)
+            {
+                *(DWORD *)(entry + 8) &= ~0x8000u;
+            }
+        }
+    }
+    result = g_unk_20B685C;
+    g_dword_1DADB40 = a1;
+    if (a1 >= 0)
+    {
+        int count = (g_unk_20B6860 - result) >> 2;
+        if (a1 < count)
+        {
+            int entry = *(int *)(result + 4 * a1);
+            if (entry != 0)
+            {
+                *(DWORD *)(entry + 8) |= 0x8000u;
+                result = entry;
+            }
+        }
+    }
+    return result;
+}
+// sub_19DE1B0 (0x19DE1B0 - 0x19DE1D2) -- store the selected primitive's
+// resource id (the 34-byte VM op the SetSelectedPrimitive thunk jmps to):
+// under the selected-primitive critical section, store the new index via
+// the sub_19DD760 helper.  1 caller; VM-internal.  [NOT byte-identical]
+// placement-dependent (relative E8 calls to the EnterCriticalSection /
+// LeaveCriticalSection IAT slots and the sub_19DD760 callee, and the 32-bit
+// globals).
 static int KoreStoreSelectedPrimitive(int id)
-{ (void)id; return 0; }
-// sub_4171A0 (0x4171A0) -- the 16-byte vector-4 init thiscall (215 bytes,
-// 4 callers; a small engine vector ctor).  Stub: no-op.
-static void F3Vector4Init(void *vec)
-{ (void)vec; }
-// sub_19DD510 (0x19DD510) -- begin the mist-instance VM record over a
-// 156-byte engine buffer (thiscall: buffer in ECX, 0, &direction vec4).
-// 2 callers; VM-internal.  Stub: no-op.
-static void KoreBeginMistInstance(void *buffer, int a2, void *direction)
-{ (void)buffer; (void)a2; (void)direction; }
+{
+    EnterCriticalSection(&g_cs_20B6554);
+    int result = KoreStoreSelectedPrimitiveImpl(id);
+    LeaveCriticalSection(&g_cs_20B6554);
+    return result;
+}
+// 0x1BDAF8C -- the vector-4 init's first base float (50.0f, 0x42480000).
+static float g_dword_1BDAF8C = 50.0f;
+// 0x1BD83D0 -- the vector-4 init's second base float (20.0f, 0x41A00000).
+static float g_dword_1BD83D0 = 20.0f;
+// 0x1BD2A1C -- the vector-4 init's scalar-1.0f (0x3F800000).
+static float g_dword_1BD2A1C = 1.0f;
+// 0x1BD8624 -- the vector-4 init's 64.0f scalar (0x42800000).
+static float g_dword_1BD8624 = 64.0f;
+// 0x1BD6860 -- the vector-4 init's 0.2f scalar (0x3E4CCCCD).
+static float g_dword_1BD6860 = 0.2f;
+// 0x1DACE04 -- the vector-4 init's 0.7f scalar (0x3F333333).
+static float g_dword_1DACE04 = 0.7f;
+// 0x1BD6868 -- the vector-4 init's 0.5f scalar (0x3F000000).
+static float g_dword_1BD6868 = 0.5f;
+// 0x1BD2A24 -- the vector-4 init's 4.0f scalar (0x40800000).
+static float g_dword_1BD2A24 = 4.0f;
+// 0x1BF95A0 -- the vector-4 init's 0.125f scalar (0x3E000000).
+static float g_dword_1BF95A0 = 0.125f;
+// F3Vector4Init (0x4171A0 - 0x417277) -- the 112-byte engine vector-4 init
+// (thiscall: the target in ECX; returns the target).  4 callers; engine-
+// internal.  Fills the 112-byte struct: the 16-byte vector at +0x00
+// ({50.0f, 50.0f, 20.0f, 0.0f} -- the unpacklo pair of the two base floats),
+// a zeroed 16-byte vector at +0x10, the 0.2f / 64.0f / 64.0f / 0.2f / 1.0f
+// scalars at +0x20 / +0x24 / +0x28 / +0x2C / +0x30, the 16-byte vector at
+// +0x40 ({0.7f, 0.7f, 0.7f, 0.0f} -- the unpacklo triple of the 0.7f scalar),
+// the 0.5f / 1.0f / 4.0f / 0.2f / 0.125f scalars at +0x50 / +0x54 / +0x58 /
+// +0x5C / +0x60, a zero byte at +0x64, a zero float at +0x68 and a zero int
+// at +0x6C.  [NOT byte-identical] placement-dependent (reads the nine high-
+// VA globals dword_1BDAF8C / dword_1BD83D0 / dword_1BD2A1C / dword_1BD8624 /
+// dword_1BD6860 / dword_1DACE04 / dword_1BD6868 / dword_1BD2A24 /
+// dword_1BF95A0 at their original VAs, and the writes are movaps / movss
+// rather than straight-line C++).
+static void *F3Vector4Init(void *obj)
+{
+    unsigned char *p = (unsigned char *)obj;
+    float *f = (float *)p;
+
+    f[0] = g_dword_1BDAF8C;      // +0x00: the unpacklo pack of {50.0f, 50.0f}
+    f[1] = g_dword_1BDAF8C;
+    f[2] = g_dword_1BD83D0;      // +0x08: the second base float
+    f[3] = 0.0f;
+    f[4] = 0.0f;                 // +0x10: the zeroed __m128 at this + 1
+    f[5] = 0.0f;
+    f[6] = 0.0f;
+    f[7] = 0.0f;
+    f[8] = g_dword_1BD6860;      // +0x20
+    f[9] = g_dword_1BD8624;      // +0x24
+    f[10] = g_dword_1BD8624;     // +0x28
+    f[11] = g_dword_1BD6860;     // +0x2C
+    f[12] = g_dword_1BD2A1C;     // +0x30
+    f[16] = g_dword_1DACE04;     // +0x40: the unpacklo triple of the 0.7f scalar
+    f[17] = g_dword_1DACE04;
+    f[18] = g_dword_1DACE04;
+    f[19] = 0.0f;
+    f[20] = g_dword_1BD6868;     // +0x50
+    f[21] = g_dword_1BD2A1C;     // +0x54
+    f[22] = g_dword_1BD2A24;     // +0x58
+    f[23] = g_dword_1BD6860;     // +0x5C
+    f[24] = g_dword_1BF95A0;     // +0x60
+    *(unsigned char *)(p + 0x64) = 0;   // +0x64: the zero byte
+    *(float *)(p + 0x68) = 0.0f;        // +0x68
+    *(int *)(p + 0x6C) = 0;             // +0x6C
+    return obj;
+}
+// 0x1BE38CC -- the CEnginePrimitiveMist vftable (??_7 CEnginePrimitiveMist @
+// NEngineInterface @@ 6B @@ -- a 10-slot vftable at this original VA).  The
+// mist-instance record stores its address at [this+0].
+static const DWORD kCEnginePrimitiveMistVftable = 0x01BE38CC;
+
+// sub_4172B0 (0x4172B0 - 0x417345) -- the 112-byte engine-primitive
+// direction-vector copy (usercall in the original: the destination in EAX,
+// the source in ECX -- the caller does `lea eax, [esi+20h]` then `call`).
+// Copies only the non-gap fields: 0x00..0x1F (eight dwords), 0x20..0x30
+// (the 0x20 / 0x2C / 0x30 floats plus the 0x24 / 0x28 dwords), 0x40..0x4F
+// (four dwords), 0x50..0x60 (the five 0x50 / 0x54 / 0x58 / 0x5C / 0x60
+// floats), the 0x64 byte, the 0x68 float and the 0x6C dword -- the gap
+// fields 0x34..0x3C / 0x65..0x67 / 0x69..0x6B are intentionally not copied.
+// 3 callers; VM-internal.  [NOT byte-identical] the ad-hoc eax/ecx usercall
+// ABI cannot be reproduced in a normal C++ translation unit (and the
+// fld/fstp sequences are not straight-line code).
+static void *KoreCopyDirectionVector(void *dest, const void *src)
+{
+    unsigned int       *d = (unsigned int *)dest;
+    const unsigned int *s = (const unsigned int *)src;
+    float               *df = (float *)dest;
+    const float        *sf = (const float *)src;
+
+    d[0]  = s[0];
+    d[1]  = s[1];
+    d[2]  = s[2];
+    d[3]  = s[3];
+    d[4]  = s[4];
+    d[5]  = s[5];
+    d[6]  = s[6];
+    d[7]  = s[7];
+    df[8]  = sf[8];      // +0x20
+    d[9]  = s[9];        // +0x24
+    d[10] = s[10];       // +0x28
+    df[11] = sf[11];     // +0x2C
+    df[12] = sf[12];     // +0x30
+    d[16] = s[16];       // +0x40
+    d[17] = s[17];       // +0x44
+    d[18] = s[18];       // +0x48
+    d[19] = s[19];       // +0x4C
+    df[20] = sf[20];     // +0x50
+    df[21] = sf[21];     // +0x54
+    df[22] = sf[22];     // +0x58
+    df[23] = sf[23];     // +0x5C
+    df[24] = sf[24];     // +0x60
+    ((unsigned char *)d)[100] = ((const unsigned char *)s)[100];   // +0x64
+    df[26] = sf[26];     // +0x68
+    d[27]  = s[27];      // +0x6C
+    return dest;
+}
+
+// sub_19DD510 (0x19DD510 - 0x19DD539) -- begin the mist-instance VM record
+// over a 156-byte engine buffer (thiscall: buffer in ECX; the stack args are
+// a2 (the int stored at [this+4]) and a3 (the 112-byte direction vector --
+// the 16-byte {50.0f, 50.0f, 20.0f, 0.0f} vector, zeroed 16-byte vector, the
+// 0.2f/64.0f/64.0f/0.2f/1.0f scalars, the 0.7f 16-byte vector, the
+// 0.5f/1.0f/4.0f/0.2f/0.125f scalars, the zero byte, the zero float and the
+// zero int -- filled via F3Vector4Init and copied into the buffer at +0x20).
+// 2 callers; VM-internal.  Stores the CEnginePrimitiveMist vftable address
+// at [this+0], a2 at [this+4] and 0 at [this+8], copies the direction vector
+// into the buffer at +0x20 via the copy helper, and returns the buffer
+// pointer (this) -- the callers ignore the return value.
+// [NOT byte-identical] placement-dependent (the relative E8 call into the
+// direction-vector copy callee and the high-VA vftable global 0x1BE38CC at
+// its original VA).
+static void *KoreBeginMistInstance(void *buffer, int a2, const void *direction)
+{
+    unsigned char *buf = (unsigned char *)buffer;
+    *(DWORD *)buf = kCEnginePrimitiveMistVftable;                  // [this+0]
+    *(int *)(buf + 4) = a2;                                        // [this+4]
+    *(int *)(buf + 8) = 0;                                         // [this+8]
+    KoreCopyDirectionVector(buf + 0x20, direction);                // sub_4172B0
+    return buffer;
+}
 // sub_673C50 (0x673C50) -- 6-byte getter of the Kore VM core object
 // (g_dword_1DBDD4C; 0 = no live VM).  5963 callers.  Stub: the global.
 int KoreGetVMCore(void)
 { return g_dword_1DBDD4C; }
-// sub_7E2470 (0x7E2470) -- 6-byte engine-state query (mov eax,[?]; retn).
-// 83 callers.  Stub: 0.
-static int KoreEngineStateQuery(int a)
-{ (void)a; return 0; }
-// sub_19E2610 (0x19E2610) -- finish the mist-instance VM record over the
-// 156-byte engine buffer (thiscall: buffer in ECX + the query result).
-// 111 callers; VM-internal.  Stub: no-op.
-static void KoreFinishMistInstance(void *buffer, int a2)
-{ (void)buffer; (void)a2; }
-// sub_19E19B0 (0x19E19B0) -- 7-byte thiscall commit of a VM record buffer
-// (returns eax).  130 callers; VM-internal.  Stub: 0.
-static int KoreCommitRecordBuffer(void *buffer)
-{ (void)buffer; return 0; }
+// <KoreEngineStateQuery>  (0x7E2470 - 0x7E2476) -- the engine-state query.
+// thiscall (the state object in ECX); returns [state+4] dereferenced (the
+// value at the pointer stored in state+4).  83 callers; VM-internal.
+// Byte-identical: __declspec(naked) inline asm of the original's exact 6
+// bytes (mov eax, [ecx+4]; mov eax, [eax]; retn) -- no calls, no jumps, no
+// data refs, so the bytes match at any placement.
+static int __declspec(naked) KoreEngineStateQuery(int obj)
+{
+    (void)obj;
+    __asm
+    {
+        mov     eax, [ecx+4]
+        mov     eax, [eax]
+        ret
+    }
+}
+// The thiscall dispatch (the state object in ECX) used at the direct call site below.
+typedef int (__thiscall *KoreEngineStateQueryFn)(int);
+// 0x20B6848: the mist-finish table base -- a 32-bit dword table indexed by the
+// caller's second argument; the IDA bytes are all 0xFFFFFFFF (-1) over at
+// least 128 bytes.  0x1E2E7C0: the 64-bit double passed as the fifth argument
+// of the a3<=0 path's store call (the IDA bytes are 0xFFFFFFFFFFFFFFFF,
+// uninitialized garbage -- this build carries 0.0; no code path in this
+// build reads the slot, the deep chain is a stub).
+static const int g_unk_20B6848[32] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };   // 0x20B6848
+static const double g_unk_1E2E7C0 = 0.0;                                // 0x1E2E7C0
+
+// sub_19D19C0 (0x19D19C0 - 0x19D1AB8) -- the a3>0 path's store chain: the
+// vtable slot 4 (offset 0x10) thiscall dispatch on the buffer (this = the
+// buffer), the dword_20B6A30 / unk_20B6A2C arithmetic over the buffer's
+// 5-dword per-index window, the sub_1A38600 refresh when the window is
+// empty, the sub_19C0020 slot allocator (four calls) and the dword_20B6BB8
+// record store + the vtable slot 3 (offset 0x0C) dispatch with
+// (this = the buffer, the 0x0038-byte sub-object).  usercall ABI (the
+// caller's third arg in EDI, the buffer + the second arg on the stack);
+// 111 callers; VM-internal.  Prototype: int (int a1@<edi>, int a2, int a3).
+// [remaining stub] the deep chain (the allocator / the record store / the
+// vtable dispatches) is not implemented in this build -- returns -1 (the
+// decompiled pseudocode's initial v3).
+static int sub_19D19C0(int a1_edi, int buffer, int a3_second)
+{ (void)a1_edi; (void)buffer; (void)a3_second; return -1; }
+
+// sub_19D1AC0 (0x19D1AC0 - 0x19D1BAD) -- the a3<=0 path's store chain: the
+// vtable slot 3 (offset 0x08) thiscall dispatch on the buffer's allocator-
+// returned object, the unk_20B6848 / unk_20B685C table writes and the
+// vtable slot 5 (offset 0x14) dispatch over the stored record.  cdecl
+// (_BYTE *a1, int a2, unsigned int a3, int a4, unsigned __int64 a5);
+// 111 callers; VM-internal.  [remaining stub] the deep chain is not
+// implemented in this build -- returns 0.
+static int sub_19D1AC0(int buffer, int entry, unsigned int a3, int a4, unsigned long long a5)
+{ (void)buffer; (void)entry; (void)a3; (void)a4; (void)a5; return 0; }
+
+// sub_19E2610 (0x19E2610 - 0x19E2672) -- finish the mist-instance VM record
+// over the 156-byte engine buffer (cdecl: (buffer, a2, a3)).  111 callers;
+// VM-internal.  a3 > 0: the update path -- esi = the buffer, eax = the
+// second arg, edi = the third arg (the usercall first arg); sub_19D19C0
+// ("sub_19D19C0(a1@<edi>=a3, buffer, a2)") and its return value.  a3 <= 0:
+// sub_19D8250() (the wait/flush step), sub_19D1AC0(buffer, *(table + 4*a2),
+// -1, 0, unk_1E2E7C0) (the store path) and sub_19D0DC0() (the commit), and
+// the store path's result.  [NOT byte-identical] placement-dependent
+// (E8 calls into the deep chains + the abs globals); the deep chains are
+// [remaining stubs] in this build.
+static int KoreFinishMistInstance(void *buffer, int a2, int a3)
+{
+    if (a3 > 0)
+        return sub_19D19C0(a3, (int)(void *)buffer, a2);   // a1@<edi> = a3 (the third arg)
+    sub_19D8250();                              // the wait/flush step
+    int v4 = sub_19D1AC0((int)(void *)buffer, g_unk_20B6848[a2], 0xFFFFFFFFu, 0, (unsigned long long)g_unk_1E2E7C0);  // the store path
+    sub_19D0DC0();                              // the commit
+    return v4;
+}
+// 0x19E19B0 (0x19E19B0 - 0x19E19B7) -- 7-byte thiscall that installs the
+// NEngineInterface::CEnginePrimitive vftable (0x1AEEBAC) at [this+0].
+// 130 callers; VM-internal.  Byte-identical: __declspec(naked) inline asm
+// of the original's exact 7 bytes (mov dword ptr [ecx], 0x1AEEBAC; retn).
+// The original writes only [ecx] and never touches eax, so the return value
+// is whatever the caller's eax held at the call site (same as the original).
+static __declspec(naked) int KoreCommitRecordBuffer(int obj)
+{ (void)obj;
+  __asm
+  {
+    mov     dword ptr [ecx], 0x1AEEBAC
+    ret
+  }
+}
+// The thiscall dispatch (the record buffer in ECX) used at the direct call site.
+typedef int (__thiscall *KoreCommitRecordBufferFn)(int);
 // sub_5D93D0 (0x5D93D0) -- the number-cell reader.  Implemented above as
 // KorePopNumberValue (the earlier 0.0 stub replaced).
 
@@ -12316,13 +12690,16 @@ static void ReleaseLookupCtrl(DWORD ctrl)
 // ----------------------------------------------------------------
 
 // sub_70DCE0 (0x70DCE0 - 0x70DDAE) -- AddMistInstance: build the 156-byte
-// mist-instance record (direction = a2 - a1 at +0x50, the third vector at
-// +0x58, the scalar at +0x30), run it through the VM record ops, and commit.
+// mist-instance record (the scalar at +0x30, the third vector at +0x58),
+// run it through the VM record ops, and commit.  The direction-vector
+// buffer is separate (the F3Vector4Init 112-byte init), as in the original
+// (v9 vs v15).
 static int EngineTestAddMistInstance(const void *a1, const void *a2, const void *a3, float a4)
 {
     char buf[0x9C];                                // the 156-byte record buffer
+    char dirbuf[0x70];                             // the 112-byte direction-vector buffer
     float  f   = *(float *)(buf + 0x30);
-    float *vec = (float *)(buf + 0x50);            // direction = a2 - a1
+    float *vec = (float *)dirbuf;                  // direction = a2 - a1
     float *a3v = (float *)(buf + 0x58);            // the third vector
     int   i;
 
@@ -12336,9 +12713,9 @@ static int EngineTestAddMistInstance(const void *a1, const void *a2, const void 
     int core = KoreGetVMCore();                    // sub_673C50
     void **vt = (void **)(*(void **)(core));
     int x = ((int (__thiscall *)(int, int))vt[5])(core, 1);   // vtable +0x14, arg 1 (thiscall, this = core)
-    int y = KoreEngineStateQuery(x);               // sub_7E2470
-    KoreFinishMistInstance(buf, y);                // sub_19E2610
-    return KoreCommitRecordBuffer(buf);            // sub_19E19B0
+    int y = ((KoreEngineStateQueryFn)KoreEngineStateQuery)(x);   // sub_7E2470
+    KoreFinishMistInstance(buf, y, 0);             // sub_19E2610 (a3 = 0 -> the store path)
+    return ((KoreCommitRecordBufferFn)KoreCommitRecordBuffer)((int)(void *)buf);   // sub_19E19B0 (0x19E19B0 - 0x19E19B7)
 }
 
 // sub_70DBD0 (0x70DBD0 - 0x70DD28) -- UpdateMaterialParameterFloat: push the
@@ -12348,7 +12725,7 @@ static F3SharedBuffer **EngineTestUpdateMaterialParameterFloat(F3SharedBuffer **
     DWORD scratch;
     const char *s = GetSlotString(slot1);
     KorePushString(&scratch, s);                   // sub_18982A0
-    return (F3SharedBuffer **)KoreMaterialUpdateFloat(&scratch, (int)slot2, (int)slot3, value, &scratch, 1);   // sub_19E23D0
+    return (F3SharedBuffer **)KoreMaterialUpdateFloat((int)scratch, (int)slot2, (int)slot3, value, 1);   // sub_19E23D0
 }
 
 // sub_70DC30 (0x70DC30 - 0x70DC87) -- UpdateMaterialParameterVec4: push the
@@ -12358,7 +12735,7 @@ static F3SharedBuffer **EngineTestUpdateMaterialParameterVec4(F3SharedBuffer **s
     DWORD scratch;
     const char *s = GetSlotString(slot1);
     KorePushString(&scratch, s);                   // sub_18982A0
-    return (F3SharedBuffer **)KoreMaterialUpdateVec4(&scratch, (int)slot2, (int)slot3, (int)slot4, &scratch, 1);   // sub_19E2370
+    return (F3SharedBuffer **)KoreMaterialUpdateVec4((int)scratch, (int)slot2, (int)slot3, (int)slot4, 1);   // sub_19E2370
 }
 
 // sub_70DC90 (0x70DC90 - 0x70DCDD) -- GetSelectedPrimitiveResourceID: read
@@ -12366,7 +12743,7 @@ static F3SharedBuffer **EngineTestUpdateMaterialParameterVec4(F3SharedBuffer **s
 static F3SharedBuffer **EngineTestGetSelectedPrimitiveResourceID(F3SharedBuffer **out)
 {
     int v;
-    KoreReadSelectedPrimitiveID(&v);               // sub_19DE1E0 (value re-read from the local)
+    KoreReadSelectedPrimitiveID(&v);               // KoreReadSelectedPrimitiveID (value re-read from the local)
     InitSharedSlot(out);
     SharedSlotFormat(out, "%u", v);
     return out;

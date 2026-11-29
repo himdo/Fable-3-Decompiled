@@ -6317,6 +6317,90 @@ static LONG WINAPI Win32FileRelease(void *obj)
     return n;
 }
 
+//  Win32FileGetFileSize  (0x18A3730 - 0x18A376D)  -- the CWin32File vt[7]
+//  method: return the cached file size (the +0x28 low / +0x2C high pair)
+//  when it is non-zero; otherwise read it with GetFileSizeEx on the +0x08
+//  read handle, cache both words, and return the low word.  thiscall
+//  (obj in ECX, no stack args, result DWORD in EAX).  [NOT
+//  byte-identical] the E8 GetFileSizeEx import call is placement-dependent.
+static DWORD WINAPI Win32FileGetFileSize(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    DWORD low = o[10];                       // +0x28 (low)
+    if ((low | o[11]) != 0)                  // +0x28/+0x2C -- cached?
+        return low;
+    LARGE_INTEGER li;
+    GetFileSizeEx((HANDLE)o[2], &li);        // +0x08 (read handle)
+    o[10] = li.LowPart;
+    o[11] = li.HighPart;
+    return li.LowPart;
+}
+
+//  Win32FileSeekAndTruncate  (0x18A36C0 - 0x18A3727)  -- the CWin32File vt[8]
+//  method: seek (FILE_BEGIN) to lDistanceToMove on the +0x0C write handle,
+//  truncate it via SetEndOfFile, then record the position (+0x28 low /
+//  +0x2C high) and return 0.  E_INVALIDARG (0x80004005) on a -1 handle or
+//  a SetFilePointer failure with a non-zero GetLastError.  thiscall + retn 8
+//  (obj in ECX, two stack args, callee cleans).  [NOT byte-identical] the
+//  E8 SetFilePointer / GetLastError / SetEndOfFile import calls are
+//  placement-dependent.
+static int WINAPI Win32FileSeekAndTruncate(void *obj, LONG lDistanceToMove,
+                                          LONG positionHigh)
+{
+    DWORD *o = (DWORD *)obj;
+    HANDLE h = (HANDLE)o[3];                 // +0x0C (write handle)
+    if (h == (HANDLE)0xFFFFFFFF)
+        return (int)0x80004005;              // E_INVALIDARG
+    LONG high = positionHigh;
+    DWORD pos = SetFilePointer(h, lDistanceToMove, &high, FILE_BEGIN);
+    if (pos == 0xFFFFFFFF && GetLastError() != 0)
+        return (int)0x80004005;              // E_INVALIDARG
+    SetEndOfFile(h);
+    o[11] = (DWORD)positionHigh;             // +0x2C (high)
+    o[10] = (DWORD)lDistanceToMove;          // +0x28 (low)
+    return 0;
+}
+
+//  Win32FileGetSubobject  (0x18A37A0 - 0x18A37BC)  -- the CWin32File vt[9]
+//  method: store the +0x20 sub-object (the file-system sub-object, o[8]) in
+//  the caller's out-pointer, AddRef it through its vtable slot 1 (stdcall)
+//  when non-null, and return the out-pointer.  thiscall + retn 4 (obj in
+//  ECX, one stack arg, callee cleans).  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x /
+//  high-VA refs -- the body is the original's exact instruction sequence.
+static __declspec(naked) DWORD Win32FileGetSubobject(void *obj)
+{
+    __asm
+    {
+        mov eax, [ecx+0x20]      ; the +0x20 sub-object (fsSub)
+        push esi
+        mov esi, [esp+0x08]      ; arg0 -- the out-pointer
+        mov [esi], eax
+        test eax, eax
+        jz  short f3_win32_sub_skip
+        mov ecx, [eax]            ; the sub-object's vtable
+        mov edx, [ecx+4]          ; vt[1] (AddRef)
+        push eax                  ; the sub-object (stdcall arg)
+        call edx
+    f3_win32_sub_skip:
+        mov eax, esi
+        pop esi
+        retn 4
+    }
+}
+
+//  Win32FileGetWidePathPointer  (0x18A36B0 - 0x18A36B4)  -- the CWin32File
+//  vt[10] method: return the +0x38 wide-path pointer (o[14]).  thiscall
+//  (obj in ECX, no stack args).  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x /
+//  high-VA refs -- the body is the original's exact instruction sequence.
+static __declspec(naked) DWORD Win32FileGetWidePathPointer(void *obj)
+{
+    __asm
+    {
+        mov eax, [ecx+0x38]
+        retn
+    }
+}
+
 // The two accepted IIDs for the CWin32File (and the other LHVFS IFile-derived
 // classes, which dispatch through the same vt[0] body): IUnknown and the IFile
 // interface.  Kept at their original addresses.
@@ -6350,16 +6434,21 @@ static long __stdcall Win32FileQueryInterface(void *obj, const void *riid, void 
 }
 
 // the CWin32File vtable (original `??_7CWin32File@LHVFS@@6B@`, 13 slots:
-// the base vtable's QueryInterface / AddRef / Release, the 8 IFile methods
-// (sub_18A37C0 / sub_18A39D0 / sub_18A3BA0 / sub_18A3D30 / sub_18A3730 /
-// sub_18A36C0 / sub_18A37A0 / sub_18A36B0 -- remaining stubs), the
-// deleting dtor (sub_5C1550), and the IFile base-class descriptor).
+// the base vtable's QueryInterface / AddRef / Release, the IFile methods
+// (sub_18A3730 / sub_18A36C0 / sub_18A37A0 / sub_18A36B0 now implemented;
+// sub_18A37C0 / sub_18A39D0 / sub_18A3BA0 / sub_18A3D30 -- remaining stubs,
+// out of scope: they build the LHVFS request machinery), the deleting dtor
+// (sub_5C1550), and the IFile base-class descriptor ([12] RTTI stub).
 static void *g_Win32FileVtable[13] =
 {
     (void *)Win32FileQueryInterface,  // [0] sub_5B57A0
     (void *)Win32FileAddRef,    // [1] sub_5B5700
     (void *)Win32FileRelease,   // [2] sub_5B5740
-    0, 0, 0, 0, 0, 0, 0, 0,     // [3..10] the IFile methods (remaining stubs)
+    0, 0, 0, 0,                 // [3..6] the IFile methods (remaining stubs)
+    (void *)Win32FileGetFileSize,    // [7] sub_18A3730
+    (void *)Win32FileSeekAndTruncate,  // [8] sub_18A36C0
+    (void *)Win32FileGetSubobject,    // [9] sub_18A37A0
+    (void *)Win32FileGetWidePathPointer,  // [10] sub_18A36B0
     (void *)Win32FileDeletingDtor,  // [11] sub_5C1550
     0                           // [12] the IFile base-class descriptor
 };
@@ -7985,22 +8074,30 @@ static void *GdbLookupBlockInit(void *slot, void *block)
     return block;
 }
 
-// Forward decls for the deep GDB chain (remaining stubs: defined below).
-static int sub_1926AA0(void *block, const char *src, int a3);
-static int sub_1A198D0(int a1, int a2);
-static int sub_50AA60(int a1, int a2, int a3, DWORD *a4);
+// Forward decls for the deep GDB chain (the hash-insert stub + the remaining
+// stubs, defined below).
+static int GdbFileLookup(void *block, const char *src, int a3);
+static int sub_50CA60(DWORD a1, DWORD *a2);
+static int GdbReaderRebuildHash(void *reader, int a1, int a2);
+static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4);
+
+// the exception hook shared by the overflow paths (the original's
+// dword_1DDCFC8 at 0x01DDCFC8; 0 here -- the callback is never armed)
+static void (*g_dword_1DDCFC8)(const void *) = 0;
 
 //  GdbReaderLookup  (0x1A19D70 - 0x1A19E04) -- the file lookup in the GDB reader:
 // allocate the 4-byte block, grow the 64-byte lookup block via
-// GdbLookupBlockInit (sub_1926A10), run the file lookup through sub_1926AA0,
-// and -- when the lookup succeeds -- dispatch sub_1A198D0 and sub_50AA60 over
-// the reader.  [remaining stub] the deep GDB chain behind sub_1926AA0
-// (sub_50CA60 / sub_50C9F0 / sub_50C8D0 / GdbReaderHashGrow / sub_401BD0 /
-// sub_50AEA0 / sub_50A440 / sub_50A4C0 and the sub_50A310 / sub_1926950 reader
-// rebuilds) is out of scope, so sub_1926AA0 / sub_1A198D0 / sub_50AA60 are
-// stubs and the lookup always returns -1 (the file was not found / the load
-// failed).  (sub_50A540 / sub_50C740 / sub_50A160 are implemented above --
-// the file-reader ctor / state ctor / hash grow.)
+// GdbLookupBlockInit (sub_1926A10), run the file lookup through GdbFileLookup
+// (sub_1926AA0), and -- when the lookup succeeds -- dispatch GdbReaderRebuildHash and
+// GdbReaderPublishSelfRefBlock over the reader.  [remaining stub] the deep
+// GDB chain behind GdbFileLookup (the sub_50CA60 hash-insert / sub_50C9F0 /
+// sub_50C8D0 / GdbReaderHashGrow / sub_401BD0) is out of scope, so sub_50CA60
+// stays a stub; the reader rebuild (GdbReaderRebuildHash, the
+// sub_1926950 / sub_50A310 / sub_50A440 / sub_50A4C0 chain) and the heap-block
+// publish (GdbReaderPublishSelfRefBlock, with the inlined sub_50AEA0
+// count-bump) are implemented
+// below.  (sub_50A540 / sub_50C740 / sub_50A160 are implemented above -- the
+// file-reader ctor / state ctor / hash grow.)
 // [NOT byte-identical] placement-dependent (the E8 calls) -- the deep chain is
 // not byte-identical.
 static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
@@ -8033,13 +8130,13 @@ static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
         return -1;
     }
 
-    // The file lookup (sub_1926AA0); its `this` = the 64-byte block.
-    int v6 = sub_1926AA0(block64, src, a4);
+    // The file lookup (GdbFileLookup); its `this` = the 64-byte block.
+    int v6 = GdbFileLookup(block64, src, a4);
 
     if (v6 != -1)
     {
-        // sub_1A198D0(block4, a3) -- [remaining stub]
-        sub_1A198D0((int)(void *)block4, a3);
+        // GdbReaderRebuildHash(block4, a3) -- the reader state rebuild
+        GdbReaderRebuildHash(reader, (int)(void *)block4, a3);
 
         // The reader's 16-byte self-ref block (+0x14) and the self-tag
         // block (+0x00) are threaded into the heap-publish.
@@ -8052,46 +8149,348 @@ static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
         v10[0] = (DWORD)block4;
         v10[1] = (DWORD)a3;
 
-        // sub_50AA60(reader, v8, v7, v10) -- [remaining stub]
-        sub_50AA60((int)(void *)reader, (int)v8, (int)v7, v10);
+        // GdbReaderPublishSelfRefBlock(reader, v8, v7, v10)
+        GdbReaderPublishSelfRefBlock((int)(void *)reader, (int)v8, (int)v7, v10);
     }
 
     return v6;
 }
 
-//  sub_1926AA0  (0x1926AA0 - 0x1926C7D) -- the GDB file lookup over the
+//  GdbFileLookup  (0x1926AA0 - 0x1926C7D)  -- the GDB file lookup over the
 //  64-byte lookup block: the SetSharedSlot + CLegacyMemoryFileCtor memory-file
 //  trio (the 16-byte LHSFS::CLegacyMemoryFile), the F3AStringAssign over the
-//  Source string, the inner-stream release, the CLegacyMemoryFileReadChunk
-//  over the +0x18.., the hash-entry buffer allocation, the sub_50CA60
-//  hash-insert, the CLegacyMemoryFileReleaseFileHandle and the entry-loop.
-//  [remaining stub] the deep GDB chain (sub_50CA60 / sub_50C9F0 / sub_50C8D0 /
-//  GdbReaderHashGrow / sub_401BD0 / sub_50AEA0 / sub_50A440 / sub_50A4C0,
-//  unimplemented) is out of scope -- returns -1.
-static int sub_1926AA0(void *block, const char *src, int a3)
-{ (void)block; (void)src; (void)a3; return -1; }
+//  Source string, the inner-stream release, the first CLegacyMemoryFileReadChunk
+//  (the 24-byte header at the 6-DWORD stack block, the first word = the count),
+//  the hash-entry buffer allocation, the sub_50CA60 hash-insert, the
+//  CLegacyMemoryFileReleaseFileHandle and the entry-loop.
+//  The original is cdecl + `retn 8` (the 64-byte block in EDI, the Source
+//  string and the a3 count on the stack); here a plain free function per the
+//  project convention.  [NOT byte-identical] placement-dependent (the E8 calls
+//  to SetSharedSlot / CLegacyMemoryFileCtor / F3AStringAssign /
+//  CLegacyMemoryFileReadChunk / LHAlloc / SharedBufferFree /
+//  ReleaseLegacyMemoryFile + the Interlocked IAT slots).
+//
+//  The sub_50CA60 hash-insert (the deep GDB chain sub_50CA60 / sub_50C9F0 /
+//  sub_50C8D0 / GdbReaderHashGrow / sub_401BD0 / sub_50AEA0) is out of scope
+//  -- a documented no-op stub.  Its return value is discarded by the
+//  original, so the stub is behavior-faithful on the file-ops path; the
+//  hash-table insert itself stays out of scope (sub_50A440 / sub_50A4C0 are
+//  implemented below for the GdbReaderRebuildHash reader rebuild chain).
+static int GdbFileLookup(void *block, const char *src, int a3)
+{
+    DWORD *obj = (DWORD *)block;
 
-//  sub_1A198D0  (0x1A198D0 - 0x1A1991F) -- the state rebuild: sub_1926950
-//  (the capacity regrow over the 36-byte state block, with the hash-slot
-//  re-init loop) and sub_50A310 (the hash-table rebuild), then the old-buffer
-//  free (dword_2075B24 + 16).  [remaining stub] the deep GDB chain
-//  (sub_1926950 / sub_50A310 / sub_50A440 / sub_50A4C0, unimplemented) is out
-//  of scope -- returns 0.
-static int sub_1A198D0(int a1, int a2)
+    // The original bails when the 64-byte block's +0x20 word is already set.
+    if (obj[8] != 0)
+        return -1;
+
+    // SetSharedSlot: the slot holds the source path (g_Addend++).
+    F3SharedBuffer *slot = 0;
+    SetSharedSlot(&slot, src, -1);
+
+    // CLegacyMemoryFileCtor: the 16-byte LHSFS::CLegacyMemoryFile over the slot
+    // (mode 1, flag 2).  The object is a stack local; the open handle lives at +8.
+    DWORD innerStream[4];
+    CLegacyMemoryFileCtor(innerStream, &slot, 1, 2);
+
+    // Release the SetSharedSlot reference (InterlockedDecrement at +0xC;
+    // SharedBufferFree at zero), then clear the slot.
+    if (slot != 0)
+    {
+        if (InterlockedDecrement(&slot->refcount) <= 0)
+            SharedBufferFree(slot);
+        slot = 0;
+    }
+    InterlockedDecrement(&g_Addend);
+
+    if (CLegacyMemoryFileReleaseInnerStream(innerStream) == 0)
+    {
+        ReleaseLegacyMemoryFile(innerStream);
+        return -1;
+    }
+
+    // F3AStringAssign over the Source string (the 28-byte F3AString at +0x24;
+    // the capacity word at +0x3C was written by GdbLookupBlockInit -- the SSO
+    // fast path leaves it as it was).
+    F3AStringAssign((F3AString *)((char *)obj + 0x24), src, (unsigned int)strlen(src));
+
+    // CLegacyMemoryFileReadChunk: the 24-byte header read (six 4-byte words at
+    // the [+0x14..+0x2C) stack block, the first = the count).  The naked reader
+    // takes the object in ECX and (out, count, extra) on the stack.
+    typedef int (__thiscall *F3ReadChunkFn)(void *obj, void *out, int count, int a4);
+    F3ReadChunkFn readChunk = (F3ReadChunkFn)CLegacyMemoryFileReadChunk;
+
+    int v19 = 0, v20 = 0, v21 = 0, v22 = 0, v23 = 0, v24 = 0;
+    readChunk(innerStream, &v19, 24, 0);
+    if ((DWORD)v19 < (DWORD)a3)
+    {
+        ReleaseLegacyMemoryFile(innerStream);
+        return -1;
+    }
+
+    // The hash-entry buffer allocation.
+    int v3 = v21 + v22 + 2 * ((v20 & 1) + 3 * v20 + 4 * (v23 + v24));
+    DWORD *v4 = (DWORD *)LHAlloc((unsigned int)v3);
+    obj[8] = (DWORD)v4;                                 // +0x20 = the buffer
+    readChunk(innerStream, (void *)v4, v3, 0);           // read the buffer
+
+    // +0x20 = v4;  +0x1C = v4 + v21;  +0x00 = v4 + v21 + v22;  +0x04 = v20;
+    // +0x08 = v4;  +0x0C = (v21 << 8) / v20 (0 when v20 == 0);  +0x10 = v4 +
+    // v3 - 8 * (v23 + v24);  +0x14 = v23.
+    obj[7] = (DWORD)((char *)v4 + v21);
+    obj[0] = (DWORD)((char *)v4 + v21 + v22);
+    obj[1] = (DWORD)v20;
+    obj[2] = (DWORD)v4;
+    obj[3] = (v20 != 0) ? (int)((v21 << 8) / v20) : 0;
+    obj[4] = (DWORD)((char *)v4 + v3 - 8 * (v23 + v24));
+    obj[5] = (DWORD)v23;
+
+    // The hash-insert over the reader state block (the reader's +0x1C word,
+    // read through the block's +0x18 word) via the {vftable, stream} fake object.
+    // sub_50CA60 is a documented no-op stub (the deep GDB chain) -- the original
+    // discards its return value.
+    typedef int (__thiscall *F3ReleaseFileHandleFn)(void *obj);
+    DWORD fakeObj[2];
+    fakeObj[0] = 0x1BE62D0;    // &NGDB::CAFileIOInterface::vftable (original VA 0x1BE62D0)
+    fakeObj[1] = (DWORD)innerStream;
+    DWORD stateBlock = *(DWORD *)((char *)obj + 0x18);
+    sub_50CA60(stateBlock, fakeObj);
+
+    // CLegacyMemoryFileReleaseFileHandle: release the +8 file handle (the
+    // handle's vt[2] dispatch) and null it.
+    ((F3ReleaseFileHandleFn)CLegacyMemoryFileReleaseFileHandle)(innerStream);
+
+    // The entry loop: for each entry, bump the buffer word at the buffer +
+    // 4 * (stride + index).
+    for (unsigned int i = 0; i < (unsigned int)v20; ++i)
+    {
+        int total = (int)((DWORD)(i * (int)obj[3]) >> 10);
+        int b = (short)*(short *)((char *)(DWORD)obj[0] + 2 * ((int)i + 2 * obj[1]));
+        DWORD *v15 = (DWORD *)((char *)(DWORD)obj[2] + 4 * (total + b));
+        *v15 += (DWORD)obj[7];
+    }
+
+    int v16 = v19;
+    ReleaseLegacyMemoryFile(innerStream);
+    return v16;
+}
+
+//  sub_50CA60  (0x50CA60 - 0x50CB84)  -- the hash-insert over the reader state
+//  block: the vtable-dispatched alloc / grow / entry-loop rehash.
+//  [remaining stub] the deep GDB chain (sub_50CA60 / sub_50C9F0 / sub_50C8D0 /
+//  GdbReaderHashGrow / sub_401BD0 / sub_50AEA0, unimplemented) is out of
+//  scope -- a no-op.  Its return value is discarded by the caller (GdbFileLookup).
+//  (sub_50A440 / sub_50A4C0 are implemented below for the GdbReaderRebuildHash
+//  reader rebuild chain; the CAFileIOInterface hash-insert itself stays a stub.)
+static int sub_50CA60(DWORD a1, DWORD *a2)
 { (void)a1; (void)a2; return 0; }
 
-//  sub_50AA60  (0x50AA60 - 0x50AABF) -- the heap-block publish: LHAlloc(16),
-//  the self-ref 16-byte block (the new block holds the old block + the v10
-//  words), the reader +0x14 word re-publish (sub_50AEA0), then overwrite the
-//  reader's 16-byte block with the new block.  [remaining stub] the sub_50AEA0
-//  throw path (std::logic_error / std::length_error EH machinery) is out of
-//  scope -- returns 0.
-static int sub_50AA60(int a1, int a2, int a3, DWORD *a4)
-{ (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+//  GdbHashNextCapacity  (0x50A4C0 - 0x50A516)  -- the next-power-of-two capacity
+//  calc for the GDB hash table: 1 for the <= 1 case, otherwise the power of
+//  two just above the largest power of two below (the original's bsr helper).
+//  [NOT byte-identical] placement-dependent (the bsr helper).
+static int GdbHashNextCapacity(unsigned int x)
+{
+    if (x <= 1)
+        return 1;
+    DWORD v1;
+    _BitScanReverse(&v1, (unsigned int)(x - 1));
+    return 2 << v1;
+}
+
+//  GdbHashTableInsert  (0x50A440 - 0x50A488)  -- the linear-probe hash-table
+//  insert over the 8-byte {key, value} entries: the initial slot is the hash
+//  of the key (key * 16777619, masked to capacity - 1), the probe linear-walks
+//  until an empty slot or a same-key match, the {key, value} pair is written
+//  at that slot, the table's count word (+0x08) is bumped, and the slot is
+//  returned.  The original is thiscall (the table object in ECX, key and
+//  value on the stack); declared object-first here.
+//  [NOT byte-identical] placement-dependent (the thiscall convention is
+//  emulated via the object parameter).
+static int GdbHashTableInsert(void *table, DWORD key, DWORD value)
+{
+    DWORD *obj = (DWORD *)table;
+    DWORD capacity = obj[1];
+    DWORD slot = (key * 0x1000193u) & (capacity - 1);
+    DWORD *buf = (DWORD *)obj[0];
+
+    while (buf[2 * slot] != 0)
+    {
+        if (buf[2 * slot] == key)
+            break;
+        ++slot;
+        if (slot == capacity)
+            slot = 0;
+    }
+
+    buf[2 * slot] = key;
+    buf[2 * slot + 1] = value;
+    ++obj[2];
+    return (int)slot;
+}
+
+//  GdbHashTableRebuild  (0x50A310 - 0x50A3E5)  -- the hash-table rebuild: the
+//  capacity regrow (when the new capacity exceeds the old, allocate + zero a
+//  new 8*newCapacity buffer, re-insert the old entries into the new table,
+//  free the old buffer), then the insert over the freshly built entry buffer.
+//  The original takes the table object (this) and the {count, buffer} scratch
+//  block on the stack (the only re-entrant scratch the target fills in); the
+//  re-insert and final insert both dispatch through GdbHashTableInsert.
+//  [NOT byte-identical] placement-dependent (the LHAlloc / LHFree E8 calls).
+static int GdbHashTableRebuild(void *table, DWORD *dst)
+{
+    DWORD *obj = (DWORD *)table;
+    DWORD count = dst[0];
+    DWORD newCapacity = (DWORD)GdbHashNextCapacity((4 * (count + obj[2])) / 3u);
+    DWORD oldCapacity = obj[1];
+
+    if (newCapacity > oldCapacity)
+    {
+        DWORD oldBuffer = obj[0];
+        obj[0] = 0;
+        obj[1] = 0;
+        obj[2] = 0;
+        DWORD *newBuffer = (DWORD *)LHAlloc(8 * newCapacity);
+        obj[0] = (DWORD)newBuffer;
+        obj[1] = newCapacity;
+        memset(newBuffer, 0, (size_t)(8 * newCapacity));
+        obj[2] = 0;
+        if (oldCapacity != 0 && oldBuffer != 0)
+        {
+            DWORD *v7 = (DWORD *)oldBuffer;
+            for (DWORD i = 0; i < oldCapacity; ++i)
+            {
+                if (v7[0] != 0)
+                    (void)GdbHashTableInsert(table, v7[0], v7[1]);
+                v7 += 2;
+            }
+        }
+        if (oldBuffer != 0)
+            LHFree((void *)oldBuffer);
+    }
+
+    DWORD *buf = (DWORD *)dst[1];
+    int result = 0;
+    for (DWORD i = 0; i < count; ++i)
+        result = GdbHashTableInsert(table, buf[2 * i], buf[2 * i + 1]);
+    return result;
+}
+
+//  GdbHashBuildEntryBuffer  (0x1926950 - 0x19269D2)  -- the capacity regrow +
+//  hash-slot re-init over the 64-byte lookup block: read the file's entry
+//  count (block + 0x04) and the 8-byte {key, value} entries from the block's
+//  data array (block + 0x00, the first word per entry), allocate the new
+//  8*count-byte entry buffer (LHAlloc; LHAlloc(-1) when the count is beyond
+//  2^29), and publish {count, buffer} to the target's stack block.  [NOT
+//  byte-identical] placement-dependent (the LHAlloc E8 call).
+static int GdbHashBuildEntryBuffer(DWORD *dst, DWORD b4)
+{
+    DWORD *block = (DWORD *)*(DWORD *)b4;      // the 64-byte lookup block
+    DWORD dataArray = block[0];               // the file's data array
+    DWORD count = block[1];                   // the file's entry count
+    DWORD fileBuffer = block[2];               // the file's buffer
+    DWORD stride = block[3];                   // the file's stride
+
+    LHFree((void *)dst[1]);                   // the old buffer (dst[1] = 0 here)
+    dst[0] = count;
+    DWORD size = ((count >> 29) != 0) ? (DWORD)-1 : 8 * count;
+    DWORD *newBuffer = (DWORD *)LHAlloc(size);
+    dst[1] = (DWORD)newBuffer;
+
+    for (DWORD i = 0; i < count; ++i)
+    {
+        DWORD key = *(DWORD *)((char *)dataArray + 4 * i);
+        int total = (int)((DWORD)(i * stride) >> 10);
+        int b = (short)*(short *)((char *)dataArray + 2 * (i + 2 * count));
+        DWORD value = (DWORD)((char *)fileBuffer + 4 * (total + b));
+        newBuffer[2 * i] = key;
+        newBuffer[2 * i + 1] = value;
+    }
+    return (int)count;
+}
+
+//  GdbReaderRebuildHash  (0x1A198D0 - 0x1A19922)  -- the state rebuild:
+//  GdbHashBuildEntryBuffer (the capacity regrow over the 64-byte lookup block,
+//  with the hash-slot re-init loop) and GdbHashTableRebuild (the hash-table
+//  rebuild -- the capacity regrow / old-entry re-insert / new-entry insert),
+//  then the old-buffer free (the heap-table free slot).  The target reads the
+//  reader from EDI (passed by the caller, like the original) and rehashes
+//  into the reader's +0x20 (big, 0x40000-entry) or +0x2C (small, 0x400-entry)
+//  hash-table object depending on whether the second argument is 3.
+//  [NOT byte-identical] placement-dependent (the E8 calls to LHAlloc / the
+//  heap-table free).
+static int GdbReaderRebuildHash(void *reader, int a1, int a2)
+{
+    DWORD dst[2] = { 0, 0 };
+    GdbHashBuildEntryBuffer(dst, (DWORD)a1);
+
+    DWORD *table = (DWORD *)((char *)reader + (a2 == 3 ? 0x2C : 0x20));
+    GdbHashTableRebuild(table, dst);
+
+    LHFree((void *)dst[1]);
+    return 0;
+}
+
+//  GdbReaderPublishSelfRefBlock  (0x50AA60 - 0x50AABF)  -- the heap-block publish
+//  over the reader: LHAlloc(16); the new block holds the old self-ref 16-byte
+//  block (a3) at +0, the old block's +4 word at +4, and the 2 out-words
+//  (*a4, a4[1]) at +8/+12; the reader's +0x18 counter is bumped via the
+//  sub_50AEA0 sibling inlined here (threshold 0x1FFFFFFF, throw
+//  std::length_error("list<T> too long") -- the documented approximation of
+//  the original's F3AStringAssign + sub_401BD0 + std::_Throw throw chain);
+//  the old block's +4 word is overwritten with the new block and the old +4
+//  word's pointee is re-pointed at the new block.  [NOT byte-identical]
+//  placement-dependent (the E8 call to LHAlloc).
+static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4)
+{
+    (void)a2;   // the 4-byte self-tag block -- unused by the original
+
+    // the old self-ref 16-byte block's +4 word (v9)
+    DWORD v9 = *(DWORD *)((char *)a3 + 4);
+
+    // LHAlloc(16)
+    DWORD *block = (DWORD *)LHAlloc(16);
+    if (block == 0)
+    {
+        // the original wild-writes addresses 4/8/12 here (the heap-alloc
+        // failure path crashes in the binary) -- treated as a lookup
+        // failure for safety; the caller ignores the return.
+        return 0;
+    }
+    block[0] = (DWORD)a3;
+    if (block != (DWORD *)-4)
+        block[1] = v9;
+    if (block != (DWORD *)-8)
+    {
+        block[2] = *a4;
+        block[3] = a4[1];
+    }
+
+    // the sub_50AEA0 sibling (usercall, ebx = a3+4 / esi = a1): bump the
+    // reader's +0x18 counter with threshold 0x1FFFFFFF.
+    unsigned *count = (unsigned *)((char *)a1 + 0x18);
+    int result = 0x1FFFFFFF - (int)*count;
+    if (*count == 0x1FFFFFFF)
+    {
+        std::length_error err("list<T> too long");
+        if (g_dword_1DDCFC8 != 0)
+            g_dword_1DDCFC8(&err);
+        throw err;
+    }
+    ++*count;
+
+    // re-publish: the old block's +4 word and the address the old +4 word
+    // pointed to both become the new block.
+    *(DWORD *)((char *)a3 + 4) = (DWORD)block;
+    *(DWORD *)block[1] = (DWORD)block;
+
+    return result;
+}
 
 //  LoadOneGdbFile  (0x1A19E10 - 0x1A19F76) -- load one GDB file through the
-//  file-reader: the GdbReaderLookup file lookup (the deep GDB chain,
-//  remaining stubs -> returns -1), then, on a successful lookup, build the "<path>.tu"
+//  file-reader: the GdbReaderLookup file lookup (the deep GDB chain, where
+//  the sub_50CA60 hash-insert remains a [remaining stub] -> returns -1), then,
+//  on a successful lookup, build the "<path>.tu"
 //  string (F3AStringAssign + sub_50AD00, the F3AString append variant), open
 //  it through the SetSharedSlot + LegacyFileCtor memory-file trio, dispatch
 //  the reader vtable slot 10 (LegacyFileHasData: the +8 file handle is set),
@@ -15502,7 +15901,6 @@ static void *CPackageDataCtor(void *obj)
 //  at dword_1DDCFC8 first, then std::_Throw); otherwise it adds n to the
 //  size word at obj+0x18 and returns n.
 // ============================================================
-static void (*g_dword_1DDCFC8)(const void *) = 0;   // 0x01DDCFC8: exception hook (0 here)
 static int F3ListSizeAdd(void *obj, int n)
 {
     unsigned *size = (unsigned *)((char *)obj + 0x18);
