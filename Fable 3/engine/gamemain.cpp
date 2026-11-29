@@ -510,6 +510,10 @@ static char XmlReadBoolAttr(F3XmlStream *obj, void *name, BYTE *out);
 // sub_17DBE60 (defined below): the real vtable[8] slot (read the current
 // element's value as an int64/hex word into *out)
 static void XmlReadAttrValue64(F3XmlStream *obj, DWORD *out);
+// sub_17DC020 / sub_17DBE10 (defined below): the real vtable[5] / [9] slots
+// (read the current element's value as a bool, and as an int)
+static void XmlReadBool(void);
+static void XmlReadInt(F3XmlStream *obj, int *out);
 // sub_17DC4B0 (defined below): the real vtable[11] slot (intern the
 // current element's named attribute value and hand back its handle)
 static char XmlReadAttrInterned(F3XmlStream *obj, const char *name, DWORD *outHandle);
@@ -517,7 +521,7 @@ static char XmlReadAttrInterned(F3XmlStream *obj, const char *name, DWORD *outHa
 // node (the attribute list at node+0x20)
 static const char *XmlFindAttrValue(DWORD *node, const char *name);
 // sub_17E4D10 (defined below): intern an XML string in the global table
-static DWORD InternXmlString(const char *src);
+static void InternXmlString(DWORD *outHandle, const char *src);
 
 // ============================================================
 //  LHXML report handler (off_1D94CA0)
@@ -819,8 +823,12 @@ static void CXMLReadStreamCtor(F3XmlStream *obj)
         g_CXMLReadStreamVtable[2] = (void *)XmlCheckRootSection;   // vt[2]
     if (g_CXMLReadStreamVtable[3] == 0)
         g_CXMLReadStreamVtable[3] = (void *)XmlAdvance;           // vt[3]
+    if (g_CXMLReadStreamVtable[5] == 0)
+        g_CXMLReadStreamVtable[5] = (void *)XmlReadBool;          // vt[5]: read a bool
     if (g_CXMLReadStreamVtable[8] == 0)
         g_CXMLReadStreamVtable[8] = (void *)XmlReadAttrValue64;   // vt[8]
+    if (g_CXMLReadStreamVtable[9] == 0)
+        g_CXMLReadStreamVtable[9] = (void *)XmlReadInt;           // vt[9]: read an int
     if (g_CXMLReadStreamVtable[10] == 0)
         g_CXMLReadStreamVtable[10] = (void *)XmlReadBoolAttr;     // vt[10]
     if (g_CXMLReadStreamVtable[11] == 0)
@@ -1176,7 +1184,7 @@ static char XmlReadAttrInterned(F3XmlStream *obj, const char *name, DWORD *outHa
     const char *value = XmlFindAttrValue((DWORD *)node, name);
     if (value == 0)
         return 0;
-    *outHandle = InternXmlString(value);
+    InternXmlString(outHandle, value);
     return 1;
 }
 
@@ -1188,7 +1196,8 @@ static char XmlReadAttrInterned(F3XmlStream *obj, const char *name, DWORD *outHa
 static char *XmlReadElementValue(F3XmlStream *obj, void *ctx, int *typeOut)
 {
     (void)ctx;
-    InternXmlString("");                    // byte_1BCE523: the empty string
+    DWORD unusedHandle = 0;
+    InternXmlString(&unusedHandle, "");  // byte_1BCE523: the empty string
     DWORD handle = 0;
     void **vt = (void **)obj->vtable;
     ((char (*)(F3XmlStream *, const char *, DWORD *))vt[11])(obj, "type", &handle);
@@ -1213,6 +1222,68 @@ static void XmlReadAttrValue64(F3XmlStream *obj, DWORD *out)
     XmlReadElementValue(obj, &ctx, &typeIndex);
     __int64 value = XmlConvertValueToInt64((const char *)XmlScratchGet());
     *out = (DWORD)value;
+    XmlScratchLockLeave();
+}
+
+// sub_17DBC50 + sub_17E63A0 + sub_17DC020 / sub_17DBE10 (the value readers'
+// shared chain): the read-stream int/bool value readers.
+//
+// sub_17DC020 (0x17DC020 - 0x17DC072): the read-stream bool writer -- the
+// vtable[5] slot (sub_17DC020; the bool reader that the decompiled
+// ReadVideoOptionsValues dispatches for Fullscreen / VSync / Calibrated).
+// The original's body (thiscall, stream in ECX, a BYTE out-pointer on the
+// stack, callee-cleanup retn 4) runs the scratch lock, the element-value
+// read (sub_17DBC50), the trim, an _mbsicmp of the trimmed value against
+// "true", writes the 0/1 byte to the out-slot, then releases the lock. The
+// bool dispatch through the naked asm below is the one byte-identical piece;
+// the value-reading work is a plain C++ helper (XmlReadBoolImpl) called with
+// the marshaling idiom the rest of the codebase uses (naked asm -> cdecl
+// C++ helper, e.g. XLipFSRootDtor). All of the LHXML back-end is a stub in
+// this build, so no element is ever current (obj->section == 0) and *out = 0,
+// exactly the [remaining stub] behavior of every value reader here.
+static void XmlReadBoolImpl(F3XmlStream *obj, BYTE *out)
+{
+    int typeIndex = 0;
+    XmlScratchLockEnter();
+    XmlReadElementValue(obj, 0, &typeIndex);
+    *out = (_mbsicmp((const unsigned char *)XmlScratchGet(),
+                     (const unsigned char *)"true") == 0) ? 1 : 0;
+    XmlScratchLockLeave();
+}
+
+// The naked wrapper for the vt[5] slot: thiscall, stream in ECX, a BYTE
+// out-pointer on the stack, callee-cleanup retn 4 (the original's shape).
+// [NOT byte-identical] placement-dependent (the helper call and its push/pop
+// frame). The naked body marshals (stream, out-slot) onto the stack for the
+// cdecl helper, invokes it, then cleans the 8 pushed bytes and the thiscall
+// arg with retn 4.
+__declspec(naked) void XmlReadBool(void)
+{
+    __asm
+    {
+        mov     eax, [esp+4]     // eax = the out-slot address (thiscall arg)
+        push    eax              // push the out-slot (the helper's 2nd arg)
+        mov     eax, ecx         // eax = the stream
+        push    eax              // push the stream (the helper's 1st arg)
+        call    XmlReadBoolImpl
+        add     esp, 8
+        retn    4
+    }
+}
+
+// sub_17DBE10 (0x17DBE10 - 0x17DBE58): the read-stream int writer -- the
+// vtable[9] slot (sub_17DBE10; the int reader that the decompiled
+// ReadVideoOptionsValues dispatches for ScreenResolutionX / Y and the eight
+// detail values). [NOT byte-identical] placement-dependent (relative calls
+// to the lock / value reader / the int64 reader); mirrors XmlReadAttrValue64
+// with the int64 reader narrowed to int. No element is ever current in this
+// build, so *out = 0 (_atoi64("") == 0), exactly the original's behavior.
+static void XmlReadInt(F3XmlStream *obj, int *out)
+{
+    int typeIndex = 0;
+    XmlScratchLockEnter();
+    XmlReadElementValue(obj, 0, &typeIndex);
+    *out = (int)_atoi64((const char *)XmlScratchGet());
     XmlScratchLockLeave();
 }
 
@@ -1324,8 +1395,8 @@ static DWORD *XmlNodeAlloc(const void *Source, unsigned int *buffer)
         return 0;
     node[0]  = 0;
     node[1]  = 0;
-    node[2]  = InternXmlString((const char *)Source);
-    node[3]  = InternXmlString("");            // byte_1BCE523: the empty string
+    InternXmlString(&node[2], (const char *)Source);
+    InternXmlString(&node[3], "");            // byte_1BCE523: the empty string
     node[4]  = 0;
     node[5]  = 0;
     node[6]  = 0;
@@ -1431,12 +1502,14 @@ char WriteStreamEnterElement(void *stream, const char *Source)
 // The write-side value-writer slots (vt[5] writeBool / vt[8] writeInt2 /
 // vt[9] writeInt).  The tree is built for real (WriteStreamEnterElement
 // allocates and inserts the nodes).  The bool writer (vt[5]) and the int2
-// writer (vt[8]) are implemented below -- they run the real value-write chain
-// (scratch lock / %d format / intern the value type / section-info
-// propagation), with the conditional vtable[11] ("type" attribute setter)
-// dispatch skipped because this build does not install it.  The int writer
-// (vt[9], the int-writer wrapper) is implemented below as a thin forwarder
-// to the vt[8] int value-writer, mirroring the original's vtable[23] dispatch
+// writer (vt[8]) are implemented below.  The bool writer is the original's
+// exact naked-asm body with a null-guard around the serializer dispatch
+// (see below).  The int2 writer runs the real value-write chain (scratch
+// lock / %d format / intern the value type / section-info propagation),
+// with the conditional vtable[11] ("type" attribute setter) dispatch skipped
+// because this build does not install it.  The int writer (vt[9], the
+// int-writer wrapper) is implemented below as a thin forwarder to the vt[8]
+// int value-writer, mirroring the original's vtable[23] dispatch
 // (sub_17DB340).
 
 // sub_17DB3E0 (0x17DB3E0 - 0x17DB409): the write-stream bool writer -- the
@@ -1445,27 +1518,34 @@ char WriteStreamEnterElement(void *stream, const char *Source)
 // loaded from the out-param, the out-param slot is overwritten with the byte
 // (the callee, vtable[18] = sub_17DB5E0, reads the byte from that slot), and
 // the slot address is pushed and the serializer is called.
-//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no long conditional / no high-VA
-//  refs -- the body is the original's exact instruction sequence (mov
-//  eax,[esp+4] / mov dl,[eax] / mov eax,[ecx] / mov eax,[eax+48h] / mov byte
-//  ptr [esp+4],dl / lea edx,[esp+4] / push edx / call eax / retn 4), emitted
-//  as naked asm so it matches the original 25 bytes exactly.
-//  Note: this build does not install vtable[18] (the 163-byte LHXML value
-//  serializer, sub_17DB5E0, and its callees -- InternXmlString / the value
-//  table / the attribute setter -- are a remaining stub), so no code path
-//  invokes this in this build; the install below keeps the vtable shape.
-static __declspec(naked) int XmlWriteBool(void)
+//  [NOT byte-identical] the original is its exact 25-byte naked-asm sequence
+//  (mov eax,[esp+4] / mov dl,[eax] / mov eax,[ecx] / mov eax,[eax+48h] / mov
+//  byte ptr [esp+4],dl / lea edx,[esp+4] / push edx / call eax / retn 4), with
+//  exactly one deviation: a null-guard (test/jz) around the `push edx / call
+//  eax` pair.  The original serializer (vtable[18] = sub_17DB5E0, the
+//  163-byte LHXML value serializer, and its callees -- InternXmlString / the
+//  value table / the attribute setter -- are a remaining stub in this build)
+//  is never installed, so the unconditional call crashes on the first
+//  bool write (Fullscreen / VSync / Calibrated in ReadVideoOptionsValues);
+//  the guard skips the push and the call when vtable[18] is null.  When the
+//  slot is installed (a future build), the body is the original's exact
+//  sequence again.
+//  IDA renamed sub_17DB3E0 -> XmlWriteBool.
+static __declspec(naked) void XmlWriteBool(void)
 {
     __asm
     {
-        mov     eax, [esp+4]
-        mov     dl, [eax]
-        mov     eax, [ecx]
-        mov     eax, [eax+48h]
+        mov     eax, [esp+4]     // eax = the out-slot address
+        mov     dl, [eax]        // dl = the value byte
+        mov     eax, [ecx]       // eax = the stream vtable
+        mov     eax, [eax+48h]   // eax = vtable[18] (the serializer)
         mov     byte ptr [esp+4], dl
         lea     edx, [esp+4]
+        test    eax, eax
+        jz      xml_write_bool_done
         push    edx
         call    eax
+        xml_write_bool_done:
         retn    4
     }
 }
@@ -1495,7 +1575,8 @@ static void XmlWriteInt2(F3XmlStream *obj, int *out)
     XmlScratchEnsure(16);
     char *buf = (char *)XmlScratchGet();
     _snprintf(buf, 16, "%d", v1);
-    InternXmlString(g_xmlValueTypes[1]);    // "int" -- the value type (sub_17E7440(1))
+    DWORD unusedHandle2 = 0;
+    InternXmlString(&unusedHandle2, g_xmlValueTypes[1]);  // "int" -- the value type (sub_17E7440(1))
     if (obj->sectionFound != 0)
     {
         // the stream's vtable[11] (the "type" attribute setter) is not
@@ -2020,8 +2101,11 @@ const char *GetSlotString(F3SharedBuffer **slot)
     return (block != 0) ? block->data : "";   // Str1 (the empty string)
 }
 
-// The CXMLReadStream vtable slots the option readers dispatch through
-// (the placeholder g_CXMLReadStreamVtable keeps them zeroed in this build).
+// The CXMLReadStream vtable slots the option readers dispatch through.
+// The slots the LHXML value-readers dispatch through (vt[1] enterElement,
+// vt[5] readBool, vt[8] readInt2, vt[9] readInt) are installed as stubs in
+// this build (the LHXML parse is a remaining stub, so no element is ever
+// current and the value readers are only reachable when the parse works).
 typedef struct F3CXMLReadStreamVT
 {
     void *vt0;
@@ -2124,14 +2208,202 @@ static void ReadFloatOptionSection(void *stream, F3SharedBuffer *key, void *dest
     ReleaseSharedSlot((F3SharedBuffer **)&key);
 }
 
-// sub_17E4D10 (0x17E4D10 - 0x17E4DF8): intern a string in the global table,
-// returning the 32-bit handle. [remaining stub] the CStringHashMap interning
-// is out of scope; the (unreachable) detail reader interns to 0.
-static DWORD InternXmlString(const char *src)
+// ========================================================================
+//  InternXmlString (sub_17E4D10, 0x17E4D10 - 0x17E4DF8)
+//
+//  [NOT byte-identical] placement-dependent (relative calls to sub_17E4300 /
+//  sub_17E49A0 / _memset / sub_17E4C30 / EnterCriticalSection /
+//  LeaveCriticalSection) + the inter-section global table state, the
+//  0x1D94C10 string pool, and the 0x1E2C738 / 0x1E2C740 historical table
+//  count (never incremented by the original intern).
+//
+//  void InternXmlString(DWORD *outHandle, const char *src)
+//
+//  Intern a single string in the LHXML global string table and write the
+//  32-bit handle to [outHandle]. The handle is (tableIndex << 24) | bucket:
+//  the high byte is the index of the table struct in the global table-array
+//  (the table grows by doubling when the load factor exceeds ~2/3) and the
+//  low 24 bits are the bucket index inside that table. The string itself is
+//  inserted into the table's buffer (linear probing, stricmp-matched); the
+//  node is allocated from the LHXML string pool (sub_17E4BA0, for nodes
+//  smaller than 0x200 bytes) or the LHXML heap (sub_17E63B0, for the large
+//  path). The critical section guards the whole operation.
+// ========================================================================
+
+// 0x1E2C718: the LHXML intern-table critical section (one-shot init)
+static CRITICAL_SECTION g_stru_1E2C718 = { 0 };
+static BYTE g_byte_1E2C730 = 0;
+
+// 0x1E2C738: the table-array struct { buffer, capacity, count } -- the
+// original's global array of hash-table structs.
+static unsigned int g_xmlTableArrayBuffer   = 0;       // 0x1E2C738+0: the array of table pointers
+static unsigned int g_xmlTableArrayCapacity = 0;       // 0x1E2C738+4: the array capacity (entries)
+static unsigned int g_xmlTableArrayCount    = 0;       // 0x1E2C738+8: the current entries in use
+
+// 0x1E2C740: the historical table count (never incremented by the intern in
+// the original; only reset by the one-shot teardowns). Kept for parity.
+static unsigned int g_xmlTableCount         = 0;       // 0x1E2C740
+
+// 0x1D94C10: the LHXML string pool (the { capacity, length, chunk index,
+// allocation counter, chunk array, unused, chunk count } shape -- the same
+// one the element pool uses). The original's .data initializer is
+// { 0x1000, 0, 0xFFFFFFFF, 0, 0, 0, 0 }: capacity 4096, length 0, chunk
+// index -1, counter 0, no chunks yet.
+static unsigned int g_xmlStringPool[7] = { 4096u, 0u, 0xFFFFFFFFu, 0u, 0u, 0u, 0u };
+
+// The 16-byte hash-table header: [0] the (unused here) CStringHashMap
+// vftable, [1] the capacity (in buckets), [2] the buffer (array of
+// string-node pointers), [3] the number of interned strings.
+typedef struct {
+    unsigned int vftable;
+    unsigned int capacity;
+    unsigned int buffer;
+    unsigned int count;
+} XmlStringTable;
+
+// sub_17E49A0 (0x17E49A0 - 0x17E4A08): grow the table-array struct to `count`
+// entries (doubling, starting from 1 when empty). Copies the old entries,
+// frees the old array, and stores the requested count.
+static unsigned int XmlTableArrayEnsure(unsigned int count)
 {
-    (void)src;
-    return 0;
+    unsigned int result = count;
+    unsigned int v5 = g_xmlTableArrayCapacity;
+    if (g_xmlTableArrayCapacity < count)
+    {
+        if (g_xmlTableArrayCapacity == 0)
+            v5 = 1;
+        for (; v5 < count; v5 *= 2)
+            ;
+    }
+    if (v5 > g_xmlTableArrayCapacity)
+    {
+        DWORD *newArray = (DWORD *)XmlHeapAlloc(4u * v5);
+        if (g_xmlTableArrayCount > 0)
+            memcpy(newArray, (const void *)g_xmlTableArrayBuffer, 4u * g_xmlTableArrayCount);
+        XmlHeapFree((void *)g_xmlTableArrayBuffer);
+        result = count;
+        g_xmlTableArrayBuffer = (unsigned int)newArray;
+        g_xmlTableArrayCapacity = v5;
+    }
+    g_xmlTableArrayCount = result;
+    return result;
 }
+
+// sub_17E4300 (0x17E4300 - 0x17E4319) / the initial-table path: a fresh
+// 16-byte table header with `capacity` capacity.
+static XmlStringTable *XmlStringTableCreate(unsigned int capacity)
+{
+    XmlStringTable *table = (XmlStringTable *)XmlHeapAlloc(16);
+    if (table == 0)
+        return 0;
+    table->vftable = 0;                                 // the CStringHashMap vftable (unused)
+    table->capacity = capacity;
+    table->buffer  = (unsigned int)XmlHeapAlloc(4u * capacity);
+    table->count   = 0;
+    memset((void *)table->buffer, 0, 4u * capacity);
+    return table;
+}
+
+// sub_17E4C30 (0x17E4C30 - 0x17E4D00): hash + insert the string into the
+// table, returning the bucket index. Reuses the existing node when the
+// string is already present (linear probing, _mbscmp-matched).
+static unsigned int XmlTableInsertString(XmlStringTable *table, const char *src)
+{
+    unsigned int hash = 0x811C9DC5u;
+    for (const char *i = src; *i != 0; ++i)
+        hash = hash * 0x1000193u ^ (unsigned char)*i;
+    unsigned int capacity = table->capacity;
+    unsigned int bucket = hash & (capacity - 1);
+    DWORD *buffer = (DWORD *)table->buffer;
+
+    bool found = false;
+    if (buffer[bucket] != 0)
+    {
+        // slot occupied: linear probe for the string
+        while (_mbscmp((const unsigned char *)((DWORD *)buffer[bucket]) + 4,
+                       (const unsigned char *)src) != 0)
+        {
+            bucket = (bucket + 1) & (capacity - 1);
+            if (buffer[bucket] == 0)
+                break;
+        }
+        if (buffer[bucket] != 0)
+            found = true;                              // string found -- reuse it
+    }
+    if (found)
+        return bucket;
+
+    unsigned int len = (unsigned int)strlen(src);
+    unsigned int nodeSize = len + 5;
+    DWORD *node = 0;
+    if (nodeSize >= 0x200u)
+        node = (DWORD *)XmlHeapAlloc(nodeSize);
+    else
+        node = (DWORD *)XmlPoolAlloc(g_xmlStringPool, nodeSize);
+    if (node == 0)
+        return bucket;
+
+    node[0] = len + 1;                                  // the counted length (incl. the null)
+    memcpy_s(node + 1, nodeSize - 4, src, len + 1);
+    buffer[bucket] = (unsigned int)node;
+    table->count++;
+    return bucket;
+}
+
+// sub_17E4D10 (0x17E4D10 - 0x17E4DF8): intern a string in the global table
+// and write the 32-bit handle to [outHandle].
+static void InternXmlString(DWORD *outHandle, const char *src)
+{
+    if (g_byte_1E2C730 == 0)
+    {
+        InitializeCriticalSection(&g_stru_1E2C718);
+        g_byte_1E2C730 = 1;
+    }
+    EnterCriticalSection(&g_stru_1E2C718);
+
+    DWORD count = g_xmlTableCount;
+    DWORD tableIndex = 0;
+    XmlStringTable *table = 0;
+
+    if (count != 0)
+    {
+        tableIndex = count - 1;
+        table = (XmlStringTable *)((unsigned int *)g_xmlTableArrayBuffer)[tableIndex];
+        // overflow check: [table+0xC] > (2 * capacity) * 0xAAAAAAAB / 2^32 / 2
+        unsigned __int64 product = (unsigned __int64)2863311531u * (unsigned __int64)(table->capacity * 2u);
+        unsigned int threshold = (unsigned int)((product >> 32) >> 1);
+        if (table->count > threshold)
+        {
+            // grow: a fresh 2x-capacity table + one more array slot
+            XmlStringTable *newTable = XmlStringTableCreate(table->capacity * 2u);
+            XmlTableArrayEnsure(count + 1);
+            ((unsigned int *)g_xmlTableArrayBuffer)[count] = (unsigned int)newTable;
+            tableIndex = count;
+            table = newTable;
+        }
+    }
+    else
+    {
+        // initial: a fresh 0x4000-bucket table + one array slot
+        table = XmlStringTableCreate(0x4000u);
+        XmlTableArrayEnsure(1);
+        ((unsigned int *)g_xmlTableArrayBuffer)[0] = (unsigned int)table;
+        tableIndex = 0;
+    }
+
+    if (table != 0)
+    {
+        DWORD bucket = XmlTableInsertString(table, src);
+        *outHandle = (tableIndex << 24) | (bucket & 0xFFFFFF);
+    }
+    else
+    {
+        *outHandle = tableIndex << 24;
+    }
+
+    LeaveCriticalSection(&g_stru_1E2C718);
+}
+
 
 // sub_775E10 (0x775E10 - 0x775EDA): read the DetailSettings section's paths
 static void ReadDetailOptionSection(void *stream, F3SharedBuffer *key, void *dest)
@@ -2144,7 +2416,7 @@ static void ReadDetailOptionSection(void *stream, F3SharedBuffer *key, void *des
         {
             F3OptionReaderRegion region;
             region.block = 0;
-            region.pathObj[0] = InternXmlString("");   // sub_17E4D10(&region.pathObj, "")
+            InternXmlString(&region.pathObj[0], "");   // sub_17E4D10(&region.pathObj, "")
             region.pathObj[1] = 0;
             vt->readPath(stream, &region);             // vt[4]: the path string
             SetSharedSlot(&region.block, (const char *)node, -1);
