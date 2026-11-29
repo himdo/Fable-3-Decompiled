@@ -286,7 +286,7 @@ __declspec(naked) F3CallbackFn SetOnCreateDevice(void *worker, F3CallbackFn cb)
 //  VAs noted; here they live as static globals in this module.
 // ============================================================
 static unsigned char g_byte_2075DDB = 0;   // 0x2075DDB  device-active flag
-static long          g_dword_1E2ED70 = 0;  // 0x1E2ED70  reset to -1 on shutdown
+long                g_dword_1E2ED70 = 0;  // 0x1E2ED70  reset to -1 on shutdown; shared with luavm.cpp
 static long          g_dword_1E2ED6C = 0;  // 0x1E2ED6C  reset to -1 on shutdown
 
 //  ClearCurrentThreadId  (0x18F0180 - 0x18F018B)  -- clear the current-thread-id

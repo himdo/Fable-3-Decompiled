@@ -108,6 +108,10 @@ void *GetWorker(void);
 // to -1 (the "reset to -1 on shutdown" step).  __cdecl, no args, no return.
 void ClearCurrentThreadId(void);
 
+// 0x1E2ED70 - the current-thread-id marker (read/written by this module and
+// the worker-slot wait/flush step). Exported so luavm.cpp can share it.
+extern long g_dword_1E2ED70;
+
 // 0x18CB6A0 - flush the pending device-operation object lists of the 64-byte
 // container (0x20FC988). Called from FlushRenderFrame (0x18F1F60).
 // cdecl, no args, returns the current FPS record index * 3.

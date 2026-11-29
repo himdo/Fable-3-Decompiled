@@ -6,12 +6,6 @@
 "source": "gamemain"
 },
 {
-"name": "?sub_50CA60@@YAHKPAK@Z",
-"rva": 1100384,
-"size": 292,
-"source": "gamemain"
-},
-{
 "name": "?sub_72B7B0@@YAPAXPAXPAPAX@Z",
 "rva": 3323824,
 "size": 100,
@@ -198,21 +192,27 @@
 "source": "gamethread"
 },
 {
-"name": "?sub_19D8250@@YAXXZ",
-"rva": 22905424,
-"size": 199,
+"name": "?sub_19C0660@@YAHH@Z",
+"rva": 22808160,
+"size": 82,
 "source": "luavm"
 },
 {
-"name": "?sub_19D1CB0@@YAHHHHM@Z",
-"rva": 22879408,
-"size": 164,
+"name": "?sub_19D63F0@@YAHHHN@Z",
+"rva": 22897648,
+"size": 7592,
 "source": "luavm"
 },
 {
-"name": "?sub_19D0DC0@@YAHXZ",
-"rva": 22875584,
-"size": 103,
+"name": "?sub_19D1570@@YAHH@Z",
+"rva": 22877552,
+"size": 218,
+"source": "luavm"
+},
+{
+"name": "?sub_19C0400@@YAHHN@Z",
+"rva": 22807552,
+"size": 271,
 "source": "luavm"
 },
 {

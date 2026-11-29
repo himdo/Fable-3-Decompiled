@@ -12196,25 +12196,190 @@ static DWORD *KorePushString(DWORD *obj, const char *s)
     *obj = (DWORD)hash;
     return obj;
 }
-// sub_19D8250 (0x19D8250 - 0x19D8317) -- the a5<=0 path's wait/flush step
-// (GetCurrentThreadId + the dword_20B6BB8 walk -- the thread-id match + the
-// byte_1E2E7B8 capture + sub_19C0660 -- the 0x20B68B0 lock + the 0x19D63F0
-// dispatch (a5<=0 path) or the GetEngineTime / sub_19D1570 follow).  [remaining
-// stub] the deep chain (sub_19C0660 / sub_19D63F0 / sub_19D1570 / dword_20B6BB8)
-// is not implemented in this build.
-static void sub_19D8250(void) { }
-// sub_19D1CB0 (0x19D1CB0 - 0x19D1D54) -- the a5<=0 path's material-FLOAT store
-// (char a1, int a2, int a3, ... -- variadic; va_start + sub_19C1690 + a
-// sub_1980490 query + the _InterlockedDecrement refcount idiom + the dispatch
-// + the sub_431FF0 string path).  [remaining stub] the deep chain
-// (sub_19C1690 / sub_1980490 / sub_431FF0) is not implemented in this build.
-static int sub_19D1CB0(int a1, int a2, int a3, float a4)
-{ (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
-// sub_19D0DC0 (0x19D0DC0 - 0x19D0E27) -- the a5<=0 path's commit (LeaveCriticalSection
+// 0x20B6BB8 - the 4-slot worker-slot table (each slot is the pointer to a
+// worker object; all -1/0 in this build -- the original's BSS-poison contents;
+// the original is all-0xFF, reproduced here as 0 handles so the walk degrades
+// to "no match").  Only the first 4 entries are walked (the original loop
+// exits at index 4).
+static DWORD g_dword_20B6BB8[4] = { 0, 0, 0, 0 };    // 0x20B6BB8
+// 0x1E2E7B8 - the per-slot captured pending flag (byte; written from
+// slot[0x48] by the wait/flush step -- each slot captures its own flag).
+static BYTE  g_byte_1E2E7B8[4] = { 0, 0, 0, 0 };     // 0x1E2E7B8
+// 0x1E2E798 - the 4-slot per-worker double (the argument handed to the sub_19C0400
+// dispatch; raw contents in the original are 0xFFFFFFFFFFFFFFFF -- uninitialized
+// garbage -- and carry 0.0 here, the same convention as unk_1E2E7C0).
+static const double g_dbl_1E2E798[4] = { 0.0, 0.0, 0.0, 0.0 };   // 0x1E2E798
+// 0x1E2E7D0 - the "not this thread" marker (compared against
+// GetCurrentThreadId(); -1 so every real thread id mismatches, which keeps
+// the wait/flush step on the walk path).
+static DWORD g_dword_1E2E7D0 = 0xFFFFFFFF;          // 0x1E2E7D0
+// 0x20FC930: the current-thread-marker read critical section (zeroed in a
+// fresh process; lazily initialized before the first Enter).
+static CRITICAL_SECTION g_cs_20FC930;
+static int g_cs_20FC930Init = 0;
+// 0x20B68B0: the worker-slot dispatch critical section (read on every exit
+// path of WorkerWaitAndFlush; lazily initialized before the first Enter).
+static CRITICAL_SECTION g_cs_20B68B0;
+static int g_cs_20B68B0Init = 0;
+
+// sub_19C0660  (0x19C0660 - 0x19C06B2)  -- the slot-flag flush (thiscall: the
+// slot object in ECX).  [remaining stub] the deep allocator chain
+// (sub_19C0020 / sub_19BFD20) is not implemented in this build, so this is a
+// documented no-op.  See the standalone note in IDA.
+static int sub_19C0660(int slot)
+{
+    (void)slot;
+    return 0;
+}
+// sub_19D63F0  (0x19D63F0 - 0x19D8317 area)  -- the dispatch step.  [remaining
+// stub] the 7592-byte VM-internal dispatch is not implemented in this build.
+static int sub_19D63F0(int a1, int a2, double a3)
+{
+    (void)a1; (void)a2; (void)a3;
+    return 0;
+}
+// sub_19D1570  (0x19D1570 - 0x19D186A)  -- the wait/poll follow step.  [remaining
+// stub] the deep chain (sub_19C0400 / sub_19D1140 / sub_19C0660 / dword_20B6BB8)
+// is not implemented in this build, so this is a documented no-op.
+static int sub_19D1570(int a1)
+{
+    (void)a1;
+    return 0;
+}
+// sub_19C0400  (0x19C0400 - 0x19C0512)  -- the worker-slot dispatch (thiscall:
+// the slot object in ECX, the per-slot double on the stack).  [remaining stub]
+// the deep allocator / time chain (sub_19BFD20 / sub_19C0020 / GetEngineTime /
+// Sleep) is not implemented in this build, so this is a documented no-op and
+// the commit (WorkerCommit) degrades to clearing the flag.
+static int sub_19C0400(int obj, double a2)
+{
+    (void)obj; (void)a2;
+    return 0;
+}
+// WorkerWaitAndFlush  (0x19D8250 - 0x19D8317)  -- the a5<=0 path's wait/flush
+// step (GetCurrentThreadId + the dword_20B6BB8 walk -- the thread-id match +
+// the byte_1E2E7B8 capture + sub_19C0660 -- the 0x20B68B0 lock + the dispatch
+// (sub_19D63F0) or the GetEngineTime / sub_19D1570 follow).  Calls no callees
+// itself beyond the dispatch / flush chain, so this is [NOT byte-identical]
+// (placement-dependent).  The exit paths:
+//   tid == dword_1E2E7D0  -> skip the walk, EnterCriticalSection(0x20B68B0)
+//   no slot matches       -> EnterCriticalSection(0x20B68B0)
+//   a slot matches:
+//     - capture byte_1E2E7B8[slot] = slot[0x48]; if slot[0x48] != 0 -> sub_19C0660(slot)
+//     - EnterCriticalSection(0x20FC930); marker = dword_1E2ED70; LeaveCriticalSection(0x20FC930)
+//     - if marker == tid: EnterCriticalSection(0x20B68B0); sub_19D63F0(slot, 1, 0.0); return
+//     - else: GetEngineTime(); sub_19D1570(slot); EnterCriticalSection(0x20B68B0)
+// so 0x20B68B0 is entered on every path.  In this build the deep chain
+// (sub_19C0660 / sub_19D63F0 / sub_19D1570) is unimplemented, so those calls
+// are documented no-ops and the effective behavior is the lock + the flag
+// capture.
+static void WorkerWaitAndFlush(void)
+{
+    DWORD tid = GetCurrentThreadId();
+    if (tid != g_dword_1E2E7D0)
+    {
+        int idx = 0;
+        int slot = 0;
+        for (;;)
+        {
+            slot = (int)g_dword_20B6BB8[idx];
+            if (slot != 0 && *(DWORD *)(slot + 112) == tid)
+                break;
+            if (++idx >= 4)
+                goto done;
+        }
+        g_byte_1E2E7B8[idx] = *(BYTE *)(slot + 72);
+        if (*(BYTE *)(slot + 72) != 0)
+            sub_19C0660(slot);
+        if (g_cs_20FC930Init == 0)
+        {
+            InitializeCriticalSection(&g_cs_20FC930);
+            g_cs_20FC930Init = 1;
+        }
+        EnterCriticalSection(&g_cs_20FC930);
+        long marker = g_dword_1E2ED70;
+        LeaveCriticalSection(&g_cs_20FC930);
+        if (marker == (long)tid)
+        {
+            if (g_cs_20B68B0Init == 0)
+            {
+                InitializeCriticalSection(&g_cs_20B68B0);
+                g_cs_20B68B0Init = 1;
+            }
+            EnterCriticalSection(&g_cs_20B68B0);
+            sub_19D63F0(idx, 1, 0.0);
+            return;
+        }
+        GetEngineTime();
+        sub_19D1570(idx);
+    }
+done:
+    if (g_cs_20B68B0Init == 0)
+    {
+        InitializeCriticalSection(&g_cs_20B68B0);
+        g_cs_20B68B0Init = 1;
+    }
+    EnterCriticalSection(&g_cs_20B68B0);
+}
+// KoreMaterialFloatStore  (0x19D1CB0 - 0x19D1D54)  -- the a5<=0 path's
+// variadic material-FLOAT store.  cdecl, variadic: (char a1, int a2, int a3,
+// ...).  The body: va_start(va, a3); v6[1] = a3; sub_19C1690(&v6) (the
+// shared-slot retain/swap: LHAlloc(224) + the sub_197FE10 allocator chain +
+// the old-slot InterlockedDecrement / vtable-dispatch idiom); v3 = sub_1980490(a1:
+// 0, a2: v6[0], a3: 0) (the slot query over the 4-wide array at a2+184); the
+// held result (v6[0]) gets the _InterlockedDecrement refcount idiom (on 0,
+// thiscall vtable[1](v6[0])); then if (v3 != 0) return sub_431FF0(a2=a2,
+// a2=va) (the string path: RefSharedSlot + SharedSlotCrc32 + sub_433360 /
+// sub_433300 + the float-into-slot write) else return the result.  [remaining
+// stub] the deep chain (sub_19C1690 / sub_1980490 / sub_431FF0) is not
+// implemented in this build, so the result is always 0 and every callee is a
+// documented no-op.  [NOT byte-identical] placement-dependent (relative E8
+// calls into the VM callee chain) and the variadic tail.
+static int KoreMaterialFloatStore(int a1, int a2, int a3, float a4)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4;
+    return 0;
+}
+// WorkerCommit  (0x19D0DC0 - 0x19D0E27) -- the a5<=0 path's commit (LeaveCriticalSection
 // + the dword_20B6BB8 thread walk + the byte_1E2E7B8 capture + the sub_19C0400
-// dispatch).  [remaining stub] the deep chain (sub_19C0400 / dword_20B6BB8 /
-// byte_1E2E7B8) is not implemented in this build.
-static int sub_19D0DC0(void) { return 0; }
+// dispatch).  cdecl, no args: unconditional LeaveCriticalSection(0x20B68B0),
+// then the current-thread-id walk over the 4 worker slots (a slot matches when
+// *(slot+112) == tid); no match -> return the tid; a match -> if the slot's
+// captured pending flag (byte_1E2E7B8[slot]) is set, dispatch the commit through
+// sub_19C0400 with the slot's double argument, then clear the flag.  IDA renamed
+// sub_19D0DC0 -> WorkerCommit.  [NOT byte-identical] placement-dependent
+// (relative E8 calls to LeaveCriticalSection / GetCurrentThreadId / the stubbed
+// sub_19C0400 chain).  In this build the deep chain (sub_19C0400) is unimplemented, so
+// the dispatch is a documented no-op and the effective behavior is the CS release +
+// the walk + the flag clear.
+//  Note: the original releases the 0x20B68B0 critical section unconditionally.
+//  The only caller (the a5<=0 path's WorkerWaitAndFlush) always enters it on every
+//  path, so it is held and initialized before WorkerCommit runs; the leave is
+//  guarded on the init flag so a direct call on an un-initialized section is a
+//  documented no-op rather than UB.
+static int WorkerCommit(void)
+{
+    if (g_cs_20B68B0Init != 0)
+        LeaveCriticalSection(&g_cs_20B68B0);
+    DWORD result = GetCurrentThreadId();
+    if (result != g_dword_1E2E7D0)
+    {
+        int idx = 0;
+        int slot = 0;
+        for (;;)
+        {
+            slot = (int)g_dword_20B6BB8[idx];
+            if (slot != 0 && *(DWORD *)(slot + 112) == result)
+                break;
+            if (++idx >= 4)
+                return (int)result;
+        }
+        if (g_byte_1E2E7B8[idx] != 0)
+            result = (DWORD)sub_19C0400(slot, g_dbl_1E2E798[idx]);
+        g_byte_1E2E7B8[idx] = 0;
+    }
+    return (int)result;
+}
 // sub_19D1070 (0x19D1070 - 0x19D1103) -- the a5>0 path's material-FLOAT update
 // (usercall: arg1 in esi, (a2..a5) on the stack): v5 = dword_20B6BB8[a5];
 // v5[14] = v5[12]; the 0x19C0020 allocator chain (the fresh slot + the value /
@@ -12227,19 +12392,20 @@ static int sub_19D1070(int a1, int a2, int a3, float a4, int a5)
 // (a1 = the string hash/scratch, a2 = slot2, a3 = slot3, a4 = the float value,
 // a5 = the update flag; cdecl: int (int, int, int, float, int).  2 callers;
 // VM-internal.  a5 > 0: esi = a2, the stack args (a1, a3, LODWORD(a4), a5) -- the
-// sub_19D1070 material-FLOAT path.  a5 <= 0: sub_19D8250() (the wait/flush step),
-// sub_19D1CB0(a1, a2, a3, a4) (the variadic store path), then sub_19D0DC0() (the
-// commit).  Both the a5>0 path (sub_19D1070) and the a5<=0 path (sub_19D8250 /
-// sub_19D1CB0 / sub_19D0DC0) are [remaining stubs] in this build.
+// sub_19D1070 material-FLOAT path.  a5 <= 0: WorkerWaitAndFlush() (the wait/flush step),
+// KoreMaterialFloatStore(a1, a2, a3, a4) (the variadic store path), then
+// WorkerCommit() (the commit).  Both the a5>0 path (sub_19D1070) and the a5<=0
+// path (WorkerWaitAndFlush / KoreMaterialFloatStore / WorkerCommit) are [remaining
+// stubs] in this build.
 // [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
 // chain) and the x87 fld/fstp sequence for the float argument.
 static int KoreMaterialUpdateFloat(int a1, int a2, int a3, float a4, int a5)
 {
     if (a5 > 0)
         return sub_19D1070(a1, a2, a3, a4, a5);
-    sub_19D8250();
-    sub_19D1CB0(a1, a2, a3, a4);
-    return sub_19D0DC0();
+    WorkerWaitAndFlush();
+    KoreMaterialFloatStore(a1, a2, a3, a4);
+    return WorkerCommit();
 }
 // sub_19D0FC0 (0x19D0FC0 - 0x19D1063) -- the a5>0 path's material-VEC4 update
 // (usercall: esi = a1, (a2..a5) on the stack): v5 = dword_20B6BB8[a5];
@@ -12259,8 +12425,8 @@ static int sub_19D1C00(int a1, int a2, int a3)
 // (a1 = the string hash/scratch, a2 = slot2, a3 = slot3, a4 = slot4, a5 = the
 // update flag; cdecl: int (int, int, int, int, int).  1 caller; VM-internal.
 // a5 > 0: esi = a2, the stack args (a1, a3, a4, a5) -- the sub_19D0FC0
-// material-VEC4 path.  a5 <= 0: sub_19D8250() (the wait/flush step),
-// sub_19D1C00(a1, a2, a3) (the store path), then sub_19D0DC0() (the commit).
+// material-VEC4 path.  a5 <= 0: WorkerWaitAndFlush() (the wait/flush step),
+// sub_19D1C00(a1, a2, a3) (the store path), then WorkerCommit() (the commit).
 // [remaining stub] the deep chain (sub_19C0020 / sub_19C0350 / sub_19C1690 /
 // sub_1980490 / dword_20B6BB8 / byte_1E2E7B8) is not implemented in this build.
 // [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
@@ -12269,9 +12435,9 @@ static int KoreMaterialUpdateVec4(int a1, int a2, int a3, int a4, int a5)
 {
     if (a5 > 0)
         return sub_19D0FC0(a2, a1, a3, a4, a5);   // esi = a2; stack: a1, a3, a4, a5
-    sub_19D8250();
+    WorkerWaitAndFlush();
     sub_19D1C00(a1, a2, a3);
-    return sub_19D0DC0();
+    return WorkerCommit();
 }
 // 0x20B6554: the selected-primitive read/write critical section (zeroed;
 // lazily initialized by the read path).
@@ -12586,8 +12752,8 @@ static int sub_19D1AC0(int buffer, int entry, unsigned int a3, int a4, unsigned 
 // VM-internal.  a3 > 0: the update path -- esi = the buffer, eax = the
 // second arg, edi = the third arg (the usercall first arg); sub_19D19C0
 // ("sub_19D19C0(a1@<edi>=a3, buffer, a2)") and its return value.  a3 <= 0:
-// sub_19D8250() (the wait/flush step), sub_19D1AC0(buffer, *(table + 4*a2),
-// -1, 0, unk_1E2E7C0) (the store path) and sub_19D0DC0() (the commit), and
+// WorkerWaitAndFlush() (the wait/flush step), sub_19D1AC0(buffer, *(table + 4*a2),
+// -1, 0, unk_1E2E7C0) (the store path) and WorkerCommit() (the commit), and
 // the store path's result.  [NOT byte-identical] placement-dependent
 // (E8 calls into the deep chains + the abs globals); the deep chains are
 // [remaining stubs] in this build.
@@ -12595,9 +12761,9 @@ static int KoreFinishMistInstance(void *buffer, int a2, int a3)
 {
     if (a3 > 0)
         return sub_19D19C0(a3, (int)(void *)buffer, a2);   // a1@<edi> = a3 (the third arg)
-    sub_19D8250();                              // the wait/flush step
+    WorkerWaitAndFlush();                              // the wait/flush step
     int v4 = sub_19D1AC0((int)(void *)buffer, g_unk_20B6848[a2], 0xFFFFFFFFu, 0, (unsigned long long)g_unk_1E2E7C0);  // the store path
-    sub_19D0DC0();                              // the commit
+    WorkerCommit();                              // the commit
     return v4;
 }
 // 0x19E19B0 (0x19E19B0 - 0x19E19B7) -- 7-byte thiscall that installs the

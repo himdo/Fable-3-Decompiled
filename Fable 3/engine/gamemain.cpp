@@ -8077,7 +8077,7 @@ static void *GdbLookupBlockInit(void *slot, void *block)
 // Forward decls for the deep GDB chain (the hash-insert stub + the remaining
 // stubs, defined below).
 static int GdbFileLookup(void *block, const char *src, int a3);
-static int sub_50CA60(DWORD a1, DWORD *a2);
+static int GdbStateHashInsert(DWORD stateBlock, DWORD *fakeObj);
 static int GdbReaderRebuildHash(void *reader, int a1, int a2);
 static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4);
 
@@ -8089,15 +8089,16 @@ static void (*g_dword_1DDCFC8)(const void *) = 0;
 // allocate the 4-byte block, grow the 64-byte lookup block via
 // GdbLookupBlockInit (sub_1926A10), run the file lookup through GdbFileLookup
 // (sub_1926AA0), and -- when the lookup succeeds -- dispatch GdbReaderRebuildHash and
-// GdbReaderPublishSelfRefBlock over the reader.  [remaining stub] the deep
-// GDB chain behind GdbFileLookup (the sub_50CA60 hash-insert / sub_50C9F0 /
-// sub_50C8D0 / GdbReaderHashGrow / sub_401BD0) is out of scope, so sub_50CA60
-// stays a stub; the reader rebuild (GdbReaderRebuildHash, the
+// GdbReaderPublishSelfRefBlock over the reader.  The reader rebuild
+// (GdbReaderRebuildHash, the
 // sub_1926950 / sub_50A310 / sub_50A440 / sub_50A4C0 chain) and the heap-block
 // publish (GdbReaderPublishSelfRefBlock, with the inlined sub_50AEA0
-// count-bump) are implemented
-// below.  (sub_50A540 / sub_50C740 / sub_50A160 are implemented above -- the
-// file-reader ctor / state ctor / hash grow.)
+// count-bump) are implemented; the sub_50CA60 hash-insert (GdbStateHashInsert)
+// is now implemented up to the entry-insert step -- the deep GDB chain behind it
+// (sub_50C9F0 / sub_50C8D0 / sub_4F2420 / sub_50C8B0 / sub_401BD0 / sub_50AEA0,
+// unimplemented) stays a [remaining stub].  (sub_50A540 / sub_50C740 /
+// sub_50A160 -- the file-reader ctor / state ctor / hash grow -- are
+// implemented above.)
 // [NOT byte-identical] placement-dependent (the E8 calls) -- the deep chain is
 // not byte-identical.
 static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
@@ -8161,7 +8162,7 @@ static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
 //  trio (the 16-byte LHSFS::CLegacyMemoryFile), the F3AStringAssign over the
 //  Source string, the inner-stream release, the first CLegacyMemoryFileReadChunk
 //  (the 24-byte header at the 6-DWORD stack block, the first word = the count),
-//  the hash-entry buffer allocation, the sub_50CA60 hash-insert, the
+//  the hash-entry buffer allocation, the GdbStateHashInsert hash-insert, the
 //  CLegacyMemoryFileReleaseFileHandle and the entry-loop.
 //  The original is cdecl + `retn 8` (the 64-byte block in EDI, the Source
 //  string and the a3 count on the stack); here a plain free function per the
@@ -8170,12 +8171,14 @@ static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
 //  CLegacyMemoryFileReadChunk / LHAlloc / SharedBufferFree /
 //  ReleaseLegacyMemoryFile + the Interlocked IAT slots).
 //
-//  The sub_50CA60 hash-insert (the deep GDB chain sub_50CA60 / sub_50C9F0 /
-//  sub_50C8D0 / GdbReaderHashGrow / sub_401BD0 / sub_50AEA0) is out of scope
-//  -- a documented no-op stub.  Its return value is discarded by the
-//  original, so the stub is behavior-faithful on the file-ops path; the
-//  hash-table insert itself stays out of scope (sub_50A440 / sub_50A4C0 are
-//  implemented below for the GdbReaderRebuildHash reader rebuild chain).
+//  The sub_50CA60 hash-insert is now GdbStateHashInsert (implemented): the
+//  4-byte count read / capacity-grow / buffer alloc / entry-loop probe walk
+//  are all live.  The entry-insert step (sub_50C9F0 -- the deep GDB chain
+//  sub_50C8D0 / sub_4F2420 / sub_50C8B0 / sub_401BD0 / sub_50AEA0, unimplemented)
+//  is a documented [remaining stub]; the original discards the return value,
+//  so the stub is behavior-faithful on the file-ops path.  The hash-table
+//  rebuild chain (sub_50A440 / sub_50A4C0) is implemented below for the
+//  GdbReaderRebuildHash reader rebuild chain.
 static int GdbFileLookup(void *block, const char *src, int a3)
 {
     DWORD *obj = (DWORD *)block;
@@ -8247,14 +8250,13 @@ static int GdbFileLookup(void *block, const char *src, int a3)
 
     // The hash-insert over the reader state block (the reader's +0x1C word,
     // read through the block's +0x18 word) via the {vftable, stream} fake object.
-    // sub_50CA60 is a documented no-op stub (the deep GDB chain) -- the original
-    // discards its return value.
+    // GdbStateHashInsert is implemented; the original discards its return value.
     typedef int (__thiscall *F3ReleaseFileHandleFn)(void *obj);
     DWORD fakeObj[2];
     fakeObj[0] = 0x1BE62D0;    // &NGDB::CAFileIOInterface::vftable (original VA 0x1BE62D0)
     fakeObj[1] = (DWORD)innerStream;
     DWORD stateBlock = *(DWORD *)((char *)obj + 0x18);
-    sub_50CA60(stateBlock, fakeObj);
+    GdbStateHashInsert(stateBlock, fakeObj);
 
     // CLegacyMemoryFileReleaseFileHandle: release the +8 file handle (the
     // handle's vt[2] dispatch) and null it.
@@ -8275,15 +8277,106 @@ static int GdbFileLookup(void *block, const char *src, int a3)
     return v16;
 }
 
-//  sub_50CA60  (0x50CA60 - 0x50CB84)  -- the hash-insert over the reader state
-//  block: the vtable-dispatched alloc / grow / entry-loop rehash.
-//  [remaining stub] the deep GDB chain (sub_50CA60 / sub_50C9F0 / sub_50C8D0 /
-//  GdbReaderHashGrow / sub_401BD0 / sub_50AEA0, unimplemented) is out of
-//  scope -- a no-op.  Its return value is discarded by the caller (GdbFileLookup).
-//  (sub_50A440 / sub_50A4C0 are implemented below for the GdbReaderRebuildHash
-//  reader rebuild chain; the CAFileIOInterface hash-insert itself stays a stub.)
-static int sub_50CA60(DWORD a1, DWORD *a2)
-{ (void)a1; (void)a2; return 0; }
+//  GdbStateHashInsert  (0x50CA60 - 0x50CB84)  -- the hash-insert over the reader
+//  state block: the vtable-dispatched count read / capacity-grow / entry-loop
+//  rehash.  The fake object is {vftable, stream} (the {NGDB::CAFileIOInterface::
+//  `vftable', CLegacyMemoryFile} pair the caller publishes -- the vftable's slot
+//  1 (sub_50CC40, a 5-instruction tail-call trampoline to the stream's vt[3])
+//  loads the stream, its vftable, and the slot, writes 0 into the third stack
+//  arg, and tail-calls CLegacyMemoryFileReadChunk, so the effective vtable
+//  dispatch is: CLegacyMemoryFileReadChunk(stream, out, count, 0).  The function
+//  reads a 4-byte slot count, grows the hash table through GdbHashGrow when the
+//  count exceeds the old capacity (the same grow step the reader ctor uses),
+//  reads the alloc size into v18 and the entry count into v21, allocates the
+//  entry buffer, fills it, and then -- for each entry -- reads the offset, walks
+//  the hash slot (linear probe, same layout as the rest of the GDB chain), and
+//  -- when the final slot is empty (or the -4 marker) -- inserts the entry.
+//  The entry insert (sub_50C9F0 -- the deep GDB chain sub_50C8D0 / sub_4F2420 /
+//  sub_50C8B0 / the sub_401BD0 throw machinery, unimplemented) remains a
+//  documented [remaining stub]: the original would mutate the state block here
+//  (Size[8]++, the entry alloc / copy / publish) -- the caller discards the return
+//  value, so the stub is behavior-faithful on the file-ops path.  The original
+//  returns the heap-table free of the entry buffer (dword_2075B24 + 16, LHFree
+//  here); the return value is discarded by the caller.
+//  [NOT byte-identical] placement-dependent (the E8 calls to GdbHashGrow / LHAlloc /
+//  LHFree + the thiscall CLegacyMemoryFileReadChunk dispatch).
+typedef int (__thiscall *F3StateHashReadFn)(void *obj, void *out, int count, int a4);
+
+//  GdbStateEntryInsert  -- the entry-insert step of the GDB state-block insert
+//  (the deep GDB chain sub_50C9F0 / sub_50C8D0 / sub_4F2420 / sub_50C8B0 / the
+//  sub_401BD0 throw machinery, unimplemented).  [remaining stub]
+static int GdbStateEntryInsert(DWORD stateBlock, DWORD *entrySrc, DWORD key)
+{
+    (void)stateBlock; (void)entrySrc; (void)key;
+    return 0;
+}
+
+static int GdbStateHashInsert(DWORD stateBlock, DWORD *fakeObj)
+{
+    F3StateHashReadFn readChunk = (F3StateHashReadFn)CLegacyMemoryFileReadChunk;
+    void *stream = (void *)fakeObj[1];   // the 16-byte CLegacyMemoryFile stream
+
+    // The growth check: read the 4-byte count and regrow the hash table when it
+    // exceeds the current capacity (the original's > comparison, in the reader's
+    // 36-byte state block -- see GdbReaderStateCtor).
+    int temp = 0;
+    readChunk(stream, &temp, 4, 0);
+    if (temp > (int)*(DWORD *)stateBlock)
+        GdbHashGrow((DWORD)temp, (DWORD *)stateBlock);
+
+    // Read the alloc size into v18 and the entry count into v21.
+    int v18 = 0;
+    int v21 = 0;
+    readChunk(stream, &v18, 4, 0);
+    readChunk(stream, &v21, 4, 0);
+
+    // Allocate the entry buffer and fill it.
+    // The original wild-writes through a null buffer on allocation failure (the
+    // failure path crashes in the binary) -- treated as a no-op lookup here.
+    DWORD *buffer = (DWORD *)LHAlloc((unsigned int)v18);
+    if (buffer == 0)
+        return 0;
+    readChunk(stream, buffer, v18, 0);
+
+    for (int i = 0; i != v21; i++)
+    {
+        // Read the next entry's offset; -1 means the file is exhausted.
+        int v19 = -1;
+        readChunk(stream, &v19, 4, 0);
+        if (v19 == -1)
+            break;
+
+        DWORD key = *(DWORD *)((char *)buffer + v19);   // the entry key
+        DWORD *hashBuffer = (DWORD *)*(DWORD *)((char *)stateBlock + 4);  // state block [+4]
+        DWORD v13 = *(DWORD *)stateBlock - 1;            // the capacity - 1
+        DWORD v14 = key & v13;                           // the initial slot
+        bool v15 = (hashBuffer[v14] == 0);               // the slot is empty
+        DWORD entryPtr = (DWORD)((char *)buffer + v19 + 4);   // the entry source pointer
+        if (!v15)
+        {
+            // Linear probe: find the slot holding an entry with the same key, or
+            // an empty slot (the original breaks on a same-key match and stops
+            // on an empty slot).
+            do
+            {
+                DWORD existing = hashBuffer[v14];
+                if (existing != 0 && *(DWORD *)existing == (DWORD)key)
+                    break;
+                v14 = v13 & (v14 + 1);
+            }
+            while (hashBuffer[v14] != 0);
+        }
+        DWORD v16 = hashBuffer[v14];
+        if (v16 == 0 || v16 == (DWORD)-4)
+            (void)GdbStateEntryInsert(stateBlock, (DWORD *)entryPtr, key);
+        // the loop counter is bumped by the natural `i++`
+    }
+
+    // The original returns the heap-table free of the entry buffer (the free
+    // slot at dword_2075B24 + 16, LHFree here); the caller discards it.
+    LHFree(buffer);
+    return 0;
+}
 
 //  GdbHashNextCapacity  (0x50A4C0 - 0x50A516)  -- the next-power-of-two capacity
 //  calc for the GDB hash table: 1 for the <= 1 case, otherwise the power of
@@ -8488,8 +8581,8 @@ static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4)
 }
 
 //  LoadOneGdbFile  (0x1A19E10 - 0x1A19F76) -- load one GDB file through the
-//  file-reader: the GdbReaderLookup file lookup (the deep GDB chain, where
-//  the sub_50CA60 hash-insert remains a [remaining stub] -> returns -1), then,
+//  file-reader: the GdbReaderLookup file lookup (the GdbStateHashInsert hash-
+//  insert is implemented; only its entry-insert step stays a [remaining stub]), then,
 //  on a successful lookup, build the "<path>.tu"
 //  string (F3AStringAssign + sub_50AD00, the F3AString append variant), open
 //  it through the SetSharedSlot + LegacyFileCtor memory-file trio, dispatch
@@ -20607,7 +20700,7 @@ static int CGameRendererApplySavedOptions(void *obj, void *argList, void *a, voi
 //  own callees (sub_1A22440 / sub_1A22420 / sub_72FDE0 / sub_18F1990 /
 //  sub_18F0170 / SetThreadName / WaitForEvent / GetManager / ...) are
 //  unimplemented -- and sub_19E2100 (0x19E2100, the thread-registration
-//  notification pair: dword_1E2E7CC store + sub_19D0DC0, both unimplemented).
+//  notification pair: dword_1E2E7CC store + WorkerCommit, both unimplemented).
 //  Spawning the real thread in this build would run the full engine worker
 //  loop against a dead consumer, so the flag-check + CreateThread step stays
 //  a documented no-op here (the flag is also never set, so the renderer's
