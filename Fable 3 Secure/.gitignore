@@ -1,0 +1,47 @@
+# ================================================================
+#  Fable 3 Secure — .gitignore
+#  Ignores IDE caches, per-user settings, and build output so
+#  only source (.cpp/.rc/.xml/.bat/.py) and the res\ source
+#  assets are tracked.
+# ================================================================
+
+# ---- Visual Studio / MSBuild ----
+.vs/
+*.user
+Release/
+Debug/
+
+# ---- Extracted copyrighted icon assets (regenerated at build time) ----
+res/*.ico
+res/*.bin
+
+# ---- Compiled build artifacts (safety net if any land elsewhere) ----
+*.obj
+*.iobj
+*.ipdb
+*.pdb
+*.res
+*.tlog
+*.recipe
+*.lastbuildstate
+*.Build.CppClean.log
+*.FileListAbsolute.txt
+
+# ---- Python ----
+__pycache__/
+*.pyc
+*.pyo
+
+# ---- Scratch artifacts (instruction dumps, temp generators) ----
+_*_dump.json
+_*_sim.py
+_*_gen*.py
+_run_check.ps1
+_real.txt
+
+_*_interp.py
+
+# ---- Test harness build output (kept: the source only) ----
+test_e267c3.exe
+_test_build.log
+_test_output.txt

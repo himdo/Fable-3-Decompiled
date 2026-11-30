@@ -71,7 +71,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `KoreSlotSet` | `sub_407A90` | `0x407A90 – 0x407BB3` | `Fable 3/engine/luavm.cpp:11500` |
 | `KoreGetNumberArg` | `sub_408200` | `0x408200` (start only) | `Fable 3/engine/luavm.cpp:11982` |
 | `Vec4Set` | not stated — likely `sub_415350` | `0x415350 – 0x41537C` | `Fable 3/engine/gamemain.cpp:14393` |
-| `F3Vector4Init` | `sub_4171A0` | `0x4171A0` (start only) | `Fable 3/engine/luavm.cpp:12029` |
+| `F3Vector4Init` | `sub_4171A0` | `0x4171A0 – 0x417277` | `Fable 3/engine/luavm.cpp:12420` (call site: luavm.cpp:12561) |
 | `SpeechBankRecordMountReloadDispatch` | `sub_42D3D0` | `0x42D3D0 – 0x42D366` | `Fable 3/engine/gamemain.cpp:10780` |
 | `AudioBankVecAlloc` | not stated — likely `sub_4330B0` | `0x4330B0 – 0x4330BA` | `Fable 3/engine/luavm.cpp:10760` |
 | `F3WStringFromAnsi` | `sub_4358A0` | `0x4358A0 – 0x43593D` | `Fable 3/engine/gamemain.cpp:20687`<br>`Fable 3/engine/gamemain.h:87` |
@@ -81,6 +81,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `SharedSlotVecPush` | `sub_488910` | `0x488910 – 0x48896E` | `Fable 3/engine/XLip.cpp:3424` |
 | `GdbHashGrow` | not stated — likely `sub_50A160` | `0x50A160 – 0x50A213` | `Fable 3/engine/gamemain.cpp:7507` |
 | `GdbFileReaderCtor` | not stated — likely `sub_50A540` | `0x50A540 – 0x50A5EB` | `Fable 3/engine/gamemain.cpp:7601` |
+| `GdbReaderPublishSelfRefBlock` | `GdbReaderPublishSelfRefBlock` (renamed from `sub_50AA60`) | `0x50AA60 – 0x50AABF` | `Fable 3/engine/gamemain.cpp:8352` |
 | `GdbReaderStateCtor` | not stated — likely `sub_50C740` | `0x50C740 – 0x50C781` | `Fable 3/engine/gamemain.cpp:7571` |
 | `NetSaveMapCtor11` | `sub_533920` | `0x533920 – 0x533950` | `Fable 3/engine/gamethread.cpp:1097` |
 | `ManagerListCtor` | not stated — likely `sub_55B4F0` | `0x55B4F0 – 0x55B53A` | `Fable 3/engine/gamemain.cpp:14348` |
@@ -1047,14 +1048,15 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `WideLoadStream` | not stated — likely `sub_1922280` | `0x1922280 – 0x19223F2` | `Fable 3/engine/gamemain.cpp:9259` |
 | `OpenDataStreamFile` | not stated — likely `sub_1926050` | `0x1926050 – 0x1926119` | `Fable 3/engine/gamemain.cpp:9489` |
 | `GdbLookupBlockInit` | not stated — likely `sub_1926A10` | `0x1926A10 – 0x1926A69` | `Fable 3/engine/gamemain.cpp:7684` |
-| `KoreBeginMistInstance` | `sub_19DD510` | `0x19DD510` (start only) | `Fable 3/engine/luavm.cpp:12033` |
-| `KoreStoreSelectedPrimitive` | `sub_19DE1B0` | `0x19DE1B0` (start only) | `Fable 3/engine/luavm.cpp:12024` |
-| `KoreReadSelectedPrimitiveID` | `sub_19DE1E0` | `0x19DE1E0` (start only) | `Fable 3/engine/luavm.cpp:12019` |
+| `KoreBeginMistInstance` | `sub_19DD510` | `0x19DD510 – 0x19DD539` | `Fable 3/engine/luavm.cpp:12517`<br>`KoreCopyDirectionVector` (`sub_4172B0`, 0x4172B0 - 0x417345) -> `Fable 3/engine/luavm.cpp:12468` |
+| `KoreStoreSelectedPrimitive` | `sub_19DE1B0` | `0x19DE1B0` (start only) | `Fable 3/engine/luavm.cpp:12374`<br>`KoreStoreSelectedPrimitiveImpl` (`sub_19DD760`, 0x19DD760 - 0x19DD7CB) -> `Fable 3/engine/luavm.cpp:12333` |
+| `KoreReadSelectedPrimitiveEntry` | `sub_19DD840` | `0x19DD840 – 0x19DD8BA` | `Fable 3/engine/luavm.cpp:12287` |
+| `KoreReadSelectedPrimitiveID` | `sub_19DE1E0` | `0x19DE1E0 – 0x19DE1EE` | `Fable 3/engine/luavm.cpp:12324` |
 | `InitVideoOptionsDefaults` | not stated — likely `sub_19E1380` | `0x19E1380 – 0x19E13BF` | `Fable 3/engine/gamemain.cpp:2244` |
-| `KoreCommitRecordBuffer` | `sub_19E19B0` | `0x19E19B0` (start only) | `Fable 3/engine/luavm.cpp:12051` |
-| `KoreMaterialUpdateVec4` | `sub_19E2370` | `0x19E2370` (start only) | `Fable 3/engine/luavm.cpp:12014` |
+| `KoreCommitRecordBuffer` | `sub_19E19B0` | `0x19E19B0` - `0x19E19B7` | `Fable 3/engine/luavm.cpp:12609` |
+| `KoreMaterialUpdateVec4` | `sub_19E2370` | `0x19E2370` (start only) | `Fable 3/engine/luavm.cpp:12268` |
 | `KoreMaterialUpdateFloat` | `sub_19E23D0` | `0x19E23D0` (start only) | `Fable 3/engine/luavm.cpp:12009` |
-| `KoreFinishMistInstance` | `sub_19E2610` | `0x19E2610` (start only) | `Fable 3/engine/luavm.cpp:12046` |
+| `KoreFinishMistInstance` | `sub_19E2610` | `0x19E2610 - 0x19E2672` | `Fable 3/engine/luavm.cpp:12594`<br>`sub_19D19C0` (0x19D19C0 - 0x19D1AB8) and `sub_19D1AC0` (0x19D1AC0 - 0x19D1BAD) -> `Fable 3/engine/luavm.cpp:12571` / `Fable 3/engine/luavm.cpp:12581` (both [remaining stubs]) |
 | `GetSharedSlotWide` | not stated — likely `sub_19FF560` | `0x19FF560 – 0x19FF56F` | `Fable 3/common/common.cpp:692`<br>`Fable 3/common/common.h:225` |
 | `GetLocalizedString` | not stated — likely `sub_19FF570` | `0x19FF570 – 0x19FF57F` | `Fable 3/common/common.cpp:659`<br>`Fable 3/common/common.h:183` |
 | `InitSharedSlotWide` | not stated — likely `sub_19FF580` | `0x19FF580 – 0x19FF598` | `Fable 3/common/common.cpp:423`<br>`Fable 3/common/common.h:132` |
@@ -1110,7 +1112,6 @@ Stubs still implemented as raw `sub_*`/`nullsub_*`/`unknown_libname_*` names. So
 
 | Project name | IDA name | Expected address | Source |
 | --- | --- | --- | --- |
-| `—` | `sub_50AA60` | `0x50AA60 – 0x50AABF` | `Fable 3/engine/gamemain.cpp:7811` |
 | `—` | `sub_57B160` | `0x57B160 – 0x57B255` | `Fable 3/engine/gamemain.cpp:19643` |
 | `—` | `sub_5BC1C0` | `0x5BC1C0 – 0x5BC1D4` | `Fable 3/engine/gamemain.cpp:12989` |
 | `—` | `nullsub_27` | `0x6EFF60 – 0x6EFF61` | `Fable 3/engine/luavm.cpp:11607` |
