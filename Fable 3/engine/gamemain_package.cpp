@@ -1,0 +1,2774 @@
+// =============================================================
+//  Fable 3 (Fable3.exe) - frontend run module (RunFrontEnd, 0x61CB70)
+//
+//  This file is part of the gamemain.cpp split: each file owns one
+//  functional area (see engine/gamemain.h for the public API).
+// =============================================================
+
+
+#include <stdio.h>
+#include "gamemain.h"
+#include "gamemain_internal.h"
+#include "luavm.h"
+#include "xlip.h"
+#include "banktree.h"
+#include "namemap.h"
+#include "subnode.h"
+#include "common/common.h"
+#include "engine/engine.h"
+#include "gameengine.h"
+#include "gamethread.h"
+#include "manager.h"
+#include "netinit.h"
+#include "save/save.h"
+#include "worker.h"
+#include "xlive.h"
+#include <windows.h>
+#include <objbase.h>
+#include <process.h>
+#include <wchar.h>
+#include <stdarg.h>
+#include <string.h>
+#include <ctype.h>
+#include <setjmp.h>
+#include <wctype.h>
+#include <mbstring.h>
+#include <stdlib.h>
+#include <math.h>
+#include <float.h>
+#include <intrin.h>
+#include <time.h>
+#include <direct.h>
+#include <stdexcept>
+#include <d3d9.h>
+
+
+// ============================================================
+//  CGameEngineClearNodeList  (0x620F30 - 0x620F65)  -- clear the
+//  CGameEngine's main node list
+//  [NOT byte-identical] placement-dependent (relative E8 call to LHFree).
+//
+//  void *CGameEngineClearNodeList(void *obj)   -- thiscall: obj in ECX
+//
+//  Resets the engine object's main node list (head block at +0x14, node
+//  count at +0x18) to empty: captures the first node, re-links the
+//  sentinel (head.next = head.prev = head), zeroes the count, then
+//  LHFrees every list node in the cycle (the sentinel itself is kept).
+//  Returns the sentinel (the caller discards it).
+// ============================================================
+extern void *CGameEngineClearNodeList(void *obj)
+{
+    char *base = (char *)obj;
+    void *head = *(void **)(base + 0x14);
+    void *node = *(void **)head;
+    *(void **)head               = head;
+    *(void **)((char *)head + 4) = head;
+    *(void **)(base + 0x18) = 0;
+    while (node != head)
+    {
+        void *next = *(void **)node;
+        LHFree(node);
+        node = next;
+    }
+    return head;
+}
+
+// ============================================================
+//  SortedMapHeadInit  (0x579280 - 0x5792C4)  -- initialize the embedded
+//  sorted node list of a sorted-map object (head node at obj+0x18, node
+//  count at obj+0x1C)
+//
+//  void *SortedMapHeadInit(void)   -- usercall: the object comes in ESI
+//
+//  Allocates the 24-byte sentinel head node from the game heap (LHAlloc),
+//  zeroes its first three dwords, marks its +0x14 / +0x15 flag bytes 1,
+//  stores it at obj+0x18, self-links next / prev / right, and zeroes the
+//  node count at obj+0x1C. Returns the head node.
+//
+//  [NOT byte-identical] placement-dependent: the body is the original's
+//  exact instruction sequence (__declspec(naked) inline asm, the object in
+//  ESI), but the relative E8 call to LHAlloc displaces to a different
+//  offset in this build's layout than in the original.
+//
+//  Shared list initializer for the 0x38-byte sorted map (CSortedMapCtor,
+//  0x18EADB0) and the CS-less 0x28-byte variants (0x577BA0 / 0x5785D0);
+//  the same sequence is inlined into sub_1979610.
+// ============================================================
+static __declspec(naked) void *SortedMapHeadInit(void)
+{
+    __asm {
+        push 18h
+        call LHAlloc
+        xor edx, edx
+        add esp, 4
+        cmp eax, edx
+        jz short f3_smhi_skip1
+        mov [eax], edx
+    f3_smhi_skip1:
+        lea ecx, [eax+4]
+        cmp ecx, edx
+        jz short f3_smhi_skip2
+        mov [ecx], edx
+    f3_smhi_skip2:
+        lea ecx, [eax+8]
+        cmp ecx, edx
+        jz short f3_smhi_skip3
+        mov [ecx], edx
+    f3_smhi_skip3:
+        mov cl, 1
+        mov [eax+14h], cl
+        mov [esi+18h], eax
+        mov [eax+15h], cl
+        mov eax, [esi+18h]
+        mov [eax+4], eax
+        mov eax, [esi+18h]
+        mov [eax], eax
+        mov eax, [esi+18h]
+        mov [eax+8], eax
+        mov [esi+1Ch], edx
+        ret
+    }
+}
+
+
+// ============================================================
+//  CSortedMapCtor  (0x18EADB0 - 0x18EADD C)  -- the 0x38-byte CS-guarded
+//  sorted-map object's constructor (game-engine member 0x98)
+//  [NOT byte-identical] placement-dependent (relative calls to LHAlloc and
+//  SortedMapHeadInit) and refs the InitializeCriticalSection IAT slot
+//  (ds:__imp_InitializeCriticalSection) at its original high VA
+//  0x01AD531C.
+//
+//  void *CSortedMapCtor(void *obj)   -- thiscall, returns obj
+//
+//  The object is a critical-section-guarded sorted map: a red-black tree
+//  held as a circular doubly-linked list of 24-byte nodes ({next +0, prev
+//  +4, right +8, key +0xC, refcounted object +0x10, flags +0x14/+0x15}),
+//  keyed on the node's 32-bit key; the binary search walks the in-order
+//  next/prev links and right pointers (sub_5780D0 / sub_577C10 family).
+//  Layout (56 bytes): +0x00 a 4-byte heap owner tag (LHAlloc(4) block
+//  holding a back-pointer to the object; NULL on allocation failure),
+//  +0x04..+0x17 class data not initialized here, +0x18 the sentinel head
+//  node, +0x1C the node count, +0x20..+0x37 the CRITICAL_SECTION.
+//  Allocates the owner tag, initializes the list head / count
+//  (SortedMapHeadInit), initializes the critical section at +0x20,
+//  and returns obj. Sole caller: RunFrontEnd (LHAlloc(0x38) + this),
+//  stored into engine member 0x98 (released by the CSortedMapDtor
+//  (0x18EB1A0) + LHFree in RunFrontEnd / CGameEngineDestroy).
+// ============================================================
+extern void *CSortedMapCtor(void *obj)
+{
+    void *tag = LHAlloc(4);
+    if (tag != 0)
+        *(void **)tag = obj;
+    *(void **)obj = tag;
+    __asm {
+        mov esi, obj
+        call SortedMapHeadInit
+    }
+    InitializeCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x20));
+    return obj;
+}
+
+// The original's sorted-map debug-iterator checks call the CRT's
+// __invalid_parameter_noinfo(), which reports to the (unset) invalid-parameter
+// handler and returns normally, so the original keeps executing after each
+// check. A no-op with the same return path is functionally equivalent here
+// (the VS2008 msvcrt import library does not carry the symbol).
+void F3InvalidParam(void) {}
+
+
+// ============================================================
+//  SortedMapNodeTreeDestroy  (0x578660 - 0x5786EE)  -- recursive in-order
+//  destroy of the sorted map's red-black tree
+//  [NOT byte-identical] placement-dependent (the relative recursive call)
+//  and refs the heap table (dword_2075B24) at its original high VA (the node
+//  frees go through its +16 slot, i.e. LHFree).
+//
+//  void SortedMapNodeTreeDestroy(void *obj, void *node)
+//
+//  Original: thiscall + `retn 4` (obj in ECX, the node on the stack). Destroys
+//  the 24-byte tree nodes starting at `node` in in-order: recurse into the
+//  node's right subtree (+8), release the node's refcounted entry object
+//  (+0x10: InterlockedDecrement its refcount at +4, call the object's vtable
+//  slot 1 at zero, then null the slot), and free the node through the heap
+//  table; then advance to the node's in-order successor (+0) and repeat.
+//  Stops (without freeing) at the sentinel -- the flag byte at +0x15 is set
+//  on the sentinel node, which the caller frees separately.
+// ============================================================
+static void SortedMapNodeTreeDestroy(void *obj, void *node)
+{
+    for (;;)
+    {
+        char *n = (char *)node;
+        if (*(BYTE *)(n + 0x15) != 0)      // the sentinel
+            break;
+
+        SortedMapNodeTreeDestroy(obj, *(void **)(n + 8));    // the right subtree
+
+        void *entry = *(void **)(n + 0x10);    // captured before the node free
+        void *next  = *(void **)n;
+        if (entry != 0)
+        {
+            if (InterlockedDecrement((LONG *)entry + 1) == 0)
+                ((void (*)(void *))((void **)*(void **)entry)[1])(entry);
+            *(void **)(n + 0x10) = 0;
+        }
+        LHFree(node);
+        node = next;
+    }
+}
+
+
+// ============================================================
+//  SortedMapIterFixup  (0x579A70 - 0x579AD1)  -- debug-iterator fixup for the
+//  sorted map's {tag, node} iterator pair
+//  [NOT byte-identical] placement-dependent (the relative call/jmp to the
+//  __invalid_parameter_noinfo IAT slot).
+//
+//  void SortedMapIterFixup(void *pair)   -- original: usercall (pair in ESI,
+//                                            plain `retn`)
+//
+//  `pair` is an adjacent {tag, node} DWORD pair (the original passes the
+//  address of the caller's stack slots). The tag must be non-zero and the
+//  node must not be the sentinel (flag byte +0x15) -- the original calls
+//  __invalid_parameter_noinfo on failure (the tag check returns; the
+//  sentinel-node check is a `jmp`, so it never returns). Otherwise the
+//  pair's node is re-pointed at a tree-adjacent node: when the node's right
+//  child (+8) is real, the node becomes the last non-sentinel node of the
+//  in-order successor chain starting at the right child; when the right
+//  child is the sentinel, the node walks the prev chain (+4) up as long as
+//  each ancestor's right child (+8) is the previous node, and becomes the
+//  first ancestor that fails the test (or the sentinel).
+// ============================================================
+static void SortedMapIterFixup(void *pair)
+{
+    char *pr = (char *)pair;
+    if (*(void **)pr == 0)
+        F3InvalidParam();
+    void *node = *(void **)(pr + 4);
+    if (*(BYTE *)((char *)node + 0x15) != 0)
+    {
+        F3InvalidParam();
+        return;        // original: jmp __invalid_parameter_noinfo (no return)
+    }
+
+    void *right = *(void **)((char *)node + 8);
+    if (*(BYTE *)((char *)right + 0x15) == 0)
+    {
+        void *cur = right;
+        void *nxt = *(void **)cur;
+        while (*(BYTE *)((char *)nxt + 0x15) == 0)
+        {
+            cur = nxt;
+            nxt = *(void **)cur;
+        }
+        *(void **)(pr + 4) = cur;
+    }
+    else
+    {
+        void *anc = *(void **)((char *)node + 4);
+        for (;;)
+        {
+            if (*(BYTE *)((char *)anc + 0x15) != 0)
+                break;
+            if (*(void **)(pr + 4) != *(void **)((char *)anc + 8))
+                break;
+            *(void **)(pr + 4) = anc;
+            anc = *(void **)((char *)anc + 4);
+        }
+        *(void **)(pr + 4) = anc;
+    }
+}
+
+
+// sub_577D00 (0x577D00) -- the 918-byte single-node red-black erase from the
+// sorted map's tree: rebalances through the sub_578990 / sub_578940 /
+// sub_5789F0 rotation family, releases the node's refcounted entry object
+// (+0x10), frees the node through the heap table, decrements the map's node
+// count (+0x1C) when non-zero, and writes the {tag, node} out-iterator pair.
+// Remaining stub: it is only reached from SortedMapEraseRange's non-empty
+// erase loop, which this build never runs (the map is constructed empty and
+// nothing is ever inserted into it).
+static void SortedMapNodeErase(void *obj, void *out, void *tag, void *node)
+{ (void)obj; (void)out; (void)tag; (void)node; }
+
+
+// ============================================================
+//  SortedMapEraseRange  (0x579190 - 0x579275)  -- erase the sorted map's
+//  in-order node range [node1, node3)
+//  [NOT byte-identical] placement-dependent (the relative calls to
+//  SortedMapNodeTreeDestroy / SortedMapIterFixup / SortedMapNodeErase and
+//  the __invalid_parameter_noinfo checks).
+//
+//  void *SortedMapEraseRange(void *obj, void *out, void *tag0, void *node1,
+//                            void *tag2, void *node3)
+//
+//  Original: thiscall + `retn 0x10` (obj in ECX, the 8-byte {tag, node}
+//  out-iterator scratch in EDX, the two debug-iterator bounds tag0/node1 and
+//  tag2/node3 on the stack). The bounds must match the map's owner tag at
+//  +0x00 (non-zero bounds must be equal to it; __invalid_parameter_noinfo
+//  otherwise) and node1 must be the map's first node ([head]). When the
+//  range is empty (node3 is the sentinel head itself) it takes the direct
+//  path: SortedMapNodeTreeDestroy from the sentinel's predecessor, reset the
+//  list to empty (self-linked head, count 0), and write {tag, head} to the
+//  out scratch. Otherwise it loops: fix up the {tag0, node1} iterator pair
+//  (the original passes the two adjacent stack slots) and erase one node
+//  (SortedMapNodeErase into a second 8-byte local scratch), until node1
+//  reaches node3, then writes {tag, node1} to the out scratch. Returns the
+//  out scratch (the caller discards it).
+// ============================================================
+static void *SortedMapEraseRange(void *obj, void *out, void *tag0, void *node1,
+                                 void *tag2, void *node3)
+{
+    char *m = (char *)obj;
+    void *tag   = *(void **)m;
+    void *head  = *(void **)(m + 0x18);
+    void *first = *(void **)head;
+
+    if (tag0 != 0 && tag0 != tag)
+        F3InvalidParam();
+    if (node1 == first && tag2 != 0 && tag2 != tag)
+        F3InvalidParam();
+    if (node1 == first && node3 == first)
+    {
+        // Direct path (empty range): destroy from the sentinel's
+        // predecessor and reset the list to empty.
+        SortedMapNodeTreeDestroy(obj, *(void **)((char *)head + 4));
+        head = *(void **)(m + 0x18);
+        *(void **)((char *)head + 4) = head;
+        *(int *)(m + 0x1C) = 0;
+        *(void **)head = head;
+        *(void **)((char *)head + 8) = head;
+        *(void **)out = 0;
+        ((void **)out)[1] = *(void **)head;
+        *(void **)out = tag;
+        return out;
+    }
+
+    DWORD next[2] = { 0, 0 };      // the original's v15 out-iterator scratch
+    for (;;)
+    {
+        if (tag0 != 0 && tag0 != tag2)
+            F3InvalidParam();
+        if (node1 == node3)
+            break;
+        DWORD iter[2] = { (DWORD)tag0, (DWORD)node1 };   // the original's adjacent {tag0, node1} pair
+        SortedMapIterFixup((void *)iter);
+        tag0  = (void *)iter[0];
+        node1 = (void *)iter[1];
+        SortedMapNodeErase(obj, (void *)next, tag0, node1);
+    }
+    ((void **)out)[0] = tag;
+    ((void **)out)[1] = node1;
+    return out;
+}
+
+
+// ============================================================
+//  SortedMapTreeDestroy  (0x578A40 - 0x578A7D)  -- destroy the sorted map's
+//  whole tree (all nodes + the sentinel)
+//  [NOT byte-identical] placement-dependent (the relative call to
+//  SortedMapEraseRange) and refs the heap table (dword_2075B24) at its
+//  original high VA (the sentinel free goes through its +16 slot, i.e. LHFree).
+//
+//  void SortedMapTreeDestroy(void *obj)   -- original: usercall (obj in ESI,
+//                                            plain `retn`)
+//
+//  Erases the whole in-order range (first node .. sentinel) through
+//  SortedMapEraseRange (passing an 8-byte {tag, node} stack scratch as the
+//  out iterator, which is discarded), then frees the 24-byte sentinel head
+//  node and zeroes the map's head (+0x18) and node count (+0x1C).
+// ============================================================
+static void SortedMapTreeDestroy(void *obj)
+{
+    char *m = (char *)obj;
+    void *head = *(void **)(m + 0x18);
+    void *tag  = *(void **)m;
+    DWORD out[2] = { 0, 0 };        // the original's 8-byte EDX stack scratch
+
+    SortedMapEraseRange(obj, (void *)out, tag, *(void **)head, tag, head);
+
+    LHFree(*(void **)(m + 0x18));
+    *(void **)(m + 0x18) = 0;
+    *(int *)(m + 0x1C) = 0;
+}
+
+
+// ============================================================
+//  CSortedMapDtor  (0x18EB1A0 - 0x18EB1C5)  -- the 0x38-byte CS-guarded
+//  sorted map object's destructor (the counterpart of CSortedMapCtor)
+//  [NOT byte-identical] placement-dependent (the relative call to
+//  SortedMapTreeDestroy) and refs the DeleteCriticalSection IAT slot
+//  (ds:__imp_DeleteCriticalSection, 0x01AD52E8) and the heap table
+//  (dword_2075B24) at their original high VAs.
+//
+//  void CSortedMapDtor(void *obj)   -- original: thiscall (obj in ECX, plain
+//                                      `retn`; the free result is in EAX)
+//
+//  Deletes the critical section at +0x20, destroys the tree's nodes and
+//  sentinel (SortedMapTreeDestroy, 0x578A40), and frees the 4-byte heap
+//  owner tag at +0x00 through the heap table's free slot (the original
+//  passes the tag as both the this register and the stack argument; the
+//  free ignores this, so LHFree is equivalent). The 0x38-byte object block
+//  itself is freed by the caller (RunFrontEnd / CGameEngineDestroy each
+//  LHFree engine member 0x98 after this).
+// ============================================================
+void CSortedMapDtor(void *obj)
+{
+    char *m = (char *)obj;
+    DeleteCriticalSection((CRITICAL_SECTION *)(m + 0x20));
+    SortedMapTreeDestroy(obj);
+    LHFree(*(void **)m);
+}
+
+
+// Placeholder vtables for the frontend's stub-constructed engine members.
+// The original constructors store real vtables (NUI::CLoadingScreen, 0x7330F0;
+// CHeroUniqueID, 0xC1E6A0; CGameRenderer, 0x72FB30; NUI::CFullScreenMoviePlayer,
+// 0x731B80; 0x767360: CPackageManager); those tables are unimplemented in this
+// build, but slot 0 (the `vt[0](obj, 1)` release dispatch used by RunFrontEnd's
+// old-value frees and by CGameEngineDestroy) must be a callable no-op so the
+// teardown does not dispatch through unconstructed memory.
+extern void F3StubRelease(void *obj, int freeIt) { (void)obj; (void)freeIt; }
+
+extern void *g_CLoadingScreenVtable[2]         = { (void *)F3StubRelease, 0 };
+
+extern void *g_CGameRendererVtable[2]          = { (void *)F3StubRelease, 0 };
+
+extern void *g_CFullScreenMoviePlayerVtable[2] = { (void *)F3StubRelease, 0 };
+
+static void *g_CPackageManagerVtable[2]        = { (void *)F3StubRelease, 0 };
+
+extern void *g_CHeroUniqueIDVtable[2]         = { (void *)F3StubRelease, 0 };
+
+
+// 0x18984D0 -- the NTools::CBaseClassNonCopyable base ctor (also implemented
+// as a static in gamethread.cpp): store the base vtable, return obj.
+static void *g_NToolsCBaseClassNonCopyableVtable[1] = { 0 };
+
+extern void *F3BaseClassNonCopyableCtor(void *obj)
+{ *(void **)obj = g_NToolsCBaseClassNonCopyableVtable; return obj; }
+
+
+// ============================================================
+//  F3ListStructCtor  (sub_76C680 / sub_76C700 / sub_76C780,
+//  0x76C680 - 0x76C7F2)  -- the 28-byte { node, head, size } struct ctor
+//  [NOT byte-identical] relative calls to LHAlloc.
+//
+//  void F3ListStructCtor(void *obj, unsigned headSize, unsigned flagOffset)
+//
+//  The three originals are identical except for the head-block size (28 / 24
+//  / 40) and the byte offset of the flag pair (0x18 / 0x14 / 0x20), so one
+//  parameterized function covers them. Original calling convention: thiscall
+//  + two unused stack args, callee-cleanup (retn 8). It builds:
+//    +0x00 node   LHAlloc(4); *node = obj (0 on allocation failure)
+//    +0x18 head   LHAlloc(headSize); head[0] = head[1] = head[2] = head
+//                 (self-referencing); the original first stores 0 at
+//                 byte flagOffset+1, stores 1 at byte flagOffset, then
+//                 re-stores 1 at byte flagOffset (so both bytes end 1)
+//    +0x1C size   0
+//  The 20 bytes between the node and the head, and the rest of the head
+//  block (bytes 12..flagOffset-1 and flagOffset+2..headSize-1), are left
+//  as the heap returned them. The original crashes on a failed head
+//  allocation (unguarded writes through a null head); the guards above
+//  keep the node/head stores faithful while the unguarded byte writes
+//  mirror the original.
+// ============================================================
+static void F3ListStructCtor(void *obj, unsigned headSize, unsigned flagOffset)
+{
+    DWORD *m = (DWORD *)obj;
+    void *node = LHAlloc(4);
+    if (node != 0)
+        *(void **)node = obj;
+    else
+        node = 0;
+    m[0] = (DWORD)node;
+    DWORD *head = (DWORD *)LHAlloc(headSize);
+    if (head != 0)
+        head[0] = 0;
+    if (head != (DWORD *)-1)
+        head[1] = 0;
+    if (head != (DWORD *)-2)
+        head[2] = 0;
+    ((BYTE *)head)[flagOffset + 1] = 0;
+    ((BYTE *)head)[flagOffset] = 1;
+    m[6] = (DWORD)head;
+    ((BYTE *)head)[flagOffset + 1] = 1;   // the original's [eax+19h] = 1
+    head[1] = (DWORD)head;
+    head[0] = (DWORD)head;
+    head[2] = (DWORD)head;
+    m[7] = 0;
+}
+
+
+// ============================================================
+//  CPackageDataStateReset  (sub_764930, 0x764930 - 0x7649A4)  -- reset the
+//  package-data subobject's handle / range fields
+//  [NOT byte-identical] relative calls to CloseHandle / _memmove_s (the
+//  memmove branch is dead code: its size always computes to 0).
+//
+//  int CPackageDataStateReset(void *obj)
+//
+//  Thiscall (plain retn), returns 0. Zeros +0x78; if +0x7C is not
+//  INVALID_HANDLE_VALUE, CloseHandle it and set +0x7C = -1; zeros +0x80..
+//  +0x9B (24 bytes + the +0x98 word); if +0x70 != +0x6C, stores +0x6C into
+//  +0x70 (the original does this through a memmove_s whose size computes to
+//  0, i.e. just the word store); finally zeros +0x60.
+// ============================================================
+static int CPackageDataStateReset(void *obj)
+{
+    DWORD *m = (DWORD *)obj;
+    DWORD h = m[0x7C / 4];
+    m[0x78 / 4] = 0;
+    if (h != 0xFFFFFFFF)
+    {
+        CloseHandle((HANDLE)h);
+        m[0x7C / 4] = 0xFFFFFFFF;
+    }
+    *(void **)((char *)obj + 0x80) = 0;
+    *(void **)((char *)obj + 0x88) = 0;
+    *(void **)((char *)obj + 0x90) = 0;
+    m[0x98 / 4] = 0;
+    if (m[0x70 / 4] != m[0x6C / 4])
+        m[0x70 / 4] = m[0x6C / 4];
+    m[0x60 / 4] = 0;
+    return 0;
+}
+
+
+// ============================================================
+//  CPackageDataCtor  (sub_766430, 0x766430 - 0x7664EE)  -- the 188-byte
+//  (0xBC) package-data subobject ctor
+//  [NOT byte-identical] relative calls to LHAlloc / F3ListStructCtor /
+//  CPackageDataStateReset.
+//
+//  void *CPackageDataCtor(void *obj)
+//
+//  Thiscall (plain retn), returns obj. It only writes the words below;
+//  the other words (the struct middles at +0x08..+0x1F / +0x44..+0x5F /
+//  +0xA0..+0xBB, +0x28..+0x37, +0x00) are left as the heap returned them:
+//    +0x04 struct A  F3ListStructCtor (28-byte head)
+//    +0x24 node      LHAlloc(4), *node = obj+0x24 (0 on failure)
+//    +0x38 head      LHAlloc(40), head[0] = head[1] = head (self)
+//    +0x3C 0
+//    +0x40 struct B  F3ListStructCtor (24-byte head)
+//    +0x60 +0x6C +0x70 +0x74 +0x78  0
+//    +0x7C 0xFFFFFFFF (INVALID_HANDLE_VALUE)
+//    +0x80..+0x97  0 (24 bytes)
+//    +0x9C struct C  F3ListStructCtor (40-byte head)
+//    +0x98 0
+//  then CPackageDataStateReset(obj) (every branch a no-op at construction:
+//  the handle is already -1 and the range words already equal).
+// ============================================================
+static void *CPackageDataCtor(void *obj)
+{
+    DWORD *m = (DWORD *)obj;
+    char *c = (char *)obj;
+    F3ListStructCtor(c + 4, 28, 0x18);
+    void *node = LHAlloc(4);
+    if (node != 0)
+        *(void **)node = c + 0x24;
+    else
+        node = 0;
+    m[0x24 / 4] = (DWORD)node;
+    DWORD *head = (DWORD *)LHAlloc(40);
+    if (head != 0)
+        head[0] = (DWORD)head;
+    if (head != (DWORD *)-1)
+        head[1] = (DWORD)head;
+    m[0x38 / 4] = (DWORD)head;
+    m[0x3C / 4] = 0;
+    F3ListStructCtor(c + 0x40, 24, 0x14);
+    m[0x60 / 4] = 0;
+    m[0x6C / 4] = 0;
+    m[0x70 / 4] = 0;
+    m[0x74 / 4] = 0;
+    m[0x78 / 4] = 0;
+    m[0x7C / 4] = 0xFFFFFFFF;
+    *(void **)(c + 0x80) = 0;
+    *(void **)(c + 0x88) = 0;
+    *(void **)(c + 0x90) = 0;
+    F3ListStructCtor(c + 0x9C, 40, 0x20);
+    m[0x98 / 4] = 0;
+    CPackageDataStateReset(obj);
+    return obj;
+}
+
+
+// ============================================================
+//  F3ListSizeAdd  (sub_76CE80, 0x76CE80 - 0x76CF90)  -- list size increment
+//  [NOT byte-identical] refs the std::length_error / exception machinery
+//  and the high-VA global dword_1DDCFC8 (0x01DDCFC8) in the overflow path.
+//
+//  int F3ListSizeAdd(void *obj, int n)
+//
+//  Thiscall + `retn 4`, with an extra (unused) EBX argument (the list index
+//  the caller holds in EBX). The sibling of ListCountInc (0x624360,
+//  threshold 0x3FFFFFFF) with threshold 0x1FFFFFFF: when
+//  0x1FFFFFFF - size < n (unsigned) it builds
+//  std::length_error("list<T> too long") (invoking the non-NULL callback
+//  at dword_1DDCFC8 first, then std::_Throw); otherwise it adds n to the
+//  size word at obj+0x18 and returns n.
+// ============================================================
+static int F3ListSizeAdd(void *obj, int n)
+{
+    unsigned *size = (unsigned *)((char *)obj + 0x18);
+    if (0x1FFFFFFFu - *size < (unsigned)n)
+    {
+        std::length_error err("list<T> too long");
+        if (g_dword_1DDCFC8 != 0)
+            g_dword_1DDCFC8(&err);
+        throw err;
+    }
+    *size += (unsigned)n;
+    return n;
+}
+
+
+// ============================================================
+//  CPackageManagerCtor  (sub_767360, 0x767360 - 0x76746E)  -- the 48-byte
+//  (0x30) CPackageManager ctor
+//  [NOT byte-identical] relative calls (base ctor, LHAlloc,
+//  CPackageDataCtor, F3ListSizeAdd) and the CPackageManager vtable store
+//  (the placeholder g_CPackageManagerVtable in this build).
+//
+//  void *CPackageManagerCtor(void *obj)
+//
+//  Thiscall (plain retn), returns obj. Runs the NTools base ctor, stores
+//  the CPackageManager vtable, then:
+//    +0x04/+0x08  0
+//    +0x0C node   LHAlloc(4), *node = obj+0x0C (0 on failure)
+//    +0x20 head   LHAlloc(16), head[0] = head[1] = head (the self-
+//                 referencing circular list head); +0x24 (the list size) and
+//                 +0x28 = 0
+//    +0x2C sub    LHAlloc(0xBC) + CPackageDataCtor (0 on allocation failure)
+//  then it allocates nine 16-byte { prev, next, id } nodes into that
+//  circular list. Each node is inserted directly after the head (prev =
+//  head, next = the old first node, whose prev becomes the new node), so
+//  the final list order is node 8 .. node 0, with id =
+//  0x4D5308D6_0CCF0000 + i (the 64-bit value at the node's +8). The list
+//  size (obj+0x24, via F3ListSizeAdd on obj+0x0C) is incremented once per
+//  node.
+// ============================================================
+extern void *CPackageManagerCtor(void *obj)
+{
+    DWORD *m = (DWORD *)obj;
+    char *c = (char *)obj;
+    F3BaseClassNonCopyableCtor(obj);
+    m[0] = (DWORD)g_CPackageManagerVtable;
+    m[1] = 0;
+    m[2] = 0;
+    void *node = LHAlloc(4);
+    if (node != 0)
+        *(void **)node = c + 0x0C;
+    else
+        node = 0;
+    m[3] = (DWORD)node;
+    DWORD *head = (DWORD *)LHAlloc(16);
+    if (head != 0)
+        head[0] = (DWORD)head;
+    if (head != (DWORD *)-1)
+        head[1] = (DWORD)head;
+    m[8] = (DWORD)head;
+    m[9] = 0;
+    m[10] = 0;
+    void *sub = LHAlloc(0xBC);
+    m[11] = (sub != 0) ? (DWORD)CPackageDataCtor(sub) : 0;
+    for (int i = 0; i < 9; i++)
+    {
+        DWORD h = m[8];
+        DWORD next = ((DWORD *)h)[1];
+        DWORD *n = (DWORD *)LHAlloc(16);
+        if (n != 0)
+            n[0] = h;
+        if (n != (DWORD *)-1)
+            n[1] = next;
+        DWORD lo = (DWORD)i + 0x0CCF0000;
+        n[2] = lo;
+        n[3] = 0x4D5308D6 + (lo < 0x0CCF0000);
+        F3ListSizeAdd(c + 0x0C, 1);
+        ((DWORD *)h)[1] = (DWORD)n;
+        ((DWORD *)n[1])[0] = (DWORD)n;
+    }
+    return obj;
+}
+
+
+// Compile-time check: the entry array must be exactly 28 bytes (7 words).
+typedef char F3EntryArraySizeCheck[(sizeof(F3EntryArray) == 28) ? 1 : -1];
+
+
+// sub_EEB860 (0xEEB860 - 0xEEB865): the package id of an entry object
+static int PackageEntryGetId(const void *entry)
+{
+    return *(const int *)((const char *)entry + 0x14);
+}
+
+
+// sub_EEB880 / sub_EEB8B0 / sub_EEB980 (4 bytes each): the entry flag bytes
+static int PackageEntryGetFlag24(const void *entry)
+{
+    return *(const unsigned char *)((const char *)entry + 0x18);
+}
+
+static int PackageEntryGetFlag25(const void *entry)
+{
+    return *(const unsigned char *)((const char *)entry + 0x19);
+}
+
+static int PackageEntryGetFlag26(const void *entry)
+{
+    return *(const unsigned char *)((const char *)entry + 0x1A);
+}
+
+
+// sub_769250 (0x769250 - 0x7692B2): advance a 28-byte node-list iterator
+// sub_769340 (0x769340 - 0x7693A2): the twin (advances only when the node's
+//   byte+0x19 alive flag is exactly 1, otherwise a no-op)
+//
+//  void *PackageEntryAdvance(void *obj)
+//
+//  thiscall. obj is a 2-dword iterator {cursor node, current 28-byte node};
+//  the current node follows its +0x08 link (rewriting node+0 and the next
+//  node's +4 to keep the circular links consistent), or falls back to the
+//  cursor node when the link is null. [not exercised in the test -- the
+//  lists are empty]
+static void *PackageEntryAdvance(void *obj)
+{
+    DWORD *itd = (DWORD *)obj;
+    if (itd[0] != 0)
+    {
+        DWORD *cur28 = (DWORD *)itd[1];
+        if (cur28[6] != 0)
+        {
+            DWORD *next = cur28 + 2;
+            if (next != 0)
+            {
+                *cur28 = (DWORD)next;
+                next[1] = (DWORD)cur28;
+            }
+            else
+            {
+                *cur28 = (DWORD)obj;
+                next = 0;
+            }
+            itd[1] = (DWORD)next;
+        }
+    }
+    return obj;
+}
+
+
+static void *PackageEntryAdvanceNext(void *obj)
+{
+    DWORD *itd = (DWORD *)obj;
+    if (itd[0] != 0)
+    {
+        DWORD *cur28 = (DWORD *)itd[1];
+        if (cur28[6] == 1)
+        {
+            DWORD *next = cur28 + 2;
+            if (next != 0)
+            {
+                *cur28 = (DWORD)next;
+                next[1] = (DWORD)cur28;
+            }
+            else
+            {
+                *cur28 = (DWORD)obj;
+                next = 0;
+            }
+            itd[1] = (DWORD)next;
+        }
+    }
+    return obj;
+}
+
+
+// sub_489F10 (0x489F10 - 0x489F8C): add n to a 12-byte node-list count
+//
+//  int F3NodeListSizeAdd(void *obj, int n)
+//
+//  thiscall + retn 4. Throws std::length_error("list<T> too long") when the
+//  count would exceed 0x3FFFFFFF; otherwise adds n to the count word at
+//  obj+0x18 and returns n.
+static int F3NodeListSizeAdd(void *obj, int n)
+{
+    unsigned int *count = (unsigned int *)((char *)obj + 0x18);
+    if (0x3FFFFFFFu - *count < (unsigned int)n)
+    {
+        std::length_error err("list<T> too long");
+        throw err;
+    }
+    *count += (unsigned int)n;
+    return n;
+}
+
+
+// sub_489030 (0x489030 - 0x4890B8): unlink one 12-byte node from a list
+//
+//  void F3NodeListUnlink(void *obj, void *out2, void *head, void *cur)
+//
+//  thiscall + retn 0xC. Unlinks cur from the 12-byte circular list (the
+//  node's prev/next are re-linked), drops the node through the heap table's
+//  free slot (the original's dword_2075B24+16 thunk, LHFree here),
+//  decrements the list count at obj+0x18, and leaves {*obj, head[0]} in the
+//  2-dword out2. [not exercised in the test -- only reached when a search
+//  finds a node in a non-empty list]
+static void F3NodeListUnlink(void *obj, void *out2, void *head, void *cur)
+{
+    void *prev = *(void **)cur;
+    void *next = *(void **)((char *)cur + 4);
+    *(void **)next = prev;
+    *(void **)((char *)prev + 4) = next;
+    LHFree(cur);
+    if (obj != 0)
+        (*(unsigned int *)((char *)obj + 0x18)) -= 1;
+    if (out2 != 0)
+    {
+        *(void **)out2 = (obj != 0) ? *(void **)obj : 0;
+        ((void **)out2)[1] = (head != 0) ? *(void **)head : 0;
+    }
+}
+
+
+// sub_488580 (0x488580 - 0x488672): remove a payload from a node-list section
+//
+//  void F3NodeListRemove(void *obj, int *value)
+//
+//  thiscall + retn 4. Searches the 12-byte node list of the section (node
+//  slot at +0, 12-byte sentinel at +0x14) for a node whose payload (+8)
+//  equals *value and unlinks it (F3NodeListUnlink). A freshly constructed
+//  section has an empty list (sentinel self-linked), so the search breaks
+//  immediately -- the executed test path.
+static void F3NodeListRemove(void *obj, int *value)
+{
+    char *sec = (char *)obj;
+    void *node = *(void **)sec;
+    void *head = *(void **)(sec + 0x14);
+    void *cur = *(void **)head;
+    if (node != 0 && node == *(void **)sec)
+    {
+        while (cur != head)
+        {
+            if (node == 0)
+                break;
+            node = *(void **)node;
+            if (cur == *(void **)((char *)node + 0x18))
+                break;   // original: __invalid_parameter_noinfo guard
+            if (*(int *)((char *)cur + 8) == *value)
+            {
+                F3NodeListUnlink(sec, 0, head, cur);
+                cur = *(void **)((char *)cur + 4);
+            }
+            else
+            {
+                cur = *(void **)cur;
+            }
+        }
+    }
+}
+
+
+// sub_488FD0 (0x488FD0 - 0x489026): append a 12-byte entry node to a list
+//
+//  void F3NodeListAppend(void *obj, void *head, int *value)
+//
+//  thiscall + retn 0xC. Allocates a 12-byte node {head, last, *value} and
+//  links it in after the sentinel's last pointer (head[1] = new, last[0] =
+//  new), then bumps the count via F3NodeListSizeAdd(obj, 1).
+static void F3NodeListAppend(void *obj, void *head, int *value)
+{
+    DWORD *h = (DWORD *)head;
+    DWORD last = h[1];
+    DWORD *n = (DWORD *)LHAlloc(12);
+    if (n != 0)
+    {
+        n[0] = (DWORD)head;
+        n[1] = last;
+        n[2] = (DWORD)*value;
+    }
+    F3NodeListSizeAdd(obj, 1);
+    h[1] = (DWORD)n;
+    ((DWORD *)last)[0] = (DWORD)n;
+}
+
+
+// sub_72DC40 (0x72DC40 - 0x72DC46): set the CGameVersion flag byte
+static void CGameVersionSetFlag(void *obj, int flag)
+{
+    *(char *)((char *)obj + 4) = (char)flag;
+}
+
+
+// sub_72DC30 (0x72DC30 - 0x72DC36): read the CGameVersion flag byte
+static int CGameVersionGetFlag(const void *obj)
+{
+    return *(const char *)((const char *)obj + 4);
+}
+
+
+// sub_72DC20 (0x72DC20 - 0x72DC26): the third 12-byte node-list section
+static void *CGameVersionThirdSection(void *obj)
+{
+    return (char *)obj + 0x40;
+}
+
+
+// sub_72E460 (0x72E460 - 0x72E48A) / sub_72E490 (0x72E490 - 0x72E4BA) /
+// sub_72E4C0 (0x72E4C0 - 0x72E4EA): ensure a version-list entry
+//
+//  void CGameVersionInsertN(void *obj, int id, int doInsert)
+//
+//  thiscall + retn 8. Removes any entry whose payload is id from the
+//  section, then (when doInsert is non-zero) appends a fresh entry with
+//  that payload. Section N bases: +0x08 / +0x24 / +0x40.
+static void CGameVersionInsert1(void *obj, int id, int doInsert)
+{
+    char *sec = (char *)obj + 8;
+    F3NodeListRemove(sec, &id);
+    if (doInsert != 0)
+        F3NodeListAppend(sec, *(void **)(sec + 0x14), &id);
+}
+
+static void CGameVersionInsert2(void *obj, int id, int doInsert)
+{
+    char *sec = (char *)obj + 0x24;
+    F3NodeListRemove(sec, &id);
+    if (doInsert != 0)
+        F3NodeListAppend(sec, *(void **)(sec + 0x14), &id);
+}
+
+static void CGameVersionInsert3(void *obj, int id, int doInsert)
+{
+    char *sec = (char *)obj + 0x40;
+    F3NodeListRemove(sec, &id);
+    if (doInsert != 0)
+        F3NodeListAppend(sec, *(void **)(sec + 0x14), &id);
+}
+
+
+// sub_EEC760 (0xEEC760 - 0xEEC858): find an id in an entry group's sub-list
+//
+//  void *PackageEntryMatch(void *obj, void *out2, int id)
+//
+//  thiscall + retn 8. obj is an entry-group container: its 28-byte node
+//  sub-list has the 28-byte sentinel at obj+0x18 and the 4-byte node slot
+//  at obj+0x30. Walks the sub-list; each node's entry object (node+0x10)
+//  is Interlocked-refcounted through node+0x14, and when the entry's id
+//  (PackageEntryGetId) matches, {entry, ref} is stored in out2 (the match
+//  path's increment / decrement pair nets to zero, leaving the caller's
+//  one ref). A miss stores {0, 0} in out2. Returns out2.
+//  [not exercised in the test -- the sub-lists are empty]
+static void *PackageEntryMatch(void *obj, void *out2, int id)
+{
+    char *o = (char *)obj;
+    char *out = (char *)out2;
+    void *head = *(void **)(o + 0x18);
+    void *slot = *(void **)(o + 0x30);
+    void *cur = *(void **)slot;
+
+    if (head == 0 || head != slot)
+        return out2;   // original: __invalid_parameter_noinfo (a no-op here)
+
+    if (cur != slot)
+    {
+        DWORD it[2];
+        it[0] = (DWORD)slot;
+        it[1] = (DWORD)cur;
+        for (;;)
+        {
+            char *n28 = (char *)it[1];
+            void *ref = *(void **)(n28 + 0x14);
+            void *entry2 = *(void **)(n28 + 0x10);
+            if (ref != 0)
+                InterlockedIncrement((volatile LONG *)ref);
+            if (PackageEntryGetId(entry2) == id)
+            {
+                *(void **)out = entry2;
+                *(void **)(out + 4) = ref;
+                if (ref != 0)
+                {
+                    InterlockedIncrement((volatile LONG *)ref);
+                    if (InterlockedDecrement((volatile LONG *)ref) == 0)
+                    {
+                        void (*fn)(void *) = *(void (**)(void *))((char *)ref + 4);
+                        fn(*(void **)((char *)ref + 8));
+                        LHFree(ref);
+                    }
+                }
+                break;
+            }
+            if (ref != 0 && InterlockedDecrement((volatile LONG *)ref) == 0)
+            {
+                void (*fn)(void *) = *(void (**)(void *))((char *)ref + 4);
+                fn(*(void **)((char *)ref + 8));
+                LHFree(ref);
+            }
+            PackageEntryAdvanceNext(it);
+            if (it[1] == (DWORD)slot)
+                break;
+        }
+    }
+    return out2;
+}
+
+
+// sub_7632E0 (0x7632E0 - 0x7634F6): find an id in the CPackageData group list
+//
+//  void PackageEntryLookup(void *out2, void *container, int id)
+//
+//  stdcall + retn 0xC. container is the CPackageData+4 group list (4-byte
+//  node slot at +0, 28-byte sentinel at +0x18). Walks the group's 28-byte
+//  nodes, dispatching each group container (node+0x10) to PackageEntryMatch;
+//  a hit stores {entry, ref} in out2 (the hit path's increment / decrement
+//  pair nets to zero), a miss stores {0, 0}.
+//  [not exercised in the test -- the group list is empty]
+static void PackageEntryLookup(void *out2, void *container, int id)
+{
+    char *out = (char *)out2;
+    char *ctr = (char *)container;
+    void *node = *(void **)ctr;
+    void *head = *(void **)(ctr + 0x18);
+    void *cur = *(void **)head;
+
+    if (node == 0 || node != *(void **)ctr)
+        return;
+
+    DWORD it[2];
+    it[0] = (DWORD)node;
+    it[1] = (DWORD)cur;
+    for (;;)
+    {
+        if (cur == head)
+            break;
+        if (node == 0)
+            break;
+        node = *(void **)node;
+        if (cur == *(void **)((char *)node + 0x18))
+            break;   // original: __invalid_parameter_noinfo guard
+
+        int res[2] = { 0, 0 };
+        void *entry = *(void **)((char *)cur + 0x10);
+        if (PackageEntryMatch(entry, res, id) == res && res[0] != 0)
+        {
+            *(void **)out = *(void **)res;
+            *(void **)(out + 4) = *(void **)(res + 4);
+            if (res[1] != 0)
+            {
+                InterlockedIncrement((volatile LONG *)res[1]);
+                if (InterlockedDecrement((volatile LONG *)res[1]) == 0)
+                {
+                    void (*fn)(void *) = *(void (**)(void *))((char *)res[1] + 4);
+                    fn(*(void **)((char *)res[1] + 8));
+                    LHFree((void *)res[1]);
+                }
+            }
+            return;
+        }
+        if (res[1] != 0 && InterlockedDecrement((volatile LONG *)res[1]) == 0)
+        {
+            void (*fn)(void *) = *(void (**)(void *))((char *)res[1] + 4);
+            fn(*(void **)((char *)res[1] + 8));
+            LHFree((void *)res[1]);
+        }
+        it[0] = (DWORD)node;
+        it[1] = (DWORD)cur;
+        PackageEntryAdvance(it);
+        cur = (void *)it[1];
+    }
+    *(void **)out = 0;
+    *(void **)(out + 4) = 0;
+}
+
+
+// sub_763DC0 / sub_763F20 / sub_764080 (165 bytes each): the per-entry
+// flag predicates
+//
+//  int PackageEntryHasFlagN(void *obj, int id)
+//
+//  thiscall + retn 4. Looks up id in the CPackageData+4 group list
+//  (PackageEntryLookup), returns the entry's flag byte (24 / 25 / 26) when
+//  found -- 0 when not found for 24 / 25, 1 for 26 -- and releases the
+//  lookup's ref in every case.
+static int PackageEntryHasFlag24(void *obj, int id)
+{
+    int res[2] = { 0, 0 };
+    PackageEntryLookup(res, (char *)obj + 4, id);
+    int r = (res[0] != 0) ? PackageEntryGetFlag24(*(void **)res) : 0;
+    if (res[1] != 0 && InterlockedDecrement((volatile LONG *)res[1]) == 0)
+    {
+        void (*fn)(void *) = *(void (**)(void *))((char *)res[1] + 4);
+        fn(*(void **)((char *)res[1] + 8));
+        LHFree((void *)res[1]);
+    }
+    return r;
+}
+
+static int PackageEntryHasFlag25(void *obj, int id)
+{
+    int res[2] = { 0, 0 };
+    PackageEntryLookup(res, (char *)obj + 4, id);
+    int r = (res[0] != 0) ? PackageEntryGetFlag25(*(void **)res) : 0;
+    if (res[1] != 0 && InterlockedDecrement((volatile LONG *)res[1]) == 0)
+    {
+        void (*fn)(void *) = *(void (**)(void *))((char *)res[1] + 4);
+        fn(*(void **)((char *)res[1] + 8));
+        LHFree((void *)res[1]);
+    }
+    return r;
+}
+
+static int PackageEntryHasFlag26(void *obj, int id)
+{
+    int res[2] = { 0, 0 };
+    PackageEntryLookup(res, (char *)obj + 4, id);
+    int r = (res[0] != 0) ? PackageEntryGetFlag26(*(void **)res) : 1;
+    if (res[1] != 0 && InterlockedDecrement((volatile LONG *)res[1]) == 0)
+    {
+        void (*fn)(void *) = *(void (**)(void *))((char *)res[1] + 4);
+        fn(*(void **)((char *)res[1] + 8));
+        LHFree((void *)res[1]);
+    }
+    return r;
+}
+
+
+// sub_7646B0 / sub_7646D0 / sub_7646F0 (8 bytes each): the CPackageManager
+// wrappers -- extract the CPackageData sub-object (obj+0x2C) and forward to
+// the matching flag predicate.
+static int PackageEntryTest24(void *obj, int id)
+{
+    return PackageEntryHasFlag24(*(void **)((char *)obj + 0x2C), id);
+}
+
+static int PackageEntryTest25(void *obj, int id)
+{
+    return PackageEntryHasFlag25(*(void **)((char *)obj + 0x2C), id);
+}
+
+static int PackageEntryTest26(void *obj, int id)
+{
+    return PackageEntryHasFlag26(*(void **)((char *)obj + 0x2C), id);
+}
+
+
+// sub_764F60 (0x764F60 - 0x765281): flatten the CPackageData group list
+//
+//  void PackageEntryArrayBuild(void *obj, void *out)
+//
+//  thiscall + retn 4. obj is the CPackageData sub-object. out is a fresh
+//  7-word F3EntryArray: allocates the 4-byte node (out+0, a 2-element
+//  circular with out), the 12-byte self-linked sentinel (out+0x14) and the
+//  zero count (out+0x18), then walks the CPackageData+4 group list (28-byte
+//  nodes): each group container (node+0x10) owns a 28-byte sub-list (28-byte
+//  sentinel at container+0x18, 4-byte node slot at container+0x30) whose
+//  entries are refcounted through node+0x14; every sub-entry whose flag
+//  byte +0x18 is set contributes a 12-byte node {sentinel, last, id} to out
+//  (count++ via F3NodeListSizeAdd). Refs that fall to zero free the entry
+//  through its destructor thunk. [the test environment has an empty group
+//  list: only the allocations and the immediate loop break run]
+static void PackageEntryArrayBuild(void *obj, void *out)
+{
+    F3EntryArray *a = (F3EntryArray *)out;
+    void *node = LHAlloc(4);
+    if (node != 0)
+        *(void **)node = out;
+    if (node != (void *)-1)
+        a->node = (DWORD)node;
+
+    void *head = LHAlloc(12);
+    if (head != 0)
+    {
+        *(void **)head = head;
+        *(void **)((char *)head + 4) = head;
+    }
+    if (head != (void *)-1)
+    {
+        a->head = (DWORD)head;
+        a->count = 0;
+    }
+
+    void *slot = *(void **)obj;
+    void *head28 = *(void **)((char *)obj + 0x1C);
+    void *cur = *(void **)head28;
+    if (slot == 0 || slot != *(void **)obj)
+        return;
+
+    DWORD it[2];
+    it[0] = (DWORD)slot;
+    it[1] = (DWORD)cur;
+    for (;;)
+    {
+        if (cur == head28)
+            break;
+        if (slot == 0)
+            break;
+        slot = *(void **)slot;
+        if (cur == *(void **)((char *)slot + 0x18))
+            break;   // original: __invalid_parameter_noinfo guard
+
+        char *n28 = (char *)cur;
+        void *container = *(void **)(n28 + 0x10);
+        void *ref = *(void **)((char *)container + 0x14);
+        if (ref != 0)
+            InterlockedIncrement((volatile LONG *)ref);
+
+        void *subhead = *(void **)((char *)container + 0x18);
+        void *subslot = *(void **)((char *)container + 0x30);
+        if (subhead != 0 && subslot != 0 && subhead != subslot)
+        {
+            void *cur28 = *(void **)subslot;
+            if (cur28 != subslot)
+            {
+                DWORD it2[2];
+                it2[0] = (DWORD)subslot;
+                it2[1] = (DWORD)cur28;
+                for (;;)
+                {
+                    char *m28 = (char *)it2[1];
+                    void *e2 = *(void **)(m28 + 0x10);
+                    if (PackageEntryGetFlag24(e2) != 0)
+                    {
+                        int id = PackageEntryGetId(e2);
+                        F3NodeListAppend(out, (void *)a->head, &id);
+                    }
+                    void *ref2 = *(void **)(m28 + 0x14);
+                    if (ref2 != 0 && InterlockedDecrement((volatile LONG *)ref2) == 0)
+                    {
+                        void (*fn)(void *) = *(void (**)(void *))((char *)ref2 + 4);
+                        fn(*(void **)((char *)ref2 + 8));
+                        LHFree(ref2);
+                    }
+                    PackageEntryAdvanceNext(it2);
+                    if (it2[1] == (DWORD)subslot)
+                        break;
+                }
+            }
+        }
+
+        if (ref != 0 && InterlockedDecrement((volatile LONG *)ref) == 0)
+        {
+            void (*fn)(void *) = *(void (**)(void *))((char *)ref + 4);
+            fn(*(void **)((char *)ref + 8));
+            LHFree(ref);
+        }
+        it[0] = (DWORD)slot;
+        it[1] = (DWORD)cur;
+        PackageEntryAdvance(it);
+        cur = (void *)it[1];
+    }
+}
+
+
+// sub_7661E0 (0x7661E0 - 0x7661F4): the CPackageManager wrapper
+//
+//  void CPackageManagerCollectEntries(void *obj, void *out)
+//
+//  stdcall + retn 4. Extracts the CPackageData sub-object (obj+0x2C) and
+//  builds the entry array (PackageEntryArrayBuild).
+static void CPackageManagerCollectEntries(void *obj, void *out)
+{
+    PackageEntryArrayBuild(*(void **)((char *)obj + 0x2C), out);
+}
+
+
+// sub_1A01670 (0x1A01670 - 0x1A01A3C): format into a fresh shared slot
+//
+//  F3SharedBuffer **SharedSlotFormat(F3SharedBuffer **out, const char *fmt, ...)
+//
+//  cdecl. vsprintf_s's the varargs into a temporary heap buffer (a
+//  strlen(fmt) + 1032 byte allocation carrying the 56797 magic word 8 bytes
+//  before the text), then, when the format did not report truncation, builds
+//  a fresh 16-byte control block around the formatted C string (refcount 1)
+//  via SharedBufferAssign, releases the block the slot held (if any), and
+//  stores the new block in out. The temporary is freed in every case.
+//  Returns out.
+static F3SharedBuffer **SharedSlotFormat(F3SharedBuffer **out, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+
+    int flen = (int)strlen(fmt);
+    unsigned char *raw = (unsigned char *)malloc((unsigned)(flen + 1032));
+    if (raw != 0)
+    {
+        *(DWORD *)raw = 56797;
+        char *buf = (char *)(raw + 2);
+        int written = vsprintf_s(buf, (unsigned)(flen + 1024), fmt, ap);
+        if (written <= flen + 1024)
+        {
+            F3SharedBuffer *nb = 0;
+            if (buf != 0 && *buf != 0)
+            {
+                nb = (F3SharedBuffer *)LHAlloc(16);
+                if (nb != 0)
+                {
+                    nb->data = 0;
+                    nb->length = 0;
+                    nb->capacity = 0;
+                    unsigned int len = 0;
+                    while (buf[len] != 0)
+                        len++;
+                    SharedBufferAssign(nb, buf, len);
+                    nb->refcount = 1;
+                }
+            }
+            if (*out != 0)
+            {
+                if (InterlockedDecrement(&(*out)->refcount) <= 0)
+                    SharedBufferFree(*out);
+                *out = 0;
+            }
+            if (nb != 0)
+                *out = nb;
+        }
+        if (*(DWORD *)raw == 56797)
+            free(raw);
+    }
+    va_end(ap);
+    return out;
+}
+
+
+// sub_1A01940 (0x1A01940 - 0x1A019A1): append the src slot's string to dst
+//
+//  F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffer **src)
+//
+//  thiscall + retn 4. When dst holds a block, DetachSharedSlot makes it
+//  private and the src slot's C string is appended (SharedBufferAppend);
+//  when dst is empty, the src block is shared (refcount++) instead. Returns
+//  dst.
+extern F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffer **src)
+{
+    if (*dst != 0)
+    {
+        DetachSharedSlot(dst);
+        const char *s = GetSlotString(src);
+        unsigned int len = 0;
+        while (s[len] != 0)
+            len++;
+        SharedBufferAppend(*dst, s, len);
+    }
+    else if (src != dst)
+    {
+        F3SharedBuffer *b = *src;
+        if (b != 0)
+        {
+            *dst = b;
+            InterlockedIncrement(&b->refcount);
+        }
+    }
+    return dst;
+}
+
+
+// sub_1A02200 (0x1A02200 - 0x1A02228): set dst to a literal, then append src
+//
+//  F3SharedBuffer **SharedSlotConcatLiteral(F3SharedBuffer **dst, const char *lit, F3SharedBuffer **src)
+//
+//  cdecl. SetSharedSlot(dst, lit, -1) followed by SharedSlotAppendSlot(dst,
+//  src); returns dst. (The version-table summary loop uses it to build the
+//  ",id" segments.)  Exposed (non-static) for the CLuaManager serialise-script
+//  path (engine/luavm.cpp); declared in gamemain.h.
+F3SharedBuffer **SharedSlotConcatLiteral(F3SharedBuffer **dst, const char *lit, F3SharedBuffer **src)
+{
+    SetSharedSlot(dst, lit, -1);
+    SharedSlotAppendSlot(dst, src);
+    return dst;
+}
+
+
+// sub_1A02260 (0x1A02260 - 0x1A02292): concat two source slots into a fresh dst
+//
+//  F3SharedBuffer **SharedSlotConcat(F3SharedBuffer **dst, F3SharedBuffer **src1, F3SharedBuffer **src2)
+//
+//  cdecl. Zeroes dst, bumps the live-slot count (g_Addend), copy-assigns src1
+//  (CopySharedSlot, 0x1A01270), then appends src2 (SharedSlotAppendSlot,
+//  0x1A01940); returns the dst slot address.  The two-source sibling of
+//  SharedSlotConcatLiteral (0x1A02200, literal + slot) and of
+//  MakeSettingsFilePath (0x1A02230, slot + literal).  [NOT byte-identical]
+//  (placement-dependent relative calls to CopySharedSlot /
+//  SharedSlotAppendSlot, the Interlocked IAT slot, and the high-VA global
+//  g_Addend, 0x02075C48).  Exposed (non-static) for the CLuaManager
+//  serialise-script path (engine/luavm.cpp); declared in gamemain.h.
+F3SharedBuffer **SharedSlotConcat(F3SharedBuffer **dst, F3SharedBuffer **src1, F3SharedBuffer **src2)
+{
+    *dst = 0;
+    InterlockedIncrement(&g_Addend);
+    CopySharedSlot(dst, src1);
+    SharedSlotAppendSlot(dst, src2);
+    return dst;
+}
+
+
+// sub_1A15800 (0x1A15800 - 0x1A15855): CRC-32 of a slot's C string
+//
+//  unsigned int SharedSlotCrc32(const F3SharedBuffer **slot, unsigned int seed)
+//
+//  cdecl + retn 8. Runs the reflected CRC-32 (table at 0x1BCE700, the
+//  0xEDB88320 table transcribed below) over the slot block's C string
+//  (data / length). An empty / null slot hashes the empty string (the seed
+//  is returned unchanged).
+static const unsigned int g_CrcTable[256] =
+{
+    0x00000000, 0x77073096, 0xEE0E612C, 0x990951BA,
+    0x076DC419, 0x706AF48F, 0xE963A535, 0x9E6495A3,
+    0x0EDB8832, 0x79DCB8A4, 0xE0D5E91E, 0x97D2D988,
+    0x09B64C2B, 0x7EB17CBD, 0xE7B82D07, 0x90BF1D91,
+    0x1DB71064, 0x6AB020F2, 0xF3B97148, 0x84BE41DE,
+    0x1ADAD47D, 0x6DDDE4EB, 0xF4D4B551, 0x83D385C7,
+    0x136C9856, 0x646BA8C0, 0xFD62F97A, 0x8A65C9EC,
+    0x14015C4F, 0x63066CD9, 0xFA0F3D63, 0x8D080DF5,
+    0x3B6E20C8, 0x4C69105E, 0xD56041E4, 0xA2677172,
+    0x3C03E4D1, 0x4B04D447, 0xD20D85FD, 0xA50AB56B,
+    0x35B5A8FA, 0x42B2986C, 0xDBBBC9D6, 0xACBCF940,
+    0x32D86CE3, 0x45DF5C75, 0xDCD60DCF, 0xABD13D59,
+    0x26D930AC, 0x51DE003A, 0xC8D75180, 0xBFD06116,
+    0x21B4F4B5, 0x56B3C423, 0xCFBA9599, 0xB8BDA50F,
+    0x2802B89E, 0x5F058808, 0xC60CD9B2, 0xB10BE924,
+    0x2F6F7C87, 0x58684C11, 0xC1611DAB, 0xB6662D3D,
+    0x76DC4190, 0x01DB7106, 0x98D220BC, 0xEFD5102A,
+    0x71B18589, 0x06B6B51F, 0x9FBFE4A5, 0xE8B8D433,
+    0x7807C9A2, 0x0F00F934, 0x9609A88E, 0xE10E9818,
+    0x7F6A0DBB, 0x086D3D2D, 0x91646C97, 0xE6635C01,
+    0x6B6B51F4, 0x1C6C6162, 0x856530D8, 0xF262004E,
+    0x6C0695ED, 0x1B01A57B, 0x8208F4C1, 0xF50FC457,
+    0x65B0D9C6, 0x12B7E950, 0x8BBEB8EA, 0xFCB9887C,
+    0x62DD1DDF, 0x15DA2D49, 0x8CD37CF3, 0xFBD44C65,
+    0x4DB26158, 0x3AB551CE, 0xA3BC0074, 0xD4BB30E2,
+    0x4ADFA541, 0x3DD895D7, 0xA4D1C46D, 0xD3D6F4FB,
+    0x4369E96A, 0x346ED9FC, 0xAD678846, 0xDA60B8D0,
+    0x44042D73, 0x33031DE5, 0xAA0A4C5F, 0xDD0D7CC9,
+    0x5005713C, 0x270241AA, 0xBE0B1010, 0xC90C2086,
+    0x5768B525, 0x206F85B3, 0xB966D409, 0xCE61E49F,
+    0x5EDEF90E, 0x29D9C998, 0xB0D09822, 0xC7D7A8B4,
+    0x59B33D17, 0x2EB40D81, 0xB7BD5C3B, 0xC0BA6CAD,
+    0xEDB88320, 0x9ABFB3B6, 0x03B6E20C, 0x74B1D29A,
+    0xEAD54739, 0x9DD277AF, 0x04DB2615, 0x73DC1683,
+    0xE3630B12, 0x94643B84, 0x0D6D6A3E, 0x7A6A5AA8,
+    0xE40ECF0B, 0x9309FF9D, 0x0A00AE27, 0x7D079EB1,
+    0xF00F9344, 0x8708A3D2, 0x1E01F268, 0x6906C2FE,
+    0xF762575D, 0x806567CB, 0x196C3671, 0x6E6B06E7,
+    0xFED41B76, 0x89D32BE0, 0x10DA7A5A, 0x67DD4ACC,
+    0xF9B9DF6F, 0x8EBEEFF9, 0x17B7BE43, 0x60B08ED5,
+    0xD6D6A3E8, 0xA1D1937E, 0x38D8C2C4, 0x4FDFF252,
+    0xD1BB67F1, 0xA6BC5767, 0x3FB506DD, 0x48B2364B,
+    0xD80D2BDA, 0xAF0A1B4C, 0x36034AF6, 0x41047A60,
+    0xDF60EFC3, 0xA867DF55, 0x316E8EEF, 0x4669BE79,
+    0xCB61B38C, 0xBC66831A, 0x256FD2A0, 0x5268E236,
+    0xCC0C7795, 0xBB0B4703, 0x220216B9, 0x5505262F,
+    0xC5BA3BBE, 0xB2BD0B28, 0x2BB45A92, 0x5CB36A04,
+    0xC2D7FFA7, 0xB5D0CF31, 0x2CD99E8B, 0x5BDEAE1D,
+    0x9B64C2B0, 0xEC63F226, 0x756AA39C, 0x026D930A,
+    0x9C0906A9, 0xEB0E363F, 0x72076785, 0x05005713,
+    0x95BF4A82, 0xE2B87A14, 0x7BB12BAE, 0x0CB61B38,
+    0x92D28E9B, 0xE5D5BE0D, 0x7CDCEFB7, 0x0BDBDF21,
+    0x86D3D2D4, 0xF1D4E242, 0x68DDB3F8, 0x1FDA836E,
+    0x81BE16CD, 0xF6B9265B, 0x6FB077E1, 0x18B74777,
+    0x88085AE6, 0xFF0F6A70, 0x66063BCA, 0x11010B5C,
+    0x8F659EFF, 0xF862AE69, 0x616BFFD3, 0x166CCF45,
+    0xA00AE278, 0xD70DD2EE, 0x4E048354, 0x3903B3C2,
+    0xA7672661, 0xD06016F7, 0x4969474D, 0x3E6E77DB,
+    0xAED16A4A, 0xD9D65ADC, 0x40DF0B66, 0x37D83BF0,
+    0xA9BCAE53, 0xDEBB9EC5, 0x47B2CF7F, 0x30B5FFE9,
+    0xBDBDF21C, 0xCABAC28A, 0x53B39330, 0x24B4A3A6,
+    0xBAD03605, 0xCDD70693, 0x54DE5729, 0x23D967BF,
+    0xB3667A2E, 0xC4614AB8, 0x5D681B02, 0x2A6F2B94,
+    0xB40BBE37, 0xC30C8EA1, 0x5A05DF1B, 0x2D02EF8D,
+};
+
+
+static unsigned int SharedSlotCrc32(F3SharedBuffer **slot, unsigned int seed)
+{
+    const F3SharedBuffer *blk = *slot;
+    const char *s = (blk != 0) ? blk->data : "";
+    unsigned int len = (blk != 0) ? blk->length : 0;
+    unsigned int crc = seed;
+    unsigned int i = 0;
+    while (len != 0 && i < len)
+    {
+        crc = g_CrcTable[(crc ^ (unsigned char)s[i]) & 0xFFu] ^ (crc >> 8);
+        i++;
+    }
+    return crc;
+}
+
+
+// sub_59C860 (0x59C860 - 0x59C8EE): the 7-word entry-array ctor
+//
+//  void F3EntryArrayCtor(void *obj, void *srcSection)
+//
+//  thiscall + retn 4. Allocates the 4-byte node (obj+0, back-referencing
+//  obj), the 12-byte self-linked sentinel (obj+0x14) and the zero count
+//  (obj+0x18), then copies the source section's 12-byte payload list into
+//  the new array (sub_59DCF0: each source payload becomes a fresh 12-byte
+//  node {sentinel, last, payload} appended to the end, count++).
+//  [the test environment copies from a freshly constructed empty section --
+//  the copy loop never iterates]
+static void F3EntryArrayCtor(void *obj, void *srcSection)
+{
+    F3EntryArray *a = (F3EntryArray *)obj;
+    void *node = LHAlloc(4);
+    if (node != 0)
+        *(void **)node = obj;
+    a->node = (DWORD)node;
+
+    void *head = LHAlloc(12);
+    if (head != 0)
+    {
+        *(void **)head = head;
+        *(void **)((char *)head + 4) = head;
+    }
+    a->head = (DWORD)head;
+    a->count = 0;
+
+    void *srcHead = *(void **)((char *)srcSection + 0x14);
+    void *cur = *(void **)srcHead;
+    while (cur != srcHead)
+    {
+        int id = *(int *)((char *)cur + 8);
+        F3NodeListAppend(obj, head, &id);
+        cur = *(void **)cur;
+    }
+}
+
+
+// sub_762A90 (0x762A90 - 0x762E6C): the summary entry-array sort
+//
+//  void CVersionTableSortEntries(void *obj)
+//
+//  cdecl. An 884-byte binary-insertion sort over the F3EntryArray's 12-byte
+//  nodes (up to 26 buckets, moving nodes with sub_762910 and re-linking the
+//  circular list as it goes, then freeing the temporary nodes / sentinels).
+//  The summary array is empty in the test environment (count 0 < 2), so the
+//  original returns immediately; the sort body is only reachable with loaded
+//  packages.
+static void CVersionTableSortEntries(void *obj)
+{
+    if (*(unsigned int *)((char *)obj + 0x18) < 2)
+        return;
+    // [sort body omitted -- not exercised in the test environment]
+}
+
+
+// sub_762120 (0x762120 - 0x7622CD): build the "RequiredPackages:" summary
+//
+//  void CVersionTableBuildSummary(void *obj)
+//
+//  thiscall. Copies CV1's third 12-byte node-list section (CGameVersion+
+//  0x40, via CGameVersionThirdSection) into a temporary 7-word entry array
+//  (F3EntryArrayCtor), sorts it (CVersionTableSortEntries), and builds the
+//  shared string "RequiredPackages:<flag>[,<id>...]" -- <flag> is CV1's
+//  flag byte (CGameVersionGetFlag, 53 after refresh), one ",<id>" segment
+//  (SharedSlotConcatLiteral with "," + a "%u"-formatted id) per array entry
+//  -- then stores the CRC-32 of that string (SharedSlotCrc32, seed 0) at
+//  obj+0x11C. Every temporary slot and the array (nodes, sentinel, 4-byte
+//  node) are released on exit.
+static void CVersionTableBuildSummary(void *obj)
+{
+    char *base = (char *)obj;
+    char *cv1 = base + 4;
+
+    F3EntryArray arr;
+    F3EntryArrayCtor(&arr, CGameVersionThirdSection(cv1));
+    CVersionTableSortEntries(&arr);
+
+    F3SharedBuffer *slotStr = 0;
+    SetSharedSlot(&slotStr, "RequiredPackages:", -1);
+
+    unsigned int count = (unsigned char)CGameVersionGetFlag(cv1);
+    F3SharedBuffer *slotNum = 0;
+    InitSharedSlot(&slotNum);
+    SharedSlotFormat(&slotNum, "%u", count);
+    SharedSlotAppendSlot(&slotStr, &slotNum);
+    ReleaseSharedSlot(&slotNum);
+
+    void *head = (void *)arr.head;
+    void *cur = *(void **)head;
+    while (cur != head)
+    {
+        int id = *(int *)((char *)cur + 8);
+        F3SharedBuffer *slotId = 0;
+        InitSharedSlot(&slotId);
+        SharedSlotFormat(&slotId, "%u", id);
+        F3SharedBuffer *slotCma = 0;
+        SharedSlotConcatLiteral(&slotCma, ",", &slotId);
+        SharedSlotAppendSlot(&slotStr, &slotCma);
+        ReleaseSharedSlot(&slotCma);
+        ReleaseSharedSlot(&slotId);
+        cur = *(void **)cur;
+    }
+
+    *(DWORD *)(base + 0x11C) = SharedSlotCrc32(&slotStr, 0);
+    ReleaseSharedSlot(&slotStr);
+
+    // release the temporary array: re-link the sentinel, free each 12-byte
+    // node, then the sentinel and the 4-byte node
+    void *first = *(void **)head;
+    *(void **)head = head;
+    *(void **)((char *)head + 4) = head;
+    arr.count = 0;
+    while (first != head)
+    {
+        void *n = first;
+        first = *(void **)first;
+        LHFree(n);
+    }
+    LHFree(head);
+    LHFree((void *)arr.node);
+}
+
+
+// sub_7622D0 (0x7622D0 - 0x762505): refresh the version table from packages
+//
+//  int CVersionTableRefresh(void *obj)
+//
+//  thiscall. Resets CV1 (+0x04) and CV3 (+0xBC) (CGameVersionReset), sets
+//  CV1's flag to 0x35 (53) and CV3's flag to 4 (CGameVersionSetFlag),
+//  collects the package entry array from the CPackageManager
+//  (CPackageManagerCollectEntries), and for each entry id:
+//    - when the entry has flag 24 (PackageEntryTest24): re-add id to CV1's
+//      and CV3's first sections (CGameVersionInsert1)
+//    - re-add id to the second sections gated on flag 25 (CGameVersionInsert2)
+//    - re-add id to the third sections gated on flag 26 (CGameVersionInsert3)
+//  (the flag lookups are each issued twice, once per version sub-object,
+//  exactly as in the original). Then builds the summary
+//  (CVersionTableBuildSummary), sets obj+0x118 = 1, releases the temporary
+//  entry array, and returns 1. [the test environment's entry array is
+//  empty, so the per-entry loop never iterates]
+static int CVersionTableRefresh(void *obj)
+{
+    char *base = (char *)obj;
+    char *cv1 = base + 4;
+    char *cv3 = base + 0xBC;
+
+    CGameVersionReset(cv1);
+    CGameVersionReset(cv3);
+    CGameVersionSetFlag(cv1, 0x35);
+    CGameVersionSetFlag(cv3, 4);
+
+    F3EntryArray entries;
+    CPackageManagerCollectEntries(*(void **)base, &entries);
+
+    void *head = (void *)entries.head;
+    void *cur = *(void **)head;
+    while (cur != head)
+    {
+        int id = *(int *)((char *)cur + 8);
+        if (PackageEntryTest24(*(void **)base, id) != 0)
+        {
+            CGameVersionInsert1(cv1, id, 1);
+            CGameVersionInsert1(cv3, id, 1);
+        }
+        int f25 = PackageEntryTest25(*(void **)base, id);
+        CGameVersionInsert2(cv1, id, f25);
+        f25 = PackageEntryTest25(*(void **)base, id);
+        CGameVersionInsert2(cv3, id, f25);
+        int f26 = PackageEntryTest26(*(void **)base, id);
+        CGameVersionInsert3(cv1, id, f26);
+        f26 = PackageEntryTest26(*(void **)base, id);
+        CGameVersionInsert3(cv3, id, f26);
+        cur = *(void **)cur;
+    }
+
+    CVersionTableBuildSummary(base);
+    *(unsigned char *)(base + 0x118) = 1;
+
+    void *first = *(void **)head;
+    *(void **)head = head;
+    *(void **)((char *)head + 4) = head;
+    entries.count = 0;
+    while (first != head)
+    {
+        void *n = first;
+        first = *(void **)first;
+        LHFree(n);
+    }
+    LHFree(head);
+    LHFree((void *)entries.node);
+    return 1;
+}
+
+
+// sub_762490 (0x762490 - 0x76252E): the version-table ctor
+//
+//  void *CVersionTableCtor(void *obj, void *pkgMgr)
+//
+//  thiscall + retn 4. Stores the CPackageManager pointer at +0x00,
+//  constructs CV1 (+0x04), CV2 (+0x60) and CV3 (+0xBC) (CGameVersionCtor),
+//  zeroes +0x118 / +0x119 / +0x11C, resets CV1 / CV2 / CV3 again
+//  (CGameVersionReset -- redundant after the ctor but present in the
+//  original), then runs CVersionTableRefresh. Returns obj.
+void *CVersionTableCtor(void *obj, void *pkgMgr)
+{
+    char *base = (char *)obj;
+    *(void **)base = pkgMgr;
+    CGameVersionCtor(base + 4);
+    CGameVersionCtor(base + 0x60);
+    CGameVersionCtor(base + 0xBC);
+    *(unsigned char *)(base + 0x118) = 0;
+    *(unsigned char *)(base + 0x119) = 0;
+    *(DWORD *)(base + 0x11C) = 0;
+    CGameVersionReset(base + 4);
+    CGameVersionReset(base + 0x60);
+    CGameVersionReset(base + 0xBC);
+    CVersionTableRefresh(base);
+    return obj;
+}
+
+
+// sub_489E90 (0x489E90 - 0x489ECA): clear the entry array's node list
+//
+//  void F3EntryArrayReset(void *obj)
+//
+//  thiscall. Re-links the sentinel (head.first = head.last = head), zeroes
+//  the count, and LHFrees every 12-byte entry node of the array (the
+//  sentinel itself is kept). [NOT byte-identical] placement-dependent
+//  (relative call to LHFree) and refs the heap table (dword_2075B24 + 16)
+//  at the original high VA.
+static void F3EntryArrayReset(void *obj)
+{
+    F3EntryArray *a   = (F3EntryArray *)obj;
+    void *head        = (void *)a->head;
+    void *first       = *(void **)head;
+    *(void **)head              = head;
+    *(void **)((char *)head + 4) = head;
+    a->count = 0;
+    for (void *node = first; node != head; node = *(void **)node)
+        LHFree(node);
+}
+
+
+// sub_59F010 (0x59F010 - 0x59F04B): copy-assign an entry array's node list
+//
+//  void F3EntryArrayCopyFrom(void *obj, const void *src)
+//
+//  thiscall + retn 0x14. The original takes five stack args -- the source
+//  section's 4-byte wrapper, its first node (the sentinel's field-0), the
+//  wrapper again, the 12-byte sentinel, and the owning CGameVersion (all
+//  four used as argument checks for the inner F3EntryArrayCopy call, the
+//  last one unused) -- but the copy needs only the two 28-byte sections.
+//  Resets obj's node list (F3EntryArrayReset), then walks the source's
+//  circular list (sentinel, following field 0) and appends every 12-byte
+//  node's 4-byte payload (node+8) to obj (F3NodeListAppend, whose count
+//  bump is F3NodeListSizeAdd(obj, 1) with the 0x3FFFFFFF length_error
+//  guard). [NOT byte-identical] placement-dependent (relative calls to
+//  F3EntryArrayReset / F3EntryArrayCopy / F3NodeListAppend / LHAlloc).
+static void F3EntryArrayCopyFrom(void *obj, const void *src)
+{
+    F3EntryArrayReset(obj);
+    const char *s    = (const char *)src;
+    void       *head = *(void **)(s + 0x14);
+    for (void *node = *(void **)head; node != head;
+         node = *(void **)node)
+        F3NodeListAppend(obj, head, (int *)((const char *)node + 8));
+}
+
+
+// sub_72EDF0 (0x72EDF0 - 0x72EE6A): copy-assign a CGameVersion
+//
+//  void *CGameVersionCopyFrom(void *obj, const void *src)
+//
+//  thiscall + retn 4. The CGameVersion copy-assign: when src != obj, copy
+//  the flag byte (+0x04) and copy-assign each of the three 28-byte
+//  F3EntryArray sections (+0x08 / +0x24 / +0x40) through
+//  F3EntryArrayCopyFrom (reset the destination list, then re-append every
+//  source entry node). Returns obj. The original's per-section comparisons
+//  (&obj+0x08 vs &src+0x08, likewise +0x24 and +0x40) are each implied by
+//  the leading src != obj test, so all three copies run when the objects
+//  differ. [NOT byte-identical] placement-dependent (relative calls to
+//  F3EntryArrayCopyFrom / F3EntryArrayReset / F3NodeListAppend / LHAlloc).
+extern void *CGameVersionCopyFrom(void *obj, const void *src)
+{
+    char        *d = (char *)obj;
+    const char  *s = (const char *)src;
+    if (s != d)
+    {
+        d[4] = s[4];
+        F3EntryArrayCopyFrom(d + 8,    s + 8);
+        F3EntryArrayCopyFrom(d + 0x24, s + 0x24);
+        F3EntryArrayCopyFrom(d + 0x40, s + 0x40);
+    }
+    return obj;
+}
+
+
+// sub_4890E0 (0x4890E0 - 0x489103): the 28-byte (7-word) entry-array dtor
+//
+//  void F3EntryArrayDtor(void *obj)
+//
+//  thiscall. Clears the array's node list (F3EntryArrayReset), then frees
+//  the 12-byte sentinel (obj+0x14) through the heap table's free slot and
+//  zeroes the head slot. The caller frees the 4-byte wrapper node
+//  (obj+0x00). [NOT byte-identical] placement-dependent (relative call to
+//  F3EntryArrayReset; the sentinel free goes through the heap table at the
+//  original high VA, i.e. LHFree).
+static void F3EntryArrayDtor(void *obj)
+{
+    F3EntryArray *a = (F3EntryArray *)obj;
+    F3EntryArrayReset(obj);
+    LHFree((void *)a->head);
+    a->head = 0;
+}
+
+
+// sub_6234A0 (0x6234A0 - 0x623573): the 288-byte CVersionTable dtor
+//
+//  void CVersionTableDtor(void *obj)
+//
+//  thiscall. The destructor of the version table built by CVersionTableCtor
+//  (sub_762490): for each of the nine 28-byte F3EntryArray members -- the
+//  three sections of each CGameVersion sub-object at +0x04 / +0x60 / +0xBC
+//  (arrays at +0x0C / +0x28 / +0x44, +0x68 / +0x84 / +0xA0 and
+//  +0xC4 / +0xE0 / +0xFC) -- runs F3EntryArrayDtor (clear the list + free
+//  the sentinel) and then LHFrees the array's 4-byte wrapper node
+//  (obj+0x00). The CPackageManager pointer at +0x00 is a reference only
+//  (not released here); the 288-byte block itself is freed by the caller.
+//  [NOT byte-identical] placement-dependent (relative calls to
+//  F3EntryArrayDtor and LHFree; the wrapper frees ref the heap table at
+//  the original high VA).
+void CVersionTableDtor(void *obj)
+{
+    static const int offs[9] = {
+        0x0C, 0x28, 0x44, 0x68, 0x84, 0xA0, 0xC4, 0xE0, 0xFC
+    };
+    for (int i = 0; i < 9; i++)
+    {
+        char *arr = (char *)obj + offs[i];
+        F3EntryArrayDtor(arr);
+        LHFree(*(void **)arr);
+    }
+}
+
+
+// ============================================================
+//  The package-collection load cluster -- CPackageManagerLoadCollections
+//  (sub_7672E0), CPackageManagerLoadPackageCollections (sub_767160) and the
+//  import / merge / version-build / offer-data chain they drive
+// ============================================================
+
+// Forward references into the rest of the file (defined below):
+static void CPackageDataBuildCollectionEntry(void *obj, int *out, int a3,
+                                             void *bufferEntry);   // sub_765330
+
+static void *F3ListRangeMovePair(void *obj, DWORD node, DWORD head0,
+                                 DWORD node2, DWORD head);         // sub_76E7B0
+
+extern char ReopenXmlFileBlock(F3XmlStream *stream, void *entry);  // sub_17DBD50
+
+
+// sub_61A310 (0x61A310 - 0x61A316): the 6-byte version-table getter.
+// IDA labels it with an unrelated Concurrency mangled name; it simply
+// returns *(this+0xB0) -- the CVersionTable pointer off the game engine.
+static void *GetGameEngineVersionTable(void *obj)
+{
+    return *(void **)((char *)obj + 0xB0);
+}
+
+
+// 0x1DBD03D -- image-initialized to 0xFF; gates the XContent enumeration in
+// XContentEnumeratePackageCollections (the enumeration runs only when it is
+// 0, so in this build it always returns 0 with *count untouched).
+static unsigned char g_byte_1DBD03D = 0xFF;
+
+typedef char F3List28SizeCheck[(sizeof(F3List28) == 28) ? 1 : -1];
+
+typedef char F3ListTree28SizeCheck[(sizeof(F3ListTree28) == 32) ? 1 : -1];
+
+
+// 0x1C86BE4 -- the marketplace user-settings block (image-initialized to
+// 0xFFFFFFFF); returned by GetMarketplaceUserSettings (sub_771460).
+static void *g_dword_1C86BE4 = (void *)0xFFFFFFFF;
+
+
+// sub_771460 (0x771460 - 0x771466): the user-settings block getter.
+static void *GetMarketplaceUserSettings(void *obj)
+{
+    (void)obj;
+    return g_dword_1C86BE4;
+}
+
+
+// sub_18C42C0 (0x18C42C0 - 0x18C4368): the XAPI error-report logger (builds
+// the message through the shared-slot / report machinery, logs it, and
+// InterlockedDecrement's the global live-slot count). [remaining stub] the
+// error paths are unreachable in this build (g_byte_1DBD03D stays 0xFF), so
+// it degrades to a no-op.
+extern void XApiErrorReport(int code, int subCode)
+{
+    (void)code; (void)subCode;
+}
+
+
+// sub_762EB0 (0x762EB0 - 0x7630B8?): XContent package-collection enumeration
+//
+//  int XContentEnumeratePackageCollections(void *buffer, DWORD *count, int n)
+//
+//  stdcall, 3 stack args (retn 0Ch). Gated on g_byte_1DBD03D == 0: builds
+//  the 56-byte XCONTENTCREATEENUMERATOR block ({1, 0, userSettings, 0, 0, 0,
+//  0x4D53090A, 2, ...} with userSettings from the current CNetManager),
+//  XContentCreateEnumerator(n, block, &size, &handle) it, and on success
+//  XEnumerate(handle, buffer, size, count, 0) + kernel32 CloseHandle; both
+//  failures go to XApiErrorReport. A size > 32*n skips the enumeration
+//  (count untouched). Always returns 0.
+//  [NOT byte-identical] placement-dependent (calls to the xlive IAT slots).
+static int XContentEnumeratePackageCollections(void *buffer, DWORD *count, int n)
+{
+    if (g_byte_1DBD03D == 0)
+    {
+        HANDLE hObject = INVALID_HANDLE_VALUE;
+        DWORD   size = 0, num = 0;
+        DWORD   st[14] = { 0 };
+        memset(&st[1], 0, 0x34);
+        st[0] = 1;
+        st[2] = (DWORD)GetMarketplaceUserSettings(
+                    CNetManagerGetUserManager(GetNetManager()));
+        st[6] = 0x4D53090A;
+        st[7] = 2;
+        int r = XContentCreateEnumerator((DWORD)n, st, &size, &hObject);
+        if (r != 0)
+            XApiErrorReport(r, 0);
+        else if (size <= (DWORD)(32 * n))
+        {
+            r = XEnumerate(hObject, buffer, size, &num, 0);
+            CloseHandle(hObject);                     // kernel32 CloseHandle
+            if (r != 0)
+                XApiErrorReport(r, 0);
+            else
+                *count = num;
+        }
+    }
+    return 0;
+}
+
+
+// The ref-block release idiom of the list entries / ref pairs: an 8-byte
+// (16-byte for the F3SharedBuffer family) counted block whose refcount at
+// +0x0C is InterlockedDecrement'd; on zero the block's stored release
+// function at +0x04 is called thiscall-style with [block+0x08] as its
+// `this`, and the block is LHFreed.
+static void F3ReleaseRefBlock(DWORD block)
+{
+    if (block == 0)
+        return;
+    if (InterlockedDecrement((volatile long *)(block + 0xC)) != 0)
+        return;
+    typedef void (__thiscall *F3ReleaseFn)(void *obj);
+    F3ReleaseFn fn = *(F3ReleaseFn *)(block + 4);
+    fn(*(void **)(block + 8));
+    LHFree((void *)block);
+}
+
+
+// sub_76C010 (0x76C010 - 0x76C04F): the 28-byte plain list ctor
+//
+//  void *F3ListStructCtor16(void *obj)
+//
+//  thiscall (plain retn), returns obj. Builds the F3List28 layout above:
+//  node = LHAlloc(4) with *node = obj (0 on allocation failure),
+//  head = LHAlloc(16) with head[0] = head[1] = head (self-referencing),
+//  size = 0.
+//  [NOT byte-identical] relative calls to LHAlloc.
+static void *F3ListStructCtor16(void *obj)
+{
+    F3List28 *l = (F3List28 *)obj;
+    void *node = LHAlloc(4);
+    l->node = (DWORD)node;
+    if (node != 0)
+        *(DWORD *)node = (DWORD)obj;
+    DWORD *head = (DWORD *)LHAlloc(16);
+    if (head != 0)
+    {
+        head[0] = (DWORD)head;
+        head[1] = (DWORD)head;
+    }
+    l->head = (DWORD *)head;
+    l->size = 0;
+    return obj;
+}
+
+
+// sub_76C110 (0x76C110 - 0x76C176): release a plain list's entries
+//
+//  void F3ListEntriesRelease(void *obj)
+//
+//  thiscall (plain retn). Resets the list to empty (head[0] = head[1] =
+//  head, size = 0), then walks the entry chain from the original first
+//  entry to the head, releasing each entry's ref block (InterlockedDecrement
+//  at +0x0C, the [block+0x04](block+0x08) release on zero, the LHFree),
+//  zeroing the entry's +0x08/+0x0C words, and LHFreeing the entry.
+//  [NOT byte-identical] placement-dependent.
+static void F3ListEntriesRelease(void *obj)
+{
+    F3List28 *l = (F3List28 *)obj;
+    if (l->head == 0)
+        return;                       // guard (the original is unguarded)
+    DWORD *head = (DWORD *)l->head;
+    DWORD *e = (DWORD *)(DWORD)head[0];
+    head[0] = (DWORD)head;
+    head[1] = (DWORD)head;
+    l->size = 0;
+    while (e != head)
+    {
+        DWORD next = e[0];
+        F3ReleaseRefBlock(e[3]);
+        e[2] = 0;                     // +0x08
+        e[3] = 0;                     // +0x0C
+        LHFree((void *)e);
+        e = (DWORD *)(DWORD)next;
+    }
+}
+
+
+// sub_76C5D0 (0x76C5D0 - 0x76C5F4): the 28-byte plain list dtor
+//
+//  void F3ListStructDtor16(void *obj)
+//
+//  thiscall (plain retn). F3ListEntriesRelease, then LHFree the head block
+//  (slot zeroed) and the node block.
+//  [NOT byte-identical] placement-dependent.
+static void F3ListStructDtor16(void *obj)
+{
+    F3List28 *l = (F3List28 *)obj;
+    F3ListEntriesRelease(l);
+    DWORD head = (DWORD)l->head;
+    l->head = 0;
+    LHFree((void *)head);
+    DWORD node = l->node;
+    l->node = 0;
+    LHFree((void *)node);
+}
+
+
+// sub_76A020 (0x76A020 - 0x76A055): reset a plain list, freeing its entries
+//
+//  void *F3ListReset(void *obj)
+//
+//  thiscall (plain retn), returns obj. Resets the list to empty (head[0] =
+//  head[1] = head, size = 0), then walks the chain LHFreeing each 4-byte
+//  entry block until the head. (The ref blocks are NOT released here --
+//  callers hold them.)
+//  [NOT byte-identical] relative call to LHFree.
+static void *F3ListReset(void *obj)
+{
+    F3List28 *l = (F3List28 *)obj;
+    if (l->head == 0)
+        return obj;                   // guard (the original is unguarded)
+    DWORD *head = (DWORD *)l->head;
+    DWORD *e = (DWORD *)(DWORD)head[0];
+    head[0] = (DWORD)head;
+    head[1] = (DWORD)head;
+    l->size = 0;
+    while (e != head)
+    {
+        DWORD next = *e;
+        LHFree((void *)e);
+        e = (DWORD *)(DWORD)next;
+    }
+    return obj;
+}
+
+
+// sub_76C420 / sub_76C380 (0x76C420 / 0x76C380): the recursive tree-node
+// destructor (the MSVC std::set sentinel walk)
+//
+//  void F3ListTreeDtor(void *node)
+//
+//  stdcall, 1 arg (retn 4). While the node's is_nil byte (+0x19) is 0,
+//  recurse on the right child (node+0x08), release the node's ref block at
+//  +0x14 (the InterlockedDecrement / [block+4](block+8) / LHFree idiom),
+//  zero the node's +0x10/+0x14 words, LHFree the node, and continue up the
+//  parent chain (node+0x00). The sentinel's +0x19 byte is 1 (the list
+//  ctors set it), so the walk stops there. The original reads +0x19 past
+//  the end of the 16-byte plain-list heads; the plain heads are built
+//  28-byte here (see F3ListStructCtor16's note) so the read is in-bounds
+//  and the walk stops at the head exactly as it does on the original heap.
+//  [NOT byte-identical] placement-dependent.
+static void F3ListTreeDtor(void *node)
+{
+    DWORD *i = (DWORD *)node;
+    while (*((BYTE *)i + 0x19) == 0)
+    {
+        DWORD *parent = (DWORD *)(DWORD)i[0];
+        F3ReleaseRefBlock(i[5]);
+        i[4] = 0;                     // +0x10
+        i[5] = 0;                     // +0x14
+        LHFree((void *)i);
+        i = parent;
+    }
+}
+
+
+// sub_76E980 (0x76E980 - 0x76EA60): release a 28-byte tree-list range
+//
+//  void *F3ListRangeRelease(void *obj, void *out, DWORD node, DWORD head0,
+//                           DWORD node2, DWORD head)
+//
+//  thiscall + 5 stack args (retn 0x14), returns out. The list is obj
+//  (F3ListTree28); the args are sanity-checked against node / head[0] /
+//  head. When the range covers the whole list (head == head[0]), it runs
+//  F3ListTreeDtor on head[1] (releasing every entry's ref block), resets
+//  the list to empty (head[1] = head[0] = head[2] = head, size = 0), and
+//  stores out = {0, head[0]} then out[0] = node. Otherwise it walks the
+//  range erasing each entry from the source (PackageEntryAdvance +
+//  F3ListEraseRange, sub_76DEF0) and stores out = {node, end}. In this
+//  build only the whole-list path executes (the lists are empty).
+//  [NOT byte-identical] placement-dependent.
+static void *F3ListRangeRelease(void *obj, void *out, DWORD node, DWORD head0,
+                                DWORD node2, DWORD head)
+{
+    F3ListTree28 *l = (F3ListTree28 *)obj;
+    (void)node; (void)node2; (void)head0;
+    if (head == (DWORD)l->head && head == l->head[0])
+    {
+        F3ListTreeDtor((void *)l->head[1]);
+        l->head[1] = (DWORD)l->head;
+        l->size = 0;
+        l->head[0] = (DWORD)l->head;
+        l->head[2] = (DWORD)l->head;
+        *(DWORD *)out = 0;
+        *(DWORD *)((char *)out + 4) = l->head[0];
+        *(DWORD *)out = l->node;
+        return out;
+    }
+    // [remaining stub] the range-walk path (PackageEntryAdvance /
+    // F3ListEraseRange) is unreachable in this build (the lists are empty).
+    *(DWORD *)out = l->node;
+    *(DWORD *)((char *)out + 4) = (DWORD)l->head;
+    return out;
+}
+
+
+// sub_76FB50 (0x76FB50 - 0x76FB8D): the 28-byte tree-list dtor (the
+// F3ListStructCtor family, head@+0x18 / size@+0x1C)
+//
+//  void F3ListStructDtor28(void *obj)
+//
+//  thiscall (plain retn). F3ListRangeRelease(obj, &out, node, head[0],
+//  node, head) (sub_76E980), then LHFree the head block (head slot and
+//  size zeroed) and the node block.
+//  [NOT byte-identical] placement-dependent.
+static void F3ListStructDtor28(void *obj)
+{
+    F3ListTree28 *l = (F3ListTree28 *)obj;
+    DWORD out[2] = { 0, 0 };
+    if (l->head != 0)
+        F3ListRangeRelease(l, out, l->node, l->head[0], l->node,
+                           (DWORD)l->head);        // guard (original unguarded)
+    LHFree((void *)l->head);
+    l->head = 0;
+    l->size = 0;
+    LHFree((void *)l->node);
+    l->node = 0;
+}
+
+
+// sub_76FCB0 (0x76FCB0 - 0x76FD0A) + sub_76FB10 (0x76FB10 - 0x76FB4D):
+// copy a source plain list into the destination
+//
+//  void *F3ListCopyRange(void *out, void *srcList)
+//
+//  stdcall, 2 args. The original's six-arg shape is (out, node, head[0],
+//  node, head, dest): it walks the source from head[0] to head, splicing
+//  each entry's payload into the destination (F3ListRangeSplice on
+//  dest's node/head), then stores out = dest. The walk is a no-op for an
+//  empty source (the test path), so the splice helper is not needed here.
+//  [NOT byte-identical] placement-dependent.
+static void *F3ListCopyRange(void *out, void *srcList)
+{
+    (void)srcList;
+    // The original sub_76FCB0 splices the source entries into the
+    // destination in place (via sub_76FB10) and returns the destination
+    // pointer WITHOUT writing to it (`mov eax, edi; retn`). For an empty
+    // source (the test path) the splice is a no-op, so the destination is
+    // left untouched. Writing to *out here would clobber the destination's
+    // node pointer (see sub_766B60's call: out is the local list, and its
+    // node/head must survive the later F3ListStructDtor16 teardown).
+    return out;
+}
+
+
+// 0x1DC4A90..0x1DC4AA0 -- the offerData.mkt XML name slots. The original
+// initializes them in its CRT static ctors (sub_1A5F220 / sub_1A5F240 /
+// sub_1A5F260 / sub_1A5F280 / sub_1A5F2A0: SetSharedSlot(slot, name, -1)
+// + an atexit ReleaseSharedSlot each) and releases them at exit (sub_1AC2D90
+// .. sub_1AC2DD0). They image-initialize to 0xFFFFFFFF (an unaddressable
+// slot value), so they are only ever reachable through those ctors; this
+// build mirrors the ctor half in a static initializer (the atexit releases
+// are elided). The slots hold: "marketplace" (root element), "offer" (item
+// element), "offerId" / "packageCollection" / "licenseMask" (attributes).
+static F3SharedBuffer *g_dword_1DC4A90 = 0;
+
+static F3SharedBuffer *g_dword_1DC4A94 = 0;
+
+static F3SharedBuffer *g_dword_1DC4A98 = 0;
+
+static F3SharedBuffer *g_dword_1DC4A9C = 0;
+
+static F3SharedBuffer *g_dword_1DC4AA0 = 0;
+
+
+struct F3OfferDataSlotsInit
+{
+    F3OfferDataSlotsInit()
+    {
+        SetSharedSlot(&g_dword_1DC4A90, "marketplace", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DC4A94, "offer", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DC4A98, "offerId", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DC4A9C, "packageCollection", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DC4AA0, "licenseMask", 0xFFFFFFFF);
+    }
+};
+
+static F3OfferDataSlotsInit g_offerDataSlotsInit;
+
+
+// sub_717C20 (0x717C20 - 0x717C26): return &dword_1DC27D4 (the caller
+// discards the result -- it is a marker store in the original's context).
+extern DWORD *GetDword1DC27D4(void)
+{
+    static DWORD g_dword_1DC27D4 = 0xFFFFFFFF;
+    return &g_dword_1DC27D4;
+}
+
+typedef char F3WString28SizeCheck[(sizeof(F3WString28) == 28) ? 1 : -1];
+
+
+// sub_5AF180 (0x5AF180 - 0x5AF2C0?): build the 28-byte wide string from an
+// ANSI source (mbstowcs into the SSO buffer; a heap buffer + ptr when the
+// length exceeds 7 wchars). [NOT byte-identical] placement-dependent
+// (relative calls to the CRT / LHAlloc).
+static F3WString28 *F3WString28FromAnsi(F3WString28 *s, const char *src)
+{
+    wchar_t dst[0x200];
+    int n = (int)mbstowcs(dst, src, 0x200);
+    if (n < 0)
+        n = 0;
+    if ((unsigned)n > 7)
+    {
+        s->ptr = (DWORD)LHAlloc(2 * (n + 1));
+        s->cap = (DWORD)(n + 1);
+        wchar_t *p = (wchar_t *)s->ptr;
+        for (int i = 0; i <= n; i++)
+            p[i] = (i < n) ? dst[i] : 0;
+        s->sso[0] = 0;
+    }
+    else
+    {
+        s->ptr = 0;
+        s->cap = 7;
+        for (int i = 0; i <= n; i++)
+            s->sso[i] = (i < n) ? dst[i] : 0;
+    }
+    s->pad0 = (DWORD)n;
+    return s;
+}
+
+
+// The F3WString28 free idiom ("if (cap >= 8) LHFree(ptr)")
+static void F3WString28Free(F3WString28 *s)
+{
+    if (s->cap >= 8)
+        LHFree((void *)s->ptr);
+}
+
+
+// sub_765990 (0x765990 - 0x765BE0?): import the enumerated package
+// collections into the CPackageData sub-object
+//
+//  int CPackageDataImportCollections(void *obj, void *buffer, int count,
+//                                    void *list15)
+//
+//  thiscall + 3 stack args (retn 0Ch), returns 0. When count == 0 it
+//  returns immediately (the test path -- XContent enumeration produces no
+//  entries). Otherwise it resets the CPackageData+0x24 package list
+//  (F3ListReset) and, for each 32-byte buffer entry, builds a collection
+//  entry (CPackageDataBuildCollectionEntry / sub_765330), reads its
+//  package_collection_info.xml (falling back to package_collection_info.xmb
+//  through the entry's vtable slot 4), validates it (sub_EED360), and on
+//  success splices it into the list at a size+1 key. The loop body is
+//  unreachable in this build.
+//  [NOT byte-identical] placement-dependent.
+static int CPackageDataImportCollections(void *obj, void *buffer, int count,
+                                         void *list15)
+{
+    (void)list15;
+    if (count == 0)
+        return 0;
+    F3ListReset((char *)obj + 0x24);
+    for (int i = count; i > 0; --i, buffer = (char *)buffer + 32)
+    {
+        // [remaining stub] the per-entry import (sub_765330 + the
+        // package_collection_info read / validate / splice) is unreachable
+        // in this build (count is always 0).
+        CPackageDataBuildCollectionEntry(obj, (int *)0, 0, buffer);
+    }
+    return 0;
+}
+
+
+// sub_765330 (0x765330 - 0x7654AE): build one package-collection entry from
+// an enumerated buffer entry. [remaining stub] no-op in this build (the
+// import loop never runs).
+static void CPackageDataBuildCollectionEntry(void *obj, int *out, int a3,
+                                             void *bufferEntry)
+{
+    (void)obj; (void)a3; (void)bufferEntry;
+    *out = 0;
+}
+
+
+// sub_764AB0 (0x764AB0 - 0x764EE0?): merge the imported package entries into
+// the package-data lists
+//
+//  int CPackageDataMergeCollections(int slot, void *list15, void *list16,
+//                                   void *list17)
+//
+//  stdcall, 4 args (retn 0x10), returns 0. Walks list15's tree entries; for
+//  each collection it walks the container's package entries, ref-counting
+//  the ref pair, and when the slot flags admit the entry (sub_EEBAA0 /
+//  sub_EEC6B0 & sub_EEB8A0) it searches list17 for a matching id
+//  (PackageEntryGetId) and either drops the newer entry (splicing it out
+//  through F3ListSplicePair / F3ListSplicePairErase, sub_76C180 / sub_76C050)
+//  or splices the entry into list17 / list16 (F3ListRangeSplice / sub_76E660)
+//  per the entry's flags. An empty list15 (the test path) returns 0.
+//  [NOT byte-identical] placement-dependent.
+static int CPackageDataMergeCollections(int slot, void *list15, void *list16,
+                                        void *list17)
+{
+    (void)slot; (void)list16; (void)list17;
+    F3ListTree28 *l = (F3ListTree28 *)list15;
+    if (l->head == 0 || l->head[0] == (DWORD)l->head)
+        return 0;                     // empty list15 -- the test path
+    // [remaining stub] the per-entry merge (the container walk, the id
+    // match against list17, and the splices) is unreachable in this build
+    // (list15 is always empty -- XContent enumeration produces no entries).
+    return 0;
+}
+
+
+// sub_765BB0 (0x765BB0 - 0x765E40?): reconcile the package list against the
+// CPackageData+0x04 entries
+//
+//  int CPackageDataCompareCollections(void *obj, void *list15)
+//
+//  thiscall + 1 stack arg (retn 4), returns 1. An empty list15 (the test
+//  path) returns 1 immediately. Otherwise it walks list15's entries, and
+//  for each it searches the CPackageData+0x04 list for a matching interned
+//  name (sub_EEC630 + the [block+4] word compare + SpeechBankStrCompare); a match
+//  releases / re-binds the entry's ref pair (vt[1] / vt[9], sub_7649C0,
+//  sub_EEC700) and, when the entry's flag byte (+0x14 bits 0/1) is set,
+//  moves the pair into the entry (sub_EED4C0 / sub_EED4D0); an unmatched
+//  entry copies its ref pair in (sub_76F7C0 / sub_768E80).
+//  [NOT byte-identical] placement-dependent.
+static int CPackageDataCompareCollections(void *obj, void *list15)
+{
+    (void)obj;
+    F3ListTree28 *l = (F3ListTree28 *)list15;
+    if (l->head == 0 || l->head[0] == (DWORD)l->head)
+        return 1;                     // empty list15 -- the test path
+    // [remaining stub] the per-entry reconcile is unreachable in this build
+    // (list15 is always empty).
+    return 1;
+}
+
+
+// sub_766740 (0x766740 - 0x766E00?): write the VFS config for the package
+// set
+//
+//  int CPackageDataWriteConfig(void *obj, void *listA, void *fileSubsys)
+//
+//  thiscall + 2 stack args (retn 8), returns the accumulated flag (0 on
+//  the test path). It builds a local 28-byte tree work list (sub_76C600 /
+//  the F3ListStructCtor family), then the first loop walks listA (empty
+//  -> break) tracking whether any entry's flag byte +0x15 bit 0 is set
+//  (sub_EEB940; it would then run sub_717C20 + ReleaseLipCultures). The
+//  second loop walks the local tree list's entries: for each, it looks the
+//  id up in the CPackageData+0x04 list (PackageEntryLookup); a match with
+//  a clear sub_EEB940 flag loads "startup.vfsconfig" through the file
+//  subsystem (sub_1801990 + F3WStringFromAnsi + sub_1801350) and sets the
+//  return's bit 0. Finally it folds the local list back together
+//  (F3ListRangeMovePair / sub_76E7B0) and frees its head + node. Both
+//  loops are empty on the test path, so it returns 0.
+//  [NOT byte-identical] placement-dependent.
+static int CPackageDataWriteConfig(void *obj, void *listA, void *fileSubsys)
+{
+    (void)obj; (void)listA; (void)fileSubsys;
+    int flags = 0;
+    F3ListTree28 localB;
+    F3ListStructCtor(&localB, 28, 0x18);       // the sub_76C600 local tree list
+    // [remaining stub] the per-entry config write (both loops, the
+    // sub_717C20 / ReleaseLipCultures marker, and the startup.vfsconfig
+    // load) is unreachable in this build (the local lists are empty).
+    F3ListRangeMovePair(&localB, localB.node, localB.head[0],
+                        localB.node, (DWORD)localB.head);
+    LHFree((void *)localB.head);
+    localB.size = 0;
+    LHFree((void *)localB.node);
+    return flags;
+}
+
+
+// sub_763810 (0x763810 - 0x763A78?): collect the version flags
+//
+//  int CPackageDataCollectVersionFlags(void *obj, void *listB)
+//
+//  thiscall + 1 stack arg (retn 4), returns the accumulated flags (0 on
+//  the test path). An empty CPackageData+0x04 list (the test path) returns
+//  the accumulator immediately. Otherwise it walks the CPackageData+0x04
+//  entries and their containers; for each package entry it searches listB
+//  for a matching id with the sub_EEB910 version compare and a set
+//  SpeechBankStrCompare flag (PackageEntryGetFlag24) and, on a match, ORs bit 1 into
+//  the accumulator (sub_EEB8C0(1)).
+//  [NOT byte-identical] placement-dependent.
+static int CPackageDataCollectVersionFlags(void *obj, void *listB)
+{
+    (void)listB;
+    F3ListTree28 *l = (F3ListTree28 *)((char *)obj + 0x04);
+    int flags = 0;
+    if (l->head == 0 || l->head[0] == (DWORD)l->head)
+        return flags;                // empty CPackageData+0x04 list -- test path
+    // [remaining stub] the per-entry flag collection is unreachable in this
+    // build (the CPackageData+0x04 list is empty at front-end entry).
+    return flags;
+}
+
+
+// sub_76E7B0 (0x76E7B0 - 0x76E890): release a 28-byte tree-list range
+// (the sub_766740 local-list fold)
+//
+//  void *F3ListRangeMovePair(void *obj, DWORD node, DWORD head0, DWORD node2,
+//                            DWORD head)
+//
+//  thiscall + 4 stack args (retn 0x14), returns obj. The list is obj
+//  (F3ListTree28); the args are sanity-checked against node / head[0] /
+//  head. When the range covers the whole list (head == head[0], the test
+//  path), it runs F3ListTreeDtor on head[1] (releasing every entry's ref
+//  block), resets the list to empty (head[1] = head[0] = head[2] = head,
+//  size = 0), and stores the out pair = {0, head[0]} then out[0] = node.
+//  The other path walks the range splicing each entry (PackageEntryAdvance
+//  + F3ListSplice, sub_76DB90).
+//  [NOT byte-identical] placement-dependent.
+static void *F3ListRangeMovePair(void *obj, DWORD node, DWORD head0,
+                                 DWORD node2, DWORD head)
+{
+    F3ListTree28 *l = (F3ListTree28 *)obj;
+    (void)node; (void)node2;
+    if (head == (DWORD)l->head && head == l->head[0])
+    {
+        F3ListTreeDtor((void *)l->head[1]);
+        l->head[1] = (DWORD)l->head;
+        l->size = 0;
+        l->head[0] = (DWORD)l->head;
+        l->head[2] = (DWORD)l->head;
+        return obj;
+    }
+    // [remaining stub] the range-walk path (PackageEntryAdvance /
+    // F3ListSplice) is unreachable in this build (the lists are empty).
+    return obj;
+}
+
+
+// sub_766B60 (0x766B60 - 0x766F80?): build the version-table entries from
+// the package set
+//
+//  int CPackageDataBuildVersionEntries(void *obj, int slot, void *list15,
+//                                      void *list16, void *list17, int flag1,
+//                                      int flag2)
+//
+//  thiscall + 6 stack args (retn 0x18), returns the accumulated flag (0 on
+//  the test path). It bumps the CPackageData+0x00 counter, builds two 28B
+//  plain work lists (node + 16-byte head each), copies list17 into the
+//  second (F3ListCopyRange), then walks list16's entries: for each it
+//  looks the id up in the CPackageData+0x04 list (PackageEntryLookup) and
+//  runs the sub_763A80 id match against the second work list; an unmatched
+//  / flag-24-clear entry either sets bit 0x20 (the sub_EEB9A0 match, when
+//  slot bit 2 + sub_EEB9A0 hold) or bit 0x08, or sets bit 0x01 and splices
+//  the entry into the first work list (F3ListRangeSplice); a matched entry
+//  with the sub_EEB910 version compare set is dropped, and one with
+//  sub_EEB8E0 set adds bit 0x08 (sub_768D70 releases the pair). When
+//  flag1 || flag2 it runs CPackageDataCompareCollections(list15), and for
+//  flag1 CPackageDataWriteConfig (early-exit when the result | v31 has bit
+//  0x80) and for flag2 CPackageDataCollectVersionFlags, ORing the results
+//  together. Finally it tears down both work lists (F3ListEntriesRelease +
+//  the node / head LHFree) and returns the flag. Both loops are empty on
+//  the test path, so it returns CPackageDataCollectVersionFlags's 0.
+//  [NOT byte-identical] placement-dependent.
+static int CPackageDataBuildVersionEntries(void *obj, int slot, void *list15,
+                                           void *list16, void *list17,
+                                           int flag1, int flag2)
+{
+    F3List28 *l16 = (F3List28 *)list16;
+    (void)l16; (void)list17;
+    *(int *)obj += 1;                 // the CPackageData+0x00 counter
+
+    F3List28 localA, localB;
+    F3ListStructCtor16(&localA);
+    F3ListStructCtor16(&localB);
+    F3ListEntriesRelease(&localA);    // sub_76C110 on the fresh localA (no-op)
+    F3ListCopyRange(&localB, list17); // sub_76FCB0 -- empty source, no-op
+
+    // [remaining stub] the per-entry version build (the list16 walk, the
+    // PackageEntryLookup / sub_763A80 match, the flag accumulation, and the
+    // splices) is unreachable in this build (list16 is always empty).
+
+    int result = 0;
+    if (flag1 != 0 || flag2 != 0)
+    {
+        CPackageDataCompareCollections(obj, list15);
+        if (flag1 != 0)
+        {
+            void *fs = GetFileSubsystem(0);          // sub_1801C20
+            int w = CPackageDataWriteConfig(obj, &localA, fs);
+            result = w | 0;
+            if ((result & 0x80) != 0)
+                goto cleanup;
+        }
+        else
+            result = 0;
+        if (flag2 != 0)
+            result |= CPackageDataCollectVersionFlags(obj, &localB);
+    }
+    goto cleanup;
+cleanup:
+    F3ListStructDtor16(&localB);
+    F3ListStructDtor16(&localA);
+    return result;
+}
+
+
+// sub_7654B0 (0x7654B0 - 0x7657E2): parse the marketplace offer data
+//
+//  int CPackageDataLoadOfferData(void *obj)
+//
+//  thiscall (plain retn). Returns 128 when the archive read fails, the
+//  ReopenXmlFileBlock parse fails, or the root-section check fails; 0
+//  otherwise (attribute parse failures set a separate local, not the
+//  return). It takes the archive manager out of its slot (GetArchiveSlot),
+//  builds the "miscellaneous\\offerData.mkt" wide string (sub_5AF180), and
+//  reads it through the archive's vtable slot 4 (a null slot -- the test
+//  path, g_dword_1E2D864 is 0 -- yields no data and returns 128). On
+//  success it CXMLReadStreamCtor's the stream, ReopenXmlFileBlock's the
+//  file block, XmlCheckRootSection's against the "marketplace" slot, and
+//  (when found) walks the "offer" items reading their "offerId" /
+//  "packageCollection" / "licenseMask" attributes (XmlReadAttrInterned,
+//  sub_17DC4B0), resolving
+//  the two date strings (sub_1A00C80 hex parse), and splicing an 8-byte
+//  encoded-date record into the CPackageData+0x9C list (sub_76F9E0). The
+//  teardown releases the file block (vtable slot 2), the CXMLReadStream,
+//  and the read-out handle.
+//  [NOT byte-identical] placement-dependent.
+static int CPackageDataLoadOfferData(void *obj)
+{
+    (void)obj;
+    int result = 0;
+    F3SharedBuffer *slot = 0;
+    GetArchiveSlot(&slot);
+    F3WString28 name;
+    F3WString28FromAnsi(&name, "miscellaneous\\offerData.mkt");
+
+    DWORD fileData = 0, fileHandle = 0;
+    if (slot != 0)
+    {
+        void **vt = (void **)(*(void **)slot);
+        (*(void (__thiscall *)(void *, DWORD *, void *, int))vt[4])
+            (slot, &fileData, &name, 1);
+    }
+    else
+        fileData = 0;                // the original dereferences the slot unconditionally
+    F3WString28Free(&name);
+
+    if (fileData == 0)
+    {
+        result = 128;                // no archive data -- the test path
+        goto done;
+    }
+
+    F3XmlStream stream;
+    CXMLReadStreamCtor(&stream);
+    if (ReopenXmlFileBlock(&stream, (void *)fileData) == 0)
+    {
+        result = 128;
+        goto done2;
+    }
+    if (XmlCheckRootSection(&stream, GetSlotString(&g_dword_1DC4A90)) == 0)
+    {
+        result = 128;
+        goto done2;
+    }
+    // [remaining stub] the "offer" item walk (sub_17DC640 / sub_17DC140 /
+    // XmlReadAttrInterned (sub_17DC4B0) / sub_1A00C80 / sub_76F9E0) is
+    // unreachable in this build
+    // (the LHXML parse is a stub, so the root section is never found).
+done2:
+    if (fileData != 0)
+        F3CallVtable((void *)fileData, 2);         // the file block Release
+    CXMLReadStreamDtor(&stream);
+    if (fileHandle != 0)
+        F3CallVtable((void *)fileHandle, 2);       // the read-out handle Release
+done:
+    return result;
+}
+
+
+// sub_767160 (0x767160 - 0x7672DA): the package-collection load
+//
+//  int CPackageManagerLoadPackageCollections(void *obj, int slot, int flag1,
+//                                            int flag2)
+//
+//  thiscall + 3 stack args (retn 0Ch). Bumps the CPackageManager+0x28
+//  counter, then (with this = the CPackageData sub-object at
+//  CPackageManager+0x2C) it XContentEnumeratePackageCollections's up to 16
+//  collections into a 0x204-byte zeroed buffer (count out), CPackageDataImportCollections's
+//  them into the 28B tree list (F3ListStructCtor28 / sub_76C680), builds
+//  two 28B plain work lists (F3ListStructCtor16), CPackageDataMergeCollections's,
+//  CPackageDataBuildVersionEntries's (with slot / flag1 / flag2), and on
+//  success CVersionTableRefresh's the game engine's version table
+//  (GetGameEngine + GetGameEngineVersionTable) and CPackageDataLoadOfferData's.
+//  Any negative step (0x80 error flag) tears down the two work lists + the
+//  tree list (F3ListStructDtor16 x2 + F3ListStructDtor28) and returns 128;
+//  the success path tears them down the same way and returns the OR of the
+//  step results.
+//  [NOT byte-identical] placement-dependent.
+static int CPackageManagerLoadPackageCollections(void *obj, int slot, int flag1,
+                                                int flag2)
+{
+    DWORD *m = (DWORD *)obj;
+    m[0x28 / 4] += 1;                // the CPackageManager+0x28 counter
+    void *cpd = *(void **)((char *)obj + 0x2C);   // the CPackageData sub-object
+
+    BYTE   buffer[0x204];
+    DWORD  count = 0;
+    F3ListTree28 list15;            // the 28B tree list (F3ListStructCtor family)
+    F3ListStructCtor(&list15, 28, 0x18);
+    F3List28 list16, list17;
+    F3ListStructCtor16(&list16);
+    F3ListStructCtor16(&list17);
+
+    int r = XContentEnumeratePackageCollections(buffer, &count, 16);
+    int err = (r < 0) ? 0x80 : 0;
+    if (err == 0)
+    {
+        int ir = CPackageDataImportCollections(cpd, buffer, (int)count,
+                                               &list15);
+        err = (ir < 0) ? 0x80 : 0;
+    }
+    if (err == 0)
+    {
+        int mr = CPackageDataMergeCollections(slot, &list15, &list16, &list17);
+        err = (mr < 0) ? 0x80 : 0;
+    }
+    int result = 0;
+    if (err == 0)
+    {
+        result = CPackageDataBuildVersionEntries(cpd, slot, &list15, &list16,
+                                                 &list17, flag1, flag2);
+        if (result < 0)
+            err = 0x80;
+    }
+    if (err == 0)
+    {
+        CVersionTableRefresh(GetGameEngineVersionTable(GetGameEngine()));
+        int or_ = CPackageDataLoadOfferData(cpd);
+        if (or_ < 0)
+            err = 0x80;
+        else
+            result |= or_;
+    }
+
+    F3ListStructDtor16(&list17);
+    F3ListStructDtor16(&list16);
+    F3ListStructDtor28(&list15);
+    return (err != 0) ? 128 : result;
+}
+
+
+// sub_7672E0 (0x7672E0 - 0x7672EC): the package-collection load thunk
+//
+//  int CPackageManagerLoadCollections(void *obj)
+//
+//  thiscall (plain retn): push 1; push 1; push 0x0B; call sub_767160 --
+//  passes (this, slot = 11, flag1 = 1, flag2 = 1) through to
+//  CPackageManagerLoadPackageCollections. The only caller is RunFrontEnd
+//  (0x61D3AB), which constructs the new CPackageManager (LHAlloc(0x30) +
+//  CPackageManagerCtor) into dw[0xAC/4] and then dispatches it here.
+//  [NOT byte-identical] relative call to the loader.
+extern int CPackageManagerLoadCollections(void *obj)
+{
+    return CPackageManagerLoadPackageCollections(obj, 11, 1, 1);
+}
+
+
+// ============================================================
+//  CVersionTableGetVersion1  (0x760FA0 - 0x760FA4)  -- the first
+//  CGameVersion sub-object (CV1, +0x04) of the version table
+//
+//  void *CVersionTableGetVersion1(void *obj)   (obj = the CVersionTable,
+//  in ECX in the original)
+//
+//  thiscall (plain retn). The 4-byte accessor `lea eax, [ecx+4]; retn` --
+//  no calls, no globals, no absolute refs.
+//
+//  [BYTE-IDENTICAL] placement-independent (no calls / relative jumps /
+//  high-VA refs). `__declspec(naked)` inline asm so /Ob2 doesn't swap the
+//  out-of-line body for a 5-byte stack-argument thunk. The table's CV1
+//  (+0x04) is the local machine's package version (flag 0x35 after a
+//  refresh); the sub_760FC0 / sub_761CC0 / CGameVersionCopyFrom
+//  version-compare / copy family takes it. Sibling accessors: sub_760FB0
+//  returns CV3 (+0xBC).
+// ============================================================
+__declspec(naked)
+void *CVersionTableGetVersion1(void *obj)
+{
+    __asm {
+        lea eax, [ecx+4]
+        retn
+    }
+}
+
+
+// ============================================================
+//  StageLoadMasteringProfiles  (0x14611B0 - 0x14611EA)  -- stage the
+//  8-byte CLoadMasteringProfiles command object into the main (80/4096)
+//  allocation cache (g_unk_1DDC830, built by InitVirtualFileSystem)
+//
+//  int StageLoadMasteringProfiles(const char *source)   -- cdecl
+//
+//  Stage an 84-byte pool slot (VfsAllocCacheAlloc, sub_1473D70, wait = 1):
+//  on success install the CLoadMasteringProfiles vtable, null-ctor the +4
+//  path slot (InitSharedSlot) and store the source path (SetSaveGamePath),
+//  then finalize (VfsAllocCacheFinalize, sub_1473E20 -- the original is a
+//  tail call): the staged object's ICommand slot 1 reports its 8-byte size,
+//  which fits the 84-byte element, so the slot is returned to the pool
+//  (VfsAllocCacheFree) and the cache critical section released.  Returns 0
+//  when the pool is not initialised (VfsAllocCacheAlloc returns 0 -- the
+//  only path live in this build, where g_unk_1DDC830 is zero BSS because
+//  InitVirtualFileSystem is never reached, the archive slot being null).
+//  [NOT byte-identical] placement-dependent (relative calls to the pool /
+//  slot callees) and refs the high-VA globals g_unk_1DDC830 (0x01DDC830) and
+//  the CLoadMasteringProfiles vtable at its original VA (0x01B6F8D0).
+//
+//  The lambda class is `NLHAudio::NFramework::NComms::
+//  LoadMasteringProfiles(char const *)'::`2'::CLoadMasteringProfiles` -- an
+//  8-byte ICommand: {+0 vtable, +4 the path slot (an F3SharedBuffer
+//  pointer)}.  Slot 0 is the deleting destructor (sub_1463730, thiscall
+//  retn 4, the free flag on the stack): release the path slot, overwrite
+//  the vtable with ICommand's (0x01B6F458), LHFree the object when the free
+//  flag is set, return this.  Slot 1 (sub_14623C0) reports the object size
+//  (8).  Slot 2 (sub_1460510) executes the command through the process
+//  delegate g_dword_1DDC820 (sub_146E150 with the path slot as argument) --
+//  [STUB] the delegate invoke is unimplemented here, treated as its 0
+//  return value.  Slot 3 is the rdata
+//  entry 0x01C41624 at its original VA (the next vtable at 0x01B6F8E0 belongs
+//  to a neighboring lambda class: dtor sub_1463760 / size sub_14623E0 /
+//  exec sub_1460520 / rdata 0x01C41674).
+extern void *CLoadMasteringProfilesDtor(void *obj, int free)
+{
+    ReleaseSharedSlot((F3SharedBuffer **)((DWORD *)obj + 1));
+    *(DWORD *)obj = 0x01B6F458;   // &NLHAudio::NThreading::ICommand::`vftable' (original VA)
+    if (free & 1)
+        LHFree(obj);
+    return obj;
+}

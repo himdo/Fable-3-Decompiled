@@ -98,7 +98,7 @@ pushd "%OUTREL%" || exit /b 1
 :: Add a new module by listing its .cpp in SRCS (paths are relative to the
 :: project root; each .obj is produced in the Debug/Win32 output dir and
 :: then linked below by name).
-set "SRCS=..\..\main.cpp ..\..\framework\framework.cpp ..\..\common\common.cpp ..\..\engine\engine.cpp ..\..\engine\worker.cpp ..\..\engine\manager.cpp ..\..\engine\object_registry.cpp ..\..\engine\xlo_device.cpp ..\..\engine\gameengine.cpp ..\..\engine\gamethread.cpp ..\..\engine\gamemain.cpp ..\..\engine\luavm.cpp ..\..\engine\XLip.cpp ..\..\engine\netinit.cpp ..\..\engine\thread.cpp ..\..\engine\banktree.cpp ..\..\engine\namemap.cpp ..\..\engine\subnode.cpp ..\..\save\save.cpp"
+set "SRCS=..\..\main.cpp ..\..\framework\framework.cpp ..\..\common\common.cpp ..\..\engine\engine.cpp ..\..\engine\worker.cpp ..\..\engine\manager.cpp ..\..\engine\object_registry.cpp ..\..\engine\xlo_device.cpp ..\..\engine\gameengine.cpp ..\..\engine\gamethread.cpp ..\..\engine\gamemain.cpp ..\..\engine\gamemain_xml.cpp ..\..\engine\gamemain_videopts.cpp ..\..\engine\gamemain_sharedslot.cpp ..\..\engine\gamemain_path.cpp ..\..\engine\gamemain_accessibility.cpp ..\..\engine\gamemain_graphics.cpp ..\..\engine\gamemain_banks.cpp ..\..\engine\gamemain_filesys.cpp ..\..\engine\gamemain_videos.cpp ..\..\engine\gamemain_gui.cpp ..\..\engine\gamemain_vfs.cpp ..\..\engine\gamemain_audio.cpp ..\..\engine\gamemain_manager.cpp ..\..\engine\gamemain_package.cpp ..\..\engine\gamemain_mastering.cpp ..\..\engine\gamemain_net.cpp ..\..\engine\gamemain_disk.cpp ..\..\engine\luavm.cpp ..\..\engine\XLip.cpp ..\..\engine\netinit.cpp ..\..\engine\thread.cpp ..\..\engine\banktree.cpp ..\..\engine\namemap.cpp ..\..\engine\subnode.cpp ..\..\save\save.cpp"
 
 for %%F in (%SRCS%) do (
     echo.
@@ -129,7 +129,7 @@ echo === link, x86 ===
 rem .lib order: bundled third-party / DirectX import libs, then the standard
 rem Windows DLLs the original imports (kernel32 is pulled by the default CRT).
 set "IMPORT_LIBS=xlive.lib dinput8.lib dsound.lib xinput1_3.lib x3daudio1_7.lib d3dx9_42.lib binkw32.lib steam_api.lib "%SDK%\Lib\d3d9.lib" user32.lib gdi32.lib shell32.lib ole32.lib rpcrt4.lib oleaut32.lib ws2_32.lib"
-link %LNKFLAGS% /out:Fable3.exe /pdb:Fable3.pdb main.obj framework.obj common.obj engine.obj worker.obj manager.obj object_registry.obj xlo_device.obj gameengine.obj gamethread.obj gamemain.obj luavm.obj luavm_asm.obj XLip.obj netinit.obj thread.obj banktree.obj namemap.obj subnode.obj save.obj %IMPORT_LIBS% %RRES%
+link %LNKFLAGS% /out:Fable3.exe /pdb:Fable3.pdb main.obj framework.obj common.obj engine.obj worker.obj manager.obj object_registry.obj xlo_device.obj gameengine.obj gamethread.obj gamemain.obj gamemain_xml.obj gamemain_videopts.obj gamemain_sharedslot.obj gamemain_path.obj gamemain_accessibility.obj gamemain_graphics.obj gamemain_banks.obj gamemain_filesys.obj gamemain_videos.obj gamemain_gui.obj gamemain_vfs.obj gamemain_audio.obj gamemain_manager.obj gamemain_package.obj gamemain_mastering.obj gamemain_net.obj gamemain_disk.obj luavm.obj luavm_asm.obj XLip.obj netinit.obj thread.obj banktree.obj namemap.obj subnode.obj save.obj %IMPORT_LIBS% %RRES%
 if errorlevel 1 (echo LINK FAILED & popd & popd & exit /b 1)
 
 rem The exe now really imports from the bundled third-party DLLs; copy the

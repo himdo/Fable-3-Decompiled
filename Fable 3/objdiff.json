@@ -28,6 +28,54 @@
       }
     },
     {
+      "name": "gamemain_audio",
+      "target_path": "orig/main.obj",
+      "base_path": "Release/Win32/gamemain_audio_objdiff.obj",
+      "metadata": {
+        "source_path": "engine/gamemain_audio.cpp"
+      }
+    },
+    {
+      "name": "gamemain_banks",
+      "target_path": "orig/main.obj",
+      "base_path": "Release/Win32/gamemain_banks_objdiff.obj",
+      "metadata": {
+        "source_path": "engine/gamemain_banks.cpp"
+      }
+    },
+    {
+      "name": "gamemain_graphics",
+      "target_path": "orig/main.obj",
+      "base_path": "Release/Win32/gamemain_graphics_objdiff.obj",
+      "metadata": {
+        "source_path": "engine/gamemain_graphics.cpp"
+      }
+    },
+    {
+      "name": "gamemain_gui",
+      "target_path": "orig/main.obj",
+      "base_path": "Release/Win32/gamemain_gui_objdiff.obj",
+      "metadata": {
+        "source_path": "engine/gamemain_gui.cpp"
+      }
+    },
+    {
+      "name": "gamemain_net",
+      "target_path": "orig/main.obj",
+      "base_path": "Release/Win32/gamemain_net_objdiff.obj",
+      "metadata": {
+        "source_path": "engine/gamemain_net.cpp"
+      }
+    },
+    {
+      "name": "gamemain_videos",
+      "target_path": "orig/main.obj",
+      "base_path": "Release/Win32/gamemain_videos_objdiff.obj",
+      "metadata": {
+        "source_path": "engine/gamemain_videos.cpp"
+      }
+    },
+    {
       "name": "gamethread",
       "target_path": "orig/main.obj",
       "base_path": "Release/Win32/gamethread_objdiff.obj",

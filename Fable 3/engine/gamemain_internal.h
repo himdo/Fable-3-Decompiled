@@ -1,0 +1,720 @@
+// gamemain_internal.h - internal declarations for the gamemain.cpp split
+// (auto-generated). Do not include from external modules; gamemain.h is
+// the public API.
+
+#ifndef GAMEMAIN_INTERNAL_H
+#define GAMEMAIN_INTERNAL_H
+
+#include "gamemain.h"
+#include "common/common.h"
+
+// F3_VT(OBJ): read OBJ vtable (the first word) as a void ** so its slots
+// can be indexed. (OBJ is a class instance pointer.)
+#define F3_VT(OBJ) ((void **)(*(void **)(OBJ)))
+
+typedef int (__cdecl *F3XmlReportHandler)(char *message);
+
+struct CDiskFileWin32
+{
+    const void *      vtable;      // +0x00
+    int               mode;        // +0x04
+    DWORD             position;    // +0x08
+    DWORD             size;        // +0x0C
+    HANDLE            handle;      // +0x10
+    DWORD             openFlag;    // +0x14 (byte 0 = is-open)
+    const char *      fileName;    // +0x18 (the C string filename)
+};
+
+// The CXMLReadStream vtable slots the option readers dispatch through.
+// The slots the LHXML value-readers dispatch through (vt[1] enterElement,
+// vt[5] readBool, vt[8] readInt2, vt[9] readInt) are installed as stubs in
+// this build (the LHXML parse is a remaining stub, so no element is ever
+// current and the value readers are only reachable when the parse works).
+typedef struct F3CXMLReadStreamVT
+{
+    void *vt0;
+    char (*enterElement)(void *stream, const char *name);
+    void *vt2;
+    void (__thiscall *nextSibling)(void *stream);
+    void (*readPath)(void *stream, void *out);
+    void (__thiscall *readBool)(void *stream, BYTE *out);
+    void *vt6;
+    void (*readFloat)(void *stream, float *out);
+    void (*readInt2)(void *stream, int *out);
+    void (*readInt)(void *stream, int *out);
+    void *vt10[10];
+    void *(*currentNode)(void *stream);
+} F3CXMLReadStreamVT;
+
+// The 12-byte reader region: the 4-byte key slot + the 8-byte interned
+// string object (the original's var_C + var_8 pair).
+typedef struct F3OptionReaderRegion
+{
+    F3SharedBuffer *block;    // +0: the key slot
+    DWORD           pathObj[2]; // +4: the interned-string object
+} F3OptionReaderRegion;
+
+// ============================================================
+//  Saved video-options values (LoadVideoOptionsValues, 0x775D10)
+//
+//  The user's saved video settings live in VideoOptions.xml (the path slot
+//  MakeVideoOptionsPath built above). LoadVideoOptionsValues fills a 52-byte
+//  options record with the defaults (InitVideoOptionsDefaults, 0x19E1380),
+//  opens the file in a 24-byte stack CXMLReadStream, and reads the
+//  "VideoOptions" element's fields in (ReadVideoOptionsValues, 0x775A60):
+//  Version, AdapterOrdinal, ScreenResolutionX / Y, Fullscreen, VSync, the
+//  eight TextureDetail .. DrawDistance values, and Calibrated. A silent
+//  report handler (nullsub_33) is installed for the duration of the read.
+// ============================================================
+
+// The 52-byte saved video-options record (RunFrontEnd's v103..v106 local).
+typedef struct F3VideoOptions
+{
+    DWORD  adapterOrdinal;     // +0x00
+    DWORD  screenResolutionX;  // +0x04
+    DWORD  screenResolutionY;  // +0x08
+    BYTE   fullscreen;         // +0x0C
+    BYTE   pad[3];
+    DWORD  detail[8];          // +0x10..+0x2F: Texture / Model / Water / Shadow /
+                               //      Effects / Environment / Tree / DrawDistance
+    BYTE   vsync;              // +0x30
+    BYTE   calibrated;         // +0x31
+    BYTE   pad2[2];
+} F3VideoOptions;              // 52 bytes
+
+// The 16-byte hash-table header: [0] the (unused here) CStringHashMap
+// vftable, [1] the capacity (in buckets), [2] the buffer (array of
+// string-node pointers), [3] the number of interned strings.
+typedef struct {
+    unsigned int vftable;
+    unsigned int capacity;
+    unsigned int buffer;
+    unsigned int count;
+} XmlStringTable;
+
+// 0x211A408: the frontend graphics-entity OBJECT pool.  Each object is
+// 0x2008 (8200) bytes: a list of 1024 {ptr, key} entries at +0x0000, the
+// mask-source word at +0x2000 and the running entry count at +0x2004.
+// RegisterGraphicsEntities (0x18D04D0) appends each freshly-registered
+// descriptor to the per-object list.  The descriptor index bytes reference
+// only objects 0..2, but the index is a full byte so 256 objects are kept to
+// cover the whole space (matches the original 8200-byte stride indexing).
+struct F3GraphicsEntityObj
+{
+    DWORD list[2048];  // +0x0000: 1024 x {ptr, key}
+    DWORD maskSrc;     // +0x2000: mask source OR'd into the descriptor mask
+    DWORD count;       // +0x2004: number of registered {ptr,key} entries
+};
+
+// A 32-byte CSurface record / frame-local wrapper: {vtable, surface, type,
+// fmtInfo[5]}.  RefreshCsurfaceSlot (0x18D36C0) / sub_1A046D0 refresh a
+// frame-local wrapper from a global record; ClearCsurface (0x18D2940)
+// clears it (reading the format index at +12).
+struct F3CsurfaceSlot
+{
+    void *vt;          // NGraphics::CSurface::`vftable' after refresh
+    void *surface;     // the wrapped surface
+    int   type;        // 3 after refresh
+    int   fmtInfo[5];  // QueryCsurfaceFormat (0x5A2EF0) output (format index, ...)
+};
+
+// 0x2074140: the 128-entry (0x400-byte) state descriptor table
+// (word_2074140 / word_2074142 / byte_2074144..byte_2074147 in IDA).  A
+// pending batch is a run of these entries terminated by a {0x00FF, 0,
+// 0x11, 0, 0, 0} entry; the device's state method reads the table until the
+// terminator.
+struct F3StateDescriptor
+{
+    WORD field;   // +0x0: field index within the record (a3)
+    WORD value;   // +0x2: value / offset (a4)
+    BYTE code1;   // +0x4: size-class code g_byte_1D9ACD8[a1]
+    BYTE code2;   // +0x5: the constant byte_1D9ACBC (0)
+    BYTE code3;   // +0x6: format-class code g_byte_1D9AD60[a5]
+    BYTE flags;   // +0x7: a6
+};
+
+// 36-byte frontend graphics state records (dword_212223C .. dword_212235C
+// in IDA, nine 0x24-byte records): {state object, field cursor (+4),
+// ...}.  Re-registered with the device by ReRegisterGraphicsState after a
+// device create / reset.  In this build they remain zero (no state object
+// is ever bound to them, so no flush path runs).
+struct F3StateRecord
+{
+    void  *stateObj;   // +0x00: registered state object (nonzero -> flushed on re-registration)
+    DWORD  data[8];    // +0x04: field slots (field N is written at data[N])
+};
+
+//  GetFileSubsystem (sub_1801C20) is declared in xlip.h (extern, defined
+//  further down in this file) -- no local forward declaration needed.
+
+//  F3CsGuard  -- the 8-byte local critical-section guard pair (the
+//  this=guard thiscall helpers sub_1A22480 / sub_1A22460 below operate
+//  on it): { the CRITICAL_SECTION, the held flag }.
+typedef struct F3CsGuard
+{
+    CRITICAL_SECTION *cs;
+    int               held;
+} F3CsGuard;
+
+// ============================================================
+//  CVersionTable  (sub_762490, 0x762490 - 0x76252E)  -- the 288-byte (0x120)
+//  version table: CPackageManager + three CGameVersions + summary flags
+//  [NOT byte-identical] relative calls to CGameVersionCtor /
+//  CGameVersionReset / CVersionTableRefresh.
+//
+//  The version table is built over the CPackageManager (engine+0xAC): the
+//  object holds the CPackageManager pointer at +0x00, three CGameVersion
+//  sub-objects (92 bytes each) at +0x04 / +0x60 / +0xBC, a flag byte at
+//  +0x118, an auxiliary byte at +0x119, and a 32-bit summary CRC at +0x11C.
+//
+//  RunFrontEnd swaps this object into engine+0xB0: the old table is
+//  destroyed (CVersionTableDtor (sub_6234A0) + LHFree) and the new one
+//  stored in its place.
+//
+//  The engine's shared-string (F3SharedBuffer) and 12-byte node-list helpers
+//  below (SharedSlotFormat / SharedSlotAppendSlot / SharedSlotConcatLiteral /
+//  SharedSlotCrc32 / F3NodeList*) and the package-entry lookup chain
+//  (PackageEntry*) are the callees of the refresh / summary path. In the
+//  test environment no packages are loaded, so every package list is empty
+//  and only the allocation / loop-break / empty-string paths execute.
+// ============================================================
+
+// The 7-word (28-byte) entry array CVersionTableRefresh / BuildSummary use:
+//   +0x00  node   4-byte heap node (2-element circular with *base)
+//   +0x14  head   12-byte self-linked sentinel {first, last}
+//   +0x18  count  number of 12-byte entry nodes (payload = package id at +8)
+typedef struct F3EntryArray
+{
+    DWORD  node;    // +0x00  4-byte heap node
+    DWORD  pad[4];  // +0x04 .. +0x0F
+    DWORD  head;    // +0x14  12-byte self-linked sentinel block
+    DWORD  count;   // +0x18  entry count
+} F3EntryArray;
+
+// The 28-byte list layouts the package-collection work lists use. There are
+// two distinct shapes (same total size, different field offsets):
+//   F3List28 (plain, F3ListStructCtor16 / sub_76C010):
+//     node@+0x00 (a 4-byte cursor block with *node = the list),
+//     head@+0x14 (a 16-byte block: head[0] = first entry or the head itself
+//     when empty, head[1] = last entry), size@+0x18, pad@+0x1C.
+//   F3ListTree28 (tree, the F3ListStructCtor family / sub_76C680 et al.):
+//     node@+0x00, head@+0x18 (a 28-byte block, head[0] = first or self when
+//     empty, head[1] = last, byte +0x18 = 1, byte +0x19 = 1), size@+0x1C.
+// Plain entries are blocks { next@+0x00, pad@+0x04, pad@+0x08,
+// refBlock@+0x0C } forming a circular chain through the head block.
+typedef struct F3List28
+{
+    DWORD   node;     // +0x00
+    DWORD   pad0[4];  // +0x04 .. +0x13
+    DWORD * head;     // +0x14
+    DWORD   size;     // +0x18
+} F3List28;          // 28 bytes
+
+typedef struct F3ListTree28
+{
+    DWORD   node;     // +0x00
+    DWORD   pad0[5];  // +0x04 .. +0x17
+    DWORD * head;     // +0x18
+    DWORD   size;     // +0x1C
+} F3ListTree28;      // 32 bytes (head block itself is 28 bytes)
+
+// The 28-byte front-end wide string sub_5AF180 builds from an ANSI literal
+// (the package-collection filename / path builder): ptr@+0x00 (the heap
+// buffer when cap >= 8), 8-wchar SSO buffer@+0x04, len@+0x14, cap@+0x18.
+typedef struct F3WString28
+{
+    DWORD   ptr;      // +0x00
+    wchar_t sso[8];   // +0x04 (16 bytes, ends at +0x14)
+    DWORD   pad0;     // +0x14 (len)
+    DWORD   cap;      // +0x18
+} F3WString28;       // 28 bytes
+
+extern BYTE  g_byte_1DBD02A;
+
+extern F3SharedBuffer *g_unk_1DBDA78;
+
+extern BYTE  g_byte_2075F2B;
+
+extern BYTE  g_byte_2075F38;
+
+extern BYTE  g_byte_2075F39;
+
+extern CRITICAL_SECTION g_cs_20FD1B4;
+
+extern int   g_cs_20FD1B4Init;
+
+extern BYTE  g_byte_2075F4E;
+
+extern BYTE  g_byte_2075F28;
+
+extern void *g_CAFileVtable[4];
+
+extern void *g_CLegacyFileVtable[4];
+
+extern void DetachSharedSlot(F3SharedBuffer **slot);
+
+extern void *g_CXMLStreamVtable[8];
+
+extern BYTE   g_byte_2075F05;
+
+extern BOOL SetFrontendEvent(void *obj);
+
+extern wchar_t *F3WStringData(F3WString *s);
+
+extern void F3WStringReset(F3WString *s);
+
+extern void F3WStringFree(F3WString *s);
+
+extern void F3WStringClear(F3WString *s);
+
+extern void F3WStringAssign(F3WString *s, const wchar_t *src, unsigned int len);
+
+extern void F3WStringAssignAnsi(F3WString *s, const char *src);
+
+extern void F3WStringNormalize(F3WString *s);
+
+extern void F3WStringNormalizeSeparators(F3WString *s);
+
+extern F3SharedBuffer **SetExeDirSlot(F3SharedBuffer **slot);
+
+extern F3SharedBuffer **ResolvePathSlot(F3SharedBuffer **a1, F3SharedBuffer **a2);
+
+extern int SplitPathIntoSlots(F3SharedBuffer **path, F3SharedBuffer **driveOut, F3SharedBuffer **dirOut, F3SharedBuffer **fileOut, F3SharedBuffer **extOut);
+
+extern long CDiskFileWin32Open(CDiskFileWin32 *obj, F3SharedBuffer **name, int mode, int flags);
+
+extern BOOL CDiskFileWin32Close(CDiskFileWin32 *obj);
+
+extern const float dword_1BF95A4;
+
+extern void *g_CXMLReadStreamVtable[32];
+
+extern void *g_CXMLWriteStreamVtable[32];
+
+extern char FindXmlSection(F3XmlStream *obj, const char *name);
+
+extern char XmlCheckRootSection(F3XmlStream *obj, const char *name);
+
+extern int  XmlAdvance(F3XmlStream *obj);
+
+extern char XmlReadBoolAttr(F3XmlStream *obj, void *name, BYTE *out);
+
+extern void XmlReadAttrValue64(F3XmlStream *obj, DWORD *out);
+
+extern void XmlReadBool(void);
+
+extern void XmlReadInt(F3XmlStream *obj, int *out);
+
+extern char XmlReadAttrInterned(F3XmlStream *obj, const char *name, DWORD *outHandle);
+
+extern const char *XmlFindAttrValue(DWORD *node, const char *name);
+
+extern void InternXmlString(DWORD *outHandle, const char *src);
+
+extern void InitIntOptionMap(F3OptionMap *obj, void *a2, void *a3);
+
+extern void InitFloatOptionMap(F3OptionMap *obj, void *a2, void *a3);
+
+extern F3SharedBuffer **EngRefSharedSlot(F3SharedBuffer **dst, F3SharedBuffer **src);
+
+extern void DestroyOptionMaps(void *obj);
+
+extern const char *GetSlotString(F3SharedBuffer **slot);
+
+extern DWORD *FindDetailOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot);
+
+extern void *LoadVideoOptions(void *obj);
+
+extern F3VideoOptions *InitVideoOptionsDefaults(F3VideoOptions *obj);
+
+extern void *LoadVideoOptionsValues(void *obj, F3SharedBuffer **pathSlot);
+
+extern long SaveVideoOptionsFile(F3VideoOptions *opts, F3SharedBuffer **pathSlot);
+
+extern F3SharedBuffer *g_cwdBlock;
+
+extern F3XmlReportHandler GetXmlReportHandler(void);
+
+extern F3XmlReportHandler SetXmlReportHandler(F3XmlReportHandler handler);
+
+extern int XmlReportNoop(char *message);
+
+extern void *XmlHeapAlloc(unsigned int size);
+
+extern void  XmlHeapFree(void *p);
+
+extern DWORD *InitXmlFileBlock(DWORD *block);
+
+extern void CloseXmlFileBlock(DWORD *block);
+
+extern void CXMLReadStreamCtor(F3XmlStream *obj);
+
+extern char OpenXmlFile(F3XmlStream *obj, const char *fileName);
+
+extern void CXMLReadStreamDtor(F3XmlStream *obj);
+
+extern void InitOptionMapRoot(F3OptionMap *obj);
+
+extern void ReadDetailOptionSection(void *stream, F3SharedBuffer *key, void *dest);
+
+extern void SharedBufferAppend(F3SharedBuffer *blk, const char *src, unsigned int len);
+
+extern F3SharedBuffer **MakeSettingsFilePath(F3SharedBuffer **dst, F3SharedBuffer **base, const char *name);
+
+extern F3SharedBuffer **MakeVideoOptionsPath(F3SharedBuffer **obj);
+
+extern void CopyOptionTree(F3OptionMap *dst, const F3OptionMap *src);
+
+extern CRITICAL_SECTION g_stru_1E2C718;
+
+extern F3SharedBuffer **SharedSlotToWide(F3SharedBuffer **thisSlot, F3SharedBuffer **destSlot);
+
+extern F3SharedBuffer *SharedBlockFromWide(const WCHAR *src, int len);
+
+extern void NormalizedCopySlot(F3SharedBuffer **a1, F3SharedBuffer **a2);
+
+extern int IsFullScreen(void);
+
+extern char ExtractPathComponent(const char *path, int index, char *dest);
+
+extern void ResetGraphicsSurfaces(void);
+
+extern DWORD g_unk_1DB12B4;
+
+extern void  FileSubsysLoadVfsConfig(void *fs, void *path);
+
+extern void  F3StubRelease(void *obj, int freeIt);
+
+extern F3CsGuard CsGuardAcquire(F3CsGuard *g, CRITICAL_SECTION *cs, char tryIt);
+
+extern void CsGuardRelease(F3CsGuard *g);
+
+extern void F3InvalidParam(void);
+
+extern void DestroyBankContainer(void *obj);
+
+extern BYTE  g_FileSystemFlags;
+
+extern void BankCacheRangeRelease(DWORD *start, DWORD *end);
+
+extern void *VfsCollectionTreeSearch(void *collection, DWORD *out, int *hash);
+
+extern int FileSubsysEntrySearch(void *fileSubsystem, void *entry);
+
+extern void *VfsEntryLoad(void *collection, void **out, int a2, F3WString *path);
+
+extern void *LookupBnk(void *out, void *cwdSlot, void *nameBuf, int flags);
+
+extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
+
+extern DWORD *GetDword1DC27D4(void);
+
+extern BYTE  g_unk_1DDC830[0x58];
+
+extern F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffer **src);
+
+extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src, unsigned int offset, unsigned int count);
+
+extern F3SharedBuffer *g_dword_1DDC7F0;
+
+extern CRITICAL_SECTION *MgrCs(void);
+
+extern void *VfsAllocCacheAlloc(void *cache, int wait);
+
+extern int VfsAllocCacheFinalize(void *cache);
+
+extern void *EventObjCtor(void *obj, int manualReset, int initialState);
+
+extern int WaitForEvent(void *obj, int dwMilliseconds, int bAlertable);
+
+extern void MountPermanentBanks(void *p);
+
+extern void *g_dword_2075ED8;
+
+extern inline void F3CallVtable(void *obj, int slot);
+
+extern inline int F3CallVtableRet(void *obj, int slot);
+
+extern const char g_ShapeSpawnDefaultStr[1];
+
+extern F3SharedBuffer **DetachToLowerSharedSlot(F3SharedBuffer **src, F3SharedBuffer **out);
+
+extern F3SharedBuffer **SubstringSharedSlot(F3SharedBuffer **blockLoc, F3SharedBuffer **out, int start, int end);
+
+extern F3SharedBuffer **AssignSharedSlotWide(F3SharedBuffer **dst, F3SharedBuffer **src);
+
+extern void XApiErrorReport(int code, int subCode);
+
+extern int CLegacyMemoryFileReleaseFileHandle(void *obj);
+
+extern int CLegacyMemoryFileReadChunk(void *obj);
+
+extern void *g_CLegacyMemoryFileVtable[12];
+
+extern void *CLegacyMemoryFileCtor(void *obj, F3SharedBuffer **slot, int mode, int a4);
+
+extern void *SehVecDestructElem(void *elem);
+
+extern void RegisterFrontendErrorHandler(void *cwdObj, int level, int (*handler)(void));
+
+extern void *GetFileSubsystem(void *obj);
+
+extern void *GetVfsArchiveCollection(void);
+
+extern void *VfsReloadFileEntry(void *collection, void **out, void *entry, void *path);
+
+extern char ReopenXmlFileBlock(F3XmlStream *stream, void *entry);
+
+extern void CopyFileToSharedSlot(void *file, F3SharedBuffer **out);
+
+extern long InitFrontendData(void *obj, int regB, int regP, int regD, int regS);
+
+extern void (*g_dword_1DDCFC8)(const void *);
+
+extern int MountVideoFile(void *obj, F3SharedBuffer **slotId);
+
+extern void *CreateGdbLoader(void);
+
+extern int LoadGlobalGdbFiles(void *loader);
+
+extern void *InitBankContainer(void *obj, int unused, int capacity);
+
+extern void *RegisterManagerPlayer(void *mgr, const float *vec);
+
+extern int RebuildGuiObject(void *obj);
+
+extern void *FileSubsysMountCollection(void *fs, void **out, unsigned char (__cdecl *callback)(int, int), int data);
+
+extern int RegisterBankContainer(int impl);
+
+extern unsigned char AnimsBankMount(int entry, int out);
+
+extern F3WString *OutBlockInit(F3WString *obj, const F3WString *src, int a3);
+
+extern void *VirtualFileSystemCtor(void *obj);
+
+extern int OutBlockDtor(void *obj);
+
+extern int MountAnimsBank(void *obj);
+
+extern LONG WideLoadStream(void *this_);
+
+extern int FileDataInputStreamDtor(void *obj);
+
+extern void *VfsDescDefaultCtor(void *obj);
+
+extern const CLSID g_rclsid_1D6A6F0;
+
+extern const IID   g_riid_1D6A700;
+
+extern BYTE  g_byte_1DDC7E0;
+
+extern DWORD g_dword_1DDC7E4;
+
+extern void *g_ppv_1DDC7E8;
+
+extern BYTE  g_unk_1DDC7EC[16];
+
+extern DWORD g_dword_1DDC7F4;
+
+struct F3AudioPropKey;
+
+extern void *g_off_1D6A768;
+
+extern DWORD g_dword_1D6A720[20];
+
+extern void *VfsDescAssign(void *obj, void *src);
+
+extern void *CreateFallbackVfs(void *out, DWORD archiveObj);
+
+extern void *CMapBaseCtor(void *obj);
+
+extern void *VfsRefCountCtor(void *obj);
+
+extern const DWORD kCProcessDelegateThiscallVftable;
+
+extern const DWORD kCProcessDelegateStaticVftable;
+
+extern F3SharedBuffer *g_dword_1DDC818;
+
+extern F3SharedBuffer *g_dword_1DDC81C;
+
+extern BYTE  g_byte_1DDC828;
+
+extern DWORD g_dword_1DDC820;
+
+extern DWORD g_dword_1DDC824;
+
+extern DWORD g_off_1D6A80C[2];
+
+extern DWORD g_off_1D6E9C8[2];
+
+extern BYTE  g_byte_1DDCF28;
+
+extern DWORD g_dword_1DDCF2C;
+
+extern BYTE  g_unk_1DDCF30;
+
+extern BYTE  g_byte_1DDCFB0;
+
+extern DWORD g_dword_1DDCFB4;
+
+extern BYTE  g_unk_1DDCFB8;
+
+extern BYTE g_unk_1DDCF00[0x20];
+
+extern BYTE g_unk_1DDCF88[0x20];
+
+extern BYTE g_unk_1DDCF40[0x20];
+
+extern BYTE g_unk_1DDCED8[0x20];
+
+extern DWORD g_dword_1DDCCD0;
+
+extern DWORD g_dword_1DDCD74;
+
+extern DWORD g_dword_1DDCCD8;
+
+extern DWORD g_dword_1DDCD34;
+
+extern BYTE  g_byte_1DDCCE0;
+
+extern BYTE  g_unk_1DDCCE8[28];
+
+extern const DWORD kCSetProcessedCommitNumberVftable;
+
+extern const DWORD kCCommitCommandVftable;
+
+extern DWORD *GetVfsDesc(void);
+
+extern int VfsWorkerPoolInit(DWORD dwIdealProcessor, int a2);
+
+extern int VfsAllocCacheCtor(void *obj, int a2, int a3);
+
+extern int VfsAllocCacheInit(void);
+
+extern void *VfsAllocCacheIdentity(void *obj);
+
+extern int VfsCacheQueryInit(int unused);
+
+extern void *AudioNodeListInit(void *node);
+
+extern void *VfsProviderAlloc(void *obj, unsigned int totalBytes, unsigned int count, int a4, unsigned int a5, int a6);
+
+extern int VfsQueryProviderPair(void);
+
+extern void VfsWorkerCallbackRegister(void *pair, int index);
+
+extern void *CCharStringCtor(void *obj, unsigned capacity);
+
+extern int CreateVirtualFilesystem(void *descIn);
+
+extern void *ManagerListCtor(void *obj);
+
+extern int CreateHeapManager(int flag);
+
+extern void  nullsub_7(void);
+
+extern void *CGameEngineClearNodeList(void *obj);
+
+extern void *CSortedMapCtor(void *obj);
+
+extern void *g_CLoadingScreenVtable[2];
+
+extern void *g_CGameRendererVtable[2];
+
+extern void *g_CFullScreenMoviePlayerVtable[2];
+
+extern void *g_CHeroUniqueIDVtable[2];
+
+extern void *F3BaseClassNonCopyableCtor(void *obj);
+
+extern void *CPackageManagerCtor(void *obj);
+
+extern void *CVersionTableCtor(void *obj, void *pkgMgr);
+
+extern void *CGameVersionCopyFrom(void *obj, const void *src);
+
+extern void CVersionTableDtor(void *obj);
+
+extern int CPackageManagerLoadCollections(void *obj);
+
+extern void *CLoadMasteringProfilesDtor(void *obj, int free);
+
+extern int LoadAudioMasteringProfiles(void);
+
+extern int LoadApplyMasteringProfile(void);
+
+extern int __stdcall SetSoundHWND(int hwnd);
+
+extern BYTE g_byte_1DBD9E1;
+
+extern int VMStateByte(void);
+
+extern int VMEntityOfCore(int core);
+
+extern int EntitySubObject(void *obj);
+
+extern BYTE g_unk_1DBE300[0xA8];
+
+extern int MultiplayerPauseOnVMState(void);
+
+extern int PauseGameOnVMState(void);
+
+extern int ArmedPauseOnVMState(int a1);
+
+extern int NetHeldCoopFailed(void);
+
+extern void *FinalizeModelHeaders(void *obj, void *a, void *b);
+
+extern int SetEngineService(void);
+
+extern void *GetEngineService(void);
+
+extern void ForwardEngineServiceImpl(void *obj);
+
+extern void SetEngineStartedFlag(void);
+
+extern void StartTextureStreamer(void);
+
+extern void *CLoadingScreenCtor(void *obj);
+
+extern void *CGameRendererCtor(void *obj);
+
+extern int CGameRendererApplySavedOptions(void *obj, void *argList, void *a, void *b);
+
+extern void StartWorkerThread(void *obj);
+
+extern DWORD g_dword_20FC2D0;
+
+// The 16-byte LHSFS::CLegacyMemoryFile object.  The dtor is a real member
+// function so its vtable slot keeps the original thiscall + retn 4
+// dispatch ABI (ReleaseVideoFile calls vt[0](obj, 1) through the vtable).
+struct CLegacyMemoryFile
+{
+    const void *    vtable;   // +0x00
+    F3SharedBuffer *path;     // +0x04 the wide path slot
+    DWORD           file;     // +0x08 the open file handle (an LHVFS IFile)
+    DWORD           extra;    // +0x0C (zeroed by the open-setup)
+
+    // sub_18004B0 (0x18004B0 - 0x1800502) -- the deleting dtor (thiscall +
+    // retn 4, the free-flag on the stack): re-store the CLegacyMemoryFile
+    // vtable, release the file handle (vtable slot 2) and null it, release
+    // the wide path slot (ReleaseSharedSlotWide), swap the vtable to
+    // LHFile::CAFile, and LHFree the object when flag bit 0 is set.
+    int Dtor(int freeFlag)
+    {
+        DWORD *o = (DWORD *)this;
+        o[0] = (DWORD)g_CLegacyMemoryFileVtable;
+        if (o[2] != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)o[2])[2])((void *)o[2]);
+        o[2] = 0;
+        ReleaseSharedSlotWide((F3SharedBuffer **)(o + 1));
+        o[0] = (DWORD)g_CAFileVtable;
+        if (freeFlag & 1)
+            LHFree(this);
+        return (int)(DWORD)this;
+    }
+};
+
+#endif // GAMEMAIN_INTERNAL_H
