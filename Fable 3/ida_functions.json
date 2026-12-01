@@ -41,11 +41,11 @@
     },
     "0x00401140": {
       "size": 36,
-      "name": "sub_401140"
+      "name": "ExceptionDeletingDtor"
     },
     "0x00401170": {
       "size": 18,
-      "name": "sub_401170"
+      "name": "InitBadAllocObject"
     },
     "0x00401190": {
       "size": 7,
@@ -53,11 +53,11 @@
     },
     "0x004011a0": {
       "size": 6,
-      "name": "sub_4011A0"
+      "name": "BadAllocThrow"
     },
     "0x004011b0": {
       "size": 36,
-      "name": "sub_4011B0"
+      "name": "BadAllocDeletingDtor"
     },
     "0x004011e0": {
       "size": 5,
@@ -65,7 +65,7 @@
     },
     "0x004011f0": {
       "size": 13,
-      "name": "sub_4011F0"
+      "name": "CopyByteAndReturnSrc"
     },
     "0x00401200": {
       "size": 17,
@@ -97,7 +97,7 @@
     },
     "0x004012f0": {
       "size": 8,
-      "name": "sub_4012F0"
+      "name": "DwordIsNonZero"
     },
     "0x00401300": {
       "size": 53,
@@ -121,7 +121,7 @@
     },
     "0x00401400": {
       "size": 59,
-      "name": "sub_401400"
+      "name": "InitLengthErrorObject"
     },
     "0x00401440": {
       "size": 56,
@@ -129,7 +129,7 @@
     },
     "0x00401480": {
       "size": 6,
-      "name": "sub_401480"
+      "name": "LengthErrorThrow"
     },
     "0x00401490": {
       "size": 81,
@@ -137,7 +137,7 @@
     },
     "0x004014f0": {
       "size": 59,
-      "name": "sub_4014F0"
+      "name": "InitOutOfRangeObject"
     },
     "0x00401530": {
       "size": 56,
@@ -140609,7 +140609,7 @@
     },
     "0x0071bdf0": {
       "size": 116,
-      "name": "sub_71BDF0"
+      "name": "RecordArrayWalk"
     },
     "0x0071be70": {
       "size": 22,
@@ -515373,7 +515373,7 @@
     },
     "0x01477ce0": {
       "size": 33,
-      "name": "sub_1477CE0"
+      "name": "ProviderBlockInRange"
     },
     "0x01477da0": {
       "size": 181,
@@ -515385,7 +515385,7 @@
     },
     "0x01477ea0": {
       "size": 98,
-      "name": "sub_1477EA0"
+      "name": "ProviderBlockConsume"
     },
     "0x01477f10": {
       "size": 85,
@@ -515553,7 +515553,7 @@
     },
     "0x01478d20": {
       "size": 259,
-      "name": "sub_1478D20"
+      "name": "AudioQueueInsert"
     },
     "0x01478e30": {
       "size": 226,
@@ -516257,7 +516257,7 @@
     },
     "0x0147c9b0": {
       "size": 143,
-      "name": "sub_147C9B0"
+      "name": "AudioQueueInsertTail"
     },
     "0x0147ca40": {
       "size": 33,
@@ -526029,7 +526029,7 @@
     },
     "0x014b2350": {
       "size": 130,
-      "name": "sub_14B2350"
+      "name": "WrapListNodeBuild"
     },
     "0x014b2400": {
       "size": 41,
@@ -541149,7 +541149,7 @@
     },
     "0x0150c560": {
       "size": 16,
-      "name": "sub_150C560"
+      "name": "ClearNodeWords"
     },
     "0x0150c5a0": {
       "size": 136,
@@ -638289,7 +638289,7 @@
     },
     "0x018a5410": {
       "size": 116,
-      "name": "sub_18A5410"
+      "name": "RecordCollectionOp"
     },
     "0x018a5490": {
       "size": 53,

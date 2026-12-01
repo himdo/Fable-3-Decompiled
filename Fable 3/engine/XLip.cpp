@@ -519,7 +519,7 @@ static DWORD *LipCultureParamsCtor(DWORD *obj, const char *src, unsigned short c
 //       class ids {0, 2, 3, 6, 15, 5} into indices 0..5 (LipDwordVecAt).
 //    4. Sets byte_1E2C6B4 = 1.
 //  The original wraps the body in an SEH frame whose handler frees the
-//  32-byte block (allocator table +16 slot, sub_401090) if the body throws
+//  32-byte block (allocator table +16 slot, LHFreeCore) if the body throws
 //  (e.g. std::length_error from the vector grow); that path is unreachable
 //  in this build (the lip allocator only ever returns null, never throws).
 // ============================================================
@@ -1288,7 +1288,7 @@ static int XLipCultureParamsInstall(void *obj, const void *src)
 }
 // sub_17CA610 (0x17CA610 - 0x17CA63C) -- the 32-byte params object deleting
 // destructor (thiscall + `retn 4`): the 28-byte string dtor (sub_17CA640 ->
-// sub_17B8F30), then LHFree (sub_401090) when freeIt & 1.
+// sub_17B8F30), then LHFree (LHFreeCore, the engine-.text heap free) when freeIt & 1.
 static void XLipCultureParamsDtor(void *obj, char freeIt)
 {
     XLipStrDtor((F3AString *)obj);

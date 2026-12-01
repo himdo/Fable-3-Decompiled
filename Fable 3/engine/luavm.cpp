@@ -9754,8 +9754,11 @@ static int LegacyMemoryFileGetDataWord(void *obj)
 // error (the deep Lua VM chain: KoreFormatValue / KoreValueEq /
 // KoreHashTableInsert / sub_18AFB90 / sub_604CF0).  Deep VM-internal --
 // out of scope.  Stub: returns 0 (no report; the caller's result byte is 0).
-static int Sub6281C0(size_t Size, int v3, int length,
-                     F3SharedBuffer **pathSlot, F3SharedBuffer **msgSlot)
+// Exported (declared in engine/luavm.h) so the speech-bank mount error report
+// (SpeechBankMountReportError, sub_616660, in engine/gamemain.cpp) can dispatch
+// the same report.
+int Sub6281C0(size_t Size, int v3, int length,
+              F3SharedBuffer **pathSlot, F3SharedBuffer **msgSlot)
 {
     (void)Size; (void)v3; (void)length; (void)pathSlot; (void)msgSlot;
     return 0;

@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <exception>
+#include <stdexcept>
 
 // HeapSetInformation compatibility class is 0 in the original (see disasm of
 // LHAlloc: `push 0 ; HeapInformationClass`); define it locally so the
@@ -244,6 +246,643 @@ __declspec(naked) void JmpLHFreeAligned(void *obj)
 }
 
 // ============================================================
+//  RoundUpToMultiple  (0x401000 - 0x401011)  -- round a value up to the next
+//  multiple of a power-of-two multiple
+//  [BYTE-IDENTICAL] placement-independent -- no E8 / E9 / 0F 8x long
+//  conditional, no high-VA globals or IAT refs; emits the original 17
+//  bytes exactly:
+//      mov ecx, [esp+8]     ; ecx = multiple (a2)
+//      mov eax, [esp+4]     ; eax = value (a1)
+//      lea eax, [eax+ecx-1] ; eax = value + multiple - 1
+//      neg ecx             ; ecx = -multiple
+//      and eax, ecx        ; eax = (value + multiple - 1) & -multiple
+//      retn
+//
+//  cdecl (value, multiple on the stack, result in EAX). The .text helper is
+//  not called anywhere in this build (no direct call sites in the database).
+// ============================================================
+__declspec(naked) int RoundUpToMultiple(int value, int multiple)
+{
+    __asm {
+        mov    ecx, [esp+8]
+        mov    eax, [esp+4]
+        lea    eax, [eax+ecx-1]
+        neg    ecx
+        and    eax, ecx
+        retn
+    }
+}
+
+// ============================================================
+//  SetObjectFields3  (0x4010A0 - 0x4010B9)  -- the 3-word thiscall writer
+//  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA globals
+//  or IAT refs -- emits the original 25 bytes exactly:
+//      mov edx, [esp+8]     ; edx = arg_1 (second stack arg)
+//      mov eax, ecx         ; eax = this (ECX)
+//      mov ecx, [esp+4]     ; ecx = arg_0 (first stack arg)
+//      mov [eax], ecx       ; *this = a2
+//      mov ecx, [esp+0Ch]   ; ecx = arg_2 (third stack arg)
+//      mov [eax+4], edx     ; *(this + 1) = a3
+//      mov [eax+8], ecx     ; *(this + 2) = a4
+//      retn 0Ch
+//
+//  thiscall: obj in ECX, three stack args (a2/a3/a4), callee-cleanup retn
+//  0Ch, result in EAX (the object pointer). The .text sibling 0x4010E0 (SetExceptionVftable) is the
+//  vftable-only writer in the same engine-.text cluster (the 2-word
+//  vftable+field writer 0x4010C0 is InitExceptionObject below); this one
+//  takes three stack args and writes all three words (+0/+4/+8). No direct
+//  call sites in the database.
+// ============================================================
+__declspec(naked) void *SetObjectFields3(void *obj)
+{
+    __asm {
+        mov    edx, [esp+8]
+        mov    eax, ecx
+        mov    ecx, [esp+4]
+        mov    dword ptr [eax], ecx
+        mov    ecx, [esp+0Ch]
+        mov    dword ptr [eax+4], edx
+        mov    dword ptr [eax+8], ecx
+        retn    0Ch
+    }
+}
+
+// ============================================================
+//  InitExceptionObject  (0x4010C0 - 0x4010D2)  -- the 2-word vftable+field writer
+//  [NOT byte-identical] placement-independent, but refs the high-VA
+//  stdext::exception vftable (0x1AE58A8) not present in this build -- the body
+//  is the original's exact instruction sequence minus the vftable immediate:
+//      mov eax, ecx         ; eax = this (ECX)
+//      mov ecx, [esp+4]     ; ecx = the message (a2)
+//      mov [eax], imm32     ; *this = &stdext::exception::`vftable'
+//      mov [eax+4], ecx     ; *(this + 1) = the message (a2)
+//      retn 8               ; callee-cleanup; two stack args (a2/a3) -- a3 is
+//                          ; ignored; result in EAX (the object pointer)
+//
+//  thiscall (obj in ECX, two stack args a2/a3, callee-cleanup retn 8, result in
+//  EAX (the object pointer) -- the 8-byte {vftable, message} exception record;
+//  the +4 field is what the sibling what() method (0x4010F0) returns). The .text
+//  sibling 0x4010E0 (SetExceptionVftable) is in the same engine-.text cluster;
+//  this one additionally stores the message. No direct call sites in this build
+//  (the sole reference in the original is the absolute address stored in
+//  .rdata, which is not modeled).
+// ============================================================
+static void *g_ExceptionVftable[4] = { 0 };   // 0x1AE58A8: &stdext::exception::`vftable' (placeholder)
+
+void *InitExceptionObject(void *obj, const char *msg)
+{
+    ((void **)obj)[0] = (void *)g_ExceptionVftable;
+    ((void **)obj)[1] = (void *)msg;
+    return obj;
+}
+
+// ============================================================
+//  SetExceptionVftable  (0x4010E0 - 0x4010E7)  -- the vftable-only writer
+//  [NOT byte-identical] placement-independent, but refs the high-VA
+//  stdext::exception vftable (0x1AE58A8) not present in this build -- the body
+//  is the original's exact instruction sequence minus the vftable immediate:
+//      mov dword ptr [ecx], imm32     ; *this = &stdext::exception::`vftable'
+//      retn                           ; callee-cleanup not needed (no stack args)
+//
+//  thiscall (obj in ECX, no stack args, void result): install the
+//  stdext::exception vftable on an object. The .text sibling 0x4010C0
+//  (InitExceptionObject) additionally stores the message; this one writes
+//  only the vptr. No direct call sites in this build (the sole reference in
+//  the original is the absolute address stored in .rdata, which is not
+//  modeled).
+// ============================================================
+void SetExceptionVftable(void *obj)
+{
+    ((void **)obj)[0] = (void *)g_ExceptionVftable;
+}
+
+// 0x01DDCFC8: the engine-wide exception-hook callback (the original's
+// dword_1DDCFC8 global). 0 here -- the callback is never armed.
+static void (*g_dword_1DDCFC8)(const void *) = 0;
+
+// ============================================================
+//  ThrowException  (0x401100 - 0x401131)  -- the general exception-throw thunk
+//  [NOT byte-identical] placement-dependent (the E8 calls to the dword_1DDCFC8
+//  hook / the vftable slot-+8 dispatch / std::_Throw, and refs the high-VA
+//  exception-hook global dword_1DDCFC8 at 0x01DDCFC8).
+//
+//  void __thiscall __noreturn ThrowException(struct exception *this)
+//
+//  The engine's general exception-throw thunk (33 bytes, thiscall + noreturn):
+//    1. invokes the non-NULL callback at the high-VA global dword_1DDCFC8
+//       (0x01DDCFC8) with the exception record (this) as the first arg;
+//    2. dispatches the vftable slot +8 (the empty destructor stub 0x401130)
+//       with this as the thiscall argument;
+//    3. pushes `this` and calls std::_Throw, which calls what() (vftable slot
+//       +4), logs "exception: <msg>" via std::_Debug_message and _abort()s.
+//  Emulated with a plain C++ throw of the what() message -- matching the other
+//  throw helpers in this module; the indirect vftable dispatches and the
+//  _Debug_message/_abort tail are not modeled. No callers in this build (the
+//  13 call sites are in the engine .text cluster, outstanding).
+// ============================================================
+__declspec(noreturn) void ThrowException(void *obj)
+{
+    if (g_dword_1DDCFC8 != 0)
+        g_dword_1DDCFC8(obj);
+    const char *msg = (const char *)((const char **)obj)[1];
+    throw std::exception(msg ? msg : "unknown exception");
+}
+
+// ============================================================
+//  ExceptionDeletingDtor  (0x401140 - 0x401164)  -- the stdext::exception
+//  deleting-destructor writer (the exception vftable slot 0) -- set the
+//  stdext::exception vftable on an object, free the object if the free-
+//  flag bit is set, and return it.
+//  [NOT byte-identical] placement-independent, but refs the high-VA
+//  stdext::exception vftable (0x1AE58A8) not present in this build -- the
+//  body is the original's exact instruction sequence minus the vftable
+//  immediate and the heap-table dispatch:
+//      test    [esp+arg_0], 1  ; arg_0 = the free flag
+//      push    esi
+//      mov     esi, ecx          ; esi = this (ECX)
+//      mov     dword ptr [esi], imm32  ; *this = &stdext::exception::`vftable'
+//      jz      loc_40115E        ; flag clear -> skip the free
+//      mov     eax, dword_2075B24
+//      mov     ecx, [eax+10h]     ; the heap table's free slot
+//      push    esi
+//      call    ecx                ; free(this)
+//      add     esp, 4
+//      mov     eax, esi
+//      pop     esi
+//      retn    4                  ; callee-cleanup: one stack arg
+//
+//  thiscall (obj in ECX, one stack arg -- the free flag; callee-cleanup
+//  retn 4; result in EAX (the object pointer). The sibling cluster
+//  InitExceptionObject / SetExceptionVftable / ThrowException is in the same
+//  engine-.text cluster. The
+//  free dispatch is the original's `[dword_2075B24+16]` free slot --
+//  LHFreeCore (the thiscall-idiom free thunk) here. The original's sole
+//  reference is the vftable slot 0 of the stdext::exception vftable
+//  (0x1AE58A8), not modeled in this build -- no direct call sites.
+// ============================================================
+void *ExceptionDeletingDtor(void *obj, int freeIt)
+{
+    ((void **)obj)[0] = (void *)g_ExceptionVftable;
+    if (freeIt & 1)
+        LHFreeCore(obj);   // the original's [dword_2075B24+16] indirect free
+    return obj;
+}
+
+// ============================================================
+//  InitBadAllocObject  (0x401170 - 0x401182)  -- the stdext::bad_alloc
+//  2-word vftable+field writer (the bad_alloc sibling of InitExceptionObject)
+//  [NOT byte-identical] placement-independent, but refs the high-VA
+//  stdext::bad_alloc vftable (0xC201AEB8) not present in this build -- the
+//  body is the original's exact instruction sequence minus the vftable
+//  immediate:
+//      mov eax, ecx                ; eax = this (ECX)
+//      mov ecx, [esp+4]            ; ecx = the message (a2)
+//      mov [eax+4], ecx            ; *(this + 1) = the message (a2)
+//      mov [eax], imm32            ; *this = &stdext::bad_alloc::`vftable'
+//      retn 4                      ; callee-cleanup; one stack arg -- a3 is
+//                                  ; not passed (a single stack arg)
+//
+//  thiscall (obj in ECX, one stack arg -- the message string; callee-cleanup
+//  retn 4, result in EAX (the object pointer). The 8-byte {vftable,
+//  message} bad_alloc record; the +4 field is what the sibling what() method
+//  returns. The engine-.text sibling 0x4010C0 (InitExceptionObject) is the
+//  exception counterpart in the same cluster. No direct call sites in this
+//  build (the sole reference in the original is the absolute address stored
+//  in .rdata, which is not modeled).
+// ============================================================
+static void *g_BadAllocVftable[4] = { 0 };   // 0xC201AEB8: &stdext::bad_alloc::`vftable' (placeholder)
+
+void *InitBadAllocObject(void *obj, const char *msg)
+{
+    ((void **)obj)[0] = (void *)g_BadAllocVftable;
+    ((void **)obj)[1] = (void *)msg;
+    return obj;
+}
+
+// ============================================================
+//  BadAllocThrow  (0x4011A0 - 0x4011A6)  -- the stdext::bad_alloc throw
+//  thunk (the bad_alloc counterpart of ExceptionDeletingDtor /
+//  InitBadAllocObject in the same engine-.text cluster, and the
+//  bad_alloc-specific sibling of ThrowException (0x401100))
+//  [NOT byte-identical] placement-dependent (the E8 call to std::_Throw
+//  (0x1519612), which is not modeled).
+//
+//  void __thiscall __noreturn BadAllocThrow(struct exception *this)
+//
+//  6-byte thiscall noreturn thunk: push the exception record (this) onto the
+//  stack and call std::_Throw, which calls what() (vftable slot +4), logs
+//  "exception: <msg>" via std::_Debug_message and _abort()s. Emulated with a
+//  plain C++ throw of the what() message -- the same emulation the sibling
+//  throw helpers in this module use; the indirect _Throw tail is not modeled.
+//  No direct call sites in this build (the sole reference in the original is
+//  the .rdata exception-type table slot for bad_alloc, which is not modeled).
+// ============================================================
+__declspec(noreturn) void BadAllocThrow(void *obj)
+{
+    const char *msg = (const char *)((const char **)obj)[1];
+    throw std::exception(msg ? msg : "unknown exception");
+}
+
+// ===============================================================
+//  BadAllocDeletingDtor  (0x4011B0 - 0x4011D4)  -- the stdext::bad_alloc
+//  deleting-destructor writer (the bad_alloc counterpart of
+//  ExceptionDeletingDtor / 0x401140, byte-identical body)
+//  [NOT byte-identical] placement-independent, but refs the high-VA
+//  stdext::exception vftable (0x1AE58A8) not present in this build -- the
+//  body is the original's exact instruction sequence minus the vftable
+//  immediate and the heap-table dispatch:
+//      test    [esp+arg_0], 1  ; arg_0 = the free flag
+//      push    esi
+//      mov     esi, ecx          ; esi = this (ECX)
+//      mov     dword ptr [esi], imm32  ; *this = &stdext::exception::`vftable'
+//      jz      loc_4011CE        ; flag clear -> skip the free
+//      mov     eax, dword_2075B24
+//      mov     ecx, [eax+10h]     ; the heap table's free slot
+//      push    esi
+//      call    ecx                ; free(this)
+//      add     esp, 4
+//      mov     eax, esi
+//      pop     esi
+//      retn    4                  ; callee-cleanup: one stack arg
+//
+//  thiscall (obj in ECX, one stack arg -- the free flag; callee-cleanup
+//  retn 4; result in EAX (the object pointer)). The original's only
+//  reference is the slot 0 of the stdext::bad_alloc vftable (0x1AE58B8) --
+//  not modeled in this build -- and the slot 4 of the stdext::exception
+//  vftable (0x1AE58A8), which is not modeled either. Byte-identical body
+//  to ExceptionDeletingDtor (0x401140): both install the stdext::exception
+//  vftable on the object and free it via the heap table's free slot when
+//  the flag bit is set. The free dispatch is the original's
+//  `[dword_2075B24+16]` free slot -- LHFreeCore here, as for the sibling.
+// ============================================================
+void *BadAllocDeletingDtor(void *obj, int freeIt)
+{
+    ((void **)obj)[0] = (void *)g_ExceptionVftable;
+    if (freeIt & 1)
+        LHFreeCore(obj);   // the original's [dword_2075B24+16] indirect free
+    return obj;
+}
+
+// ============================================================
+//  CopyByteAndReturnSrc  (0x4011F0 - 0x4011FD)  -- the byte-copy helper
+//  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA globals
+//  or IAT refs -- the body is the original's exact instruction sequence:
+//      mov eax, [esp+8]     ; eax = src (a2, the second stack arg)
+//      mov cl, [eax]        ; cl = *src
+//      mov edx, [esp+4]     ; edx = dest (a1, the first stack arg)
+//      mov [edx], cl        ; *dest = *src
+//      retn                ; result in EAX = src
+//
+//  cdecl (dest in arg_0, src in arg_4, result in EAX = the src pointer):
+//  copies the byte at src into dest and returns src. The sole caller in the
+//  original is sub_17B96E0 (the setlen helper in XLip.cpp); no direct call
+//  sites in this build.
+// ============================================================
+__declspec(naked) BYTE *CopyByteAndReturnSrc(BYTE *dest, BYTE *src)
+{
+    __asm {
+        mov    eax, [esp+8]
+        mov    cl, [eax]
+        mov    edx, [esp+4]
+        mov    [edx], cl
+        retn
+    }
+}
+
+// ============================================================
+//  StrLen  (0x401200 - 0x401211)  -- the string-length helper
+//  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA globals
+//  or IAT refs -- emits the original 17 bytes exactly:
+//      mov eax, [esp+4]     ; eax = arg_0 (the string)
+//      lea edx, [eax+1]     ; edx = arg_0 + 1
+//      mov cl, [eax]        ; cl = current char
+//      inc eax              ; eax = next
+//      test cl, cl          ; loop while the char is non-zero
+//      jnz short loop
+//      sub eax, edx         ; eax = (null position) - (arg+1) == length
+//      retn
+//
+//  cdecl (arg_0 on the stack, result in EAX): return the string length
+//  (the null-terminator position minus (arg_0 + 1)). No callers in this build
+//  (the original callers are std::basic_string::compare (0x17B3D9B),
+//  sub_17B9240 and std::basic_string::append (0x17C11BB) in the engine .text
+//  cluster, outstanding).
+// ============================================================
+__declspec(naked) int StrLen(const char *s)
+{
+    __asm {
+        mov    eax, [esp+4]
+        lea    edx, [eax+1]
+    f3_strlen_loop:
+        mov    cl, [eax]
+        inc    eax
+        test   cl, cl
+        jnz    f3_strlen_loop
+        sub    eax, edx
+        retn
+    }
+}
+
+
+// ============================================================
+//  ReturnThis  (0x401290 - 0x401293)  -- the identity thiscall thunk
+//  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA globals
+//  or IAT refs -- emits the original 3 bytes exactly:
+//      mov eax, ecx         ; eax = this (ECX)
+//      retn
+//
+//  thiscall (obj in ECX, no stack args, result in EAX = the object pointer):
+//  pass the object pointer straight through. The 0x401xxx engine-.text
+//  cluster sibling of the RoundUpToMultiple / SetObjectFields3 / StrLen
+//  helpers in the same .text cluster. The original has 12 direct call
+//  sites (all in the engine .text cluster, 0x17B7690 .. 0x17D00C0, each a
+//  thiscall check that ignores the result); no direct call sites in this
+//  build.
+// ============================================================
+__declspec(naked) void *ReturnThis(void *obj)
+{
+    __asm {
+        mov    eax, ecx
+        retn
+    }
+}
+
+
+// ============================================================
+//  CopyDwordAndReturnSrc  (0x4012C0 - 0x4012CB)  -- the dword-copy helper
+//  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA globals
+//  or IAT refs -- the body is the original's exact instruction sequence:
+//      mov eax, [esp+4]     ; eax = a2 (the source pointer)
+//      mov edx, [eax]       ; edx = *a2
+//      mov [ecx], edx       ; *this = *a2
+//      retn 4               ; callee-cleanup; result in EAX = a2
+//
+//  thiscall + retn 4 hybrid (obj in ECX, one stack arg a2, callee-cleanup
+//  retn 4, result in EAX = the source pointer): copy the dword at src into
+//  dest and return src. The 0x401xxx engine-.text cluster sibling of the
+//  RoundUpToMultiple / SetObjectFields3 / StrLen / ReturnThis helpers. The
+//  original has 12 direct call sites (all in the engine .text cluster,
+//  0x17B741E .. 0x17CBDAB, each a thiscall-style copy that returns the
+//  source pointer; the callers then reload [ebp+var_4] and return it); no
+//  direct call sites in this build.
+// ============================================================
+__declspec(naked) void *CopyDwordAndReturnSrc(void *obj, void *src)
+{
+    __asm {
+        mov    eax, [esp+4]
+        mov    edx, [eax]
+        mov    dword ptr [ecx], edx
+        retn    4
+    }
+}
+
+
+// ============================================================
+//  DwordEqual  (0x4012D0 - 0x4012E2)  -- the dword-equality helper
+//  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA globals
+//  or IAT refs -- the body is the original's exact instruction sequence:
+//      mov eax, [ecx]         ; eax = *obj (this in ECX)
+//      mov edx, [esp+4]       ; edx = a2 (the second pointer)
+//      xor ecx, ecx
+//      cmp eax, [edx]         ; compare *obj with *a2
+//      setz cl
+//      mov al, cl
+//      retn 4               ; callee-cleanup retn 4
+//
+//  thiscall + retn 4 hybrid (obj in ECX, one stack arg a2, callee-cleanup
+//  retn 4, result in EAX = the bool): return (*obj == *a2). The 0x401xxx
+//  engine-.text cluster sibling of ReturnThis / CopyDwordAndReturnSrc. The
+//  original has 19 direct call sites (all in the engine .text cluster,
+//  0x17B5A8D .. 0x17CE86D), each a thiscall-style first-word equality check
+//  gated by a sibling *this != 0 guard; no direct call sites in this build.
+// ============================================================
+__declspec(naked) bool DwordEqual(void *obj, void *a2)
+{
+    __asm {
+        mov     eax, [ecx]
+        mov     edx, [esp+4]
+        xor     ecx, ecx
+        cmp     eax, [edx]
+        setz    cl
+        mov     al, cl
+        retn    4
+    }
+}
+
+// ============================================================
+//  DwordIsNonZero  (0x4012F0 - 0x4012F7)  -- the dword-non-zero guard
+//  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA globals
+//  or IAT refs -- the body is the original's exact instruction sequence:
+//      xor eax, eax          ; eax = 0
+//      cmp [ecx], eax        ; compare *obj with 0
+//      setnz al              ; AL = (*obj != 0)
+//      retn
+//
+//  thiscall (obj in ECX, no stack args, result in EAX = the bool): return
+//  (*obj != 0). The 0x401xxx engine-.text cluster sibling of ReturnThis /
+//  CopyDwordAndReturnSrc / DwordEqual. The original has ~60 direct call
+//  sites (all in the engine .text cluster, 0x17B45B0 .. 0x17CEA10), each a
+//  sibling guard gating the thiscall first-word checks (e.g. DwordEqual); no
+//  direct call sites in this build.
+// ============================================================
+__declspec(naked) bool DwordIsNonZero(void *obj)
+{
+    __asm {
+        xor     eax, eax
+        cmp     [ecx], eax
+        setnz    al
+        retn
+    }
+}
+
+
+
+// ===============================================================
+//  SetExceptionVftableDup  (0x401190 - 0x401197)  -- the vftable-only writer
+//  (byte-identical body to SetExceptionVftable / 0x4010E0)
+//  [NOT byte-identical] placement-independent, but refs the high-VA
+//  stdext::exception vftable (0x1AE58A8) not present in this build -- the body
+//  is the original's exact instruction sequence minus the vftable immediate:
+//      mov dword ptr [ecx], imm32     ; *this = &stdext::exception::`vftable'
+//      retn                           ; callee-cleanup not needed (no stack args)
+//
+//  thiscall (obj in ECX, no stack args, void result): install the
+//  stdext::exception vftable on an object. The .text sibling 0x4010E0
+//  (SetExceptionVftable) is byte-identical in body -- both install the same
+//  stdext::exception vftable on an object; this one takes no stack args and
+//  writes only the vptr. No direct call sites in this build (the sole
+//  reference in the original is the absolute address stored in .rdata, which
+//  is not modeled).
+// ============================================================
+void SetExceptionVftableDup(void *obj)
+{
+    ((void **)obj)[0] = (void *)g_ExceptionVftable;
+}
+
+// ============================================================
+//  InitLogicErrorObject  (0x401300 - 0x401335)  -- the logic_error record
+//  writer: seed an 8-byte {vftable, "unknown"} record and copy the source
+//  string into the fresh nested 28-byte string at this+8
+//  [NOT byte-identical] placement-dependent (the E8 call to sub_401BD0, the
+//  high-VA "unknown" string (0x1BCE448, aUnknown) and the logic_error
+//  vftable (0x1AE58D4, ??_7logic_error@std@@6B@) not present in this build),
+//  so C++ reimplementation.
+//
+//  thiscall semantics (callee-cleanup retn 4); this in ECX, the source
+//  F3NestedString on the stack (a2); result in EAX (the object pointer).
+//
+//  Body (faithful to the original):
+//    1. *this = &std::logic_error::`vftable'
+//    2. *(this+1) = "unknown"
+//    3. nested F3NestedString at this+8 (28 bytes): d0 left as-is, len = 0,
+//       cap = 15 (SSO), buffer[0] = 0
+//    4. copy the source's contents into the nested string (sub_401BD0
+//       semantics, offset 0, SourceSize = -1): an SSO copy for len <= 15,
+//       otherwise the sub_402C00-style heap growth (new cap = len | 0xF
+//       with the half-growth rule, LHAlloc, the stale copy of the now-empty
+//       buffer elided because the source already replaces it, null-terminate);
+//       throws std::length_error("string too long") when len == 0xFFFFFFFF
+//       (the original's sub_15196EA).
+//    5. returns this
+//
+//  No direct call sites in this build (its sole reference is the
+//  invalid_argument constructor sub_151969B at 0x151969B in the engine .text
+//  cluster, which seeds the base logic_error record here and then overwrites
+//  the vftable with &std::invalid_argument::`vftable').
+// ============================================================
+static void *g_LogicErrorVftable[4] = { 0 };   // 0x1AE58D4: &std::logic_error::`vftable' (placeholder)
+static void *g_LengthErrorVftable[4] = { 0 };   // 0x1AE58E4: &std::length_error::`vftable' (placeholder)
+static void *g_OutOfRangeVftable[4] = { 0 };    // 0x1AE9BFC: &std::out_of_range::`vftable' (placeholder)
+static const char g_UnknownMessage[] = "unknown";   // 0x1BCE448: aUnknown
+
+void *InitLogicErrorObject(void *obj, const F3NestedString *src)
+{
+    ((void **)obj)[0] = (void *)g_LogicErrorVftable;
+    ((void **)obj)[1] = (void *)g_UnknownMessage;
+
+    F3NestedString *s = (F3NestedString *)((char *)obj + 8);
+    s->cap = 15;
+    s->len = 0;
+    s->u.buf[0] = 0;
+
+    if (src == 0)
+        return obj;                    // the original never runs with a null source
+
+    unsigned int len = src->len;
+    if (len == 0xFFFFFFFFu)
+        throw std::length_error("string too long");    // the original's sub_15196EA
+
+    const char *srcData = (src->cap < 0x10u) ? src->u.buf : (const char *)src->u.ptr;
+
+    if (s->cap >= len)
+    {
+        // SSO fast path (the original's sub_401BD0 SSO branch)
+        memcpy(s->u.buf, srcData, len);
+        s->u.buf[len] = 0;
+        s->len = len;
+        return obj;
+    }
+
+    // heap growth (the sub_402C00 semantics; the initial cap here is 15)
+    unsigned int v3 = len | 0xF;
+    if (v3 == 0xFFFFFFFFu)
+        v3 = len;
+    else
+    {
+        unsigned int half = 15 >> 1;                    // 7
+        if (v3 / 3 < half && 15 <= (unsigned int)(-2 - (int)half))
+            v3 = half + 15;
+    }
+
+    char *newBuf = (char *)LHAlloc(v3 + 1);
+    if (newBuf == 0)
+        throw std::bad_alloc();
+
+    memcpy(newBuf, srcData, len);
+    s->u.ptr = (DWORD)newBuf;
+    s->cap = v3;
+    s->len = len;
+    newBuf[len] = 0;
+    return obj;
+}
+
+// ============================================================
+//  InitLengthErrorObject  (0x401400 - 0x40143B)  -- the length_error record
+//  writer: the logic_error record writer (InitLogicErrorObject / 0x401300)
+//  with the final vftable swapped to std::length_error
+//  [NOT byte-identical] placement-dependent (the E8 call to sub_401BD0, the
+//  high-VA "unknown" string (0x1BCE448, aUnknown), the logic_error vftable
+//  (0x1AE58D4, ??_7logic_error@std@@6B@) and the length_error vftable
+//  (0x1AE58E4, ??_7length_error@std@@6B@) not present in this build), so
+//  C++ reimplementation.
+//
+//  thiscall semantics (callee-cleanup retn 4); this in ECX, the source
+//  F3NestedString on the stack (a2); result in EAX (the object pointer).
+//
+//  Body (faithful to the original): identical to InitLogicErrorObject
+//  (seed the 8-byte {vftable, "unknown"} record, reset the nested 28-byte
+//  string at this+8 to cap = 15 / len = 0 / buffer[0] = 0 (d0 left as-is),
+//  copy the source's contents into it via the sub_401BD0 semantics), then
+//  overwrite the vftable with &std::length_error::`vftable' and return this.
+//  The derived-class counterpart of InitLogicErrorObject in the same 0x401xxx
+//  engine-.text cluster. The original sets the logic_error vftable first (so
+//  the throw path leaves a logic_error-family record), then swaps to
+//  length_error after the copy succeeds.
+//
+//  No direct call sites in this build (its sole references are the eight
+//  engine .text callers of the original at 0x5404A6 / 0x540956 / 0x547A66 /
+//  0x59F464 / 0x5AD65B / 0x655C96 / 0xB71A26 / 0xC02786 / 0xC02976 /
+//  0xD2E376 / 0xF6DBE6 / 0xF6E726 / 0x1042D36 / 0x151970E / 0x17B4B20 /
+//  0x17B6637 / 0x17B6D97 / 0x17BA1A0 / 0x17C2420 / 0x17C2770 / 0x17C2AB0 /
+//  0x17C3207 / 0x17C6C70 / 0x17CADE0 / 0x17CD6B0 / 0x17CE427, all thiscall-style
+//  "list<T> bad splice" exception writers that seed the base logic_error record
+//  and then swap the vftable to the derived length_error vftable).
+// ============================================================
+void *InitLengthErrorObject(void *obj, const F3NestedString *src)
+{
+    void *result = InitLogicErrorObject(obj, src);
+    ((void **)result)[0] = (void *)g_LengthErrorVftable;
+    return result;
+}
+
+// ============================================================
+//  InitOutOfRangeObject  (0x4014F0 - 0x40152B)  -- the out_of_range record
+//  writer: the logic_error record writer (InitLogicErrorObject / 0x401300)
+//  with the final vftable swapped to std::out_of_range at the end
+//  [NOT byte-identical] placement-dependent (the E8 call to sub_401BD0, the
+//  high-VA "unknown" string (0x1BCE448, aUnknown), the logic_error vftable
+//  (0x1AE58D4, ??_7logic_error@std@@6B@) and the out_of_range vftable
+//  (0x1AE9BFC, ??_7out_of_range@std@@6B@) not present in this build), so
+//  C++ reimplementation.
+//
+//  thiscall semantics (callee-cleanup retn 4); this in ECX, the source
+//  F3NestedString on the stack (a2); result in EAX (the object pointer).
+//
+//  Body (faithful to the original): identical to InitLogicErrorObject
+//  (seed the 8-byte {vftable, "unknown"} record, reset the nested 28-byte
+//  string at this+8 to cap = 15 / len = 0 / buffer[0] = 0 (d0 left as-is),
+//  copy the source's contents into it via the sub_401BD0 semantics), then
+//  overwrite the vftable with &std::out_of_range::`vftable' and return this.
+//  The derived-class counterpart of InitLogicErrorObject in the same 0x401xxx
+//  engine-.text cluster. The original sets the logic_error vftable first (so
+//  the throw path leaves a logic_error-family record), then swaps to
+//  out_of_range after the copy succeeds.
+//
+//  No direct call sites in this build (its sole references are the five
+//  engine .text callers at 0x1519746 / 0x17bc9cc / 0x17bd59c / 0x17be16c /
+//  0x17c720c in the engine .text cluster, all thiscall-style "invalid
+//  iterator" / "invalid string position" exception writers that seed the
+//  base logic_error record and then overwrite the vftable with the derived
+//  out_of_range vftable).
+// ============================================================
+void *InitOutOfRangeObject(void *obj, const F3NestedString *src)
+{
+    void *result = InitLogicErrorObject(obj, src);
+    ((void **)result)[0] = (void *)g_OutOfRangeVftable;
+    return result;
+}
+
+// ============================================================
 //  LHFree  (0x1A032C0 - 0x1A032CB)  -- the game heap free (counterpart to
 //  LHAlloc)
 //  [NOT byte-identical] placement-independent, but refs the heap-table
@@ -259,6 +898,278 @@ __declspec(naked) void JmpLHFreeAligned(void *obj)
 void LHFree(void *p)
 {
     g_heapTable.free(p);
+}
+
+// ============================================================
+//  LHFreeCore  (0x401090 - 0x40109B)  -- the engine-.text game heap free
+//  [NOT byte-identical] placement-independent, but refs the heap-table
+//  pointer global (0x02075B24) at the original high VA not present in this
+//  build.
+//
+//  void LHFreeCore(void *p)
+//
+//  11-byte thunk, byte-identical to LHFree (0x1A032C0): `mov ecx,
+//  dword_2075B24; mov edx, [ecx+10h]; jmp edx` -- tail-calls the allocator
+//  table's free member with p as the first stack argument. Unconditional;
+//  the underlying free(NULL) is a no-op. The core engine .text destructor
+//  paths (~110 call sites, e.g. the 0x60c289 / 0x1546a03 / 0x181fb52
+//  thiscall idioms) call this directly instead of LHFree.
+// ============================================================
+void LHFreeCore(void *p)
+{
+    g_heapTable.free(p);
+}
+
+// ============================================================
+//  ResetLogicErrorRecord  (0x401340 - 0x401378)  -- the logic_error-family
+//  record reset: free a heap-grown nested string, reset the string to SSO
+//  and the record to the base stdext::exception vftable
+//  [NOT byte-identical] placement-dependent (the indirect call through the
+//  heap table dispatched via dword_2075B24, and the high-VA logic_error
+//  vftable (0x1AE58D4, ??_7logic_error@std@@6B@) and stdext::exception
+//  vftable (0x1AE58A8, ??_7exception@stdext@@6B@) not present in this build),
+//  so C++ reimplementation.
+//
+//  thiscall (obj in ECX, no stack args, void result; the callee cleans
+//  nothing -- plain retn); result in EAX = 0 (ignored by the callers).
+//
+//  Body (faithful to the original):
+//    1. *this = &std::logic_error::`vftable'
+//    2. if the nested-string cap (at this+0x20) >= 0x10: push the heap
+//       pointer at this+0x0C onto the stack and call the heap table's free
+//       slot ([dword_2075B24+0x10], cdecl) -- free the heap-grown buffer
+//    3. cap = 0x0F (back to SSO), len (at this+0x1C) = 0, buffer[0] (at
+//       this+0x0C) = 0
+//    4. *this = &stdext::exception::`vftable'
+//  returns 0.
+//
+//  The shared base-subobject cleanup of the logic_error family: the sole
+//  callers are the invalid_argument record thunks sub_15196B8 (a jmp thunk:
+//  sets the invalid_argument vftable then tail-jumps here) and sub_15196C3
+//  (calls here, then frees the object via the heap table's free slot when
+//  the free-flag bit is set) in the engine .text cluster -- no direct call
+//  sites in this build. The nested string is the same F3NestedString layout
+//  the InitLogicErrorObject writer (0x401300) seeds.
+// ============================================================
+void ResetLogicErrorRecord(void *obj)
+{
+    char *p = (char *)obj;
+    ((void **)p)[0] = (void *)g_LogicErrorVftable;
+    F3NestedString *s = (F3NestedString *)(p + 8);
+    if (s->cap >= 0x10u)
+        LHFreeCore((void *)s->u.ptr);   // the original's [dword_2075B24+0x10] indirect free
+    s->cap = 0x0F;
+    s->len = 0;
+    s->u.buf[0] = 0;
+    ((void **)p)[0] = (void *)g_ExceptionVftable;
+}
+
+// ==================================================================================
+//  ResetLengthErrorRecord  (0x401440 - 0x401478)  -- the length_error-family
+//  record reset: the byte-identical twin of ResetLogicErrorRecord (0x401340)
+//  [NOT byte-identical] placement-dependent (the indirect call through the
+//  heap table dispatched via dword_2075B24, and the high-VA logic_error
+//  vftable (0x1AE58D4, ??_7logic_error@std@@6B@) and stdext::exception
+//  vftable (0x1AE58A8, ??_7exception@stdext@@6B@) not present in this build),
+//  so C++ reimplementation.
+//
+//  thiscall (obj in ECX, no stack args, void result; the callee cleans
+//  nothing -- plain retn); result in EAX = 0 (ignored by the callers).
+//
+//  The body is byte-identical to ResetLogicErrorRecord (0x401340) - the
+//  same 56 bytes: install the logic_error vftable, free a heap-grown
+//  nested string (cap >= 0x10) through the heap table's free slot,
+//  reset the nested 28-byte string to SSO (cap = 0x0F, len = 0,
+//  buffer[0] = 0), then re-install the stdext::exception vftable.
+//
+//  The length_error family's counterpart of ResetLogicErrorRecord: the
+//  sole callers in the original are the 13 "list<T> bad splice" writers
+//  in the engine .text cluster (sub_540380 / sub_540830 / sub_547940 /
+//  sub_59F474 / sub_5AD540 / sub_655B70 / sub_B71900 / sub_C02660 /
+//  sub_C02850 / sub_D2E250 / sub_F6DAC0 / sub_F6E600 / sub_1042C10), each
+//  building the record with InitLengthErrorObject, throwing it via
+//  ThrowException, then resetting the record here (the nested string is
+//  the same F3NestedString layout the InitLengthErrorObject writer
+//  (0x401400) seeds). No direct call sites in this build.
+// ==================================================================================
+void ResetLengthErrorRecord(void *obj)
+{
+    ResetLogicErrorRecord(obj);   // byte-identical twin (same 56-byte body)
+}
+
+// ==================================================================================
+//  LogicErrorDeletingDtor  (0x4013A0 - 0x4013F1)  -- the logic_error-family
+//  deleting-destructor writer
+//  [NOT byte-identical] placement-dependent (the indirect call through the
+//  heap table dispatched via dword_2075B24, and the high-VA logic_error
+//  vftable (0x1AE58D4, ??_7logic_error@std@@6B@) and stdext::exception
+//  vftable (0x1AE58A8, ??_7exception@stdext@@6B@) not present in this build),
+//  so C++ reimplementation.
+//
+//  thiscall (obj in ECX, one stack arg -- the free flag; callee-cleanup
+//  retn 4; result in EAX (the object pointer)).
+//
+//  Body (faithful to the original):
+//    1. *this = &std::logic_error::`vftable'
+//    2. if the nested-string cap (at this+0x20) >= 0x10: push the heap
+//       pointer at this+0x0C onto the stack and call the heap table's free
+//       slot ([dword_2075B24+0x10], cdecl) -- free the heap-grown buffer
+//    3. eax = 0
+//    4. if the free flag bit (bit 0 of the stack arg) is set: after resetting
+//       the record, push this onto the stack and call the heap table's free
+//       slot ([dword_2075B24+0x10], cdecl) -- free the object itself
+//    5. cap = 0x0F (back to SSO), len (at this+0x1C) = 0, buffer[0] (at
+//       this+0x0C) = 0
+//    6. *this = &stdext::exception::`vftable'
+//    7. returns this
+//
+//  The logic_error-family sibling of BadAllocDeletingDtor (0x4011B0) /
+//  ExceptionDeletingDtor (0x401140): installs the base logic_error vftable,
+//  cleans up the heap-grown nested string, then re-installs the base
+//  stdext::exception vftable and (optionally) frees the object through the
+//  heap table's free slot when the free-flag bit is set. Byte-identical body
+//  to the length_error-family sibling LengthErrorDeletingDtor (0x401490) (same .rdata vftable slot);
+//  its sole references are the slot 0 of the logic_error and length_error
+//  vtables (the .rdata exception vtables, which are not modeled). No direct
+//  call sites in this build.
+// ==================================================================================
+void *LogicErrorDeletingDtor(void *obj, int freeIt)
+{
+    char *p = (char *)obj;
+    ((void **)p)[0] = (void *)g_LogicErrorVftable;
+    F3NestedString *s = (F3NestedString *)(p + 8);
+    if (s->cap >= 0x10u)
+        LHFreeCore((void *)s->u.ptr);   // the original's [dword_2075B24+0x10] indirect free
+    s->cap = 0x0F;
+    s->len = 0;
+    s->u.buf[0] = 0;
+    ((void **)p)[0] = (void *)g_ExceptionVftable;
+    if (freeIt & 1)
+        LHFreeCore(obj);   // the original's [dword_2075B24+0x10] indirect free of the object
+    return obj;
+}
+
+// ===============================================================
+//  LengthErrorDeletingDtor  (0x401490 - 0x4014E1)  -- the length_error-family
+//  deleting-destructor writer (the length_error counterpart of
+//  LogicErrorDeletingDtor / 0x4013A0)
+//  [NOT byte-identical] placement-dependent (the indirect call through the
+//  heap table dispatched via dword_2075B24, and the high-VA logic_error
+//  vftable (0x1AE58D4, ??_7logic_error@std@@6B@) and stdext::exception
+//  vftable (0x1AE58A8, ??_7exception@stdext@@6B@) not present in this build),
+//  so C++ reimplementation.
+//
+//  thiscall (obj in ECX, one stack arg -- the free flag; callee-cleanup
+//  retn 4; result in EAX (the object pointer)).
+//
+//  Body (faithful to the original): identical to LogicErrorDeletingDtor
+//  (0x4013A0) - install the logic_error vftable, free a heap-grown nested
+//  string buffer (cap >= 0x10) through the heap table's free slot, reset the
+//  nested string to SSO (cap = 0x0F, len = 0, buffer[0] = 0), re-install the
+//  stdext::exception vftable, then when the free-flag bit is set, free the
+//  object itself through the same heap table free slot, and return obj.
+//
+//  The length_error-family counterpart of LogicErrorDeletingDtor: the sole
+//  references are the slot 0 of the logic_error and length_error vtables
+//  (the .rdata exception vtables, which are not modeled). Byte-identical
+//  body to LogicErrorDeletingDtor (same instruction sequence, same .rdata
+//  vftable slot). No direct call sites in this build.
+// ============================================================
+void *LengthErrorDeletingDtor(void *obj, int freeIt)
+{
+    char *p = (char *)obj;
+    ((void **)p)[0] = (void *)g_LogicErrorVftable;
+    F3NestedString *s = (F3NestedString *)(p + 8);
+    if (s->cap >= 0x10u)
+        LHFreeCore((void *)s->u.ptr);   // the original's [dword_2075B24+0x10] indirect free
+    s->cap = 0x0F;
+    s->len = 0;
+    s->u.buf[0] = 0;
+    ((void **)p)[0] = (void *)g_ExceptionVftable;
+    if (freeIt & 1)
+        LHFreeCore(obj);   // the original's [dword_2075B24+0x10] indirect free of the object
+    return obj;
+}
+
+// ============================================================
+//  ExceptionWhat  (0x401380 - 0x40138A)  -- the std-exception what() accessor
+//  (the nested 28-byte string's message string, inline or heap)
+//  [BYTE-IDENTICAL] no E8 calls / no E9 jumps / no 0F 8x long conditionals /
+//  no high-VA globals or IAT refs -- the body is the original's exact
+//  instruction sequence (cmp [ecx+20h],10h / jb short / mov eax,[ecx+0Ch] /
+//  retn / lea eax,[ecx+0Ch] / retn), emitted as naked asm so it matches the
+//  original 14 bytes exactly.
+//
+//  thiscall (obj in ECX, no stack args, result in EAX): the what() accessor
+//  for the logic_error-family records (the std::logic_error / std::length_error
+//  / std::out_of_range / std::invalid_argument vftable slot for what()).
+//  Reads the nested F3NestedString at this+8 (the same layout the
+//  InitLogicErrorObject writer seeds): when its cap (the dword at this+0x20,
+//  this+8) is below the heap threshold (0x10), the string is stored inline in
+//  the buffer at this+0x0C (this+3) and this returns the inline buffer
+//  pointer (this+3); otherwise the string lives in a heap buffer at this+0x0C
+//  and this returns the heap pointer (*(this+3)). No direct call sites in this
+//  build (its sole references are the four vftable slots for what() in the
+//  .rdata exception vtables, which are not modeled).
+// ============================================================
+__declspec(naked) void *ExceptionWhat(void *obj)
+{
+    __asm {
+        cmp     dword ptr [ecx+20h], 10h
+        jb      short f3_exw_inline
+        mov     eax, [ecx+0Ch]
+        retn
+        f3_exw_inline:
+        lea     eax, [ecx+0Ch]
+        retn
+    }
+}
+
+// ============================================================
+//  LogicErrorThrow  (0x401390 - 0x401396)  -- the logic_error-family throw
+//  thunk (the logic_error counterpart of BadAllocThrow / ThrowException)
+//  [NOT byte-identical] placement-dependent (the E8 call to std::_Throw
+//  (0x1519612), which is not modeled).
+//
+//  void __thiscall __noreturn LogicErrorThrow(struct exception *this)
+//
+//  6-byte thiscall noreturn thunk: push the exception record (this) onto the
+//  stack and call std::_Throw, which calls what() (the logic_error-family
+//  what() accessor), logs "exception: <msg>" via std::_Debug_message and
+//  _abort()s. Emulated with a plain C++ throw of the what() message -- the
+//  same emulation the sibling throw helpers in this module use; the indirect
+//  _Throw tail is not modeled. No direct call sites in this build (the sole
+//  reference in the original is the .rdata exception-type table slot for the
+//  logic_error family, which is not modeled).
+// ============================================================
+__declspec(noreturn) void LogicErrorThrow(void *obj)
+{
+    const char *msg = (const char *)ExceptionWhat(obj);
+    throw std::exception(msg ? msg : "unknown exception");
+}
+
+// ============================================================
+//  LengthErrorThrow  (0x401480 - 0x401486)  -- the length_error-family throw
+//  thunk (the length_error counterpart of LogicErrorThrow / BadAllocThrow)
+//  [NOT byte-identical] placement-dependent (the E8 call to std::_Throw
+//  (0x1519612), which is not modeled).
+//
+//  void __thiscall __noreturn LengthErrorThrow(struct exception *this)
+//
+//  6-byte thiscall noreturn thunk: push the exception record (this) onto the
+//  stack and call std::_Throw, which calls what() (the length_error-family
+//  what() accessor -- ExceptionWhat above), logs "exception: <msg>" via
+//  std::_Debug_message and _abort()s. Emulated with a plain C++ throw of the
+//  what() message -- the same emulation the sibling throw helpers in this
+//  module use; the indirect _Throw tail is not modeled. No direct call sites
+//  in this build (the sole reference in the original is the .rdata
+//  exception-type table slot for the length_error family, which is not
+//  modeled).
+// ============================================================
+__declspec(noreturn) void LengthErrorThrow(void *obj)
+{
+    const char *msg = (const char *)ExceptionWhat(obj);
+    throw std::exception(msg ? msg : "unknown exception");
 }
 
 // ============================================================

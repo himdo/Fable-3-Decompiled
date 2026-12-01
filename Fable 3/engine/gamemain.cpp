@@ -4386,11 +4386,195 @@ static bool CreateTexture(void *objPtr, const unsigned int *dims, int mips,
 // ============================================================
 
 // NGraphics::CSurface::`vftable' (0x1BE384C in the original) -- a 13-slot
-// vtable (slot 0 the release, RTTI at [1]/[7]).  Never dispatched in this
-// build, so slot 0 is a no-op and the rest stay null.
-static void  F3CsurfaceStubRelease(void *obj) { (void)obj; }
+// vtable.  RTTI (the ??_R4CTexture / ??_R4CTextureBase Type descriptors) is
+// kept null in this build (no RTTI support); slots 9-12 point at the
+// nullsub_162 (0x6148C0) bare-`retn` stub (an empty no-op).  The remaining
+// slots are implemented below; the vtable is never dispatched in this build
+// (RefreshCsurfaceSlot / sub_1A046D0 only install it), so the helpers are
+// documented here and shipped for faithful behaviour.
+//
+// 0x2075B24: the global "Stream" object the slot 0 / 2 / 8 functions reach
+// via [dword_2075B24 + 0x10] -- the stream-release hook invoked when bit 0
+// of the flags argument is set.  The original image holds the uninitialized
+// 0xFFFFFFFF marker there, so the hook is never dispatched in this build;
+// the guard mirrors that (skipped when unset).
+static F3CsurfaceSlot *ResetCsurfaceRecord(F3CsurfaceSlot *obj, char flags);
+static F3CsurfaceSlot *ResetCsurfaceRecordCTexture(F3CsurfaceSlot *obj, char flags);
+static F3CsurfaceSlot *ResetCsurfaceRecordCTextureBase(F3CsurfaceSlot *obj, char flags);
+static int CSurfaceReturnZero(void);
+static int CSurfaceTotalArea(F3CsurfaceSlot *obj);
+static int CSurfaceVt2PlusFour(F3CsurfaceSlot *obj);
+static int CSurfaceGetType(F3CsurfaceSlot *obj);
+static void CSurfaceNoop(void);
+
+static void *g_surfaceCleanupOwner = 0;
+
 static void *g_CSurfaceVtable[13] = {
-    (void *)F3CsurfaceStubRelease, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    (void *)ResetCsurfaceRecord,         // slot 0
+    0,                                   // slot 1 (RTTI; no RTTI in this build)
+    (void *)ResetCsurfaceRecordCTexture, // slot 2
+    (void *)CSurfaceReturnZero,          // slot 3
+    (void *)CSurfaceTotalArea,           // slot 4
+    (void *)CSurfaceVt2PlusFour,         // slot 5
+    (void *)CSurfaceGetType,             // slot 6
+    0,                                   // slot 7 (RTTI; no RTTI in this build)
+    (void *)ResetCsurfaceRecordCTextureBase, // slot 8
+    (void *)CSurfaceNoop,                // slot 9
+    (void *)CSurfaceNoop,                // slot 10
+    (void *)CSurfaceNoop,                // slot 11
+    (void *)CSurfaceNoop                 // slot 12
+};
+
+static void CSurfaceCallCleanupHook(F3CsurfaceSlot *obj)
+{
+    void *owner = g_surfaceCleanupOwner;
+    if (owner == 0 || owner == (void *)0xFFFFFFFFu)
+        return;
+    ((void (*)(F3CsurfaceSlot *))((void **)owner)[4])(obj);   // [owner + 0x10]
+}
+
+//  CSurfaceRowDims  (0x18D3480 - 0x18D36FC)  -- per-row {width, height}: the
+//  record's +16 / +20 words shifted right by the row index, with a width /
+//  height of 1 when the shifted value would be 0.
+static void CSurfaceRowDims(int out[2], int row, F3CsurfaceSlot *obj)
+{
+    int v3 = obj->fmtInfo[1] >> row;
+    int w  = (v3 == 0) ? 1 : v3;
+    int v7 = obj->fmtInfo[2] >> row;
+    int h  = (v7 == 0) ? 1 : v7;
+    out[0] = w;
+    out[1] = h;
+}
+
+//  CSurfaceAreaForRow  (0x18D3520 - 0x18D356E)  -- one row's area contribution:
+//  dims[0] * dims[1] * (row bits / divisor / divisor) >> 3.  [NOT byte-identical]
+//  placement-dependent (the __security_check_cookie IAT slot) and refs the
+//  high-VA texture source-descriptor table dword_1D9AF60 (0x01D9AF60).
+static unsigned int CSurfaceAreaForRow(F3CsurfaceSlot *obj, int row)
+{
+    int dims[2];
+    CSurfaceRowDims(dims, row, obj);
+
+    int index    = obj->fmtInfo[0];   // [this+12]: the row index
+    int divisor  = (int)g_dword_1D9AF60[(size_t)index * 28 + 1];   // +0x04
+    int bits     = (int)g_dword_1D9AF60[(size_t)index * 28 + 2];   // +0x08
+    int perElem  = (bits / divisor) / divisor;
+    return (unsigned int)((dims[0] * dims[1] * perElem) >> 3);
+}
+
+//  ResetCsurfaceRecord  (0x414F40 - 0x414F81)  -- slot 0.  Release the wrapped
+//  surface through vt[2] (stdcall), zero the surface / type words, reinstall
+//  the CSurface vtable, and (bit 0 of flags) call the stream-cleanup hook.
+//  [NOT byte-identical] placement-dependent (the __security_check_cookie IAT
+//  slot and the call to the surface's vt[2]) and refs the high-VA stream
+//  object dword_2075B24 at its original address.
+static F3CsurfaceSlot *ResetCsurfaceRecord(F3CsurfaceSlot *obj, char flags)
+{
+    void *surface = obj->surface;
+    obj->vt = (void *)g_CSurfaceVtable;      // NGraphics::CSurface::`vftable'
+    if (surface != 0)
+    {
+        void **res = (void **)surface;
+        ((void (*)(void *))res[2])(surface);  // vt[2]: release the surface
+        obj->surface = 0;
+        obj->type    = 0;
+    }
+    if (flags & 1)
+        CSurfaceCallCleanupHook(obj);
+    return obj;
+}
+
+//  ResetCsurfaceRecordCTexture  (0x415190 - 0x4151E6)  -- slot 2.  Release the
+//  wrapped surface, zero it, and (bit 0 of flags) call the stream-cleanup hook.
+//  The original also re-points the record's vtable at the CTexture / CTextureBase
+//  vtables (which this build does not have); the record keeps its CSurface
+//  vtable, matching the post-call state of the CSurface records in this build.
+//  [NOT byte-identical] placement-dependent (the __security_check_cookie IAT
+//  slot and the call to the surface's vt[2]) and refs the high-VA stream
+//  object dword_2075B24 at its original address.
+static F3CsurfaceSlot *ResetCsurfaceRecordCTexture(F3CsurfaceSlot *obj, char flags)
+{
+    void *surface = obj->surface;
+    obj->vt = (void *)g_CSurfaceVtable;
+    if (surface != 0)
+    {
+        void **res = (void **)surface;
+        ((void (*)(void *))res[2])(surface);
+        obj->surface = 0;
+    }
+    // The original's second stage (re-reading the now-zeroed surface and
+    // re-switching the record to the CTextureBase vtable) is dead here.
+    obj->vt = (void *)g_CSurfaceVtable;
+    if (flags & 1)
+        CSurfaceCallCleanupHook(obj);
+    return obj;
+}
+
+//  CSurfaceReturnZero  (0x4151F0 - 0x4151F3)  -- slot 3: return 0.
+static int CSurfaceReturnZero(void)
+{
+    return 0;
+}
+
+//  CSurfaceTotalArea  (0x18D3680 - 0x18D36BC)  -- slot 4.  Sum one row's area
+//  for every row of the wrapped surface, via the surface's vt[13] (offset
+//  0x34) count query.  Returns 0 when the record has no wrapped surface.
+//  [NOT byte-identical] placement-dependent (the __security_check_cookie IAT
+//  slot) and refs the high-VA texture source-descriptor table dword_1D9AF60.
+static int CSurfaceTotalArea(F3CsurfaceSlot *obj)
+{
+    int v2 = 0;
+    void *surface = obj->surface;
+    if (surface == 0)
+        return 0;
+    void **vt = *(void ***)surface;
+    int rows = ((int (*)(void *))vt[13])(surface);   // vt[13] (offset 0x34)
+    for (int i = 0; i < rows; ++i)
+        v2 += (int)CSurfaceAreaForRow(obj, i);
+    return v2;
+}
+
+//  CSurfaceVt2PlusFour  (0x415200 - 0x41520B)  -- slot 5.  Return the record's
+//  own vtable slot 2 (vt[2], offset 8) plus 4.  Never dispatched in this build.
+//  [NOT byte-identical] placement-dependent (the __security_check_cookie IAT
+//  slot and the vtable dispatch).
+static int CSurfaceVt2PlusFour(F3CsurfaceSlot *obj)
+{
+    void **vt = (void **)obj->vt;
+    int (*vt2)(F3CsurfaceSlot *) = (int (*)(F3CsurfaceSlot *))vt[2];
+    return vt2(obj) + 4;
+}
+
+//  CSurfaceGetType  (0x18D33A0 - 0x18D33A4)  -- slot 6: return the record's
+//  type word ([this+8]).
+static int CSurfaceGetType(F3CsurfaceSlot *obj)
+{
+    return obj->type;
+}
+
+//  ResetCsurfaceRecordCTextureBase  (0x415120 - 0x41515A)  -- slot 8.  Like
+//  slot 2 but the original switches the record to the CTextureBase vtable;
+//  this build keeps the CSurface vtable (no CTextureBase vtable exists).
+//  [NOT byte-identical] placement-dependent (the __security_check_cookie IAT
+//  slot and the call to the surface's vt[2]) and refs the high-VA stream
+//  object dword_2075B24 at its original address.
+static F3CsurfaceSlot *ResetCsurfaceRecordCTextureBase(F3CsurfaceSlot *obj, char flags)
+{
+    void *surface = obj->surface;
+    obj->vt = (void *)g_CSurfaceVtable;
+    if (surface != 0)
+    {
+        void **res = (void **)surface;
+        ((void (*)(void *))res[2])(surface);
+        obj->surface = 0;
+    }
+    if (flags & 1)
+        CSurfaceCallCleanupHook(obj);
+    return obj;
+}
+
+//  CSurfaceNoop  (nullsub_162 at 0x6148C0)  -- slots 9-12: bare `retn` no-op.
+static void CSurfaceNoop(void) { }
 
 // ============================================================
 //  QueryCsurfaceFormat  (0x5A2EF0 - 0x5A2F60)  -- refresh a CSurface wrapper's
@@ -6401,6 +6585,97 @@ static __declspec(naked) DWORD Win32FileGetWidePathPointer(void *obj)
     }
 }
 
+//  Win32FileRead  (0x18A37C0 - 0x18A386E)  -- the CWin32File vt[3] method
+//  (Read -- sync path; async request path is a documented dead branch):
+//  synchronous path -- ReadFile on the +0x08 read handle at the
+//  requested position into the caller's out-slot buffer, and advance the
+//  position (+0x30 low / +0x34 high) to lDistanceToMove + nBytes (rebuilt
+//  from the argument's position + nBytes, with the carry into the high word).
+//  Returns 0 on success, E_INVALIDARG (0x80004005) on a null out-slot, a
+//  SetFilePointer failure with a non-zero GetLastError, a ReadFile failure,
+//  or a byte-count mismatch.  thiscall + retn 0x14 (obj in ECX, five stack
+//  args).  [NOT byte-identical] the ReadFile / SetFilePointer / GetLastError
+//  IAT calls are placement-dependent.
+//
+//  The async path (mode < 2) dispatches the LHVFS request-machinery vt[4]
+//  slot (sub_18A39D0 -- a remaining stub): unreachable in this build, the
+//  +0x3C mode selector is the caller return address (always >= 2 -- see
+//  Win32FileInit), so it is reproduced as a documented E_INVALIDARG here.
+static int WINAPI Win32FileRead(void *obj, void **outBuffer, LONG positionLow,
+                               LONG positionHigh, DWORD nBytes, int a6)
+{
+    (void)a6;   // async-request mode flag; unused on the sync path
+    DWORD *o = (DWORD *)obj;
+    if (*outBuffer == 0)
+        return (int)0x80004005;              // E_INVALIDARG
+    if ((DWORD)(o[15]) < 2u)
+        return (int)0x80004005;              // E_INVALIDARG (dead: vt[4] stub)
+    if (positionLow != (LONG)o[12] || positionHigh != (LONG)o[13])
+    {
+        LONG high = positionHigh;
+        DWORD pos = SetFilePointer((HANDLE)o[2], positionLow, &high, FILE_BEGIN);
+        if (pos == 0xFFFFFFFF && GetLastError() != 0)
+            return (int)0x80004005;          // E_INVALIDARG
+    }
+    DWORD bytesRead = 0;
+    if (!ReadFile((HANDLE)o[2], *outBuffer, nBytes, &bytesRead, 0) ||
+        bytesRead != nBytes)
+    {
+        GetLastError();                       // the original reads it, discards it
+        return (int)0x80004005;              // E_INVALIDARG
+    }
+    unsigned int pos = (unsigned int)positionLow + nBytes;
+    DWORD carry = pos < (unsigned int)positionLow ? 1u : 0u;
+    o[12] = pos;
+    o[13] = (DWORD)positionHigh + carry;
+    return 0;
+}
+
+//  Win32FileWrite  (0x18A3D30 - 0x18A3FA2)  -- the CWin32File vt[6] method
+//  (Write): synchronous path -- SetFilePointer on the +0x0C write handle
+//  (when the requested position differs from the current one), then
+//  WriteFile of nBytes at the requested position; on success record the
+//  position (rebuilt from lDistanceToMove + nBytes, with the carry into the
+//  high word) and zero the +0x28/+0x2C words.  E_INVALIDARG (0x80004005) on a
+//  -1 write handle or a SetFilePointer failure with a non-zero GetLastError
+//  or a WriteFile failure.  thiscall + retn 0x10 (obj in ECX, four stack
+//  args).  [NOT byte-identical] the SetFilePointer / GetLastError /
+//  WriteFile IAT calls are placement-dependent.
+//
+//  The async path (mode < 2, the overlapped-write loop with CreateEventA) is
+//  dead in this build (+0x3C is the caller return address, always >= 2 -- see
+//  Win32FileInit) and is reproduced as a documented E_INVALIDARG here.
+static int WINAPI Win32FileWrite(void *obj, void **outBuffer, LONG positionLow,
+                                 LONG positionHigh, DWORD nBytes)
+{
+    DWORD *o = (DWORD *)obj;
+    HANDLE h = (HANDLE)o[3];                  // +0x0C (write handle)
+    if (h == (HANDLE)0xFFFFFFFF)
+        return (int)0x80004005;              // E_INVALIDARG
+    if ((DWORD)o[15] < 2u)                    // mode
+        return (int)0x80004005;              // E_INVALIDARG (dead: async path)
+    if (positionLow != (LONG)o[12] || positionHigh != (LONG)o[13])
+    {
+        LONG high = positionHigh;
+        DWORD pos = SetFilePointer(h, positionLow, &high, FILE_BEGIN);
+        if (pos == 0xFFFFFFFF && GetLastError() != 0)
+            return (int)0x80004005;          // E_INVALIDARG
+    }
+    DWORD bytesWritten = 0;
+    if (!WriteFile(h, *outBuffer, nBytes, &bytesWritten, 0))
+    {
+        GetLastError();                      // the original reads it, discards it
+        return (int)0x80004005;              // E_INVALIDARG
+    }
+    unsigned int pos = (unsigned int)positionLow + nBytes;
+    DWORD carry = pos < (unsigned int)positionLow ? 1u : 0u;
+    o[12] = pos;
+    o[13] = (DWORD)positionHigh + carry;
+    o[10] = 0;                               // +0x28 (low)
+    o[11] = 0;                               // +0x2C (high)
+    return 0;
+}
+
 // The two accepted IIDs for the CWin32File (and the other LHVFS IFile-derived
 // classes, which dispatch through the same vt[0] body): IUnknown and the IFile
 // interface.  Kept at their original addresses.
@@ -6435,8 +6710,8 @@ static long __stdcall Win32FileQueryInterface(void *obj, const void *riid, void 
 
 // the CWin32File vtable (original `??_7CWin32File@LHVFS@@6B@`, 13 slots:
 // the base vtable's QueryInterface / AddRef / Release, the IFile methods
-// (sub_18A3730 / sub_18A36C0 / sub_18A37A0 / sub_18A36B0 now implemented;
-// sub_18A37C0 / sub_18A39D0 / sub_18A3BA0 / sub_18A3D30 -- remaining stubs,
+// (sub_18A3730 / sub_18A36C0 / sub_18A37A0 / sub_18A36B0 / sub_18A37C0 /
+// sub_18A3D30 now implemented; sub_18A39D0 / sub_18A3BA0 -- remaining stubs,
 // out of scope: they build the LHVFS request machinery), the deleting dtor
 // (sub_5C1550), and the IFile base-class descriptor ([12] RTTI stub).
 static void *g_Win32FileVtable[13] =
@@ -6444,7 +6719,9 @@ static void *g_Win32FileVtable[13] =
     (void *)Win32FileQueryInterface,  // [0] sub_5B57A0
     (void *)Win32FileAddRef,    // [1] sub_5B5700
     (void *)Win32FileRelease,   // [2] sub_5B5740
-    0, 0, 0, 0,                 // [3..6] the IFile methods (remaining stubs)
+    (void *)Win32FileRead,      // [3] sub_18A37C0
+    0, 0,                       // [4] sub_18A39D0 / [5] sub_18A3BA0 (remaining stubs)
+    (void *)Win32FileWrite,      // [6] sub_18A3D30
     (void *)Win32FileGetFileSize,    // [7] sub_18A3730
     (void *)Win32FileSeekAndTruncate,  // [8] sub_18A36C0
     (void *)Win32FileGetSubobject,    // [9] sub_18A37A0
@@ -6724,6 +7001,25 @@ static void *Win32FileSystemHashResolve(void *obj, void **out, int index, int mo
     return out;
 }
 
+//  Win32FileSystemClearOutSlot  (0x18AAB50 - 0x18AAB5D)  -- the CWin32FileSystem
+//  wrapper's vt[7] method: store 0 into the caller-provided out slot and
+//  return it.  stdcall (a1 = the out slot on the stack, a2 unused; callee-
+//  cleanup retn 8), result = a1 in EAX.
+//
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no 0F 8x long conditional / no
+//  high-VA globals -- the body is the original's exact instruction sequence
+//  (mov eax,[esp+4] / mov dword ptr [eax],0 / retn 8), emitted as naked asm
+//  so it matches the original 13 bytes exactly.
+static __declspec(naked) void *Win32FileSystemClearOutSlot(void *out)
+{
+    __asm
+    {
+        mov     eax, [esp+4]
+        mov     dword ptr [eax], 0
+        retn    8
+    }
+}
+
 //  Win32FileSystemDeletingDtor  (0x5AF660)  -- the CWin32FileSystem
 //  deleting dtor (the wrapper vtable's vt[10]): the dtor body plus the
 //  heap free.
@@ -6737,9 +7033,10 @@ static void *WINAPI Win32FileSystemDeletingDtor(void *obj)
 // the wrapper vtable (original `??_7CWin32FileSystem@LHVFS@@6B@`, 11
 // slots: the base vtable's QueryInterface / AddRef / Release, the vt[3]
 // hash resolve (sub_18AACA0, implemented), the vt[4] open, the vt[5..7]
-// methods (sub_18AB770 / sub_18AB010 / sub_18AAB50 -- remaining stubs),
-// the vt[8] root-path copy, the vt[9] volume-info query (sub_18AAB60,
-// implemented), and the vt[10] deleting dtor).
+// methods (sub_18AB770 / sub_18AB010 -- remaining stubs, the vt[7]
+// out-slot clear (sub_18AAB50, implemented)), the vt[8] root-path copy,
+// the vt[9] volume-info query (sub_18AAB60, implemented), and the vt[10]
+// deleting dtor).
 static void *g_Win32FileSystemVtable[11] =
 {
     (void *)Win32FileSystemDtor,     // [0] sub_5AFC10 (base dtor shape)
@@ -6747,7 +7044,8 @@ static void *g_Win32FileSystemVtable[11] =
     (void *)Win32FileSystemRelease,  // [2] sub_5AFBB0 (Release)
     (void *)Win32FileSystemHashResolve,  // [3] sub_18AACA0 (the manifest hash resolve)
     (void *)Win32FileSystemOpen,     // [4] sub_18AB470 (vt+16, the open)
-    0, 0, 0,                         // [5..7] remaining stubs
+    0, 0,                         // [5..6] remaining stubs
+    (void *)Win32FileSystemClearOutSlot,  // [7] sub_18AAB50 (clear the out slot)
     (void *)Win32FileSystemGetPath,  // [8] sub_5AF5E0 (root-path copy)
     (void *)Win32FileSystemGetVolumeInfo,  // [9] sub_18AAB60
     (void *)Win32FileSystemDeletingDtor  // [10] sub_5AF660
@@ -7645,11 +7943,30 @@ static void *SehVecAlloc(unsigned int count)
     return LHAlloc(8 * count);
 }
 
-// sub_624480 (thiscall) -- throw std::length_error("vector<T> too long").
-// Unreachable for a video vector this size; emulated with a plain C++ throw.
-static void SehVecThrowLengthError()
+// the exception hook shared by the overflow paths (the original's
+// dword_1DDCFC8 at 0x01DDCFC8; 0 here -- the callback is never armed)
+static void (*g_dword_1DDCFC8)(const void *) = 0;
+
+// SehVecThrowLengthError  (0x624480 - 0x624509)  -- throw
+// std::length_error("vector<T> too long")
+//
+// Thiscall; always throws.  The original builds the "vector<T> too long"
+// 18-byte string (F3AStringAssign, the SSO-cap-15 F3AString), seeds the
+// 8-byte exception record {&std::logic_error::vftable, "unknown"}, copies
+// the string into a fresh 20-byte buffer (sub_401BD0), overwrites the record
+// vftable with &std::length_error::vftable, invokes the non-NULL callback at
+// the high-VA global dword_1DDCFC8 (0x01DDCFC8), destroys the record via its
+// vftable slot +8, and throws with std::_Throw.  Emulated with a plain C++
+// std::length_error throw matching the other overflow paths in this module.
+// [NOT byte-identical] refs the exception machinery (F3AStringAssign,
+// sub_401BD0, the dword_1DDCFC8 callback, the std::length_error vftable,
+// std::_Throw).  Unreachable for a video vector this size.
+__declspec(noreturn) static void SehVecThrowLengthError()
 {
-    throw 1;   // the original throws std::length_error("vector<T> too long")
+    std::length_error err("vector<T> too long");
+    if (g_dword_1DDCFC8 != 0)
+        g_dword_1DDCFC8(&err);
+    throw err;
 }
 
 // sub_624D60 (thiscall + retn 0x10) -- insert `count` copies of the `value`
@@ -8081,10 +8398,6 @@ static int GdbStateHashInsert(DWORD stateBlock, DWORD *fakeObj);
 static int GdbReaderRebuildHash(void *reader, int a1, int a2);
 static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4);
 
-// the exception hook shared by the overflow paths (the original's
-// dword_1DDCFC8 at 0x01DDCFC8; 0 here -- the callback is never armed)
-static void (*g_dword_1DDCFC8)(const void *) = 0;
-
 //  GdbReaderLookup  (0x1A19D70 - 0x1A19E04) -- the file lookup in the GDB reader:
 // allocate the 4-byte block, grow the 64-byte lookup block via
 // GdbLookupBlockInit (sub_1926A10), run the file lookup through GdbFileLookup
@@ -8094,11 +8407,14 @@ static void (*g_dword_1DDCFC8)(const void *) = 0;
 // sub_1926950 / sub_50A310 / sub_50A440 / sub_50A4C0 chain) and the heap-block
 // publish (GdbReaderPublishSelfRefBlock, with the inlined sub_50AEA0
 // count-bump) are implemented; the sub_50CA60 hash-insert (GdbStateHashInsert)
-// is now implemented up to the entry-insert step -- the deep GDB chain behind it
-// (sub_50C9F0 / sub_50C8D0 / sub_4F2420 / sub_50C8B0 / sub_401BD0 / sub_50AEA0,
-// unimplemented) stays a [remaining stub].  (sub_50A540 / sub_50C740 /
-// sub_50A160 -- the file-reader ctor / state ctor / hash grow -- are
-// implemented above.)
+// is now implemented up to the entry-insert step -- the entry-insert step
+// (sub_50C9F0) itself is now implemented (GdbStateEntryInsert, with its worker
+// GdbStateEntryInsertWorker); only the deep string-buffer growth chain behind it
+// (sub_4F2420 / sub_4F2C70 / sub_4831D0 / sub_4F2650 / sub_50C8B0 / sub_401BD0 /
+// sub_50AEA0, unimplemented) stays a [remaining stub] (the entry is allocated
+// fresh per entry instead of appended into the +0x18 string buffer).  (sub_50A540
+// / sub_50C740 / sub_50A160 -- the file-reader ctor / state ctor / hash grow --
+// are implemented above.)
 // [NOT byte-identical] placement-dependent (the E8 calls) -- the deep chain is
 // not byte-identical.
 static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
@@ -8173,10 +8489,11 @@ static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
 //
 //  The sub_50CA60 hash-insert is now GdbStateHashInsert (implemented): the
 //  4-byte count read / capacity-grow / buffer alloc / entry-loop probe walk
-//  are all live.  The entry-insert step (sub_50C9F0 -- the deep GDB chain
-//  sub_50C8D0 / sub_4F2420 / sub_50C8B0 / sub_401BD0 / sub_50AEA0, unimplemented)
-//  is a documented [remaining stub]; the original discards the return value,
-//  so the stub is behavior-faithful on the file-ops path.  The hash-table
+//  are all live.  The entry-insert step (sub_50C9F0 -- now GdbStateEntryInsert,
+//  with the GdbStateEntryInsertWorker alloc / copy worker) is implemented too;
+//  only the deep string-buffer growth chain behind it (sub_4F2420 /
+//  sub_4F2C70 / sub_4831D0 / sub_4F2650 / sub_50C8B0 / sub_401BD0 / sub_50AEA0,
+//  unimplemented) stays a documented [remaining stub].  The hash-table
 //  rebuild chain (sub_50A440 / sub_50A4C0) is implemented below for the
 //  GdbReaderRebuildHash reader rebuild chain.
 static int GdbFileLookup(void *block, const char *src, int a3)
@@ -8291,24 +8608,114 @@ static int GdbFileLookup(void *block, const char *src, int a3)
 //  entry buffer, fills it, and then -- for each entry -- reads the offset, walks
 //  the hash slot (linear probe, same layout as the rest of the GDB chain), and
 //  -- when the final slot is empty (or the -4 marker) -- inserts the entry.
-//  The entry insert (sub_50C9F0 -- the deep GDB chain sub_50C8D0 / sub_4F2420 /
-//  sub_50C8B0 / the sub_401BD0 throw machinery, unimplemented) remains a
-//  documented [remaining stub]: the original would mutate the state block here
-//  (Size[8]++, the entry alloc / copy / publish) -- the caller discards the return
-//  value, so the stub is behavior-faithful on the file-ops path.  The original
-//  returns the heap-table free of the entry buffer (dword_2075B24 + 16, LHFree
-//  here); the return value is discarded by the caller.
+//  The entry insert (sub_50C9F0 -- GdbStateEntryInsert + the
+//  GdbStateEntryInsertWorker alloc / copy worker) is implemented: the worker
+//  probes / dedups / bumps the count word / allocates + copies the entry, and
+//  the outer function grows the hash table when (3 * capacity) >> 2 == the
+//  count, re-probes, and publishes the entry.  Only the deep string-buffer
+//  growth chain behind the worker (sub_4F2420 / sub_4F2C70 / sub_4831D0 /
+//  sub_4F2650 / sub_50C8B0 / the sub_401BD0 throw machinery, unimplemented)
+//  stays a documented [remaining stub] (the entry is allocated fresh instead of
+//  appended into the +0x18 buffer).  The original returns the heap-table free
+//  of the entry buffer (dword_2075B24 + 16, LHFree here); the return value is
+//  discarded by the caller.
 //  [NOT byte-identical] placement-dependent (the E8 calls to GdbHashGrow / LHAlloc /
 //  LHFree + the thiscall CLegacyMemoryFileReadChunk dispatch).
 typedef int (__thiscall *F3StateHashReadFn)(void *obj, void *out, int count, int a4);
 
-//  GdbStateEntryInsert  -- the entry-insert step of the GDB state-block insert
-//  (the deep GDB chain sub_50C9F0 / sub_50C8D0 / sub_4F2420 / sub_50C8B0 / the
-//  sub_401BD0 throw machinery, unimplemented).  [remaining stub]
+//  GdbStateEntryInsertWorker  (0x50C8D0 - 0x50C9E4)  -- the entry-alloc / copy
+//  step of the GDB state-block entry insert.  The worker probes the state block's
+//  hash table (same linear-probe layout as GdbStateHashInsert: the 4*capacity
+//  buffer at +4, the mask = capacity - 1, the entry's first word = its key, the
+//  -4 marker treated as empty); when the entry is already published (a slot
+//  holds an entry whose first word equals the key), it returns NULL -- the caller
+//  treats that as a dedup.  Otherwise it bumps the state block's +0x20 count word,
+//  then ensures the +0x14/+0x18 string buffer has room for the new string
+//  (the deep string-buffer growth chain sub_4F2420 / sub_4F2C70 / sub_4831D0 /
+//  sub_4F2650 / sub_4804A0 / sub_4F30C0 / sub_4F3100 / sub_4F2E00 / sub_403400 is
+//  [remaining stub] -- not implemented in this build), then writes the entry:
+//  [0] = the key word, [1..] = the source string bytes (a strlen(Src) + 1 byte
+//  copy).  The original appends the entry into the state block's +0x18 string
+//  buffer; the growth chain is not implemented, so the entry is allocated fresh
+//  per entry (LHAlloc(4 + strlen(Src) + 1)) instead -- a documented deviation.
+//  The worker returns the new entry pointer, or NULL when the entry already
+//  exists (or the allocation fails).
+//  [NOT byte-identical] placement-dependent (the E8 calls to LHAlloc / _memcpy).
+static DWORD *GdbStateEntryInsertWorker(DWORD stateBlock, DWORD key, const char *entrySrc)
+{
+    DWORD *block = (DWORD *)stateBlock;
+
+    // Probe the hash table for an existing entry (the dedup check).
+    DWORD capacity = block[0];
+    DWORD *buffer = (DWORD *)block[1];
+    DWORD mask = capacity - 1;
+    DWORD slot = key & mask;
+    for (;;)
+    {
+        DWORD existing = buffer[slot];
+        if (existing == 0 || existing == (DWORD)-4)
+            break;                          // empty / marker: the entry goes here
+        if (*(DWORD *)existing == key)
+            return 0;                        // already published
+        slot = mask & (slot + 1);
+    }
+
+    block[8]++;                              // the +0x20 count word
+
+    // The source string length (a strlen(Src) + 1 byte copy in the original).
+    DWORD len = (DWORD)strlen(entrySrc);
+
+    // The string-buffer growth chain is [remaining stub]: the +0x14/+0x18
+    // words are left untouched; the entry is allocated fresh instead.
+    DWORD *entry = (DWORD *)LHAlloc(4 + len + 1);
+    if (entry == 0)
+        return 0;
+    *entry = key;
+    memcpy((char *)entry + 4, entrySrc, len + 1);
+    return entry;
+}
+
+//  GdbStateEntryInsert  (0x50C9F0 - 0x50CA47)  -- the entry-insert step of the
+//  GDB state-block insert: publish the entry into the state block's hash table.
+//  The worker (GdbStateEntryInsertWorker) allocates + fills the entry; when the
+//  entry was already published (the worker returns NULL), this returns 0.  When
+//  the +0x20 count word equals (3 * capacity) >> 2, the hash table is grown to
+//  2 * capacity through GdbHashGrow (the grow re-hashes the existing entries and
+//  leaves the worker's freshly allocated entry untouched -- exactly the original's
+//  order).  The function then re-probes the (possibly re-grown) hash table for
+//  the slot that holds an entry with the same key or an empty slot and publishes
+//  the new entry there.  The original is usercall (state block in ECX, the entry
+//  source in EAX, the key in EDI, the slot index in EAX); declared object-first
+//  here.  [NOT byte-identical] placement-dependent (the E8 calls to LHAlloc /
+//  GdbHashGrow / _memcpy).
 static int GdbStateEntryInsert(DWORD stateBlock, DWORD *entrySrc, DWORD key)
 {
-    (void)stateBlock; (void)entrySrc; (void)key;
-    return 0;
+    DWORD *block = (DWORD *)stateBlock;
+
+    DWORD *entry = GdbStateEntryInsertWorker(stateBlock, key, (const char *)entrySrc);
+    if (entry == 0)
+        return 0;                            // the entry exists (worker dedup)
+
+    // The hash-table growth: the count word vs (3 * capacity) >> 2.
+    if (block[8] == (3 * block[0]) >> 2)
+        GdbHashGrow(2 * block[0], block);
+
+    // Re-probe the (possibly re-grown) hash table and publish the entry.
+    DWORD capacity = block[0];
+    DWORD *buffer = (DWORD *)block[1];
+    DWORD mask = capacity - 1;
+    DWORD slot = key & mask;
+    for (;;)
+    {
+        DWORD existing = buffer[slot];
+        if (existing == 0)
+            break;                           // empty slot: publish here
+        if (*(DWORD *)existing == key)
+            break;                           // same key: publish here
+        slot = mask & (slot + 1);
+    }
+    buffer[slot] = (DWORD)entry;
+    return (int)slot;
 }
 
 static int GdbStateHashInsert(DWORD stateBlock, DWORD *fakeObj)
@@ -8582,7 +8989,8 @@ static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4)
 
 //  LoadOneGdbFile  (0x1A19E10 - 0x1A19F76) -- load one GDB file through the
 //  file-reader: the GdbReaderLookup file lookup (the GdbStateHashInsert hash-
-//  insert is implemented; only its entry-insert step stays a [remaining stub]), then,
+//  insert is implemented; only the entry-insert step's deep string-buffer
+//  growth chain stays a [remaining stub]), then,
 //  on a successful lookup, build the "<path>.tu"
 //  string (F3AStringAssign + sub_50AD00, the F3AString append variant), open
 //  it through the SetSharedSlot + LegacyFileCtor memory-file trio, dispatch
@@ -8690,26 +9098,68 @@ static DWORD  g_bankStringWriter = 0;  // 0x1DC28C8
 // 0x1DC28CC: DestinationSize -- the bank-string buffer's size in bytes.
 static DWORD  g_destinationSize = 0;   // 0x1DC28CC (DestinationSize)
 
-//  sub_72B7B0  (0x72B7B0 - 0x72B814)  -- the +0x1C string-collection insert
-//  chain head.  [remaining stub] -- the deep MSVC debug-string-collection
-//  insert chain (sub_72B7B0 -> sub_72ACE0 -> sub_729FA0 / sub_7255B0, with
-//  sub_727670 / sub_727E40 / sub_7289F0 / sub_725A60 / sub_725A40 /
-//  sub_722CD0 behind it) is out of scope; the element returned by
-//  CreateBankStringElement is passed in through a byref but the insert is
-//  skipped.  The original is __thiscall (this in ECX = the +0x1C member,
-//  a single stack arg = &element); here a plain free function.  [NOT
-//  byte-identical] placement-dependent (the E8 calls).
-static void *sub_72B7B0(void *obj, void **a2) { (void)obj; (void)a2; return 0; }
+//  sub_72ACE0  (0x72ACE0 - 0x72AD6E)  -- the +0x1C insert-chain worker.
+//  [remaining stub] -- the deep MSVC debug-string-collection insert chain
+//  behind it (sub_729FA0 -> sub_7289F0 / sub_727670 / sub_725A60 / sub_725A40 /
+//  sub_727E40 / sub_722CD0, plus the sub_7255B0 worker) is out of scope; the
+//  insert is skipped.  The original is thiscall (this in ECX, four stack args
+//  = &v7, *this, the element cursor, the element byref); here a plain free
+//  function.  [NOT byte-identical] placement-dependent (the E8 calls).
+static DWORD sub_72ACE0(DWORD obj, void **a2, DWORD a3, DWORD Source, DWORD a5)
+{
+    (void)obj; (void)a2; (void)a3; (void)Source; (void)a5;
+    return 0;
+}
+
+//  InsertBankString  (0x72B7B0 - 0x72B814)  -- the +0x1C string-collection
+//  insert (chain head).  The collection stores the element-array start at
+//  +0x0C, the write cursor at +0x10 and the capacity limit at +0x14 (an
+//  MSVC debug-mode dynamic array, the cursor and limit in bytes).  When the
+//  current element count ((cursor - start) >> 2) is below the capacity
+//  ((limit - start) >> 2), the element is written into the slot and the
+//  cursor advanced in place; when the collection is full, the guarded
+//  re-entry of the insert chain (sub_72ACE0 -- [remaining stub]) is made.
+//  The original is __thiscall (this in ECX = the +0x1C member, a single
+//  stack arg = &element, callee-cleans retn 4); here a plain free function
+//  returning the DWORD result the original leaves in EAX.  The
+//  __invalid_parameter_noinfo guard (start > cursor, unsigned) is kept.
+//  [NOT byte-identical] placement-dependent (the E8 call to the insert chain
+//  and the __invalid_parameter_noinfo IAT slot).
+static DWORD InsertBankString(void *obj, void **a2)
+{
+    DWORD *o = (DWORD *)obj;
+    DWORD v3 = o[3];                                     // [+0x0C] the array start
+    DWORD v4 = 0;
+    if (v3 != 0)
+        v4 = (DWORD)((int)(o[5] - v3) >> 2);             // ([+0x14] - start) >> 2
+    DWORD *v5 = (DWORD *)o[4];                           // [+0x10] the write cursor
+    int diff = (int)((int)v5 - (int)v3) >> 2;            // current element count
+    if ((unsigned int)diff >= v4)
+    {
+        // The collection is full: guard against a corrupt start cursor and
+        // re-enter the insert chain (sub_72ACE0 -- [remaining stub]).
+        if (v3 > (DWORD)v5)
+            F3InvalidParam();
+        DWORD v7 = 0;
+        return sub_72ACE0((DWORD)obj, (void **)&v7, (DWORD)o[0], (DWORD)v5, (DWORD)a2);
+    }
+    // The fast path: write the element into the slot and advance the cursor.
+    *v5 = (DWORD)*a2;
+    o[4] = (DWORD)(v5 + 1);
+    return (DWORD)a2;
+}
 
 //  CreateBankStringElement  (0x72BF00 - 0x72BF64)  -- the +0x34 block init
 //  (the +0x1C string collection's heap-object insert): allocate the 16-byte
 //  string element ([0] = 2, [1] = 0, [2] = 0, [3] = a separately-allocated
 //  0-byte data buffer from LHAlloc), pass its address by reference into the
-//  +0x1C insert chain (sub_72B7B0 -- [remaining stub], out of scope), and
-//  return the element in EAX (0 when the 16-byte allocation failed).  The
-//  original is __thiscall (this in ECX, no stack args); here a plain free
-//  function.  [NOT byte-identical] placement-dependent (the E8 calls to
-//  LHAlloc / sub_72B7B0) and refs the __security_cookie prologue.
+//  +0x1C insert (InsertBankString -- the fast path is implemented; the
+//  full-collection slow path re-enters sub_72ACE0, [remaining stub], out of
+//  scope), and return the element in EAX (0 when the 16-byte allocation
+//  failed).  The original is __thiscall (this in ECX, no stack args); here
+//  a plain free function.  [NOT byte-identical] placement-dependent (the E8
+//  calls to LHAlloc / InsertBankString) and refs the __security_cookie
+//  prologue.
 static void *CreateBankStringElement(void *obj)
 {
     void *element = LHAlloc(16);
@@ -8722,9 +9172,9 @@ static void *CreateBankStringElement(void *obj)
         el[3] = (DWORD)LHAlloc(0);
     }
 
-    //  the +0x1C insert chain (sub_72B7B0 -- [remaining stub]): the original
-    //  calls it with (this = obj + 0x1C, a2 = &element).
-    sub_72B7B0((char *)obj + 0x1C, &element);
+    //  the +0x1C insert (InsertBankString): the original calls it with
+    //  (this = obj + 0x1C, a2 = &element).
+    InsertBankString((char *)obj + 0x1C, &element);
     return element;
 }
 
@@ -8764,7 +9214,7 @@ static void *InitBankStringCollection(void *obj, int capacity)
     *(DWORD *)(base + 0x2C) = 0;
     *(DWORD *)(base + 0x30) = 0;
 
-    // the +0x34 heap object (CreateBankStringElement -- the insert chain [remaining stub])
+    // the +0x34 heap object (CreateBankStringElement -- the fast-path insert is implemented; the full-collection slow path re-enters the [remaining stub] sub_72ACE0)
     *(void **)(base + 0x34) = CreateBankStringElement(obj);
 
     // the +0x38 capacity word
@@ -8837,12 +9287,30 @@ typedef struct F3VideoOptions F3VideoOptions;
 static F3VideoOptions *InitVideoOptionsDefaults(F3VideoOptions *obj);
 
 // Placeholder vtable for the stub-constructed NUI::CGUI member (the engine's
-// +0xB8 object): the original ctor stores the real NUI::CGUI vtable
-// (0x6AFEE0), whose slot 0 (release, the free-it flag) and slot 1 (the
-// activate dispatch RebuildGuiObject tail-calls) are unimplemented in this
-// build, so both are callable no-ops.
+// +0xB8 object).  The original ctor stores the real NUI::CGUI vtable
+// (??_7CGUI@NUI@@6B@, 0x1AF2058, five dwords followed by the "GUI" Source
+// string at 0x1AF206C):
+//   slot 0: sub_6B6970 (0x6B6970) -- the release dispatcher (thiscall: the
+//     teardown helper sub_6AFB80, then LHFree(obj) when free-it & 1)
+//   slot 1: sub_6AE100 (0x6AE100) -- the activate dispatch RebuildGuiObject
+//     tail-calls
+//   slot 2: sub_6AF3F0 (0x6AF3F0) -- the big frame update (the ~90-call VM /
+//     packet-callback chain)
+//   slot 3: sub_6ADF50 (0x6ADF50) -- the per-frame tick/update
+//   slot 4: sub_6AFC90 (0x6AFC90) -- the shutdown dispatch RebuildGuiObject
+//     runs on the old object (the +0x68 / +0x64 / +0x18 / +0x1C / +0x08
+//     chains + the +0x58 InterlockedDecrement release, then the sub_6ADDF0
+//     tail-call)
+// None of the five real slots is implemented in this build (their chains are
+// dozens of unimplemented helpers), so every slot is a callable no-op; the
+// array is 5-wide (matching the real 20-byte vtable) so the vt[4] shutdown
+// dispatch in RebuildGuiObject stays in bounds.  Slot 0 is deliberately the
+// F3StubRelease no-op so the release dispatches (RunFrontEnd's old-value
+// frees and CGameEngineDestroy's slot-0 release of this member) do not
+// dispatch through unconstructed memory.
 static int F3StubInt(void *obj) { (void)obj; return 0; }
-static void *g_CGuiVtable[2] = { (void *)F3StubRelease, (void *)F3StubInt };
+static void *g_CGuiVtable[5] = { (void *)F3StubRelease, (void *)F3StubInt, (void *)F3StubInt,
+                                (void *)F3StubInt, (void *)F3StubInt };
 
 // Placeholder NTools::CBaseObject vtable (0x01BF901C): the DNameNode base ctor
 // stores it into +0x16C (then the ctor overwrites it with the derived
@@ -8969,7 +9437,7 @@ static void *InitGuiObject(void *obj)
     for (int i = 0; i < 27; ++i)
         *(DWORD *)(o + 8 + i * 4) = 0;
 
-    // The vtable (placeholder - the real NUI::CGUI vtable is unimplemented).
+    // The vtable (5-slot placeholder - the real NUI::CGUI vtable 0x1AF2058 is unimplemented).
     *(void **)o = g_CGuiVtable;
 
     // sub_6B3430: the +0x74 slot block.
@@ -9520,32 +9988,35 @@ static F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  sub_61B730 (0x61B730 - 0x61B851) -- AnimsBankMount: the per-entry
 //  "fable2_anims.bnk" mount callback: takes the file-entry handle and the
 //  64-byte out block, resolves the archive slot, registers the entry against
-//  the wide outblock (the GetVfsArchiveCollection / sub_180D3F0 / sub_1806060
+//  the wide outblock (the GetVfsArchiveCollection / VfsEntryLoad / sub_1806060
 //  / GetArchiveSlot / LHFree / vtable-dispatch chain), and writes the
 //  wide-outblock record over the caller's 64-byte out block.  The deep leaves
-//  (sub_180D3F0 / sub_1806060 / sub_56FB30 -- the VFS load / bank lookup /
-//  record-array append) are [remaining stubs]; in this build the archive slot
-//  is null and the bank handle is 0, so the whole slot-10 dispatch block is
-//  dormant (identical to the no-op tail the original falls through to).
+//  (sub_1806060 / sub_56FB30 -- the bank lookup / record-array append) are
+//  [remaining stubs]; in this build the archive slot is null and the bank
+//  handle is 0, so the whole slot-10 dispatch block is dormant (identical to
+//  the no-op tail the original falls through to).
 //  [NOT byte-identical] placement-dependent (the E8 calls to
 //  GetVfsArchiveCollection / GetArchiveSlot / LHFree / the stubbed leaves +
 //  the __security_cookie prologue).
 //  IDA renamed sub_61B730 -> AnimsBankMount.
 static unsigned char AnimsBankMount(int entry, int out)
 {
-    //  the 64-byte dest block the per-entry load builds (the wide outblock)
-    BYTE dest[64];
-    memset(dest, 0, sizeof(dest));
+    //  the 36-byte resolved wide string the per-entry load builds (the out
+    //  block -- a separate block from the caller's path block)
+    F3WString dest;
+    memset(&dest, 0, sizeof(dest));
+    //  the path = the caller's 64-byte out block (the wide string from
+    //  OutBlockInit -- the per-entry load's source)
+    F3WString *src = (F3WString *)out;
 
     GetVfsArchiveCollection();                                     // the collection
 
     //  the per-entry VFS load: hash the path, look the entry up in the
-    //  collection, and (when it matches a data entry) write the resolved
-    //  64-byte block over the dest.  Stub -- the deep chain is out of scope.
-    VfsEntryLoad(GetVfsArchiveCollection(), (void **)&dest, entry, (F3WString *)dest);   // sub_180D3F0 [remaining stub]
+    //  collection, and write the resolved wide string into the dest block.
+    VfsEntryLoad(GetVfsArchiveCollection(), (void **)&dest, entry, src);   // sub_180D3F0
 
     DWORD slotOut = 0;
-    DWORD v2 = (DWORD)LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)dest,
+    DWORD v2 = (DWORD)LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)&dest,
                                 (DWORD)((DWORD *)out)[0x24 / 4]);   // sub_1806060 [remaining stub]
     DWORD v10 = v2;
 
@@ -9590,13 +10061,11 @@ static unsigned char AnimsBankMount(int entry, int out)
             ((void (WINAPI *)(void *))F3_VT((void *)v10)[2])((void *)v10);   // the record's slot 2 (Release)
     }
 
-    //  the tail: the original reads the 64-byte dest block's cap field
+    //  the tail: the original reads the 36-byte out block's cap field
     //  (+0x18) and frees the block's +0x04 pointer when it is >= 8 -- the
-    //  same idiom as OutBlockDtor.  In this build the dest is zero-filled
-    //  (the stubs never allocate), so the cap is 0 and the LHFree is never
-    //  taken.
-    if (((DWORD *)dest)[0x18 / 4] >= 8)
-        LHFree((void *)((DWORD *)dest)[0x04 / 4]);
+    //  same idiom as OutBlockDtor.
+    if (dest.cap >= 8)
+        LHFree((void *)dest.u.ptr);
 
     return 1;
 }
@@ -9649,20 +10118,61 @@ static F3WString *OutBlockInit(F3WString *obj, const F3WString *src, int a3)
     return obj;
 }
 
-//  GlobalZeroInit  (0x18E3860 - 0x18E3BF5)  -- the global-zero-init: memsets the
+//  GlobalZeroInit  (0x18E3860 - 0x18E38DD)  -- the global-zero-init: memsets the
 //  0x200000-byte region at dword_1E63030, sets dword_1E2F028 = &dword_1E63030,
 //  dword_1E63030/34 = 0, dword_1E63038 = 0x200000, memsets 0x4000 at dword_1E3F030
-//  and 0x20000 at unk_1E43030, links the self-referential 8-byte pointers from
-//  &unk_1E4304C up to &dword_1E6302C (*result = result + 1, step 8), sets
+//  and 0x20000 at unk_1E43030, links the self-referential 32-byte pointers from
+//  &unk_1E4304C up to &dword_1E6302C (*result = result + 4, step 0x20), sets
 //  dword_1E2F024 = &unk_1E43030, and returns the final result pointer.
-//  Deep dependency chain (the 2MB/2-MB high-VA regions + the self-referencing
-//  link writes) -- out of scope.  Stub.  [remaining stub]
-static int GlobalZeroInit(void) { return 0; }
+//  [NOT byte-identical] placement-dependent (the three E8 calls to _memset + the
+//  absolute ops on the high-VA globals g_dword_1E63030 / g_dword_1E3F030 /
+//  g_unk_1E43030 / g_dword_1E2F024 / g_dword_1E2F028).
+static DWORD g_dword_1E63030[0x200000 / 4] = {0};   // 0x1E63030 -- the 2MB region
+static DWORD g_dword_1E3F030[0x4000 / 4]  = {0};   // 0x1E3F030 -- the 16KB region
+static DWORD g_unk_1E43030[0x20000 / 4]   = {0};   // 0x1E43030 -- the 128KB region
+static DWORD g_dword_1E2F024 = 0;                   // 0x1E2F024 -- dword_1E2F024
+static DWORD g_dword_1E2F028 = 0;                   // 0x1E2F028 -- dword_1E2F028
+
+static int GlobalZeroInit(void)
+{
+    // memset the 2MB region at dword_1E63030 (0x1E63030..0x1E83030)
+    memset(g_dword_1E63030, 0, 0x200000u);
+
+    // dword_1E2F028 = &dword_1E63030
+    g_dword_1E2F028 = (DWORD)g_dword_1E63030;
+
+    // dword_1E63030 = 0, dword_1E63034 = 0, dword_1E63038 = 0x200000
+    g_dword_1E63030[0] = 0;
+    g_dword_1E63030[1] = 0;
+    g_dword_1E63030[2] = 0x200000u;
+
+    // memset the 16KB region at dword_1E3F030 (args pushed before the stores, called after)
+    memset(g_dword_1E3F030, 0, 0x4000u);
+
+    // memset the 128KB region at unk_1E43030 (0x1E43030..0x1E63030)
+    memset(g_unk_1E43030, 0, 0x20000u);
+
+    // self-referential links: result = &unk_1E4304C;
+    // do { *result = result + 4; result += 0x20; } while (result < &dword_1E6302C)
+    BYTE *result = (BYTE *)g_unk_1E43030 + 0x1C;      // &unk_1E4304C (offset 0x1C into the region)
+    BYTE *end = (BYTE *)g_unk_1E43030 + 0x1FFFC;       // &dword_1E6302C (offset 0x1FFFC into the region)
+    do
+    {
+        *(DWORD *)result = (DWORD)(result + 4);
+        result += 0x20;                                 // 32-byte step per entry
+    }
+    while (result < end);
+
+    // dword_1E2F024 = &unk_1E43030
+    g_dword_1E2F024 = (DWORD)g_unk_1E43030;
+
+    return (int)(DWORD)result;
+}
 
 //  InitGlobalsOnce  (0x18EBEB0 - 0x18EBEC6)  -- the one-shot global-init thunk:
-//  reads byte_2075F28; when it is clear, runs the sub_18E3860 global-zero-init
-//  (GlobalZeroInit, stubbed) once, then sets byte_2075F28 = 1.  The return value
-//  is the init's result (0 while the callee is stubbed -- the caller ignores it).
+//  reads byte_2075F28; when it is clear, runs the global-zero-init
+//  (GlobalZeroInit) once, then sets byte_2075F28 = 1.  The return value
+//  is the init's result (the final result pointer; the caller ignores it).
 //  [NOT byte-identical] placement-dependent (the E8 call to the init callee +
 //  the absolute store/load of the high-VA flag byte g_byte_2075F28).
 static int InitGlobalsOnce(void)
@@ -9682,12 +10192,13 @@ static int InitGlobalsOnce(void)
 //  the 68-byte record (sub_56E2A0, implemented below), free the source
 //  wide-string buffer (the cap >= 8 LHFree idiom), mount the file-subsystem
 //  collection over the record (FileSubsysMountCollection with the
-//  sub_18EC4D0 callback -- stubbed), and release the record's heap buffer.
+//  SpeechBankMountCallback (sub_18EC4D0, implemented below) callback), and
+//  release the record's heap buffer.
 //  The vt[6] collection-iterator loop and the vt[4] per-entry dispatch are
 //  dormant in this build (the fresh VFS carries a placeholder vtable, so
 //  they cannot be safely performed), as is the per-entry refcount chain
 //  (MemoryFileReleaseStreamMember / sub_18DD8A0 / sub_18DC400 / sub_575680 / sub_570D30 /
-//  sub_56E380) and the mount callback itself (sub_18EC4D0).
+//  sub_56E380).
 //  [NOT byte-identical] placement-dependent (the E8 calls to LHAlloc /
 //  VirtualFileSystemCtor / F3WStringFromAnsi / FileSubsysMountCollection /
 //  LHFree + the __security_cookie prologue).
@@ -9733,19 +10244,240 @@ static void SpeechBankRecordBuild(F3WString *src, BYTE *rec, DWORD vfsObj)
     r[0x40 / 4] = 0;                               // +0x40 = 0
 }
 
-//  sub_18EC4D0 -- the per-entry mount callback (the GetVfsArchiveCollection /
-//  sub_180D3F0 / sub_1806060 / sub_56FB30 chain).  Deep dependency chain --
-//  out of scope.  Stub.  [remaining stub]
+//  SpeechBankMountCallback  (sub_18EC4D0, 0x18EC4D0 - 0x18EC5C7)  -- the per-entry
+//  mount callback for the speech-bank table pass (the FileSubsysMountCollection
+//  callback for the SpeechBankRecordMount collection mount over the 68-byte
+//  speech-bank record): takes the file-entry handle and the 68-byte record,
+//  resolves the archive slot via the GetVfsArchiveCollection / VfsEntryLoad /
+//  sub_1806060 / sub_56FB30 chain, and dispatches the vt-10 ("add archive")
+//  thiscall method on the record's +0x28 VFS object (this = the VFS object, the
+//  bank handle, the SSO wide-string name block, 2, 1), then releases the
+//  record's array (sub_56FB30) and returns 1.  Contrast with AnimsBankMount
+//  (sub_61B730): the archive manager slot is taken from the record's +0x28 VFS
+//  object directly (not GetArchiveSlot), the SSO wide-string name block is NOT
+//  reset after the slot-10 dispatch, the slot's slot-2 release is NOT repeated
+//  after the dispatch, and the record-array append's this = &record + 0x2C
+//  (not +0x28).  The deep leaves (sub_1806060 / sub_56FB30 -- the bank lookup /
+//  record-array append) are [remaining stubs];
+//  in this build the bank handle is 0 so the whole slot-10 dispatch block is
+//  dormant (identical to the no-op tail the original falls through to).
+//  The original is a cdecl function with a __security_cookie prologue, this
+//  in ECX for the slot-10 dispatch.  [NOT byte-identical] placement-dependent
+//  (the E8 calls to GetVfsArchiveCollection / LookupBnk / LHFree / the stubbed
+//  leaves + the __security_cookie prologue).
+//  IDA renamed sub_18EC4D0 -> SpeechBankMountCallback.
 static unsigned char SpeechBankMountCallback(int entry, int record)
 {
-    (void)entry; (void)record; return 1;
+    //  the 36-byte resolved wide string the per-entry load builds (the out
+    //  block -- a separate block from the record's path slot)
+    F3WString dest;
+    memset(&dest, 0, sizeof(dest));
+    //  the path = the record's wide string (the per-entry load's source)
+    F3WString *src = (F3WString *)record;
+
+    GetVfsArchiveCollection();                                     // the collection
+
+    //  the per-entry VFS load: hash the path, look the entry up in the
+    //  collection, and write the resolved wide string into the dest block.
+    VfsEntryLoad(GetVfsArchiveCollection(), (void **)&dest, entry, src);   // sub_180D3F0
+
+    DWORD slotOut = 0;
+    DWORD v2 = (DWORD)LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)&dest,
+                                (DWORD)((DWORD *)record)[0x24 / 4]);   // sub_1806060 [remaining stub]
+    DWORD v10 = v2;
+
+    if (v2 != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)v2)[1])((void *)v2);   // the bank handle's slot 1 (AddRef)
+    if (slotOut != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)slotOut)[2])((void *)slotOut);   // the slot's slot 2 (Release)
+
+    if (v2 != 0)
+    {
+        //  the record's +0x28 VFS object (the vt-10 dispatch this) -- dead
+        //  in this build (the VFS object is dormant, the success path is
+        //  never reached).  Faithful reproduction.
+        DWORD v3 = (DWORD)((DWORD *)record)[0x28 / 4];
+
+        //  the wide-string name block (v6): pre-seed the empty SSO layout
+        //  (cap 7 / len 0 / SSO word 0).
+        BYTE nameBlock[36];
+        memset(nameBlock, 0, sizeof(nameBlock));
+        *(WORD *)(nameBlock + 0x04) = 0;
+        ((DWORD *)nameBlock)[0x14 / 4] = 0;                            // len = 0
+        ((DWORD *)nameBlock)[0x18 / 4] = 7;                            // cap = 7
+
+        //  the slot-10 ("add archive") thiscall dispatch on the VFS object --
+        //  dead in this build (the VFS object is null, the success path is
+        //  never reached).  Faithful reproduction.
+        typedef void (__thiscall *F3ArchiveAddArchiveFn)(void *this_, DWORD handle,
+                                                         F3WString *name, int f1, int f2);
+        F3ArchiveAddArchiveFn fn = (F3ArchiveAddArchiveFn)F3_VT((void *)(DWORD)v3)[10];
+        fn((void *)(DWORD)v3, v2, (F3WString *)nameBlock, 2, 1);
+
+        if (((DWORD *)nameBlock)[0x18 / 4] >= 8)
+            LHFree((void *)((DWORD *)nameBlock)[0x04 / 4]);
+
+        RecordArrayAppend((DWORD *)((BYTE *)record + 0x2C), &v10);              // sub_56FB30 [remaining stub]
+        if (v10 != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)v10)[2])((void *)v10);   // the record's slot 2 (Release)
+    }
+
+    //  the tail: the original reads the 36-byte out block's cap field
+    //  (+0x18) and frees the block's +0x04 pointer when it is >= 8 -- the
+    //  same idiom as OutBlockDtor.
+    if (dest.cap >= 8)
+        LHFree((void *)dest.u.ptr);
+
+    return 1;
 }
 
-//  sub_575FD0 -- the tail tree-walk over the 0x20FD164/0x20FD168 collection
-//  range.  Deep dependency chain -- out of scope.  Stub.  [remaining stub]
-static int Sub_575FD0(int a1, int a2, int a3, int a4, int a5, int a6)
+//  CollectionRangeWalk  (sub_575FD0, 0x575FD0 - 0x576138)  -- the tail tree-walk
+//  over the 0x20FD164/0x20FD168 collection range: a recursive two-way partition
+//  over the a1 8-byte slots (a4 = begin, a6 = end) -- the range is split at its
+//  midpoint (CollectionRangePartition), and the larger half is re-entered
+//  recursively (the a3/v14 and a4/v15 out-struct words) until the remaining
+//  range shrinks to the small-range threshold (result <= 32), at which point
+//  the remaining range is consumed (CollectionRangeConsume, sub_576EC0 -- the
+//  refcount/dispatch tail).  When the walk runs out of slots (a1 <= 0), the
+//  final small range is tail-consumed (CollectionRangeConsumeTail,
+//  sub_576E70) after a second-stage per-half population (CollectionRangePopulate,
+//  sub_576DE0) runs when the remaining span still exceeds 8 bytes.  Returns the
+//  remaining-range size in slots (or the consumed value from sub_576EC0 when the
+//  threshold is reached).
+//  The four deep leaves (CollectionRangePartition = sub_576640,
+//  CollectionRangeConsume = sub_576EC0, CollectionRangePopulate = sub_576DE0,
+//  CollectionRangeConsumeTail = sub_576E70) are [remaining stub] -- their
+//  transitive chains (sub_576C60 / sub_5775F0 / sub_576480 / sub_577280 /
+//  sub_577160 / sub_577430 and the leaves behind them) are out of scope, so the
+//  recursive structure is reproduced faithfully with the leaves stubbed.
+//  [NOT byte-identical] placement-dependent (the E8 calls to the five leaves
+//  + the recursion + the __security_cookie prologue).
+static int CollectionRangeWalk(int a1, int a2, int a3, int a4, int a5, int a6);
+
+//  CollectionRangePartition  (sub_576640, 0x576640 - 0x5768C5)  -- the 4-word
+//  out-struct partition of the [a4, a6) range: splits the range at its midpoint
+//  through the sub_576C60 leaf and writes out = {a3, left, a3, right} (the
+//  left/right halves as pointers) and returns out.  Deep dependency chain
+//  (sub_576C60, sub_5775F0) -- out of scope.  Stub.  [remaining stub]
+static DWORD *CollectionRangePartition(DWORD *out, int a2, int a3, char *a4, int a5, char *a6)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 0;
+    (void)a2; (void)a4; (void)a5; (void)a6;
+    if (out != NULL)
+    {
+        out[0] = (DWORD)a3;   // the out-struct's unchanged a3 tag
+        out[1] = 0;           // the left-half pointer (unknown: the leaf is stubbed)
+        out[2] = (DWORD)a3;   // the out-struct's unchanged a3 tag
+        out[3] = 0;           // the right-half pointer (unknown: the leaf is stubbed)
+    }
+    return out;
+}
+
+//  CollectionRangeConsume  (sub_576EC0, 0x576EC0 - 0x576FEE)  -- the
+//  remaining-range consumer: walks the [a3, a5) slot range, refcounts the
+//  per-entry shared objects (_InterlockedIncrement at [v+4]), runs the
+//  re-dispatch chain (sub_576480 / sub_577280) and decrements the refcount back
+//  (_InterlockedDecrement).  Deep dependency chain (sub_576480, sub_577280) --
+//  out of scope.  Stub.  [remaining stub]
+static int CollectionRangeConsume(int a1, int a2, unsigned int *a3, int a4, unsigned int *a5)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return 0;
+}
+
+//  CollectionRangePopulate  (sub_576DE0, 0x576DE0 - 0x576E6C)  -- the
+//  second-stage per-half population: iterates the middle of the [a3, a5) span
+//  down from ((a5 - a3) >> 3) / 2 to 1, bumping the refcount of each entry's
+//  shared object (_InterlockedIncrement at [v+4]) and dispatching the
+//  sub_577160 worker.  Deep dependency chain (sub_577160, sub_576480,
+//  sub_577380) -- out of scope.  Stub.  [remaining stub]
+static int CollectionRangePopulate(int a1, int a2, int a3, int a4, int a5)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return 0;
+}
+
+//  CollectionRangeConsumeTail  (sub_576E70, 0x576E70 - 0x576EB9)  -- the tail
+//  consume: iterates the [a3, a5) span down to the 8-byte threshold, dispatching
+//  the sub_577430 worker for each step.  Deep dependency chain (sub_577430,
+//  sub_574D10) -- out of scope.  Stub.  [remaining stub]
+static int CollectionRangeConsumeTail(int a1, int a2, int a3, int a4, int a5)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return 0;
+}
+
+//  CollectionRangeWalk (sub_575FD0, 0x575FD0 - 0x576138)  -- the tail tree-walk
+//  over the 0x20FD164/0x20FD168 collection range (see above).  Faithful
+//  reproduction of the recursive structure with the deep leaves stubbed.
+//  [NOT byte-identical] placement-dependent (the E8 calls to the four deep
+//  leaves + the recursion + the __security_cookie prologue).
+static int CollectionRangeWalk(int a1, int a2, int a3, int a4, int a5, int a6)
+{
+    int v6 = a6;
+    int v7 = a4;
+    int result = (a6 - a4) >> 3;
+
+    //  the initial small-range test (result <= 32): the small range is
+    //  consumed directly by the refcount/dispatch tail.
+    if (result <= 32)
+        goto label_7;
+
+    while (a1 > 0)
+    {
+        int out0 = 0, out1 = 0, out2 = 0, out3 = 0;
+        DWORD *out = (DWORD *)&out0;
+        //  the 4-word out-struct partition of the [v7, v6) range
+        CollectionRangePartition(out, a2, a3, (char *)v7, a5, (char *)v6);
+        int v12 = out0;                      // the left-half wrap (out[0])
+        int v13 = out1;                      // the left-half pointer (out[1])
+        int v14 = out2;                      // the right-half wrap (out[2])
+        int v15 = out3;                      // the right-half pointer (out[3])
+        int v10 = v13;                       // the left-half pointer
+        int v11 = v15;                       // the right-half pointer
+
+        a1 = a1 / 2 / 2 + a1 / 2;
+
+        if ((int)((v13 - a4) & 0xFFFFFFF8u) >= (int)((a6 - v15) & 0xFFFFFFF8u))
+        {
+            //  the left half is larger: re-enter from the left partition
+            CollectionRangeWalk(a1, a2, v14, v15, a5, a6);
+            v7 = a4;                        // the range stays anchored at a4
+            a5 = v12;
+            v6 = v10;                       // the left-half pointer
+            a6 = v10;
+        }
+        else
+        {
+            //  the right half is larger: re-enter from the right partition
+            CollectionRangeWalk(a1, a2, a3, a4, v12, v13);
+            v6 = a6;
+            v7 = v11;
+            a3 = v14;
+            a4 = v11;
+        }
+
+        result = (v6 - v7) >> 3;
+
+        //  the small-range re-test: once the remaining span is small enough,
+        //  consume it directly.
+        if (result <= 32)
+            goto label_7;
+    }
+
+    //  the walk ran out of slots (a1 <= 0): the final range is tail-consumed
+    if ((int)((v6 - v7) & 0xFFFFFFF8u) > 8)
+    {
+        CollectionRangePopulate(a2, a3, v7, a5, v6);
+        v6 = a6;
+        v7 = a4;
+    }
+
+    return CollectionRangeConsumeTail(a2, a3, v7, a5, v6);
+
+label_7:
+    if (result > 1)
+        return CollectionRangeConsume(a2, a3, (unsigned int *)v7, a5, (unsigned int *)v6);
+    return result;
 }
 
 static int GlobalVfsRegistration(char ***a1)
@@ -9785,7 +10517,7 @@ static int GlobalVfsRegistration(char ***a1)
     if (str.cap >= 8)
         LHFree((void *)str.u.ptr);
 
-    // 6. the file-subsystem mount collection (sub_18EC4D0 -- stubbed)
+    // 6. the file-subsystem mount collection (SpeechBankMountCallback -- implemented)
     void *fs = GetFileSubsystem(0);                       // sub_1801C20
     void *entry = 0;
     FileSubsysMountCollection(fs, &entry,
@@ -9797,12 +10529,14 @@ static int GlobalVfsRegistration(char ***a1)
     // 7. the vt[6] collection-iterator loop -- dormant in this build: the
     //    fresh VFS carries a placeholder vtable, so the original's vt[6]
     //    dispatch (the collection iterator) cannot be performed safely.  The
-    //    per-entry vt[4] walk, the per-entry refcount chain, and the sub_18EC4D0
-    //    mount callback are all dormant for the same reason.
+    //    per-entry vt[4] walk and the per-entry refcount chain are all
+    //    dormant for the same reason; the mount callback (SpeechBankMountCallback)
+    //    runs against the dormant archive slot.
 
-    // 8. the tail tree-walk (sub_575FD0) over the empty collection range
-    Sub_575FD0((g_dword_20FD168 - g_dword_20FD164) >> 3, 0, 0,
-               g_dword_20FD164, 0, g_dword_20FD168);
+    // 8. the tail tree-walk (CollectionRangeWalk, sub_575FD0) over the empty
+    //  collection range
+    CollectionRangeWalk((g_dword_20FD168 - g_dword_20FD164) >> 3, 0, 0,
+                        g_dword_20FD164, 0, g_dword_20FD168);
 
     // 9. the collection release -- skipped (the collection is unavailable)
 
@@ -9943,17 +10677,138 @@ static int BlocksEqual(F3SharedBuffer *a, F3SharedBuffer *b)
     return (a->length == b->length) && (strcmp(a->data, b->data) == 0);
 }
 
-// sub_1893EB0 (0x1893EB0 - 0x1893EB0)  [remaining stub] -- the wide-load block
-// build over the wide-load state slot (the SetSharedSlot / vftable dispatch /
-// heap-table free chain is out of scope).  Writes 0 into the out slot.
-static void sub_1893EB0(F3SharedBuffer **out, int a2)
-{ (void)a2; *out = 0; }
+// BuildWideLoadBlock  (0x1893EB0 - 0x1893FAE)  -- build the wide-load block
+// over the wide-load state slot: build a temp "\r\n" shared block, dispatch
+// the stream-object build (sub_1893DA0 -- [remaining stub]), publish the built
+// block into the out slot via SetSharedSlot, free the stream's data buffer
+// through the heap table, release the temp block (InterlockedDecrement at
+// +12, SharedBufferFree on zero), drop the live-slot counter, and return the
+// out slot.  [NOT byte-identical] placement-dependent (relative calls to
+// SetSharedSlot / SharedBufferFree / LHFree + the InterlockedDecrement IAT
+// slots).  The deep stream-object build (sub_1893DA0 and its chain -- the
+// set-stream-object/vftable-dispatch/heap-table machinery) is out of scope and
+// left as the documented [remaining stub], so the stream object's fields stay
+// null in this build and the out slot receives null (the dormant-path
+// behavior the wide-load consumer relies on).
+static F3SharedBuffer **BuildWideLoadBlock(F3SharedBuffer **out, int a2)
+{
+    (void)a2;
 
-// sub_1891540 (0x1891540 - 0x1891540)  [remaining stub] -- the 4-byte element
-// load over the 40-byte stream object (the memcpy / vtable dispatch chain is
-// out of scope).  Writes 0 into the out slot.
-static int sub_1891540(void *this_, DWORD *out, int a3)
-{ (void)this_; (void)a3; *out = 0; return 0; }
+    // the temp "\r\n" block (the first SetSharedSlot of the original)
+    F3SharedBuffer *tmp = 0;
+    SetSharedSlot(&tmp, "\r\n", -1);
+
+    // the stream-object build (sub_1893DA0) -- [remaining stub]
+    // (the wide-load state slot's fields stay null in this build)
+    char *data_ptr = 0;
+
+    // publish the built block into the out slot (the trailing SetSharedSlot)
+    SetSharedSlot(out, data_ptr, -1);
+
+    // free the stream's data buffer through the heap table
+    if (data_ptr != 0)
+        LHFree(data_ptr);
+
+    // release the temp block (InterlockedDecrement at +12, SharedBufferFree on zero)
+    if (tmp != 0)
+    {
+        if (InterlockedDecrement(&tmp->refcount) <= 0 && tmp != 0)
+            SharedBufferFree(tmp);
+        tmp = 0;
+    }
+
+    InterlockedDecrement(&g_Addend);
+    return out;
+}
+
+//  StreamBufferRead  (0x1891540 - 0x189162D)  -- the internal stream-buffer
+//  reader over the 40-byte NFile::CFileDataInputStream object: copies up to
+//  a3 bytes from the internal read buffer (+0x0C buffer pointer / +0x14 byte
+//  count) into a2, draining the window as it copies.  When the buffer is
+//  empty (+0x14 <= 0) it first consults the request-check slot (vt[8], the
+//  request must fit the +0x24 buffer size) and drains everything that fits
+//  in the first copy; on the non-empty path it dispatches the refill slot
+//  (vt[7], which rewrites the +0x0C buffer pointer and the +0x14 byte count
+//  through the out-params) and copies the refilled bytes in a loop, advancing
+//  the data pointer / shrinking the count / accumulating the +0x04 counter
+//  each iteration.  When the request-check slot returns 0 the give-up slot
+//  (vt[9]) is invoked and the object's +0x04/+0x14/+0x0C/+0x10 fields are
+//  reset (+0x04 accumulates the request as "v7 + previous count") / the
+//  function returns 0.  The function returns 0 on the success path (after
+//  the copy satisfied the request) and a negative / zero remainder otherwise;
+//  callers ignore the return value.  [NOT byte-identical] placement-dependent
+//  (the E8 memcpy / vtable dispatches / the recursion).
+static int StreamBufferRead(void *this_, void *a2, int a3)
+{
+    DWORD *o = (DWORD *)this_;
+    void **vt = (void **)(DWORD)o[0];                       // the vtable
+    char *dst = (char *)a2;
+    int v6 = (int)o[5];                                     // +0x14: the remaining buffer bytes
+    int v7;                                                 // the remaining request
+    if (v6 <= 0)
+    {
+        v7 = a3;
+    }
+    else
+    {
+        int v13 = a3 - v6;
+        memcpy(a2, (void *)o[3], v6);                       // the current buffer contents
+        o[3] = (DWORD)((BYTE *)o[3] + v6);                  // +0x0C: advance the data pointer
+        o[5] = (DWORD)((int)o[5] - v6);                     // +0x14: drain
+        o[1] += v6;                                         // +0x04: the counter
+        dst = (char *)a2 + v6;
+        v7 = v13;
+        a3 = v13;
+    }
+
+    int result = (int)((int (__thiscall *)(DWORD *, int))vt[8])(o, v7);
+    if ((BYTE)result != 0)
+    {
+        if (v7 > 0)
+        {
+            while (1)
+            {
+                o[4] = o[1];                                // +0x10 = +0x04
+                ((void (__thiscall *)(DWORD *, DWORD *, int *))vt[7])(o, (DWORD *)((BYTE *)o + 12), (int *)&o[5]);
+                int *v10 = (int *)&o[5];
+                if ((int)o[5] >= v7)
+                    v10 = &a3;
+                int v11 = *v10;                              // the bytes to consume
+                if (*v10 > (int)o[5])
+                {
+                    // the recursive consume (dead path: *v10 > o[5] is never
+                    // true in this layout -- v10 is either &o[5] with *v10 ==
+                    // o[5], or &a3 with o[5] >= a3).
+                    StreamBufferRead(o, dst, v11);
+                }
+                else
+                {
+                    memcpy(dst, (void *)o[3], v11);
+                    o[3] = (DWORD)((BYTE *)o[3] + v11);      // +0x0C: advance
+                    o[5] = (DWORD)((int)o[5] - v11);         // +0x14: drain
+                    o[1] += v11;                             // +0x04: the counter
+                }
+                result = a3 - v11;
+                dst += v11;
+                a3 = result;
+                if (result <= 0)
+                    break;
+                v7 = a3;
+            }
+        }
+    }
+    else
+    {
+        int v14 = (int)o[1];                                 // +0x04: the counter snapshot
+        ((void (__thiscall *)(DWORD *, char *, int))vt[9])(o, dst, v7);
+        o[1] = (DWORD)(v7 + v14);                            // +0x04: accumulate the request
+        o[5] = 0;                                            // +0x14
+        o[3] = 0;                                            // +0x0C
+        o[4] = 0;                                            // +0x10
+        return 0;
+    }
+    return result;
+}
 
 // sub_19230E0 / sub_1913F40 / sub_1913690 / sub_1912E10 / sub_19124C0 (the
 // wide-load dispatch chain over the stream object)  [remaining stubs] -- the
@@ -9983,7 +10838,7 @@ static void WideLoadStreamWork(DWORD *o, F3SharedBuffer *v3)
     if (v4 < 4)
     {
         element = 0;
-        sub_1891540(o, &element, 4);                             // sub_1891540 [remaining stub]
+        StreamBufferRead(o, &element, 4);                             // StreamBufferRead (0x1891540)
     }
     else
     {
@@ -10022,8 +10877,8 @@ static void WideLoadStreamWork(DWORD *o, F3SharedBuffer *v3)
 
 //  WideLoadStream  (0x1922280 - 0x19223F2)  -- the wide-load step over the
 //  40-byte NFile::CFileDataInputStream object (the dword_20FC310 state read
-//  + the sub_1893EB0 block build + SharedBufferBlocksEqual + the 4-byte
-//  element consumption (sub_1891540) + the byte-swap on the +0x18 flag + the
+//  + the BuildWideLoadBlock block build + SharedBufferBlocksEqual + the 4-byte
+//  element consumption (StreamBufferRead) + the byte-swap on the +0x18 flag + the
 //  five sub-dispatch chain (sub_19230E0 / sub_1913F40 / sub_1913690 / sub_1912E10 /
 //  sub_19124C0) + the sub_5493E0 owner-list cleanup over dword_1DB113C + the
 //  freshly-built block's refcount drop).  The original is __thiscall + retn 0
@@ -10033,14 +10888,14 @@ static void WideLoadStreamWork(DWORD *o, F3SharedBuffer *v3)
 //  -> null), take the null-return path (or, when the freshly-built block still
 //  equals the stored one, the field-consuming path with a dormant swizzle),
 //  and drop the live-slot counter.  [NOT byte-identical] placement-dependent
-//  (the E8 calls to sub_1893EB0 / sub_1891540 / the dispatch chain / sub_5493E0
+//  (the E8 calls to BuildWideLoadBlock / StreamBufferRead / the dispatch chain / sub_5493E0
 //  + the InterlockedDecrement IAT slot + the high-VA globals).
 static LONG WideLoadStream(void *this_)
 {
     DWORD *o = (DWORD *)this_;
     LONG v2 = (g_dword_20FC310 != 0) ? (LONG)*(DWORD *)((BYTE *)g_dword_20FC310 + 4) : 0;
     F3SharedBuffer *v9 = 0;
-    sub_1893EB0(&v9, v2);                                        // sub_1893EB0 [remaining stub]
+    BuildWideLoadBlock(&v9, v2);                                 // 0x1893EB0
     F3SharedBuffer *v3 = v9;                                     // the built block (for the refcount drop)
     g_dword_1DB1114 = 0;
     if ((F3SharedBuffer *)v9 != g_dword_20FC310)
@@ -10266,7 +11121,7 @@ static void *FileDataInputStreamCtor(void *stream, void *legacyFile, int size)
 // the StreamWindowAdvance
 // window-advance helper (0x1891170).  The wide-load step (WideLoadStream, 0x1922280)
 // is implemented
-// here -- its deep dispatch chain (sub_1893EB0 / sub_1891540 / sub_19230E0 /
+// here -- its deep dispatch chain (BuildWideLoadBlock / StreamBufferRead / sub_19230E0 /
 // sub_1913F40 / sub_1913690 / sub_1912E10 / sub_19124C0 / sub_5493E0) is [remaining
 // stub]s, so the stream-consuming path stays dormant.  The stream-object finalize
 // step (FileDataInputStreamDtor, 0x18917A0) is implemented.  The stream object is
@@ -10351,14 +11206,70 @@ static DWORD *FindBankCacheEntry(void *obj, DWORD *out, const int *hash)
     return out;
 }
 
-//  sub_624FA0  (0x624FA0 - 0x625019)  [remaining stub] -- the bank-cache node
-//  init: the LHAlloc(4) self-ref block (*block = the this pointer, this[0] = the
-//  block), the BankCacheSlotReinit capacity reset over the (v16[4] - v16[3]) >> 2
-//  count, and the sub_621AD0 node copy.  Deep dependency chain (sub_621AD0) -- out
-//  of scope; the this pointer is kept unchanged.  [remaining stub]
-static DWORD *sub_624FA0(DWORD *this_block, DWORD *owner_wrapper)
+//  BankCacheSlotReinit (0x571BB0) is defined below this block (the bank-cache
+//  slot helper cluster); forward-declare it for the capacity reset.
+static char BankCacheSlotReinit(DWORD *obj, unsigned int count);
+
+//  BankCacheNodeCopy  (0x621AD0 - 0x621B0E)  -- the bank-cache node range copy:
+//  for each source element (src .. srcEnd), store the pointer into the
+//  destination and AddRef it through its vtable slot 1 (vt+4).  The (src == srcEnd)
+//  early-out returns the destination unchanged.  Faithful to the disasm: dest may
+//  be null (the copy is skipped, only the counters advance).  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls to the vt[1]
+//  dispatch).
+static DWORD *BankCacheNodeCopy(DWORD *src, DWORD *srcEnd, DWORD *dest)
 {
-    (void)this_block; (void)owner_wrapper;
+    DWORD *v3 = src;
+    if (v3 == srcEnd)
+        return dest;
+    DWORD *v4 = dest;
+    do
+    {
+        if (v4 != 0)
+        {
+            DWORD v5 = *v3;
+            *v4 = v5;
+            if (v5 != 0)
+                ((void (WINAPI *)(void *))F3_VT((void *)v5)[1])((void *)v5);   // AddRef the source
+        }
+        ++v3;
+        ++v4;
+    }
+    while (v3 != srcEnd);
+    return v4;
+}
+
+//  BankCacheNodeInit  (0x624FA0 - 0x625019)  -- the bank-cache node init: the
+//  LHAlloc(4) self-ref block (block[0] = this, this[0] = block; NULL -> this[0] = 0),
+//  the BankCacheSlotReinit capacity reset over the (src[4] - src[3]) >> 2 count,
+//  the validity checks on the (src[3], src[4]) range, and the BankCacheNodeCopy
+//  node copy over the range.  [NOT byte-identical] placement-dependent (the
+//  relative E8 calls to LHAlloc / BankCacheSlotReinit / BankCacheNodeCopy / the
+//  F3InvalidParam dispatch).
+static DWORD *BankCacheNodeInit(DWORD *this_block, DWORD *src)
+{
+    DWORD *block = (DWORD *)LHAlloc(4);
+    if (block != 0)
+    {
+        block[0] = (DWORD)this_block;
+        this_block[0] = (DWORD)block;
+    }
+    else
+    {
+        this_block[0] = 0;
+    }
+
+    DWORD srcStart = src[3];
+    DWORD srcEnd = src[4];
+    unsigned int count = (unsigned int)(srcEnd - srcStart) >> 2;
+    if (BankCacheSlotReinit(this_block, count) != 0)
+    {
+        if (srcStart > srcEnd)
+            F3InvalidParam();
+        if (srcStart > srcEnd)
+            F3InvalidParam();
+        this_block[4] = (DWORD)BankCacheNodeCopy((DWORD *)srcStart, (DWORD *)srcEnd, (DWORD *)this_block[3]);
+    }
     return this_block;
 }
 
@@ -10375,7 +11286,7 @@ static DWORD *sub_626AA0(void *obj, DWORD *out_block, DWORD *a2, DWORD *a3, DWOR
 }
 
 //  UpdateBankCacheEntry  (0x626D20 - 0x626EB2)  -- the bank-cache update (the
-//  +0xC8 sub-object tree insert: the 4-byte owner wrapper, the sub_624FA0 node
+//  +0xC8 sub-object tree insert: the 4-byte owner wrapper, the BankCacheNodeInit node
 //  init, the sub_626AA0 node build, the BankCacheRangeRelease + LHFree release
 //  idioms).  The write-side sibling of FindBankCacheEntry (0x622E70): walks the
 //  wide-string hash over the hash-keyed red-black tree (the dword at +0x0C of each
@@ -10383,10 +11294,10 @@ static DWORD *sub_626AA0(void *obj, DWORD *out_block, DWORD *a2, DWORD *a3, DWOR
 //  immediately when the tree is empty) and, when the walk lands on the block or
 //  the hash does not fit the current use, rebuilds the cache node: the 4-byte
 //  owner wrapper (LHAlloc(4), *wrapper = &v16, v16[0] = wrapper, self-referenced,
-//  freed at the end), the sub_624FA0 node init, the sub_626AA0 node build, the
+//  freed at the end), the BankCacheNodeInit node init, the sub_626AA0 node build, the
 //  re-zero + LHFree idioms, and the final validity checks.  [NOT byte-identical]
 //  placement-dependent (the relative E8 calls to LHAlloc / LHFree /
-//  BankCacheRangeRelease / sub_624FA0 / sub_626AA0 + the __security_cookie
+//  BankCacheRangeRelease / BankCacheNodeInit / sub_626AA0 + the __security_cookie
 //  prologue).
 static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
 {
@@ -10418,7 +11329,7 @@ static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
     if (node == block || (unsigned int)hash < (unsigned int)node[3])
     {
         // === the owner wrapper (the 4-byte self-ref block, freed at the end) ===
-        DWORD v16[4] = { 0, 0, 0, 0 };
+        DWORD v16[5] = { 0, 0, 0, 0, 0 };
         DWORD *v9 = (DWORD *)LHAlloc(4);
         if (v9 != 0)
         {
@@ -10426,14 +11337,14 @@ static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
             v16[0] = (DWORD)v9;
         }
 
-        // === the this block (the block sub_624FA0 fills; this = &thisBlock) ===
+        // === the this block (the block BankCacheNodeInit fills; this = &thisBlock) ===
         DWORD thisBlock[5] = { 0, 0, 0, 0, 0 };
 
         // === the out-param slot (passed to sub_626AA0 as a4) + the hash slot ===
         DWORD outParam = 0;                      // the out-param (the disasm's [esp+0x2C] slot)
         DWORD hashSlot = (DWORD)hash;            // the hash slot (the disasm's [esp+0x30] slot)
 
-        sub_624FA0(thisBlock, v16);              // the node init [remaining stub]
+        BankCacheNodeInit(thisBlock, v16);              // the node init
 
         DWORD outBlock[2] = { 0, 0 };            // the out-block (a1) -- overwritten by sub_626AA0
         sub_626AA0(sub, outBlock, v7, node, &outParam);  // the node build [remaining stub]
@@ -10727,50 +11638,343 @@ static void MountLipsyncBank(void *obj, F3WString *ws, int a3)
     }
 }
 
-//  sub_180D3F0 (0x180D3F0 - 0x180D571) -- the per-entry VFS load: hash the path
-//  (GetWideStringHash / sub_56DFD0), look the entry up in the archive collection
-//  (sub_180F0E0 tree search), and, when the entry is a matching data entry,
-//  dispatch the matched provider's reload (the provider vtable slot 4, thiscall:
-//  (entry, providerIndex, ...)) with the provider's own ref handling.  Deep
-//  dependency chain (GetWideStringHash / sub_180F0E0 / sub_18014F0 / sub_56E080
-//  / GetFileSubsystem / GetArchiveSlot / the provider vtable dispatch) -- out of
-//  scope.  Stub.  [remaining stub]
+//  VfsEntryLoad  (0x180D3F0 - 0x180D571)  -- the per-entry VFS load: hash the
+//  path (GetWideStringHash / sub_56DFD0), look the entry up in the archive
+//  collection (VfsCollectionTreeSearch / sub_180F0E0 tree search), and -- when
+//  the entry matches a data entry -- dispatch the matched provider's reload
+//  (the archive-manager vtable slot 12, thiscall: (archive, wide-string)) with
+//  the provider's own ref handling (the archive handle is AddRef'd through
+//  GetArchiveSlot and released through vtable slot 2).  The reload writes the
+//  wide string into the out block and returns the out pointer; every other
+//  path falls through to the shared wide-string tail (the SSO-layout reset +
+//  SpeechBankWideAssign + the e1/e2 copy).  IDA renamed sub_180D3F0 ->
+//  VfsEntryLoad.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  GetWideStringHash / VfsCollectionTreeSearch / GetFileSubsystem /
+//  FileSubsysEntrySearch / GetArchiveSlot / SpeechBankWideAssign + the vtable
+//  dispatches + the __security_cookie prologue of the callee).
+//  forward declarations -- VfsCollectionTreeSearch (sub_180F0E0) and
+//  FileSubsysEntrySearch (sub_18014F0) are defined further down the file.
+static void *VfsCollectionTreeSearch(void *collection, DWORD *out, int *hash);
+static int FileSubsysEntrySearch(void *fileSubsystem, void *entry);
+
+static void *VfsEntryWriteWideString(void *out, F3WString *src);
+
+//  VfsEntryWriteWideString  (0x56E080 - 0x56E0B8)  -- the per-entry VFS load's
+//  wide-string writer: reset the SSO layout (cap 7 / len 0 / SSO word 0),
+//  assign the source wide string into the out block (SpeechBankWideAssign),
+//  copy the source's e1/e2 words (+0x1C / +0x20) into the block, and return
+//  the out pointer.  IDA renamed sub_56E080 -> VfsEntryWriteWideString.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  SpeechBankWideAssign).
+static void *VfsEntryWriteWideString(void *out, F3WString *src)
+{
+    DWORD *o = (DWORD *)out;
+    o[0x18 / 4] = 7;                            // cap = 7
+    o[0x14 / 4] = 0;                            // len = 0
+    *(WORD *)((BYTE *)o + 0x04) = 0;            // the SSO buffer word = 0
+    SpeechBankWideAssign((F3WString *)out, src, 0, 0xFFFFFFFFu);
+    o[0x1C / 4] = ((DWORD *)src)[7];            // e1
+    o[0x20 / 4] = ((DWORD *)src)[8];            // e2
+    return out;
+}
+
 static void *VfsEntryLoad(void *collection, void **out, int a2, F3WString *path)
 {
-    (void)collection; (void)a2; (void)path;
-    *out = 0;
-    return out;
+    int hash = GetWideStringHash(path);            // sub_56DFD0
+
+    // the tree search (sub_180F0E0): the root wrapper in slot 0, the found node
+    // (or the sentinel) in slot 1
+    DWORD search[2] = { 0, 0 };
+    VfsCollectionTreeSearch(collection, search, &hash);   // sub_180F0E0
+
+    DWORD *wrapper = (DWORD *)((DWORD *)collection)[0];
+    if (search[0] == 0 || search[0] != (DWORD)wrapper)
+        F3InvalidParam();                         // __invalid_parameter_noinfo (no return)
+
+    DWORD *found = (DWORD *)search[1];
+    DWORD *sentinel = (DWORD *)((DWORD *)collection)[6];
+
+    F3WString *v4 = path;
+
+    if (found != sentinel)
+    {
+        // slow path -- the tree search found a node
+        DWORD *v7 = (DWORD *)search[0];
+        if (v7 == 0)
+            F3InvalidParam();
+        v7 = (DWORD *)*v7;     // the root wrapper's content = the collection pointer
+        if (found == (DWORD *)v7[6])
+            F3InvalidParam();  // found == sentinel (unreachable)
+
+        void *FileSubsystem = GetFileSubsystem(found);   // sub_1801C20
+        int v13 = FileSubsysEntrySearch(FileSubsystem, (void *)(DWORD)a2);   // sub_18014F0
+
+        if (v13 != 0)
+        {
+            // the matching data entry: bound check, then the reload dispatch
+            unsigned int v12 = (unsigned int)((DWORD *)found)[7];   // the wide-string address
+            if (v12 > ((DWORD *)found)[8])
+                F3InvalidParam();
+            DWORD *v13p = (DWORD *)((DWORD *)found)[4];
+            if (v13p == 0)
+                F3InvalidParam();
+            v13p = (DWORD *)*v13p;
+            if (v12 >= v13p[4])
+                F3InvalidParam();
+            F3SharedBuffer **slot = GetArchiveSlot((F3SharedBuffer **)&a2);   // sub_180AC90
+            DWORD archive = *(DWORD *)slot;      // the archive handle written into a2
+            typedef int (__thiscall *EntryReload12Fn)(void *self, unsigned int idx);
+            int v15 = ((EntryReload12Fn)F3_VT((void *)archive)[12])((void *)archive, v12);
+            if (a2 != 0)
+                ((void (__stdcall *)(int))F3_VT((void *)(DWORD)a2)[2])(a2);   // the archive's slot 2 (stdcall)
+            if (v15 != 0)
+            {
+                return VfsEntryWriteWideString((void *)out, (F3WString *)(DWORD)v12);  // sub_56E080(out, v12)
+            }
+        }
+        else
+        {
+            // the not-found path: the 36-byte per-index walk
+            v4 = (F3WString *)(DWORD)((DWORD *)found)[7];
+            if ((unsigned int)v4 > ((DWORD *)found)[8])
+                F3InvalidParam();
+            DWORD *v17 = (DWORD *)((DWORD *)found)[4];
+            for (;;)
+            {
+                DWORD *v18 = (DWORD *)((DWORD *)found)[8];
+                if ((DWORD)((DWORD *)found)[7] > (DWORD)v18)
+                    F3InvalidParam();
+                DWORD *v19 = (DWORD *)((DWORD *)found)[4];
+                if (v17 == 0 || v17 != v19)
+                    F3InvalidParam();
+                if ((DWORD)v4 == (DWORD)v18)
+                {
+                    v4 = path;
+                    goto tail;
+                }
+                F3SharedBuffer **slot = GetArchiveSlot((F3SharedBuffer **)&a2);   // sub_180AC90
+                DWORD archive = *(DWORD *)slot;
+                DWORD *v21 = v17;
+                if (v21 == 0)
+                    F3InvalidParam();
+                v21 = (DWORD *)*v21;
+                if ((unsigned int)v4 >= v21[4])
+                    F3InvalidParam();
+                typedef int (__thiscall *EntryReload12Fn)(void *self, F3WString *src);
+                int v22 = ((EntryReload12Fn)F3_VT((void *)archive)[12])((void *)archive, v4);
+                if (a2 != 0)
+                    ((void (__stdcall *)(int))F3_VT((void *)(DWORD)a2)[2])(a2);   // the archive's slot 2 (stdcall)
+                if (v22 != 0)
+                    break;
+                if (v17 == 0)
+                    F3InvalidParam();
+                v21 = (DWORD *)*v17;
+                if ((unsigned int)v4 >= v21[4])
+                    F3InvalidParam();
+                v4 = (F3WString *)((BYTE *)v4 + 36);   // v4 += 18 wchars
+            }
+            // the break: the reload matched
+            if (v17 == 0)
+                F3InvalidParam();
+            DWORD *v17p = (DWORD *)*v17;
+            if ((unsigned int)v4 >= v17p[4])
+                F3InvalidParam();
+        }
+    }
+tail:
+    return VfsEntryWriteWideString((void *)out, v4);
 }
 
-//  sub_18A5490 (0x18A5490 - 0x18A5485) -- the 60-byte out-block builder:
-//  LHAlloc(60), then sub_18A53A0(a2), then the vtable-slot-1 dispatch on the
-//  result (+0x04, stdcall: (result)).  Deep dependency chain (sub_18A53A0) --
-//  out of scope.  Stub.  [remaining stub]
+//  CCompositeFileSystemAddRef  (0x5AFB70 - 0x5AFBAB)  -- forward declaration
+//  (the record vtable's slot 1; defined next to the vtable).
+static int WINAPI CCompositeFileSystemAddRef(void *obj);
+
+//  CCompositeFileSystem::`vftable' (0x1BF79F8 in the original) -- the vtable
+//  the +0x00 slot of the 60-byte record out-block carries.  The original is a
+//  10-slot vtable; only slot 1 (AddRef) is implemented in this build and it is
+//  the only slot RecordAllocBlock dispatches through.
+static void *g_CCompositeFileSystemVtable[10] = {
+    0,                                         // slot 0  (sub_5AFC10)
+    (void *)CCompositeFileSystemAddRef,        // slot 1  (sub_5AFB70)
+    0, 0, 0, 0, 0, 0, 0, 0                     // slots 2-9 (sub_5AFBB0 / sub_18A4F80 / sub_18A5110 / ...)
+};
+
+//  CCompositeFileSystemAddRef  (0x5AFB70 - 0x5AFBAB)  -- the record vtable's
+//  slot 1: the refcount increment at +0x04 (stdcall, one int arg, returns the
+//  new count).  Reproduced without the __security_cookie prologue (this build
+//  runs no stack-cookie check); the dispatch in RecordAllocBlock ignores the
+//  return value.
+static int WINAPI CCompositeFileSystemAddRef(void *obj)
+{
+    return (int)InterlockedIncrement((volatile LONG *)((DWORD *)obj + 1));
+}
+
+//  RecordBlockInit  (sub_18A53A0, 0x18A53A0 - 0x18A5405)  -- the block fill:
+//  installs the CCompositeFileSystem vftable at +0x00 (the original first
+//  stores the base CAddRelQueryImp<IFileSystem,...> vftable, which is
+//  immediately overwritten before any use -- not reproduced), zeroes +0x04,
+//  allocates a 4-byte self-referencing sub-block at +0x08 (its content is the
+//  address of the +0x08 slot), zeroes +0x14 / +0x18 / +0x1C, allocates a second
+//  4-byte self-referencing sub-block at +0x20 (its content is the address of
+//  the +0x20 slot), zeroes +0x2C / +0x30 / +0x34, stores a2 at +0x38, and
+//  returns the block.  __userpurge convention in the original (esi = the
+//  block, a2 on the stack, callee cleans 4); cdecl here.  [NOT byte-identical]
+//  placement-dependent (the high-VA vftable ref).
+static DWORD *RecordBlockInit(DWORD *block, int a2)
+{
+    block[0] = (DWORD)g_CCompositeFileSystemVtable;   // the final vftable
+    block[1] = 0;
+    block[2] = 0;
+    {
+        DWORD *w = (DWORD *)LHAlloc(4);
+        if (w != 0)
+        {
+            *w = (DWORD)(block + 2);
+            block[2] = (DWORD)w;
+        }
+    }
+    block[5] = 0;
+    block[6] = 0;
+    block[7] = 0;
+    block[8] = 0;
+    {
+        DWORD *w = (DWORD *)LHAlloc(4);
+        if (w != 0)
+        {
+            *w = (DWORD)(block + 8);
+            block[8] = (DWORD)w;
+        }
+    }
+    block[11] = 0;
+    block[12] = 0;
+    block[13] = 0;
+    block[14] = (DWORD)a2;
+    return block;
+}
+
+//  RecordAllocBlock  (sub_18A5490, 0x18A5490 - 0x18A54C5)  -- the 60-byte
+//  record out-block builder: LHAlloc(60), then the block fill (RecordBlockInit),
+//  then the vtable-slot-1 dispatch on the result (+0x04, stdcall: (result)).
+//  cdecl in the original; returns the out-pointer.  [NOT byte-identical]
+//  placement-dependent (the relative call to RecordBlockInit + the
+//  __security_cookie prologue of the callee).
 static void *RecordAllocBlock(void **out, int a2)
 {
-    (void)a2;
-    *out = 0;
+    DWORD *block = (DWORD *)LHAlloc(60);
+    if (block != 0)
+        block = RecordBlockInit(block, a2);
+    else
+        block = 0;
+    *out = (void *)block;
+    if (block != 0)
+        ((int (WINAPI *)(void *))F3_VT(block)[1])(block);   // the record's vtable slot 1
     return out;
 }
 
-//  sub_18A5410 (0x18A5410 - 0x18A5420) -- the 28-byte record-collection op: the
-//  region-bound sanity check, the vtable-slot-1 dispatch (+0x04, stdcall:
-//  (result)), the sub_5B6670 helper, and the vtable-slot-2 dispatch (+0x08).
-//  Deep dependency chain (sub_5B6670) -- out of scope.  Stub.  [remaining stub]
-static char RecordCollectionOp(void *handle, int a2)
+//  RecordTableOp  (sub_5B6670, 0x5B6670 - 0x5B66E4)  -- the record-table helper:
+//  reads the 60-byte record block's +0x08 slot (the edi argument) and the
+//  2-DWORD stack out-slot (+0x00 = the third argument, +0x04 = the bank
+//  handle), then mutates the block (+0x14/+0x18/+0x1C region slots) and writes
+//  the out-slot with the block's +0x08 wrapper block and the +0x14 slot (via
+//  the sub_5B7150 chain).  Deep dependency chain (sub_5B7150 / sub_5B8150 /
+//  sub_5B99E0) -- out of scope.  Stub.  [remaining stub]
+static void *RecordTableOp(DWORD *block2, DWORD *outSlot)
 {
-    (void)handle; (void)a2;
+    (void)block2; (void)outSlot;
     return 0;
 }
 
-//  sub_71BDF0 (0x71BDF0 - 0x71BDFE) -- the record-array walk: take the slot at
-//  +0 of the record, the [start, end) range of 28-byte entries, and the
-//  through-record-array dispatch (the sub_71BD50 helper).  Deep dependency
-//  chain (sub_71BD50) -- out of scope.  Stub.  [remaining stub]
-static DWORD RecordArrayWalk(void **slot)
+//  RecordCollectionOp  (0x18A5410 - 0x18A5484)  -- the record-collection op: the
+//  region-bound sanity check on the record block (this[12] - this[11] must be
+//  < 28, else return 0), the a2 == 0 trap (int 3 / debugbreak, return 0), the
+//  vtable-slot-1 (AddRef) dispatch on the bank handle a2 (stdcall: (bank)), the
+//  a3 stack out-slot, the record-table helper (RecordTableOp, sub_5B6670 --
+//  edi = the block's +0x08 slot, the 2-DWORD out-slot on the stack: +0x00 = the
+//  third argument, +0x04 = the bank handle -- a deep dependency chain, so it is
+//  a remaining stub that leaves the out-slot untouched), the vtable-slot-2
+//  (Release) dispatch on the surviving record handle, and returns 1.
+//  __thiscall in the original (this in ECX, two stack args: a2 / a3, retn 8);
+//  declared object-first here.  [NOT byte-identical] placement-dependent (the
+//  relative call to sub_5B6670 + the vtable slot-1 / slot-2 dispatches + the
+//  __security_cookie prologue).
+static char RecordCollectionOp(DWORD *obj, int a2, int a3)
 {
-    (void)slot;
+    DWORD region = obj[12] - obj[11];
+    if ((int)region / 28 != 0)
+        return 0;
+    if (a2 == 0)
+    {
+        __debugbreak();
+        return 0;
+    }
+    DWORD v5[2];              // the 2-DWORD out-slot (v5[0] = the third arg, v5[1] = the bank handle)
+    v5[1] = (DWORD)a2;        // the bank handle -- stored before the slot-1 dispatch (this + 0x04)
+    ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)a2)[1])((void *)(DWORD)a2);   // the bank's vtable slot 1
+    v5[0] = (DWORD)a3;        // the third arg -- stored after the slot-1 dispatch (this + 0x00)
+    RecordTableOp(obj + 2, v5);   // sub_5B6670 [remaining stub]
+    if (v5[0] != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)v5[0])[2])((void *)(DWORD)v5[0]);   // the slot-2 (Release)
+    return 1;
+}
+
+//  sub_71BD50  (0x71BD50 - 0x71BDE6) -- the record-array growth chain head.
+//  [remaining stub] -- the deep MSVC debug-array growth chain behind it
+//  (sub_71BAB0 -- the reallocate/copy helper; sub_71B0F0 -- the out-slot
+//  writer; plus the sub_71B980 / sub_71B8C0 / sub_71B3B0 / sub_71AFA0 /
+//  sub_71B630 / sub_71B2C0 / sub_71AAA0 / sub_71B670 leaves) is out of scope;
+//  the growth path is skipped.  The original is __thiscall (this in ECX,
+//  four stack args = &v7, *this, the cursor, the out slot); here a plain
+//  free function returning the DWORD the original leaves in EAX.
+//  [NOT byte-identical] placement-dependent (the E8 calls).
+static DWORD sub_71BD50(DWORD obj, void **a2, DWORD a3, DWORD Source, DWORD a5)
+{
+    (void)obj; (void)a2; (void)a3; (void)Source; (void)a5;
     return 0;
+}
+
+//  RecordArrayWalk  (sub_71BDF0, 0x71BDF0 - 0x71BE64) -- the record-array
+//  walk: take the record out-slot (&outSlot), and walk the [start, limit)
+//  range of 4-byte entries at +0x0C / +0x14 of the record array object
+//  under the +0x10 write cursor.  When the live entry count ((cursor -
+//  start) >> 2) is below the capacity ((limit - start) >> 2), the walk path
+//  runs: the record handle is stored into the array slot, the record is
+//  AddRef'd (vtable slot 1, stdcall) and the cursor is advanced in place.
+//  When the array is full, the guarded re-entry of the growth chain
+//  (sub_71BD50 -- [remaining stub]) is made.  The __invalid_parameter_noinfo
+//  guard (start > cursor, unsigned) is kept.
+//  [NOT byte-identical] placement-dependent (the E8 call to sub_71BD50 +
+//  the stdcall vtable slot-1 dispatch + the __security_cookie prologue of
+//  the original).
+static DWORD RecordArrayWalk(DWORD *this_, DWORD *outSlot)
+{
+    DWORD start = this_[3];                            // [+0x0C] the array start
+    DWORD result = 0;
+    if (start != 0)
+        result = (DWORD)((int)(this_[5] - start) >> 2);     // ([+0x14] - start) >> 2
+    DWORD *cursor = (DWORD *)this_[4];                 // [+0x10] the write cursor
+    int diff = (int)((int)cursor - (int)start) >> 2;   // current entry count
+    if ((unsigned int)diff >= result)
+    {
+        // The array is full: guard against a corrupt start cursor and
+        // re-enter the growth chain (sub_71BD50 -- [remaining stub]).
+        if (start > (DWORD)cursor)
+            F3InvalidParam();
+        DWORD v7 = 0;
+        return sub_71BD50((DWORD)this_, (void **)&v7, (DWORD)this_[0], (DWORD)cursor, (DWORD)outSlot);
+    }
+    // The walk path: the record handle is stored into the slot, the record
+    // is AddRef'd (vtable slot 1) and the cursor is advanced in place.
+    // The original skips the store / AddRef when the slot pointer is null.
+    if (cursor != NULL)
+    {
+        result = *outSlot;
+        *cursor = *outSlot;
+        if (result != 0)
+            result = (DWORD)((int (WINAPI *)(void *))F3_VT((void *)result)[1])((void *)result);   // the record's vtable slot 1
+    }
+    this_[4] = (DWORD)(cursor + 1);
+    return result;
 }
 
 //  LookupBnk  (sub_1806060, 0x1806060 - 0x1806067)  -- the bank lookup: the
@@ -10802,6 +12006,7 @@ static F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  slot-10 dispatch is dead in this build (the archive slot is null, the
 //  success path is never reached) -- it is reproduced faithfully but would
 //  crash on a null manager handle exactly like the original.
+//  [remaining stubs]: LookupBnk / FileSubsysMountCollection / sub_71BD50 (the record-array growth chain).
 //  [NOT byte-identical] placement-dependent (the E8 calls to F3WStringFromAnsi /
 //  GetVfsArchiveCollection / VfsEntryLoad / LookupBnk / RecordAllocBlock /
 //  RecordCollectionOp / GetArchiveSlot / RecordArrayWalk + the vtable dispatches
@@ -10811,14 +12016,17 @@ static char SpeechCallback(void *this_, int a2, int a3)
     (void)a3;
 
     F3WString ws;                                   // the wide string (headers + textures)
-    DWORD entry1 = 0;                               // the per-entry out slot (headers)
-    DWORD entry2 = 0;                               // the per-entry out slot (textures)
+    F3WString entry1;                               // the per-entry out slot (headers)
+    F3WString entry2;                               // the per-entry out slot (textures)
     DWORD bank1 = 0;                                // the per-bank out slot (headers)
     DWORD bank2 = 0;                                // the per-bank out slot (textures)
-    DWORD record = 0;                               // the 60-byte out-block (sub_18A5490's out)
+    DWORD record = 0;                               // the 60-byte out-block (RecordAllocBlock's out)
     DWORD archive = 0;                              // the archive handle (GetArchiveSlot's out)
     DWORD thisSlot = (DWORD)this_;                  // the v7[1] this-slot
     DWORD v7[2] = { 0, thisSlot };                  // the 8-byte out-block: v7[0] = handle, v7[1] = this
+
+    memset(&entry1, 0, sizeof(entry1));   // the per-entry out slots (headers + textures)
+    memset(&entry2, 0, sizeof(entry2));
 
     // block A / block B -- the end-of-block SSO-like out-blocks (never
     // allocated in this build -- the stubbed callees never write them).
@@ -10828,16 +12036,16 @@ static char SpeechCallback(void *this_, int a2, int a3)
     // --- build 1: "language/gui/gui_texture_headers.bnk" ---
     F3WStringFromAnsi(&ws, "language/gui/gui_texture_headers.bnk");
     GetVfsArchiveCollection();
-    VfsEntryLoad(GetVfsArchiveCollection(), (void **)&entry1, a2, &ws);   // sub_180D3F0 [remaining stub]
-    if (ws.cap >= 8)                                                      // the cap >= 8 LHFree idiom
-        LHFree((void *)ws.u.ptr);
+    VfsEntryLoad(GetVfsArchiveCollection(), (void **)&entry1, a2, &ws);   // sub_180D3F0
+    if (entry1.cap >= 8)                                                  // the cap >= 8 LHFree idiom
+        LHFree((void *)entry1.u.ptr);
 
     // --- build 2: "language/gui/gui_textures.bnk" ---
     F3WStringFromAnsi(&ws, "language/gui/gui_textures.bnk");
     GetVfsArchiveCollection();
-    VfsEntryLoad(GetVfsArchiveCollection(), (void **)&entry2, a2, &ws);   // sub_180D3F0 [remaining stub]
-    if (ws.cap >= 8)                                                      // the cap >= 8 LHFree idiom
-        LHFree((void *)ws.u.ptr);
+    VfsEntryLoad(GetVfsArchiveCollection(), (void **)&entry2, a2, &ws);   // sub_180D3F0
+    if (entry2.cap >= 8)                                                  // the cap >= 8 LHFree idiom
+        LHFree((void *)entry2.u.ptr);
 
     // --- the bank lookup for each entry ---
     bank1 = (DWORD)LookupBnk(&bank1, (void *)(DWORD)a2, (void *)(DWORD)&entry1, 0);  // sub_1806060 [remaining stub]
@@ -10855,9 +12063,9 @@ static char SpeechCallback(void *this_, int a2, int a3)
     {
         if (bank2 != 0)
         {
-            RecordAllocBlock((void **)&record, 0);        // sub_18A5490 [remaining stub]
-            RecordCollectionOp((void *)(DWORD)bank1, 0);  // sub_18A5410 [remaining stub]
-            RecordCollectionOp((void *)(DWORD)bank2, 0);  // sub_18A5410 [remaining stub]
+            RecordAllocBlock((void **)&record, 0);        // sub_18A5490
+            RecordCollectionOp((DWORD *)record, (int)bank1, 0);  // RecordCollectionOp (0x18A5410)
+            RecordCollectionOp((DWORD *)record, (int)bank2, 0);  // RecordCollectionOp (0x18A5410)
 
             archive = (DWORD)(*GetArchiveSlot((F3SharedBuffer **)v7));    // sub_180AC90
 
@@ -10879,7 +12087,7 @@ static char SpeechCallback(void *this_, int a2, int a3)
             if (v7[0] != 0)
                 ((void (WINAPI *)(void *))F3_VT((void *)v7[0])[2])((void *)v7[0]);   // the archive handle's vtable slot 2
 
-            RecordArrayWalk((void **)&record);            // sub_71BDF0 [remaining stub]
+            RecordArrayWalk((DWORD *)this_, (DWORD *)&record);   // sub_71BDF0 -- implemented (growth path = remaining stub)
             if (record != 0)
                 ((void (WINAPI *)(void *))F3_VT((void *)record)[2])((void *)record);   // the record's vtable slot 2
 
@@ -11301,14 +12509,20 @@ static F3SharedBuffer **NormalizeSpeechPath(F3SharedBuffer **a1,
 
 //  sub_616660  (0x616660 - 0x616699)  -- the speech-bank mount error report:
 //  builds the "Lua DLC startup script has an error in it" slot, dispatches the
-//  Lua-module error report (sub_6281C0 -- the deep Lua VM chain:
+//  Lua-module error report (Sub6281C0 -- the deep Lua VM chain:
 //  KoreFormatValue / KoreValueEq / KoreHashTableInsert / sub_18AFB90 /
-//  sub_604CF0), and releases the slot.  Deep dependency chain --
-//  out of scope.  Stub.  [remaining stub]
+//  sub_604CF0) and releases the slot.  The report itself (Sub6281C0) is a
+//  documented [remaining stub] -- the deep VM-internal chain it dispatches is
+//  out of scope for this build (it returns 0 and no report is emitted).
+//  Returns ReleaseSharedSlot's result.  [NOT byte-identical]
+//  placement-dependent (the E8 calls to SetSharedSlot / Sub6281C0 /
+//  ReleaseSharedSlot + the __security_cookie prologue).
 static long SpeechBankMountReportError(size_t Size, int a2, int a3, F3SharedBuffer **a4)
 {
-    (void)Size; (void)a2; (void)a3; (void)a4;
-    return 0;
+    F3SharedBuffer *msg = 0;   // var_4
+    SetSharedSlot(&msg, "Lua DLC startup script has an error in it", -1);
+    Sub6281C0(Size, a2, a3, a4, &msg);
+    return ReleaseSharedSlot(&msg);
 }
 
 //  SpeechBankMount  (0x61ACA0 - 0x61AE6B)  -- the file-subsystem mount callback for the
@@ -11529,27 +12743,95 @@ static void SpeechBankRecordMountFinalize(F3WString *v34, DWORD *selfRef)
     v34->u.buf[0] = 0;
 }
 
-// SpeechBankRecordMountReload  (sub_18FAED0, 0x18FAED0 - 0x18FAF7E) -- the reload
-// path's per-record dispatch: the +0x1C heap-manager slot + the audio-pack building
-// chain (sub_145E6A0 -- the audio-pack builder) plus the shared-slot free path
-// (sub_145D520 -- CopySharedSlot).  Deep dependency chain -- out of scope here.
-// Stub: returns the null out-slot (the same result the original produces in this
-// build -- no provider is ever matched).
-static F3SharedBuffer **SpeechBankRecordMountReload(char **recordNameSlot)
+//  sub_145E6A0 (0x145E6A0 - 0x145E7A9) -- the audio-pack builder: the save-game-path
+//  slot + the ANSI-to-Wide string convert + the VFS descriptor vtable dispatch
+//  (dword_1D6A720 + 16) + OpenMemoryFile + the error-path chain (SetSaveGamePath +
+//  sub_145E440 -- the ~12-callee error-path chain: sub_146DDE0 / sub_146DDD0 /
+//  sub_145F100 / sub_1A00310 / AnsiFromWideSlot / sub_496030 / CopySharedSlot /
+//  ReleaseSharedSlot / ReleaseSharedSlotWide / sub_1460A10 / sub_146E1C0).  Deep
+//  dependency chain -- out of scope here.  [remaining stub]
+static int AudioPackBuild(const char *name)
 {
-    (void)recordNameSlot;
+    (void)name;
     return 0;   // no provider matched (empty archive collection)
 }
 
-// SpeechBankRecordMountReloadDispatch  (sub_42D3D0, 0x42D3D0 - 0x42D366) -- the reload
-// path's vector-insert dispatch: the +0x14/+0x18/+0x1C record-array steps
-// (sub_42E790 -- sub_42FD30 vector insert) and the plain append (*v4 = *a2;
-// v1[6] = v4 + 1).  Deep dependency chain (sub_42E790 -- sub_42FD30) -- out of scope.
-// Stub: the v1[6] append + the vtable release of the out-slot entry.
-static DWORD SpeechBankRecordMountReloadDispatch(F3SharedBuffer **outSlot)
+static F3SharedBuffer *g_dword_1DDC7F0 = 0;   // 0x1DDC7F0: "cannot be null" msg slot
+static CRITICAL_SECTION *MgrCs(void);   // 0x20FC8AC (defined below -- lazy-initialised)
+
+//  SpeechBankRecordMountReload  (sub_18FAED0, 0x18FAED0 - 0x18FAF7E) -- the reload
+//  path's per-record dispatch: the record-name fallback (Str1, the empty string)
+//  + the audio-pack building chain (AudioPackBuild / sub_145E6A0 [remaining stub])
+//  plus the shared-slot free path (sub_145D520 -- CopySharedSlot with the
+//  dword_1DDC7F0 slot) + the block refcount decrement + SharedBufferFree.  The
+//  original is a cdecl-style function (one stack DWORD argument -- the record's
+//  +4 slot-cell pointer; the decompiler's `char ***` type is a guess) guarded by
+//  the stru_20FC8AC critical section (lazy-initialised via MgrCs()).  [NOT
+//  byte-identical] placement-dependent (the E8 calls + the
+//  Enter/LeaveCriticalSection IAT slots + the Interlocked IAT slots + the high-VA
+//  globals).  IDA: sub_18FAED0 -> SpeechBankRecordMountReload (already named).
+static int SpeechBankRecordMountReload(char **recordNameSlot)
 {
-    (void)outSlot;
-    return 0;
+    EnterCriticalSection(MgrCs());              // EnterCriticalSection(&stru_20FC8AC)
+
+    const char *name = "";                      // the Str1 (0x01BD44D7) empty-string fallback
+    if (*recordNameSlot != 0)
+        name = *(const char **)*recordNameSlot;
+
+    int v2 = AudioPackBuild(name);             // sub_145E6A0 [remaining stub]
+
+    if (v2 == 0)
+    {
+        F3SharedBuffer *v4 = 0;
+        InterlockedIncrement(&g_Addend);       // Addend (0x02075C48)
+        CopySharedSlot((F3SharedBuffer **)&v4, &g_dword_1DDC7F0);   // sub_145D520
+        if (v4 != 0)
+        {
+            if (InterlockedDecrement(&v4->refcount) <= 0 && v4 != 0)
+                SharedBufferFree(v4);
+            v4 = 0;                            // the original nulls the local
+        }
+        InterlockedDecrement(&g_Addend);
+    }
+
+    LeaveCriticalSection(MgrCs());
+    return v2;
+}
+
+// SpeechBankRecordMountReloadDispatch  (sub_42D3D0, 0x42D3D0 - 0x42D366) -- the reload
+// path's vector-insert dispatch: the per-record record-array step over the
+// [record+0x14, record+0x1C) array (start at record[5], end at record[7], fill at
+// record[6]).  The plain-append path is fully implemented: when the fill pointer
+// (record[6]) fits inside the capacity (end - start) >> 2, the reload result
+// (*a2 -- the int stored in the out cell the caller passes) is copied into the
+// record's fill slot, the fill pointer is advanced by one element and record[6] is
+// written back, and the reload result (as DWORD) is returned.  The vector-insert
+// path (sub_42E790 -- the vector grow chain: sub_42FD30 -> sub_430EE0 /
+// sub_432E10 / sub_432E70 / sub_432E50 / sub_42E850 / sub_4330B0) is a documented
+// [remaining stub] (deep chain -- out of scope, and unreachable in this build:
+// the record bounds are 0).  [NOT byte-identical] placement-dependent (the E8 call
+// to the sub_42E790 vector-insert helper + the placement-dependent runtime
+// dispatch).
+// IDA: sub_42D3D0 -> SpeechBankRecordMountReloadDispatch (already named).
+static DWORD SpeechBankRecordMountReloadDispatch(DWORD *obj, DWORD *a2)
+{
+    int v2 = (int)obj[2];                    // the record's [5] slot (the array start)
+    int v3 = 0;
+    if (v2 != 0)
+        v3 = ((int)obj[4] - v2) >> 2;        // the capacity in DWORDs
+    DWORD *v4 = (DWORD *)obj[3];             // the record's [6] slot (the fill pointer)
+    if ((unsigned int)(((int)v4 - v2) >> 2) >= (unsigned int)v3)
+    {
+        // the vector-insert path (sub_42E790): the vector grow over the
+        // [record+0x14, record+0x1C) array -- deep chain [remaining stub].
+        // The out-cell write + return of the sub_42E790 insert path are dead
+        // in this build (the record bounds are 0 so the insert path never runs).
+        return (DWORD)0;
+    }
+    DWORD result = *a2;                       // the reload result (the int in the out cell)
+    *v4 = *a2;                                // the record's [6] slot = the reload result
+    obj[3] = (DWORD)(v4 + 1);                // record[6] = the advanced fill pointer
+    return result;
 }
 
 // SpeechBankRecordMount  (0x61B990 - 0x61BCB4) -- the per-record "speech.adb" mount +
@@ -11674,12 +12956,13 @@ static void SpeechBankRecordMount(const char **nameSlotAddr)
             // === the reload path (v8 == 0 -- the record name does not prefix-match)
             void *hm = GetHeapManager();            // the 144-byte manager (getter)
             (void)hm;
-            // sub_18FAED0(a1: v1 + 1) -- the per-record reload (deep-chain stub:
-            // sub_145E6A0 -- the audio-pack building / OpenMemoryFile chain)
-            F3SharedBuffer **outEntry = SpeechBankRecordMountReload((char **)((char *)v1 + 4));
-            // sub_42D3D0(a1: &v26) -- the reload dispatch (deep-chain stub: the vector
-            // insert core via sub_42E790 -- sub_42FD30)
-            (void)SpeechBankRecordMountReloadDispatch(outEntry);
+            // sub_18FAED0(a1: v1 + 1) -- the per-record reload (the reload logic
+            // implemented; the audio-pack builder sub_145E6A0 [remaining stub])
+            int v2 = SpeechBankRecordMountReload((char **)((char *)v1 + 4));
+            // sub_42D3D0(a1: &v26 -- ecx = &record+0x0C, stack arg = &v2) -- the
+            // reload dispatch (the plain-append path implemented; the vector-insert
+            // path is the sub_42E790 deep-chain documented stub)
+            (void)SpeechBankRecordMountReloadDispatch((DWORD *)((char *)v1 + 0x0C), (DWORD *)&v2);
         }
     }
 }
@@ -11710,18 +12993,43 @@ static void *CLoadAudioBankDtor(void *obj, char a2)
 // (no-arg, returns 20 = the 20-byte staged object).
 static int CLoadAudioBankSize(void) { return 20; }
 
+// sub_1465720  (0x1465720 - 0x14658CF) -- the deep file-subsystem mount chain
+// (char a1, int *a2, int a3, char a4) -- [STUB]: out of scope here (the 431-byte
+// chain: sub_1469410 / GetFileSubsystem / sub_146C2D0 / FileSubsysMountCollection /
+// sub_146D270 / sub_146B810 / sub_146C410 / sub_146AE00 / ...).  The at-exit
+// init below forwards its four arguments and returns the chain's char result.
+static char FileSubsystemMountAtExitInit(char a1, int *a2, int a3, char a4)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4;
+    return 0;
+}
+
 // CLoadAudioBankAtExitInit  (sub_14602D0, 0x14602D0 - 0x14602F5) -- the at-exit
-// init (thiscall + retn 4): the deep file-subsystem mount chain (sub_1465720 --
-// sub_146C2D0 / FileSubsysMountCollection / sub_146C410 / ...) is out of scope
-// here.  [STUB]
-static int CLoadAudioBankAtExitInit(void *obj) { (void)obj; return 0; }
+// init (thiscall + retn 4): the at-exit dispatch -- sub_1465720(a1: (char)this[1],
+// a2: this+3 (the shared-slot address), a3: this[2], a4: 1) (the deep file-
+// subsystem mount chain -- [STUB], out of scope), then the SetFrontendEvent tail
+// call when the frontend event object at this+0x10 is non-null (ecx = this[4]; the
+// original tail-jumps via jmp SetFrontendEvent).  [NOT byte-identical] the
+// original's E8 calls (sub_1465720 + the SetFrontendEvent tail jump) and the
+// __security_cookie prologue are not reproduced.
+static int CLoadAudioBankAtExitInit(void *obj)
+{
+    int result = FileSubsystemMountAtExitInit((char)*(DWORD *)((char *)obj + 0x04),
+                                              (int *)((char *)obj + 0x0C),
+                                              (int)*(DWORD *)((char *)obj + 0x08),
+                                              1);
+    void *v3 = *(void **)((char *)obj + 0x10);
+    if (v3 != 0)
+        return SetFrontendEvent(v3);
+    return result;
+}
 
 // the CLoadAudioBank vftable (0x1B6F7C0): the destructor / size getter / at-exit
 // init / rdata marker (same shape as the XAudio2System vftables).
 static const void *kCLoadAudioBankVftable[] = {
     (const void *)CLoadAudioBankDtor,      // 0x14634F0
     (const void *)CLoadAudioBankSize,      // 0x14621A0
-    (const void *)CLoadAudioBankAtExitInit, // 0x14602D0 (stub)
+    (const void *)CLoadAudioBankAtExitInit, // 0x14602D0
     (const void *)0x1C410D4                // rdata entry (original VA; garbage marker)
 };
 
@@ -12108,7 +13416,7 @@ static DWORD g_dword_1DDC7E4 = 0;     // 0x1DDC7E4: 4-byte refcount wrapper
 static void *g_ppv_1DDC7E8 = 0;       // 0x1DDC7E8: the IMMDeviceEnumerator (ppv)
 static BYTE  g_unk_1DDC7EC[16] = { 0xFF,0xFF,0xFF,0xFF, 0xFF,0xFF,0xFF,0xFF,
     0xFF,0xFF,0xFF,0xFF, 0xFF,0xFF,0xFF,0xFF };   // 0x1DDC7EC: GetDefaultAudioInterface out buffer
-static F3SharedBuffer *g_dword_1DDC7F0 = 0;   // 0x1DDC7F0: "cannot be null" msg slot
+//  (the g_dword_1DDC7F0 slot definition lives just above SpeechBankRecordMountReload)
 static DWORD g_dword_1DDC7F4 = 0;     // 0x1DDC7F4: installed fallback-VFS object
 // An IMMNotificationClient kept in this build (the real client the game
 // registers with the enumerator -- vtable 0x01B6F408 -- is not implemented).
@@ -12731,10 +14039,33 @@ static void *CreateFallbackVfs(void *out, DWORD archiveObj)
     return out;
 }
 
-// VfsComponentMapCtor  (0x14B2460)  -- remaining stub: the three NSupport
-//  intrusive CMap containers (the 48-byte wrapper built by VfsRefCountCtor).
-//  Not implemented in this build; returns its (ECX) argument unchanged.
-static void *VfsComponentMapCtor(void *obj) { return obj; }
+//  VfsComponentMapCtor  (0x14B2460 - 0x14B24BD)  -- thiscall.  Builds the
+//  48-byte (0x30) NFramework component map (the wrapper built by
+//  VfsRefCountCtor): four intrusive CMaps at 12-byte stride --
+//  CRegisteredSourceProgramComponent (+0x00), CRegisteredEffectProgramComponent
+//  (+0x0C), and two CTableLookupEntry maps (+0x18 / +0x24) -- each: CBase vtable,
+//  CMapBaseCtor, CMap vtable (overwriting the CBase vtable).  Returns obj.
+//  [NOT byte-identical] four relative E8 calls (CMapBaseCtor) plus the six
+//  high-VA CBase/CMap vftables (0x1B7229C / 0x1B7234C / 0x1B722C8 / 0x1B72378 /
+//  0x1B722F4 / 0x1B723A4).
+static void *CMapBaseCtor(void *obj);
+static void *VfsComponentMapCtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = 0x1B7229C;                       // CBase<RegisteredSourceProgramComponent> vftable
+    CMapBaseCtor((void *)((char *)obj + 4));// 0x150C5A0
+    o[0] = 0x1B7234C;                       // CMap<RegisteredSourceProgramComponent> vftable
+    o[3] = 0x1B722C8;                       // CBase<RegisteredEffectProgramComponent> vftable
+    CMapBaseCtor((void *)((char *)obj + 0x0C + 4));   // 0x150C5A0
+    o[3] = 0x1B72378;                       // CMap<RegisteredEffectProgramComponent> vftable
+    o[6] = 0x1B722F4;                       // CBase<TableLookupEntry> vftable
+    CMapBaseCtor((void *)((char *)obj + 0x18 + 4));   // 0x150C5A0
+    o[6] = 0x1B723A4;                       // CMap<TableLookupEntry> vftable
+    o[9] = 0x1B722F4;                       // CBase<TableLookupEntry> vftable
+    CMapBaseCtor((void *)((char *)obj + 0x24 + 4));   // 0x150C5A0
+    o[9] = 0x1B723A4;                       // CMap<TableLookupEntry> vftable
+    return obj;
+}
 
 // VfsRefCountCtor  (0x146DEC0 - 0x146DEEC)  -- construct the 4-byte VFS
 //  refcount wrapper (thiscall in ECX): *this = 0, then LHAlloc(48) and build
@@ -12794,8 +14125,10 @@ static BYTE  g_unk_1DDCF30 = 0;               // 0x1DDCF30: slot-1 callback pair
 static BYTE  g_byte_1DDCFB0 = 0;              // 0x1DDCFB0: slot-2 callback registered flag
 static DWORD g_dword_1DDCFB4 = 0;             // 0x1DDCFB4: slot-2 callback pair value
 static BYTE  g_unk_1DDCFB8 = 0;               // 0x1DDCFB8: slot-2 callback pair (address taken)
-static BYTE  g_unk_1DDCF00[0x20] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};  // 0x1DDCF00: the second 0x20-byte audio queue control block (all 0xFF = empty)
-static BYTE  g_unk_1DDCF88[0x20] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};  // 0x1DDCF88: the first 0x20-byte audio queue control block (all 0xFF = empty)
+static __declspec(align(8)) BYTE g_unk_1DDCF00[0x20] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};  // 0x1DDCF00: the second 0x20-byte audio queue control block (all 0xFF = empty; 8-byte aligned for the 64-bit CAS)
+static __declspec(align(8)) BYTE g_unk_1DDCF88[0x20] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};  // 0x1DDCF88: the first 0x20-byte audio queue control block (all 0xFF = empty; 8-byte aligned for the 64-bit CAS)
+static __declspec(align(8)) BYTE g_unk_1DDCF40[0x20] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};  // 0x1DDCF40: the +0x20-slot audio queue control block used by AudioQueueNoDispatchInsert (all 0xFF = empty; 8-byte aligned for the 64-bit CAS)
+static __declspec(align(8)) BYTE g_unk_1DDCED8[0x20] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF};  // 0x1DDCED8: the +0x00-slot audio queue control block used by AudioQueueInsertStep (all 0xFF = empty; 8-byte aligned for the 64-bit CAS)
 
 // worker-pool / allocation-cache state (BSS, zero-initialised here)
 static BYTE  g_byte_1DDC9C0 = 0;              // 0x1DDC9C0: worker pool initialised
@@ -12816,18 +14149,71 @@ static BYTE  g_byte_1DDCCE0 = 0;              // 0x1DDCCE0: the SetProcessedComm
 static BYTE  g_unk_1DDCCE8[28];               // 0x1DDCCE8: the audio-comms command-wrapper allocation cache object (28 bytes)
 static const DWORD kCSetProcessedCommitNumberVftable = 0x01B71390;  // ??_7 CSetProcessedCommitNumber::`vftable'
 static const DWORD kCCommitCommandVftable     = 0x01B71450;  // ??_7 CCommitCommand::`vftable'
+static const DWORD kCInitializeXAudio2SystemAtExitVftable = 0x01B711A0;  // ??_7 CInitializeXAudio2System@?1??InitializeXAudio2System@NComms@NMixer@NLHAudio@@YAXXZ@6B@ (NMixer CInitializeXAudio2System vftable)
+static const DWORD kCShutdownXAudio2SystemAtExitVftable  = 0x01B711B0;  // ??_7 CShutdownXAudio2System@?1??ShutdownXAudio2System@NComms@NMixer@NLHAudio@@YAXXZ@6B@ (NMixer CShutdownXAudio2System vftable)
 
 // GetVfsDesc  (0x145DAF0 - 0x145DAF5)  -- return the global 80-byte VFS descriptor.
 static DWORD *GetVfsDesc(void) { return g_dword_1D6A720; }
 
-// VfsWorkerCtor  (0x18C5A60 - 0x18C5A89)  -- start one worker: mark the +0x0C
-//  state byte 1 (2 on the sub_18C59D0 failure).  [STUB] the thread-spawn callee
-//  sub_18C59D0 is unimplemented, treated as success.
+// VfsWorkerStartThread  (0x18C58F0 - 0x18C5929)  -- the worker thread entry
+//  (__stdcall, retn 4): the worker object's own entry function (the vtable
+//  slot 1 entry at [[obj] + 4]) is called thiscall with the object as ECX;
+//  its result is returned to the OS.  Then the +0x0C state byte is set to 2,
+//  the +0x04 thread handle is closed if not -1, the handle slot is reset to
+//  -1 and the +0x08 thread id to 0.  [NOT byte-identical] placement-dependent
+//  (indirect thiscall through [[obj] + 4] + the CloseHandle IAT thunk).
+static int __stdcall VfsWorkerStartThread(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    int v1 = ((int (__thiscall *)(void *))((DWORD *)o[0])[1])(obj);
+    HANDLE h = (HANDLE)o[0x04 / 4];
+    o[0x0C / 4] = 2;
+    if (h != (HANDLE)-1)
+        CloseHandle(h);
+    o[0x04 / 4] = (DWORD)-1;
+    o[0x08 / 4] = 0;
+    return v1;
+}
+
+// VfsWorkerSpawnThread  (0x18C59D0 - 0x18C5A0E)  -- spawn one worker thread:
+//  when the +0x04 handle slot still holds -1 (the thread is not spawned),
+//  StartThread via CreateThread (CREATE_SUSPENDED 4, the +0x10 stack size, the
+//  +0x08 thread-id out slot, lpStartAddress = VfsWorkerStartThread,
+//  lpParameter = the worker object), stores the handle back at +0x04, and on
+//  success ResumeThread (resuming the suspended thread) returns 1; otherwise
+//  resets the +0x04 slot to -1 and returns 0.  A handle other than -1 means
+//  the thread is already spawned (returns 0 without spawning).  [NOT
+//  byte-identical] placement-dependent (CreateThread / ResumeThread IAT
+//  thunks).
+static int VfsWorkerSpawnThread(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    if (o[0x04 / 4] == (DWORD)-1) {
+        HANDLE thread = CreateThread(NULL, o[0x10 / 4],
+            (LPTHREAD_START_ROUTINE)VfsWorkerStartThread, obj, 4,
+            (DWORD *)&o[0x08 / 4]);
+        o[0x04 / 4] = (DWORD)thread;
+        if (thread != NULL && ResumeThread(thread) != -1)
+            return 1;
+        o[0x04 / 4] = (DWORD)-1;
+    }
+    return 0;
+}
+
+// VfsWorkerCtor  (0x18C5A60 - 0x18C5A89)  -- start one worker: if the +0x0C
+//  state byte is already 1 (already spawned) return 0; otherwise mark it 1,
+//  spawn the thread via VfsWorkerSpawnThread, and on failure reset the state
+//  byte to 2 and return 0; otherwise return 1.  [NOT byte-identical]
+//  placement-dependent (the relative E8 call to VfsWorkerSpawnThread).
 static int VfsWorkerCtor(void *obj)
 {
     DWORD *o = (DWORD *)obj;
     if (o[0x0C / 4] == 1) return 0;
     o[0x0C / 4] = 1;
+    if (VfsWorkerSpawnThread(obj) == 0) {
+        o[0x0C / 4] = 2;
+        return 0;
+    }
     return 1;
 }
 
@@ -12860,17 +14246,50 @@ static int VfsWorkerPoolInit(DWORD dwIdealProcessor, int a2)
     return 1;
 }
 
-// VfsAllocCacheBlockCtor  (0x14741A0 - 0x147421A)  -- [STUB] build the per-
-//  block metadata for one allocation-cache block; returns its (ECX) argument.
-static void *VfsAllocCacheBlockCtor(void *obj) { return obj; }
+// VfsAllocCacheBlockCtor  (0x14741A0 - 0x147421F)  -- the 268-byte per-block
+//  control-block constructor (thiscall, retn 8: obj in ECX, a2/a3 on the
+//  stack).  Stores the caller's (block + a2 + 4) address at obj+0x00, stamps
+//  the two Win32 event wrappers at obj+4 (this+0x04) and obj+0x88 (this+0x88)
+//  (manualReset=1, initialState=0, via EventObjCtor), writes the block's
+//  usable-space word -- a3 - 272 = outer capacity * element size -- at
+//  block+(a2+4)+0x100 (the address stored in obj+0x00), then zeroes the
+//  trailing +0x10C/+0x108/+0x104 words, and calls the event-probe routine
+//  sub_1473B50 (a remaining stub: the hard-coded "LH_RingBuffer_READ/WRITE"
+//  string + event-duplicate probe over obj+4, whose callees sub_18C4690 /
+//  sub_18C45F0 / sub_18C45E0 remain unimplemented -- its event slots
+//  (obj+0x84 / obj+0x108) are not replaced and the scratch strings are not
+//  written).
+//  Returns obj (the control block).  [NOT byte-identical] the two EventObjCtor
+//  calls plus the sub_1473B50 call are relative E8 calls, so the body cannot
+//  be emitted naked; it is a C++ mirror instead.
+static void *VfsAllocCacheBlockCtor(void *obj, int a2, int a3)
+{
+    if (obj == 0)
+        return obj;
+    BYTE *v4 = (BYTE *)obj + 4;
+    *(DWORD *)obj = (DWORD)a2;
+    EventObjCtor((char *)obj + 4, 1, 0);           // the obj+4 event wrapper
+    EventObjCtor((char *)obj + 0x88, 1, 0);        // the obj+0x88 event wrapper
+    DWORD blockAddr = (DWORD)*(DWORD *)obj;         // = a2 = block + (a2+4)
+    *(DWORD *)(blockAddr + 0x100) = (DWORD)(a3 - 272);
+    *(DWORD *)(blockAddr + 0x10C) = 0;
+    *(DWORD *)(blockAddr + 0x108) = *(DWORD *)(blockAddr + 0x10C);
+    *(DWORD *)(blockAddr + 0x104) = *(DWORD *)(blockAddr + 0x108);
+    // [STUB] sub_1473B50(v4): the ring-buffer event-duplicate probe over obj+4.
+    // Its callees (sub_18C4690 / sub_18C45F0 / sub_18C45E0) are unimplemented,
+    // so this is a no-op and the events created above stand as-is.
+    (void)v4;
+    return obj;
+}
 
 // VfsAllocCacheCtor  (0x1473CF0 - 0x1473D64)  -- the 28-byte LHVFS allocation-
 //  cache constructor (thiscall, retn 8: obj in ECX, a2/a3 on the stack).  No-op
 //  (returns 0) when the +0x18 init flag is already set; otherwise records the
 //  capacity (a3) at +0x10 and element size (a2+4) at +0x14, allocates the
 //  contiguous block (a3*(a2+4)+272 + a2+4 bytes) into +0x00/+0x08, then the
-//  268-byte control block (VfsAllocCacheBlockCtor over block+(a2+4)); a null
-//  control block is tolerated (set to 0).  Sets the +0x18 flag and returns 1.
+//  268-byte control block (the 0x14741A0 ctor over block+(a2+4), passing
+//  inner a2 = block+(a2+4) and inner a3 = the blockSize); a null control
+//  block is tolerated (set to 0).  Sets the +0x18 flag and returns 1.
 static int VfsAllocCacheCtor(void *obj, int a2, int a3)
 {
     DWORD *o = (DWORD *)obj;
@@ -12883,7 +14302,7 @@ static int VfsAllocCacheCtor(void *obj, int a2, int a3)
     o[0] = (DWORD)block;
     o[2] = (DWORD)block;
     void *cache = LHAlloc(268);
-    o[1] = (cache != 0) ? (DWORD)VfsAllocCacheBlockCtor((char *)block + (a2 + 4)) : 0;
+    o[1] = (cache != 0) ? (DWORD)VfsAllocCacheBlockCtor(cache, (DWORD)((char *)block + (a2 + 4)), blockSize) : 0;
     o[0x18 / 4] = 1;
     return 1;
 }
@@ -13022,9 +14441,62 @@ static void *F3AudioNotifXAudio2SystemDtor(void *obj, int free)
         LHFree(obj);
     return obj;
 }
-static int F3AudioNotifXAudio2SystemSize() { return 4; }     // sub_1462740 / sub_1462120
-static void F3AudioNotifXAudio2SystemAtExitInit() { }        // sub_14601F0 -- [STUB] the atexit dtor
-static void F3AudioNotifXAudio2SystemAtExitShutdown() { }    // sub_1460200 -- [STUB] the atexit dtor
+// F3AudioNotifXAudio2SystemSize  (0x1462740 - 0x1462746 / 0x1462120 - 0x1462126)  -- the
+// ICommand "size getter" (slot 1 of the CInitializeXAudio2System / CShutdownXAudio2System
+// vftables).  Both original addresses emit the same 6-byte body (mov eax, 4; retn) --
+// no args, no globals, no calls.  [BYTE-IDENTICAL] placement-independent.
+static __declspec(naked) int F3AudioNotifXAudio2SystemSize(void)
+{
+    __asm {
+        mov eax, 4
+        retn
+    }
+}
+// F3AudioNotifXAudio2SystemAtExitInit  (0x14601F0 - 0x14601FF)  -- the dynamic atexit
+// destructor for the badAllocExceptionPtr shared_ptr (the atexit destructor thunk).
+// Gated on the process-delegate global (g_dword_1DDC820) -- when non-null, stage a
+// 1-slot allocation from the audio-comms command-wrapper allocation cache
+// (g_unk_1DDCCE8, 0x1DDCCE8) via VfsAllocCacheAlloc (wait = 1), install the NMixer
+// CInitializeXAudio2System vftable (0x01B711A0) into the staged object when one is
+// staged, then finalize the cache (VfsAllocCacheFinalize -- unconditional inside the
+// gate, as in the original: the jz skips only the vftable store, never the finalize).
+// The original's dead tail-jump chain (the ecx scratch register computed from the
+// dword_1DDC820 +0x0C dereference and the sub_1495860() call whose return value is
+// overwritten before use) is not reproduced.  [NOT byte-identical] placement-dependent
+// (relative E8 calls to the VfsAllocCacheAlloc / VfsAllocCacheFinalize callees) and
+// refs the high-VA globals g_dword_1DDC820 / g_unk_1DDCCE8.
+static void F3AudioNotifXAudio2SystemAtExitInit(void)
+{
+    if (g_dword_1DDC820 == 0)
+        return;
+    DWORD *obj = (DWORD *)VfsAllocCacheAlloc(g_unk_1DDCCE8, 1);
+    if (obj != 0)
+        obj[0] = (DWORD)kCInitializeXAudio2SystemAtExitVftable;
+    VfsAllocCacheFinalize(g_unk_1DDCCE8);
+}
+// F3AudioNotifXAudio2SystemAtExitShutdown  (0x1460200 - 0x1460210)  -- the dynamic atexit
+// destructor for the badAllocExceptionPtr shared_ptr (the atexit destructor thunk):
+// the shutdown path, the sibling of F3AudioNotifXAudio2SystemAtExitInit.  Gated on the
+// process-delegate global (g_dword_1DDC820) -- when non-null, call the sub_1495860() getter
+// (its return value is passed to the sub_14956F0 thunk, which tail-jumps to sub_148DB00 and
+// ignores it), stage a 1-slot allocation from the same audio-comms command-wrapper
+// allocation cache (g_unk_1DDCCE8, 0x1DDCCE8) via VfsAllocCacheAlloc (wait = 1), install the
+// NMixer CShutdownXAudio2System vftable (0x01B711B0) into the staged object when one is
+// staged, then finalize the cache (VfsAllocCacheFinalize -- unconditional inside the gate,
+// as in the original: the jz skips only the vftable store, never the finalize).  The
+// original's dead sub_1495860()/sub_14956F0 tail-jump chain is not reproduced -- the getter
+// return value is dead (the thunk tail-jumps into sub_148DB00, which takes no arguments).
+// [NOT byte-identical] placement-dependent (relative E8 calls to the VfsAllocCacheAlloc /
+// VfsAllocCacheFinalize callees) and refs the high-VA globals g_dword_1DDC820 / g_unk_1DDCCE8.
+static void F3AudioNotifXAudio2SystemAtExitShutdown()
+{
+    if (g_dword_1DDC820 == 0)
+        return;
+    DWORD *obj = (DWORD *)VfsAllocCacheAlloc(g_unk_1DDCCE8, 1);
+    if (obj != 0)
+        obj[0] = (DWORD)kCShutdownXAudio2SystemAtExitVftable;
+    VfsAllocCacheFinalize(g_unk_1DDCCE8);
+}
 static const void *kCInitializeXAudio2SystemVftable[] = {
     (const void *)F3AudioNotifXAudio2SystemDtor,   // 0x1463450
     (const void *)F3AudioNotifXAudio2SystemSize,   // 0x1462740
@@ -13297,22 +14769,79 @@ static int VfsQueryProviderPair(void)
     return r1;
 }
 
-// VfsWorkerAddCallback  (0x1477840)  -- [STUB] append a callback to a worker's
-//  list (the 12-byte node + the 0x1477720 spin); no-op here.
-static void VfsWorkerAddCallback(int worker, int data, void *fn) { (void)worker; (void)data; (void)fn; }
+//  VfsWorkerAddCallback  (0x1477840 - 0x1477898)  -- append a callback to a
+//  worker's callback list: LHAlloc(12); the new 12-byte node holds the list
+//  structure (the "data" pointer) at +0, the old tail (the value at +4 of the
+//  list) at +4 and the pair pointer (*a3) at +8; bumps the worker's 7-slot
+//  group counter (slot 6 of g_dword_1DDC9C8 -- the sub_1477720 sibling, usercall,
+//  ecx = the counter slot group address -- threshold 0x3FFFFFFF, throw
+//  std::length_error("list<T> too long") via the documented approximation of the
+//  original's F3AStringAssign + sub_401BD0 + std::_Throw throw chain); then
+//  re-points the list's +4 word at the new node and re-points the old tail's
+//  pointee at the new node.  [NOT byte-identical] placement-dependent
+//  (the relative E8 calls to LHAlloc and the sub_1477720 sibling) and refs the
+//  high-VA globals g_dword_1DDC9C8 / g_dword_1DDC9DC at their original VAs.
+//  Both callers ignore the return value.
+//
+//  int VfsWorkerAddCallback(int listStruct, void **fn, DWORD *counterSlot)
+//
+//  listStruct  = the data (dword_1DDC9DC[7*index]): the list structure pointer
+//  fn          = the address of the pair-pointer local (the pair pointer)
+//  counterSlot = the address of the per-worker callback-list-head slot group
+//                (&g_dword_1DDC9C8[index*7]; the callee bumps [counterSlot+0x18]
+//                 = slot 6 of the group)
+static int VfsWorkerAddCallback(int listStruct, void **fn, DWORD *counterSlot)
+{
+    // the old tail (the value at offset 4 of the list structure)
+    DWORD v9 = *(DWORD *)((char *)listStruct + 4);
+
+    // LHAlloc(12)
+    DWORD *node = (DWORD *)LHAlloc(12);
+    if (node == 0)
+    {
+        // the original wild-writes addresses 4/8 here (the heap-alloc failure
+        // path crashes in the binary) -- treated as a lookup failure for safety;
+        // the caller ignores the return.
+        return 0;
+    }
+    node[0] = (DWORD)listStruct;
+    if (node != (DWORD *)-4)
+        node[1] = v9;
+    if (node != (DWORD *)-8)
+        node[2] = *(DWORD *)fn;
+
+    // the sub_1477720 sibling (usercall, ecx = counterSlot): bump the worker's
+    // 7-slot group counter (slot 6) with threshold 0x3FFFFFFF.
+    unsigned *count = (unsigned *)((char *)counterSlot + 0x18);
+    if (0x3FFFFFFFu - *count < 1u)
+    {
+        std::length_error err("list<T> too long");
+        if (g_dword_1DDCFC8 != 0)
+            g_dword_1DDCFC8(&err);
+        throw err;
+    }
+    ++*count;
+
+    // re-publish: the list structure's +4 word is now the new node, and the old
+    // tail's pointee is re-pointed at the new node.
+    *(DWORD *)((char *)listStruct + 4) = (DWORD)node;
+    *(DWORD *)node[1] = (DWORD)node;
+
+    return (int)v9;
+}
 
 // VfsWorkerCallbackRegister  (0x1476D00 - 0x1476D5D)  -- register an 8-byte
 //  {vtable, function} callback pair with worker slot `index` (0..6) under that
 //  worker's critical section (the CsGuardAcquire/CsGuardRelease pair (sub_1A22480/sub_1A22460) over stru_1DDCA90 +
 //  index*24) and its per-worker list (g_dword_1DDC9C8 / g_dword_1DDC9DC).
-//  No-op for index >= 7; the add is the VfsWorkerAddCallback stub above (the CS
+//  No-op for index >= 7; the add is the VfsWorkerAddCallback above (the CS
 //  enter/leave wraps it but is omitted -- the workers are not spawned in this
 //  build, so their CS blocks are uninitialised BSS).
 static void VfsWorkerCallbackRegister(void *pair, int index)
 {
     if (index < 0 || index >= 7)
         return;
-    VfsWorkerAddCallback(g_dword_1DDC9C8[index * 7], g_dword_1DDC9DC[index * 7], pair);
+    VfsWorkerAddCallback(g_dword_1DDC9DC[index * 7], &pair, &g_dword_1DDC9C8[index * 7]);
 }
 
 // ============================================================
@@ -13487,20 +15016,406 @@ static void *AudioEngineFaderCtor(void *obj)
     return obj;
 }
 
-//  sub_14833E0  (0x14833E0 - 0x1483612)  -- the CProcessDelegateThiscall engine
-//  destructor (thiscall): the 562-byte teardown.  Reads the +0x3C1 flag byte --
-//  if non-zero, returns it.  Otherwise runs the full teardown: the
-//  sub_146DA70(this+768/784/800, +0xCC) / sub_147F9C0 / sub_14806C0(this+756)
-//  calls, the +0xE0 block list free (sub_1480CD0, via the +0xD8 node chain),
-//  the +0xD8 node-list teardown (vtable slot 4 dispatch + vtable slot 2
-//  AddRef/Release + LHFree-style unlinking), the +0x338 object release
-//  (sub_1474830), the +0x18/+0x00-tag walk (sub_1482170 / sub_1480290 /
-//  sub_14860A0, __invalid_parameter_noinfo checks), the SetFrontendEvent(+0x33C)
-//  when +0x3C0 is set and +0xD8/+0x1C are empty, then the VfsDescDefaultCtor
-//  scratch block (+0x480 bytes on the stack) + sub_145DC90's release of the
-//  +0x338 slot.  Every callee above is an unimplemented deep stub in this
-//  build -- [remaining stub].  Returns 0.
-static int AudioEngineFaderDtor(void *obj) { (void)obj; return 0; }
+//  AudioFaderVectorGroupSet  (0x146DA70 - 0x146DA93)  -- __stdcall: the +0x300/+0x310/+0x320
+//  vector-group setter (a1/a2/a3/a4).  The body (sub_1495860 + sub_1495700) is
+//  an unimplemented deep chain in this build -- [remaining stub].
+static int AudioFaderVectorGroupSet(int a1, int a2, int a3, float a4)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4;
+    return 0;
+}
+
+//  AudioFaderAudioTeardown  (0x147F9C0 - 0x147F91A)  -- thiscall: the +0x334/-1 audio
+//  teardown (sub_146DB10 via GetVfsDesc + sub_1464490).  [remaining stub]
+static int AudioFaderAudioTeardown(void *obj) { (void)obj; return 0; }
+
+//  AudioFaderObjectChainFree  (0x14806C0 - 0x14806DF)  -- thiscall: the +0x2F4 object-chain
+//  free (sub_150B9B0 / sub_150C1E0 per-node teardown).  [remaining stub]
+static int AudioFaderObjectChainFree(void *obj) { (void)obj; return 0; }
+
+//  AudioFaderBlockListTeardown  (0x1480CD0 - 0x1480CE5)  -- thiscall: the +0xE0 block-list
+//  per-node teardown (AudioFaderObjectChainFree + sub_150B9B0/sub_150C1E0 per-node teardown).
+//  [remaining stub]
+static int AudioFaderBlockListTeardown(void *obj) { (void)obj; return 0; }
+
+//  AudioFaderNodeTeardown / AudioFaderEffectTeardown  -- the +0x18/+0x00-tag walk's per-node audio
+//  record teardowns (deep stubs).
+static void AudioFaderNodeTeardown(void *obj, int a2) { (void)obj; (void)a2; }
+static int AudioFaderEffectTeardown(void *obj, int a2) { (void)obj; (void)a2; return 0; }
+
+//  IsReleaseSlotPending (0x1499510 - 0x1499516)  -- bool __thiscall: the +0x14
+//  "addref pending" check (obj[3] == 1).
+static int IsReleaseSlotPending(DWORD obj) { return *(DWORD *)(obj + 12) == 1; }
+
+//  MarkReleaseSlotPending (0x14995A0 - 0x14995A6)  -- void __thiscall: the +0x14
+//  "addref pending" clear (obj[3] = 2).
+static void MarkReleaseSlotPending(DWORD obj) { *(DWORD *)(obj + 12) = 2; }
+
+//  AudioFaderOutSlotUpdate  (0x14860A0 - 0x1486102)  -- the +0x18-walk out-slot updater
+//  (thiscall, ecx = &i; byte-0x15 invalid-marker check).  Fully implemented:
+//  mirrors the pseudocode walk -- the out slot's *this must be non-null, the
+//  marker byte at v2+0x15 must be 0, then the iterate-by-values branch
+//  (byte at v3+0x15 != 0: follow i = *(v2+4) while byte at i+0x15 == 0,
+//  writing the out slot to i while it tracks the cursor) or the j-chain branch
+//  (byte at v3+0x15 == 0: walk j = *v3 while byte at j+0x15 == 0, writing
+//  the out slot to the last j).
+static void AudioFaderOutSlotUpdate(void *slot)
+{
+    DWORD *o = (DWORD *)slot;
+    if (o[0] == 0)
+        F3InvalidParam();
+    DWORD v2 = o[1];
+    if (*(BYTE *)(v2 + 0x15) != 0)
+        F3InvalidParam();
+    else
+    {
+        DWORD v3 = *(DWORD *)(v2 + 8);
+        if (*(BYTE *)(v3 + 0x15) != 0)
+        {
+            int i = *(DWORD *)(v2 + 4);
+            while (*(BYTE *)(i + 0x15) == 0)
+            {
+                if (o[1] != *(DWORD *)(i + 8))
+                    break;
+                o[1] = (DWORD)i;
+                i = *(DWORD *)(i + 4);
+            }
+            o[1] = (DWORD)i;
+        }
+        else
+        {
+            DWORD keep = v3;
+            DWORD j = *(DWORD *)v3;
+            while (*(BYTE *)(j + 0x15) == 0)
+            {
+                keep = j;
+                j = *(DWORD *)j;
+            }
+            o[1] = keep;
+        }
+    }
+}
+
+//  AudioFaderReleaseOutSlotUpdate  (0x1475470 - 0x14754D2)  -- the +0x58-walk out-slot updater
+//  (thiscall, ecx = &i; byte-0x19 invalid-marker check).  Fully implemented:
+//  structurally identical to AudioFaderOutSlotUpdate with the marker byte at +0x19.
+static void AudioFaderReleaseOutSlotUpdate(void *slot)
+{
+    DWORD *o = (DWORD *)slot;
+    if (o[0] == 0)
+        F3InvalidParam();
+    DWORD v2 = o[1];
+    if (*(BYTE *)(v2 + 0x19) != 0)
+        F3InvalidParam();
+    else
+    {
+        DWORD v3 = *(DWORD *)(v2 + 8);
+        if (*(BYTE *)(v3 + 0x19) != 0)
+        {
+            int i = *(DWORD *)(v2 + 4);
+            while (*(BYTE *)(i + 0x19) == 0)
+            {
+                if (o[1] != *(DWORD *)(i + 8))
+                    break;
+                o[1] = (DWORD)i;
+                i = *(DWORD *)(i + 4);
+            }
+            o[1] = (DWORD)i;
+        }
+        else
+        {
+            DWORD keep = v3;
+            DWORD j = *(DWORD *)v3;
+            while (*(BYTE *)(j + 0x19) == 0)
+            {
+                keep = j;
+                j = *(DWORD *)j;
+            }
+            o[1] = keep;
+        }
+    }
+}
+
+//  AudioFaderUnlinkSlot  (0x1485710 - 0x148571C)  -- thiscall: the +0xD8 list-unlink
+//  helper: when the +0x6C cursor marker at the node's slot matches the
+//  +0xD8 cursor, the +0x68/+0x64/+0x6C slots are unlinked (v3/v2 pairing),
+//  the +0x6C and +0x64 and +0x68 slots are zeroed, and the +0xD8 cursor is
+//  set to the next live node (or 0).
+static void AudioFaderUnlinkSlot(void *cursor, void *node)
+{
+    DWORD *thisD = (DWORD *)cursor;
+    DWORD *a2 = (DWORD *)node;
+    if ((DWORD *)a2[27] == thisD)
+    {
+        DWORD v2 = a2[26];
+        DWORD v3 = a2[25];
+        if (v2 != 0)
+        {
+            if (v3 != 0) { *(DWORD *)(v2 + 100) = v3; *(DWORD *)(v3 + 104) = v2; }
+            else { *thisD = v2; *(DWORD *)(v2 + 100) = 0; }
+            a2[26] = 0;
+            a2[25] = 0;
+            a2[27] = 0;
+        }
+        else
+        {
+            if (v3 != 0) { *thisD = v3; *(DWORD *)(v3 + 104) = 0; }
+            else { *thisD = 0; thisD[1] = 0; }
+            a2[26] = 0;
+            a2[25] = 0;
+            a2[27] = 0;
+        }
+    }
+}
+
+//  AudioFaderRelease  (0x1474830 - 0x14748B5)  -- thiscall: the +0x60 object
+//  release.  Loads the chain pointer (the dword at engine+0x78), the first
+//  live node (the dword at engine+0x60), stores the release value at
+//  engine+0xC0, and walks the node chain: each iteration re-reads the cursor
+//  at engine+0x60 and the chain pointer at engine+0x78, rejects violations
+//  via __invalid_parameter_noinfo, then advances the out-slot (AudioFaderReleaseOutSlotUpdate)
+//  after flipping the +0x14 slot of the release object (IsReleaseSlotPending /
+//  MarkReleaseSlotPending).  Terminates when the saved release value matches the chain
+//  pointer (v5 == v6); the tail guard is the this == (_DWORD *)-32 debug
+//  guard.  The out-slot is 8 bytes: the walk variable (the chain head) and
+//  the release value (the slot AudioFaderReleaseOutSlotUpdate updates).
+static void AudioFaderRelease(void *obj, DWORD a2)
+{
+    DWORD *thisD = (DWORD *)obj;   // engine+0x60
+    DWORD v3 = *(thisD + 6);        // dword at engine+0x78 (the chain pointer)
+    DWORD v4 = *(thisD);            // dword at engine+0x60 (the chain head)
+    *(thisD + 24) = a2;             // dword at engine+0xC0 = a2
+    DWORD outSlot[2];               // [0] = the chain head, [1] = the release value
+    outSlot[1] = *(DWORD *)v3;      // the initial release value
+    outSlot[0] = v4;
+    DWORD v5 = outSlot[1];
+    for (;;)
+    {
+        DWORD v6 = *(thisD + 6);   // the chain pointer again
+        if (outSlot[0] == 0 || outSlot[0] != v4)
+            F3InvalidParam();
+        if (v5 == v6)
+            break;
+        DWORD deref = 0;
+        if (outSlot[0] != 0)
+            deref = *(DWORD *)outSlot[0];
+        else
+            F3InvalidParam();
+        if (deref != 0 && v5 == *(DWORD *)(deref + 0x18))
+            F3InvalidParam();
+        DWORD pending = *(DWORD *)(v5 + 0x14);
+        if (IsReleaseSlotPending(pending))
+            MarkReleaseSlotPending(pending);
+        AudioFaderReleaseOutSlotUpdate(outSlot);
+        v5 = outSlot[1];
+    }
+    if (obj == (DWORD *)-32)
+        F3InvalidParam();
+}
+
+//  ReleaseScratchSlot  (0x145DC90 - 0x145DCA0)  -- thiscall: release the +0x00 slot
+//  of the scratch block (the stdcall vtable slot 2 at r+8).  0 when empty.
+static int ReleaseScratchSlot(void *obj)
+{
+    DWORD r = *(DWORD *)obj;
+    if (r != 0)
+    {
+        typedef int (__stdcall *fn)(DWORD);
+        return ((fn)(*(DWORD *)r + 8))(r);
+    }
+    return r;
+}
+
+//  AudioEngineFaderDtor  (0x14833E0 - 0x1483612)  -- thiscall.  The CEngineFader
+//  teardown: reads the +0x3C1 flag byte -- if non-zero, returns it.  Otherwise
+//  runs the full teardown in the original order:
+//    1. AudioFaderVectorGroupSet(+0x300/+0x310/+0x320 vectors, the +0x330 scalar) /
+//       AudioFaderAudioTeardown(this) / AudioFaderObjectChainFree(this+0x2F4) -- deep stubs
+//    2. the +0xE0 block-list free (AudioFaderBlockListTeardown, via the +0xE0 node chain)
+//    3. the +0xD8 node-list teardown (vtable slot 4 dispatch + vtable slot 2
+//       AddRef/Release + unlinking)
+//    4. the +0x338 object release (AudioFaderRelease)
+//    5. the +0x18/+0x00-tag walk (AudioFaderNodeTeardown / AudioFaderEffectTeardown / AudioFaderOutSlotUpdate,
+//       __invalid_parameter_noinfo checks)
+//    6. SetFrontendEvent(+0x33C) when +0x3C0 is set and +0xD8/+0x1C are empty
+//    7. the VfsDescDefaultCtor scratch block + ReleaseScratchSlot's release of the
+//       scratch slot
+//  The remaining stubs (AudioFaderVectorGroupSet / AudioFaderAudioTeardown / AudioFaderObjectChainFree / AudioFaderBlockListTeardown /
+//  AudioFaderNodeTeardown / AudioFaderEffectTeardown) are unimplemented deep chains in this build.
+static int AudioEngineFaderDtor(void *obj)
+{
+    DWORD *engine = (DWORD *)obj;
+    int result = *(BYTE *)((char *)engine + 961);   // +0x3C1 flag byte
+    if (result != 0)
+        return result;
+
+    // (1) The +0x300/+0x310/+0x320 vector group + the +0x330 scalar, then the
+    // audio teardown tail, then the +0x2F4 object-chain free.
+    AudioFaderVectorGroupSet((int)((char *)engine + 768), (int)((char *)engine + 784),
+                (int)((char *)engine + 800), *(float *)((char *)engine + 816));
+    AudioFaderAudioTeardown(engine);
+    AudioFaderObjectChainFree((char *)engine + 756);
+
+    // (2) The +0xE0 block-list free (engine+224 = the +0xE0 cursor).
+    int v3 = *(DWORD *)((char *)engine + 224);
+    char *v4 = (char *)engine + 224;
+    while (v3 != 0)
+    {
+        AudioFaderBlockListTeardown((char *)v3);
+        if (*(char **)((char *)v3 + 24) == v4)
+        {
+            v3 = *(DWORD *)((char *)v3 + 16);
+            if (v3 == 0)
+                break;
+            if (*(char **)((char *)v3 + 24) == v4)
+                continue;
+        }
+        v3 = 0;
+    }
+
+    // (3) The +0xD8 node-list teardown (engine+216 = the +0xD8 cursor).
+    int v5 = *(DWORD *)((char *)engine + 216);
+    if (v5 != 0)
+    {
+        char *cursorSlot = (char *)engine + 216;
+        int v16;
+        for (;;)
+        {
+            // The +0x6C-cursor check sets v16 = the next node to process.
+            if (*(char **)((char *)v5 + 108) == cursorSlot)
+            {
+                DWORD v6 = *(DWORD *)((char *)v5 + 100);
+                if (v6 == 0 || *(char **)((char *)v6 + 108) == cursorSlot)
+                    v16 = (int)v6;
+                else
+                    v16 = 0;
+            }
+            else
+            {
+                v16 = 0;
+            }
+
+            // The +0x50 dispatch (vtable slot 2 of the node) and the +0xA8 marker.
+            DWORD v7 = *(DWORD *)((char *)v5 + 80);
+            BYTE flag = 0;
+            if (v7 != 0)
+            {
+                DWORD inner = *(DWORD *)v7;
+                typedef BYTE (__thiscall *fn_byte_thiscall)(DWORD thisPtr);
+                fn_byte_thiscall fn = (fn_byte_thiscall)*(DWORD *)inner;
+                flag = (fn(v7) == 0) ? 1 : 0;
+            }
+            *(BYTE *)((char *)v5 + 168) = flag;
+
+            DWORD v8 = *(DWORD *)((char *)v5 + 136);
+            if (v8 != 0)
+            {
+                *(BYTE *)((char *)v8 + 16) = *(BYTE *)((char *)v5 + 168);
+                *(DWORD *)((char *)v8 + 8) = *(DWORD *)((char *)v5 + 160);
+                *(DWORD *)((char *)v8 + 12) = *(DWORD *)((char *)v5 + 164);
+            }
+
+            // The +0x00 vftable-slot-4 dispatch: teardown when it returns 0.
+            DWORD m = *(DWORD *)v5;
+            typedef BYTE (__thiscall *fn_thiscall_this)(DWORD thisPtr);
+            fn_thiscall_this fn4 = (fn_thiscall_this)*(DWORD *)(m + 16);
+            if (fn4((DWORD)v5) == 0)
+            {
+                if (*(DWORD *)((char *)v5 + 120) > 0)
+                {
+                    if (*(DWORD *)((char *)v5 + 80) != 0)
+                    {
+                        DWORD v9 = *(DWORD *)((char *)v5 + 84);
+                        if (v9 != 0)
+                        {
+                            DWORD edx2 = *(DWORD *)v9;
+                            typedef void (__thiscall *fn_void_thiscall)(DWORD thisPtr);
+                            fn_void_thiscall fn9 = (fn_void_thiscall)*(DWORD *)(edx2 + 4);
+                            fn9(v9);
+                        }
+                        *(DWORD *)((char *)v5 + 84) = 0;
+                        *(DWORD *)((char *)v5 + 80) = 0;
+                    }
+                    DWORD *v10 = (DWORD *)*(DWORD *)((char *)v5 + 136);
+                    if (v10 != 0)
+                    {
+                        DWORD v11 = v10[1];
+                        if (v11 != 0)
+                        {
+                            DWORD edx3 = *(DWORD *)v11;
+                            typedef void (__thiscall *fn_void_thiscall)(DWORD thisPtr);
+                            fn_void_thiscall fn11 = (fn_void_thiscall)*(DWORD *)(edx3 + 4);
+                            fn11(v11);
+                        }
+                        v10[1] = 0;
+                        v10[0] = 0;
+                        *(DWORD *)((char *)v5 + 136) = 0;
+                    }
+                }
+                else
+                {
+                    AudioFaderUnlinkSlot(cursorSlot, (void *)v5);
+                    DWORD m2 = *(DWORD *)v5;
+                    typedef void (__thiscall *fn_void2)(DWORD thisPtr);
+                    fn_void2 fn40 = (fn_void2)*(DWORD *)(m2 + 40);
+                    fn40((DWORD)v5);
+                }
+            }
+
+            if (v16 == 0)
+                break;
+            v5 = v16;
+        }
+    }
+
+    // (4) The +0x338 object release (AudioFaderRelease, the +0x60 member).
+    AudioFaderRelease((char *)engine + 96, *(DWORD *)((char *)engine + 0x338));
+
+    // (5) The +0x18/+0x00-tag walk: the per-node teardown (AudioFaderNodeTeardown /
+    // AudioFaderEffectTeardown), the +0x18-walk out-slot update (AudioFaderOutSlotUpdate), and the
+    // +0x33C SetFrontendEvent gate.
+    {
+        DWORD v12 = *(DWORD *)(*(DWORD *)((char *)engine + 0x18));
+        DWORD v13 = *engine;
+        DWORD v18 = v12;
+        DWORD i = v13;
+        for (;;)
+        {
+            DWORD v14 = *(DWORD *)((char *)engine + 0x18);
+            if (i == 0 || i != v13)
+                F3InvalidParam();
+            if (v12 == v14)
+                break;
+            if (i != 0)
+                i = *(DWORD *)i;
+            else
+                F3InvalidParam();
+            if (v12 == *(DWORD *)(i + 0x18))
+                F3InvalidParam();
+            DWORD v15 = *(DWORD *)(v12 + 0x10);
+            AudioFaderNodeTeardown((void *)v15, (int)engine);
+            AudioFaderEffectTeardown((void *)v15, (int)engine);
+            AudioFaderOutSlotUpdate(&i);
+            v12 = v18;
+        }
+    }
+
+    // (6) SetFrontendEvent(+0x33C) when the +0x3C0 flag is set and +0xD8/+0x1C are empty.
+    if (*(BYTE *)((char *)engine + 960) != 0 &&
+        *(DWORD *)((char *)engine + 216) == 0 &&
+        *(DWORD *)((char *)engine + 28) == 0)
+    {
+        SetFrontendEvent((char *)engine + 0x33C);
+    }
+
+    // (7) The VfsDescDefaultCtor scratch block + the +0x00-slot release.
+    DWORD scratch[18];
+    VfsDescDefaultCtor(scratch);
+    *(DWORD *)((char *)engine + 0x338) += scratch[1];
+    return ReleaseScratchSlot(scratch);
+}
+
+
 
 //  ProcessDelegateDtor  (0x146DFA0 - 0x146DFA7)  -- the CProcessDelegateThiscall
 //  deleter: load the +0x0C engine pointer and tail-jump into the engine
@@ -13750,26 +15665,157 @@ static int AudioTickEnterStep(void)
 //  callee chain is the documented no-op stub.
 static void AudioDelegateTickStep(void *obj) { (void)obj; }
 
-// sub_5BC1C0  (0x5BC1C0 - 0x5BC1D4)  -- the audio queue consumer (thiscall, obj
-//  in ECX, this = the queue control block; tail does _InterlockedCompareExchange64
-//  + _InterlockedDecrement + worker-callback (dword_2075B24 + 16) + the
-//  sub_18A6010/sub_18A5F20 chain) [STUB, NOT IMPLEMENTED].  Returns the popped
-//  item (non-zero) or 0 when the queue is drained.  Remaining stub: sub_18A6010 /
-//  sub_18A5F20 / dword_2075B24 are unimplemented.
-static int sub_5BC1C0(void *obj) { (void)obj; return 0; }
+// SpinlockAcquire  (0x18A6010 - 0x18A609F)  -- the spinlock acquire (thiscall;
+//  the 3-word lock control block in ECX).  Spins while the lock is held by
+//  another thread (SwitchToThread every 64 iterations); when it is free,
+//  CAS it to 1 and store the current thread id (at +8) and nesting count = 1
+//  (at +4); when the current thread already holds it (same thread id at +8),
+//  increments the nesting count at +4 and returns.  A stale thread id on the
+//  empty-acquire path is an int 3 (a debug guard).  The sibling release is
+//  SpinlockRelease.
+//  [NOT byte-identical] -- relative E8 calls / the CRT stack cookie; the spin
+//  loop and the thread-id stores are C++-visible.
+static DWORD SpinlockAcquire(DWORD *obj)
+{
+    int retry = 0;
+    for (;;)
+    {
+        if (obj[0] == 0)
+        {
+            // free -> CAS it to 1 (double-checked re-read)
+            DWORD v4 = obj[0];
+            DWORD v5;
+            do
+            {
+                v5 = v4;
+                v4 = InterlockedCompareExchange(&obj[0], 1, v4);
+            } while (v5 != v4);
+            if (v4 == 0)
+            {
+                // we acquired the lock (the old value was 0)
+                if (obj[2] != 0)
+                    __debugbreak();
+                DWORD tid = GetCurrentThreadId();
+                obj[2] = tid;
+                obj[1] = 1;
+                return tid;
+            }
+            // CAS lost the race -> retry (shared retry block)
+            if ((++retry & 0x3F) == 0)
+                SwitchToThread();
+            continue;
+        }
+        DWORD tid = GetCurrentThreadId();
+        if (obj[2] == tid)
+        {
+            obj[1]++;             // re-entrant: nesting count++
+            return tid;
+        }
+        // not-same-thread -> retry (shared retry block)
+        if ((++retry & 0x3F) == 0)
+            SwitchToThread();
+    }
+}
 
-// AudioQueuePoll  (0x150D380 - 0x150D399)  -- the audio queue poll: the sub_5BC1C0
-//  pair at the unk_1DDCF88 / unk_1DDCF00 slots; returns the first queue's popped
-//  item, or the second queue's when the first drains (0 = no pending item).
+// SpinlockRelease  (0x18A5F20 - 0x18A5F7A)  -- the spinlock release (thiscall;
+//  the 3-word lock control block in ECX).  Stale test: the stored thread id at
+//  +8 must match the current thread or an int 3; the lock word at +0 must be
+//  non-zero or an int 3; the nesting count at +4 is decremented; when it
+//  reaches 0 the lock is released (thread id at +8 = 0, CAS the lock word to
+//  0).  Otherwise (nesting remains) the lock stays held and the function just
+//  returns the current thread id.
+//  [NOT byte-identical] -- relative E8 calls / the CRT stack cookie; the
+//  thread-id check and the release CAS are C++-visible.
+static DWORD SpinlockRelease(DWORD *obj)
+{
+    DWORD result = GetCurrentThreadId();
+    if (obj[2] != result)
+        __debugbreak();
+    if (obj[0] == 0)
+        __debugbreak();
+    if (--obj[1] == 0)
+    {
+        obj[2] = 0;                    // clear the thread id
+        DWORD v4 = obj[0];
+        DWORD v5;
+        do
+        {
+            v5 = v4;
+            v4 = InterlockedCompareExchange(&obj[0], 0, v4);
+        } while (v5 != v4);
+        result = v4;                    // the old lock value (the CAS made it 0)
+    }
+    return result;
+}
+
+// AudioQueuePop  (0x5BC1C0 - 0x5BC34C)  -- the audio queue consumer (thiscall;
+//  this = the 0x20-byte queue control block, obj in ECX).  Acquires the lock at
+//  this + 0x14, then pops the head item out of the lock-free queue:
+//    - non-empty (head != tail): advance the head+1 fields (this[0] -> the
+//      head item's +8 next pointer, this[1] -> this[1] + 1) via a 64-bit CAS,
+//      decrement the +0x10 count, free the old head item via the heap-free
+//      slot (dword_2075B24 + 16, i.e. LHFree), release the lock, and return the
+//      next item's [0] (the item's vtable pointer).
+//    - drained (head == tail and the head item's next pointer is null): release
+//      the lock and return 0.
+//    - head == tail but the head item carries a next pointer (tail-advance
+//      case): CAS the tail pair (this[2] -> the next pointer, this[3] -> this[3]
+//      + 1) and retry.
+//  [NOT byte-identical] -- the 64-bit CAS / the interlocked count decrement /
+//  the relative E8 calls to SpinlockAcquire / SpinlockRelease + LHFree + the
+//  high-VA heap-table slot; the retry loop and the cookie frame are C++-visible.
+static int AudioQueuePop(void *obj)
+{
+    DWORD *ctrl = (DWORD *)obj;
+    DWORD *lock = (DWORD *)((char *)obj + 0x14);
+    SpinlockAcquire(lock);
+    for (;;)
+    {
+        DWORD head = ctrl[0];
+        DWORD q1 = ctrl[1];
+        DWORD tail = ctrl[2];
+        DWORD q3 = ctrl[3];
+        DWORD next = *(DWORD *)((char *)head + 8);   // the head item's +8 next pointer
+        if (head == tail)
+        {
+            if (next == 0)
+            {
+                SpinlockRelease(lock);
+                return 0;
+            }
+            // tail-advance: move the tail pair to the head item's next pointer
+            _InterlockedCompareExchange64((__int64 *)&ctrl[2],
+                ((__int64)(q3 + 1) << 32) | (DWORD)next,
+                ((__int64)q3 << 32) | tail);
+            continue;
+        }
+        // non-empty: pop the head item
+        DWORD v7 = *(DWORD *)((char *)next);         // the popped item's +0 field
+        __int64 expected = ((__int64)q1 << 32) | head;
+        __int64 desired = ((__int64)(q1 + 1) << 32) | next;
+        if (_InterlockedCompareExchange64((__int64 *)&ctrl[0], desired, expected) == expected)
+        {
+            InterlockedDecrement(&ctrl[4]);           // the +0x10 count
+            LHFree((void *)head);                     // free the old head item
+            SpinlockRelease(lock);
+            return (int)v7;
+        }
+        // CAS lost the race (unreachable while the lock is held) -> retry
+    }
+}
+
+// AudioQueuePoll  (0x150D380 - 0x150D399)  -- the audio queue poll: the
+//  AudioQueuePop pair at the unk_1DDCF88 / unk_1DDCF00 slots; returns the first
+//  queue's popped item, or the second queue's when the first drains (0 = no
+//  pending item).
 //  [NOT byte-identical] placement-dependent (the relative E8 calls to
-//  sub_5BC1C0 + the high-VA globals g_unk_1DDCF88 / g_unk_1DDCF00); the deep
-//  callee sub_5BC1C0 is a documented remaining stub.
+//  AudioQueuePop + the high-VA globals g_unk_1DDCF88 / g_unk_1DDCF00).
 static int AudioQueuePoll(void)
 {
-    int result = sub_5BC1C0((void *)&g_unk_1DDCF88);   // 0x150D380: call sub_5BC1C0(&unk_1DDCF88)
+    int result = AudioQueuePop((void *)&g_unk_1DDCF88);   // 0x150D380: call AudioQueuePop(&unk_1DDCF88)
     if (result != 0)
-        return result;                                // 0x150D398: retn
-    return sub_5BC1C0((void *)&g_unk_1DDCF00);         // 0x150D395: tail-call sub_5BC1C0(&unk_1DDCF00)
+        return result;                                    // 0x150D398: retn
+    return AudioQueuePop((void *)&g_unk_1DDCF00);          // 0x150D395: tail-call AudioQueuePop(&unk_1DDCF00)
 }
 
 // AudioQueueBlockRelease  (0x147AA20 - 0x147AA86)  -- the audio queue block
@@ -14048,38 +16094,1027 @@ static DWORD AudioEngineChainSelect(DWORD obj, int a2)
 //  object getter (returns dword_1DDC820).
 static int GetProcessDelegate(void) { return (int)g_dword_1DDC820; }
 
-//  sub_14796A0  -- [STUB] the node-consume destroy path (the full node-list
-//  teardown: the (v9 != 4) / (v9 == 2) / AudioEngineChainSelect / sub_147DF10 / sub_147DDE0
-//  / sub_1483D70 chain).  Deep dependency chain -- out of scope.
-static DWORD sub_14796A0(void *obj) { (void)obj; return 0; }
+//  ProviderBlockInRange  (0x1477CE0 - 0x1477D01)  -- the provider-block bounds
+//  check (thiscall; obj in ECX = the provider block, a2 on the stack = the
+//  candidate buffer address).  Returns 1 when the address is within the block's
+//  data buffer ([+0x0C] = the buffer, [+0x04] = totalBytes, i.e. the range
+//  [+0x0C, +0x0C + +0x04)) -- else 0.
+//  [NOT byte-identical] placement-dependent (the +0x0C / +0x04 reads).
+static BOOL ProviderBlockInRange(void *obj, DWORD a2)
+{
+    DWORD *blk = (DWORD *)obj;
+    DWORD buf = blk[3];                       // [+0x0C] = the data buffer
+    if (a2 < buf)
+        return 0;
+    DWORD end = buf + blk[1];                 // [+0x04] = totalBytes
+    if (end < a2)
+        return 0;
+    return 1;
+}
 
-//  sub_1478D20  -- [STUB] the audio-queue insertion (the per-node audio-queue
-//  builder: the +0x130 / +0x138 fields + the sub_1477EA0 block check + the
-//  sub_147C9B0 insertion).  Deep dependency chain -- out of scope.
-static DWORD sub_1478D20(DWORD obj, DWORD a2, DWORD a3) { (void)obj; (void)a2; (void)a3; return 0; }
+//  ProviderBlockConsume  (0x1477EA0 - 0x1477F02)  -- the provider-block element
+//  write (thiscall; obj in ECX = the provider block, a2 on the stack = the
+//  element value, a pointer within the block's data buffer).  Computes the
+//  buffer position for the element ((a2 - the data buffer) / the stride, the
+//  stride = the block's [+0x00] count (+ the block's [+0x1C] stride when the
+//  +0x18 byte is set)), writes the block's [+0x10] value at that position,
+//  gates the position on ProviderBlockInRange (int 3 on a range miss), stores
+//  the resulting buffer index at the block's [+0x10], traps (int 3) when the
+//  index would run past the block's bound ([+0x08]), and increments the
+//  block's [+0x14] bound.  Returns the ProviderBlockInRange result.
+//  [NOT byte-identical] placement-dependent (the E8 call to ProviderBlockInRange
+//  + the __debugbreak / __invalid_parameter_noinfo trap paths + the indirect
+//  provider-block reads).
+static BOOL ProviderBlockConsume(void *obj, DWORD a2)
+{
+    DWORD *blk = (DWORD *)obj;
+    DWORD buf  = blk[3];                       // [+0x0C] = the data buffer
+    BYTE  v4   = ((BYTE *)blk)[0x18];          // [+0x18]
+    DWORD v5   = (v4 != 0) ? blk[7] : 0;       // [+0x1C]
+    int   v6   = (int)(a2 - buf) / (int)(blk[0] + v5);   // the buffer index (signed div)
+    int   v7   = (v4 != 0) ? (int)blk[7] * v6 : 0;        // imul (signed)
+    DWORD blockAddr = (DWORD)((int)blk[0] * v6 + (int)buf + (int)v7);
+    *(DWORD *)blockAddr = blk[4];              // write the block's [+0x10] value
+    BOOL result = ProviderBlockInRange((void *)blk, blockAddr);
+    if (result == 0)
+        __debugbreak();
+    blk[4] = (DWORD)v6;                        // [+0x10] = the index
+    if ((DWORD)v6 >= blk[2])                   // [+0x08] = the bound
+        __debugbreak();
+    blk[5]++;                                  // [+0x14]++
+    return result;
+}
+
+//  AudioQueueInsertTail  (0x147C9B0 - 0x147CA3F)  -- the audio-queue insertion
+//  helper (thiscall; obj in ECX = the insertion array, a2 (the out-slot),
+//  a3 / a4 = the descriptor, a4 = the insertion position (INS), Source = the
+//  end pointer).  Writes the out-slot {array[0], INS}, then, when the
+//  insertion position differs from the end pointer, shifts the tail (a
+//  memmove_s of the [Source, Source + 4*v10) bytes to INS, v10 = (this[4] -
+//  Source) >> 2) and updates the array's end pointer (this[4] = 4*v10 + INS).
+//  In the ported caller the end pointer always equals Source, so v10 always
+//  computes to 0 and the memmove is dead code (kept for exactness).  Returns
+//  the out-slot (the 2-DWORD local out-pointer).
+//  [NOT byte-identical] placement-dependent (the E8 call to _memmove_s + the
+//  __invalid_parameter_noinfo checks + the high-VA reads).
+static DWORD AudioQueueInsertTail(DWORD arr, DWORD *outSlot, DWORD ins, DWORD source)
+{
+    DWORD *a = (DWORD *)arr;
+    outSlot[0] = 0;                            // the out-slot is cleared first
+    if (arr == 0u || a[3] > ins || ins > a[4])
+        F3InvalidParam();                      // the this / bounds checks
+    outSlot[0] = a[0];                          // {this[0], INS}
+    outSlot[1] = ins;
+    if (a[3] > source || source > a[4])
+        F3InvalidParam();
+    if (outSlot[0] == 0u || outSlot[0] != a[0])
+        F3InvalidParam();
+    if (ins != source)
+    {
+        int v10 = (int)(a[4] - source) >> 2;
+        DWORD end = 4u * (DWORD)v10 + ins;
+        if (v10 > 0)
+            memmove_s((char *)(DWORD)ins, 4 * (DWORD)v10, (const char *)(DWORD)source,
+                      4 * (DWORD)v10);
+        a[4] = end;                            // the array's end pointer
+    }
+    return (DWORD)outSlot;
+}
+
+//  AudioQueueInsert  (0x1478D20 - 0x1478E23)  -- the audio-queue insertion
+//  (thiscall; obj in ECX = the audio-engine object (dword_1DDCCD0), a2 on the
+//  stack = the insert value (the +0x96 word), a3 on the stack = the insertion
+//  array (the +0x28 slot: 5 DWORDs)).  The per-node audio-queue builder:
+//    (1) the +0x130 / +0x134 / +0x138 updates -- the +0x138 field follows the
+//        +0x130 field (the deficit moves into the +0x134 counter when the
+//        +0x130 - +0x138 sum is below a2);
+//    (2) the loop over the insertion array (a3[3] .. a3[4]): the bounds are
+//        re-checked every iteration (via the no-op F3InvalidParam), the stale
+//        descriptor pointer (a3[0], captured before the loop) is re-compared
+//        against the fresh a3[0], each element is checked against the
+//        provider block's data buffer ([+0x120] = the provider block, [+0x0C]
+//        = the data buffer, [+0x04] = totalBytes) and the element that is
+//        within the buffer is passed to ProviderBlockConsume, and the cursor
+//        is then re-checked against the provider descriptor and advanced by 4;
+//    (3) the tail insertion (AudioQueueInsertTail -- the out-slot
+//        {array[0], array[3]} and the array's end pointer (array[4] = array[3])).
+//  Returns the out-slot (the 2-DWORD local out-pointer).
+//  [NOT byte-identical] placement-dependent (the E8 calls to ProviderBlockConsume /
+//  AudioQueueInsertTail / __invalid_parameter_noinfo + the indirect +0x120
+//  provider-block reads).
+static DWORD AudioQueueInsert(DWORD obj, DWORD a2, DWORD a3)
+{
+    DWORD *o   = (DWORD *)obj;
+    DWORD *arr = (DWORD *)a3;
+
+    DWORD v4 = o[78];                   // +0x138
+    DWORD v5 = o[76] - v4;              // +0x130 - +0x138
+    DWORD v6;
+    DWORD v7;
+    if (v5 < a2)
+    {
+        v7 = a2 - v5;                   // the deficit (moves into +0x134)
+        v6 = v5 + v4;                   // +0x130
+    }
+    else
+    {
+        v6 = a2 + v4;                   // +0x138 + a2
+        v7 = 0;
+    }
+    o[77] += v7;                        // +0x134 += v7
+    o[78]  = v6;                        // +0x138 = v6
+
+    DWORD descriptor = arr[0];          // the stale descriptor (a3[0])
+    DWORD v8 = arr[3];                  // the current element pointer (a3[3])
+    if (v8 > arr[4])
+        F3InvalidParam();
+
+    for (;;)
+    {
+        DWORD source  = arr[4];          // the end pointer (re-read each iteration)
+        DWORD loopTop = v8;
+        if (arr[3] > arr[4])
+            F3InvalidParam();
+        DWORD fresh = arr[0];
+        if (descriptor == 0u || descriptor != fresh)
+            F3InvalidParam();
+        if (v8 == source)
+            break;
+        DWORD v11 = (descriptor != 0u) ? *(DWORD *)descriptor : 0;
+        if (descriptor == 0u)
+            F3InvalidParam();
+        if (v8 >= *(DWORD *)(v11 + 0x10))
+            F3InvalidParam();
+
+        // the provider-block check (the +0x120 provider block)
+        DWORD providerBlock = o[72];     // +0x120 = the provider block
+        DWORD v13 = *(DWORD *)v8;        // the element value
+        DWORD buf  = *(DWORD *)(providerBlock + 0x0C);
+        if (v13 >= buf)
+        {
+            DWORD endBuf = *(DWORD *)(providerBlock + 4) + buf;
+            if (endBuf >= v13)
+                ProviderBlockConsume((void *)(DWORD)providerBlock, v13);
+            v8 = loopTop;               // the reset
+        }
+
+        // the second re-check (post-reset)
+        DWORD v15 = (descriptor != 0u) ? *(DWORD *)descriptor : 0;
+        if (descriptor == 0u)
+            F3InvalidParam();
+        if (v8 >= *(DWORD *)(v15 + 0x10))
+            F3InvalidParam();
+
+        v8 += 4;
+    }
+
+    // the tail insertion
+    DWORD source   = arr[4];
+    if (arr[3] > source)
+        F3InvalidParam();
+    DWORD ins       = arr[3];
+    if (ins > source)
+        F3InvalidParam();
+
+    DWORD outSlot[2];
+    (void)AudioQueueInsertTail(a3, &outSlot[0], ins, source);
+    return (DWORD)&outSlot[0];
+}
 
 //  sub_147DF10  -- [STUB] the path builder (the stack-slot-backed path setter:
 //  the sub_147C530 / sub_147C2B0 / sub_147D100 chain).  Deep dependency chain --
 //  out of scope.
 static DWORD sub_147DF10(DWORD *a1, DWORD a2) { (void)a1; (void)a2; return 0; }
 
-//  sub_147DDE0  -- [STUB] the node-list walk / chain update (the self-linked
-//  block walk + the sub_1477F10 node-release / sub_147D1E0 pair).  Deep
-//  dependency chain -- out of scope.
-static DWORD sub_147DDE0(DWORD obj, DWORD *a2) { (void)obj; (void)a2; return 0; }
+//  ChainOrderCompare  (0x1477F10 - 0x1477F65)  -- the two-element chain-order
+//  check (stdcall; a1 in EAX/EDX = the first element, a2 on the stack = the
+//  second element).  Compares the two elements' +0xBC limit fields: when the
+//  limits match, falls back to the raw element-pointer order; otherwise the
+//  first element's +0xC8 status is consulted -- 2 -> the limit order forward
+//  (limit <), 1 -> the limit order reverse (limit >), anything else -> the raw
+//  element-pointer order.  Result is a BOOL (0 / 1) in EAX.
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no 0F 8x long conditional / no
+//  high-VA globals -- the body is the original's exact instruction sequence
+//  (cmp / jnz short / sbb+neg / pop / retn 8), emitted as naked asm so it
+//  matches the original 85 bytes exactly.
+static __declspec(naked) BOOL ChainOrderCompare(DWORD a1, DWORD a2)
+{
+    __asm
+    {
+        mov     edx, [esp+4]
+        mov     eax, [edx+0BCh]
+        push    esi
+        mov     esi, [esp+0Ch]
+        mov     ecx, [esi+0BCh]
+        cmp     eax, ecx
+        jnz     short loc_limit
+        cmp     edx, esi
+        sbb     eax, eax
+        neg     eax
+        pop     esi
+        retn    8
+    loc_limit:
+        push    edi
+        mov     edi, [edx+0C8h]
+        cmp     edi, 2
+        jnz     short loc_status
+        cmp     eax, ecx
+        pop     edi
+        sbb     eax, eax
+        neg     eax
+        pop     esi
+        retn    8
+    loc_status:
+        cmp     edi, 1
+        jnz     short loc_raw
+        cmp     ecx, eax
+        pop     edi
+        sbb     eax, eax
+        neg     eax
+        pop     esi
+        retn    8
+    loc_raw:
+        cmp     edx, esi
+        pop     edi
+        sbb     eax, eax
+        neg     eax
+        pop     esi
+        retn    8
+    }
+}
 
-//  sub_1483D70  -- [STUB] the delegate invoke (the sub_1488800 / sub_14815E0
-//  batch-release chain).  Deep dependency chain -- out of scope.
-static DWORD sub_1483D70(DWORD obj, DWORD a2, DWORD a3) { (void)obj; (void)a2; (void)a3; return 0; }
+//  sub_147D1E0  -- [STUB] the deep chain-update path (LHAlloc + the exception
+//  throw via F3AStringAssign + sub_401BD0 + std::_Throw + the sub_147AC50
+//  helper chain).  Deep dependency chain -- out of scope.
+static DWORD sub_147D1E0(DWORD obj, DWORD a1, DWORD a2, DWORD a3, DWORD a4)
+{
+    static DWORD buf[2];
+    (void)obj; (void)a1; (void)a2; (void)a3; (void)a4;
+    return (DWORD)buf;
+}
 
-//  sub_1478980  -- [STUB] the +0x34-slot full-drain step (the GetVfsDesc /
-//  AudioQueueBlockRelease / LHFree chain).  Deep dependency chain -- out of
-//  scope.
-static DWORD sub_1478980(void *obj) { (void)obj; return 0; }
+//  ChainReseatIterator  (0x147B060 - 0x147B0E9)  -- the +0x04-slot iterator
+//  re-seat (thiscall; this in ECX = the stack-slot pair: first = the node
+//  value, second = the saved chain state).  Re-seats the saved chain state
+//  over the iterator chain.  Three cases: (1) when the byte at the head of
+//  the chain is set, the saved state is replaced by the 2-word-forward walk
+//  (the +0x08 slot) and the tail must not trip the sentinel check; (2) when
+//  the +0x04-slot's head byte is set, walk forward through the +0x04 slot
+//  (the sentinel byte at +0x11 is the chain terminator, the break checks the
+//  saved state against the current element's first word), then the tail byte
+//  at the re-seated slot's +0x11 must be clear or the trap fires; (3) the
+//  +0x08-slot walk, advanced through the +0x08 slot (the sentinel byte at
+//  +0x11 is the chain terminator).  Traps (__invalid_parameter_noinfo, the
+//  no-op F3InvalidParam stand-in here) when the first slot word is 0, the
+//  re-seated slot's byte at +0x11 is set, or the head path's tail is set.
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo).
+static void ChainReseatIterator(void *obj)
+{
+    DWORD *pair = (DWORD *)obj;
+    if (pair[0] == 0u)
+        F3InvalidParam();                     // original: __invalid_parameter_noinfo
+    DWORD v2 = pair[1];                        // *(this + 1)
+    if (*(BYTE *)(v2 + 0x11) != 0)
+    {
+        // the head path: the saved state is replaced by the 2-word-forward
+        // walk, and the tail must not trip the sentinel check
+        DWORD v3 = *(DWORD *)(v2 + 0x08);
+        pair[1] = v3;
+        if (*(BYTE *)(v3 + 0x11) == 0)
+            return;
+        F3InvalidParam();
+        return;
+    }
+    DWORD v4 = *(DWORD *)v2;                   // *(this + 1) -> the node
+    if (*(BYTE *)(v4 + 0x11) != 0)
+    {
+        // the +0x04-slot walk: the sentinel byte at +0x11 is the terminator
+        DWORD i = *(DWORD *)(v2 + 0x04);
+        for (;;)
+        {
+            if (*(BYTE *)(i + 0x11) != 0)
+                break;
+            if (pair[1] != *(DWORD *)i)
+                break;
+            pair[1] = i;
+            i = *(DWORD *)(i + 0x04);
+        }
+        if (*(BYTE *)(pair[1] + 0x11) != 0)
+        {
+            F3InvalidParam();
+            return;
+        }
+        pair[1] = i;
+        return;
+    }
+    // the +0x08-slot walk: the sentinel byte at +0x11 is the terminator
+    DWORD v3 = *(DWORD *)(v4 + 0x08);
+    if (*(BYTE *)(v3 + 0x11) != 0)
+    {
+        pair[1] = v4;
+        return;
+    }
+    for (;;)
+    {
+        DWORD next = *(DWORD *)(v3 + 0x08);
+        if (*(BYTE *)(next + 0x11) != 0)
+        {
+            pair[1] = v3;
+            return;
+        }
+        v3 = next;
+    }
+}
 
-//  sub_1478500  -- [STUB] the +0x34-slot incremental-drain step (the
-//  sub_147A800 / sub_150D320 chain).  Deep dependency chain -- out of scope.
-static DWORD sub_1478500(void *obj) { (void)obj; return 0; }
+//  ChainTickAdvance  (0x147DDE0 - 0x147DF07)  -- the tick-counter chain
+//  update (thiscall; this in ECX = the chain node, a2 on the stack = the
+//  12-byte out-slot, a3 on the stack = the element limit).  Walks the
+//  self-linked chain forward: when the byte at the head's +0x11 is clear,
+//  the head node and the limit comparison (the +0xBC limit, the +0xC8 status
+//  is 2 -> forward / 1 -> reverse) pick the next node (the "down" walk
+//  through the head's +0x00 pointer vs the "along" walk through the +0x08
+//  slot).  After the walk the base pointer (*this) is captured and the
+//  re-seat / sentinel checks run: when the walk advanced and the far node
+//  matches *(this[6]), the deep sub_147D1E0 path writes { *v17, v17[1], 1 }
+//  to the out-slot; otherwise the ChainReseatIterator helper re-seats the
+//  saved state, and when the ChainOrderCompare check returns true, the
+//  sub_147D1E0 path writes { *v17, v17[1], 1 }; otherwise the out-slot is
+//  written { v14, v15, 0 }.  Returns the out-slot pointer.
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  ChainReseatIterator / ChainOrderCompare / sub_147D1E0 + the
+//  __invalid_parameter_noinfo trap paths).
+static DWORD ChainTickAdvance(DWORD obj, DWORD outSlot, DWORD limitPtr)
+{
+    DWORD v4 = *(DWORD *)(obj + 0x18);         // this[6] -- the raw node pointer
+    DWORD v5 = *(DWORD *)(v4 + 4);             // v4[1] -- the chain node
+    DWORD v6 = v4;                             // the far node (initial)
+    bool v7 = true;                            // the tail-walk flag
+    BYTE v20 = 1;                              // the sub_147D1E0 a2 arg
+    if (*(BYTE *)(v5 + 0x11) == 0)
+    {
+        DWORD v8 = *(DWORD *)limitPtr;         // the element limit
+        DWORD v9 = *(DWORD *)(v8 + 0xBC);      // the +0xBC limit
+        for (;;)
+        {
+            DWORD v10 = *(DWORD *)(v5 + 0x0C); // the head's +0x0C field
+            DWORD v11 = *(DWORD *)(v10 + 0xBC);
+            v6 = v5;                           // the far node (per-iteration)
+            bool v12;
+            bool skipAssign = false;
+            if (v9 == v11)
+            {
+                v12 = (v8 < v10);
+            }
+            else
+            {
+                int v13 = *(DWORD *)(v8 + 0xC8);
+                if (v13 == 2)
+                {
+                    v12 = (v9 < v11);
+                }
+                else if (v13 == 1)
+                {
+                    v7 = (v9 > v11);
+                    skipAssign = true;
+                }
+                else
+                {
+                    v12 = (v8 < v10);
+                }
+            }
+            if (!skipAssign)
+                v7 = v12;
+            v20 = (BYTE)(v7 ? 1 : 0);
+            if (v7)
+                v5 = *(DWORD *)v5;             // the "down" walk
+            else
+                v5 = *(DWORD *)(v5 + 0x08);    // the "along" walk
+            if (*(BYTE *)(v5 + 0x11) != 0)
+                break;
+        }
+    }
+    DWORD v14 = *(DWORD *)obj;                 // the base pointer
+    DWORD v15 = v6;
+    DWORD v22 = v6;
+    DWORD i = v14;
+    if (v7)
+    {
+        DWORD v16 = *(DWORD *)v4;              // *(this[6])
+        if (v14 == 0u)
+            F3InvalidParam();                  // original: __invalid_parameter_noinfo
+        if (v6 == v16)
+        {
+            DWORD v17 = sub_147D1E0(obj, (DWORD)&i, 1, v6, limitPtr);
+            *(DWORD *)outSlot = *(DWORD *)v17;
+            *(DWORD *)(outSlot + 4) = *(DWORD *)(v17 + 4);
+            *(BYTE *)(outSlot + 8) = 1;
+            return outSlot;
+        }
+        // the ChainReseatIterator helper re-seats the saved state
+        DWORD save[2];
+        save[0] = v14;
+        save[1] = v22;
+        ChainReseatIterator((void *)save);
+        v15 = save[1];
+        v14 = save[0];
+    }
+    typedef BOOL (__stdcall *ChainOrderCompareFn)(DWORD a1, DWORD a2);
+    if (((ChainOrderCompareFn)ChainOrderCompare)(*(DWORD *)(v15 + 0x0C), *(DWORD *)limitPtr) != 0)
+    {
+        DWORD v17 = sub_147D1E0(obj, (DWORD)&i, (DWORD)v20, v6, limitPtr);
+        *(DWORD *)outSlot = *(DWORD *)v17;
+        *(DWORD *)(outSlot + 4) = *(DWORD *)(v17 + 4);
+        *(BYTE *)(outSlot + 8) = 1;
+        return outSlot;
+    }
+    *(DWORD *)(outSlot + 4) = v15;
+    *(DWORD *)outSlot = v14;
+    *(BYTE *)(outSlot + 8) = 0;
+    return outSlot;
+}
+
+
+//  AudioDelegateNodeWalk  (0x1488800 - 0x148888A)  -- the audio delegate
+//  node-list walk helper (thiscall: this in ECX = the delegate descriptor,
+//  a2 = the out-slot (2 DWORDs), a3 = the limit (the 4-byte read at the
+//  outer char slot)).  Walks the chain starting at this[6] (the raw node
+//  pointer): v4 = this[6], v5 = v4[1]; while the byte at v5 + 0x15 is clear,
+//  if v5[3] >= limit (unsigned): v6 = v5 and v5 = *v5 (the "down" walk);
+//  else v5 = v5[2] (the "along" walk).  The out-slot pair is { v7 = *this,
+//  v6 } when the walk advanced (v6 != v8 = this[6] and limit >= v6[3]), else
+//  { v7 = *this, v8 = this[6] } (the "nothing advanced" fallback).  Returns
+//  void (the out-slot is written in place).
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo).
+static void AudioDelegateNodeWalk(DWORD *thisObj, DWORD *out, DWORD limit)
+{
+    DWORD v4 = thisObj[6];                    // this[6] -- the raw node pointer
+    DWORD v5 = *(DWORD *)(v4 + 4);            // v4[1] -- the chain node
+    DWORD v6 = v4;                            // v6 -- the far node (initial)
+    while (*(BYTE *)(v5 + 0x15) == 0)
+    {
+        if (*(DWORD *)(v5 + 0x0C) >= limit)
+        {
+            v6 = v5;
+            v5 = *(DWORD *)v5;
+        }
+        else
+        {
+            v5 = *(DWORD *)(v5 + 8);
+        }
+    }
+    DWORD v7 = *(DWORD *)thisObj;             // this[0] -- the base pointer
+    DWORD v8 = thisObj[6];                    // the raw node pointer
+    if (v7 == 0)
+        F3InvalidParam();                     // original: __invalid_parameter_noinfo (no return)
+    if (v6 == v8 || limit < *(DWORD *)(v6 + 0x0C))
+    {
+        out[0] = v7;
+        out[1] = v8;
+    }
+    else
+    {
+        out[0] = v7;
+        out[1] = v6;
+    }
+}
+
+//  AudioDelegateSearchElement  (0x1486720 - 0x14867AB)  -- the sorted-array
+//  binary search (thiscall: this in ECX = the search descriptor (the array
+//  at this[0], the count at this[2]), a2 = the target (the search key),
+//  a3 = the found-flag out slot).  Searches the sorted DWORD-pointer array
+//  at this[0] (count = this[2]) for the first element whose pointed-to DWORD
+//  value is >= target: on a >= hit *foundFlag = 1, the mid index is
+//  returned; otherwise, after the loop, the tail mid is re-walked and mid or
+//  mid + 1 is returned depending on whether the target is below the value at
+//  the tail mid.  Returns the index (int).
+//  [NOT byte-identical] placement-dependent (no calls -- the arithmetic is
+//  the original's signed-division sequence).
+static int AudioDelegateSearchElement(DWORD *descr, DWORD target, BYTE *foundFlag)
+{
+    *foundFlag = 0;
+    int count = (int)descr[2];                // this[2] -- the array count
+    if (count == 0)
+        return 0;
+    int hi = count - 1;
+    int lo = 0;
+    DWORD base = descr[0];                    // this[0] -- the base pointer
+    while (lo <= hi)
+    {
+        int mid = (lo + hi) / 2;              // the mid (signed division)
+        DWORD ptr = *(DWORD *)(base + 4 * mid);   // base[mid] -- the pointer value
+        DWORD value = *(DWORD *)ptr;               // the DWORD at the pointer's pointee
+        if (value > target)
+        {
+            hi = mid - 1;
+        }
+        else
+        {
+            if (value >= target)
+            {
+                *foundFlag = 1;
+                return mid;
+            }
+            lo = mid + 1;
+        }
+    }
+    int mid = (lo + hi) / 2;
+    DWORD ptr = *(DWORD *)(base + 4 * mid);
+    DWORD value = *(DWORD *)ptr;
+    if (target < value)
+        return mid;
+    return mid + 1;
+}
+
+//  AudioDelegateReleaseElement  (0x14815E0 - 0x1481618)  -- the element
+//  counter decrement (thiscall: this in ECX = the element holder (the +0x14
+//  array descriptor pointer), a2 = the target (the search key)).  Decrements
+//  the +0x0B byte at the array element selected by the sorted-array binary
+//  search (sub_1486720): the element is the pointer value at base[idx], where
+//  the search key is the target.  Returns void (the decrement is a side
+//  effect).
+//  [NOT byte-identical] placement-dependent (the E8 call to sub_1486720).
+static void AudioDelegateReleaseElement(DWORD *node, DWORD a2)
+{
+    DWORD v2 = *(DWORD *)(node + 4);           // this[1] -- the descriptor pointer
+    if (v2 == 0)
+        return;
+    BYTE found = 0;
+    int idx = AudioDelegateSearchElement((DWORD *)v2, a2, &found);
+    if (found == 0)
+        return;
+    DWORD base = *(DWORD *)v2;                 // this[0] -- the base pointer
+    DWORD v4 = *(DWORD *)(base + 4 * idx);     // base[idx] -- the element pointer value
+    if (v4 == 0)
+        return;
+    int v5 = (int)*(BYTE *)(v4 + 0x0B);        // the +0x0B byte
+    if (v5 != 0)
+        *(BYTE *)(v4 + 0x0B) = (BYTE)(v5 - 1);
+}
+
+//  AudioDelegateInvoke  (0x1483D70 - 0x1483DF3)  -- the audio delegate invoke
+//  (thiscall: this in ECX = the delegate descriptor, a2 = the limit (the
+//  element-search sentinel), a3 = the target (the search key)).  The +0xEC
+//  delegate invoke: walks the element chain (sub_1488800), validates the walked
+//  far node (the base pointer != 0, the walked far node != the raw this[6],
+//  the far node != the DWORD at (base-object slot 0 + 0x18)), then, when the
+//  DWORD at (far + 0x10) is non-zero, decrements the +0x0B byte at the array
+//  element selected by the sorted-array binary search (sub_1486720) via
+//  sub_14815E0.  Returns void (the side effects are the decrement and the
+//  walk).
+//  [NOT byte-identical] placement-dependent (the E8 calls to sub_1488800 /
+//  sub_14815E0 / __invalid_parameter_noinfo).
+static void AudioDelegateInvoke(DWORD obj, DWORD a2, DWORD a3)
+{
+    DWORD out[2];                              // the walk's out-slot
+    AudioDelegateNodeWalk((DWORD *)obj, out, a2);
+    DWORD basePtr = out[0];                    // this[0] -- the base pointer
+    DWORD raw6 = *(DWORD *)(obj + 0x18);        // this[6] -- the raw node pointer
+    if (basePtr == 0)
+        F3InvalidParam();                      // original: __invalid_parameter_noinfo (no return)
+    DWORD baseObj = *(DWORD *)basePtr;         // the DWORD at the base object's slot 0
+    DWORD farNode = out[1];                    // the walked far node
+    if (farNode == raw6)
+        return;                                // the walk did not advance -- nothing to do
+    // the first trap check (the far node == the DWORD at (baseObj + 0x18))
+    if (farNode == *(DWORD *)(baseObj + 0x18))
+        F3InvalidParam();                      // original: __invalid_parameter_noinfo
+    if (*(DWORD *)(farNode + 0x10) == 0)
+        return;                                // the +0x10 word is clear -- nothing to do
+    // the second trap check (the far node == the DWORD at (baseObj + 0x18))
+    if (farNode == *(DWORD *)(baseObj + 0x18))
+        F3InvalidParam();                      // original: __invalid_parameter_noinfo
+    AudioDelegateReleaseElement((DWORD *)*(DWORD *)(farNode + 0x10), a3);
+}
+
+//  AudioDelegateNodeTeardown  (0x14796A0 - 0x14797FA)  -- the node-consume
+//  destroy / teardown path (thiscall, this in ECX = the consumed node).  The
+//  full node-list teardown:
+//    (1) the vtable[12] dispatch on the +0x10 holder (the consumed-node consume
+//        dispatch -- the thiscall a1 = the holder);
+//    (2) the node-list walk over the +0x20 iterator chain: per iteration the
+//        head check (v3[2] == &(+0x20 slot)) rewrites the saved chain state, the
+//        vtable[1] consume dispatch (a1 = v3[4], the vtable[1] helper on the
+//        +0x10 slot), v3[4] / v3[3] are cleared, the node is LHFreed, the saved
+//        iterator is re-read from the +0x20 slot and the +0x80 counter is
+//        decremented;
+//    (3) the tail block (status = +0xC8): when the status is not 4, the status-2
+//        decrement over the audio-engine +0x148 status table ((v10 - 2 > 0x3E5 ? 2 : (v10 > 1 ? 1 : 0))),
+//        the audio-chain selector via AudioEngineChainSelect, the +0x128 fader-counter
+//        subtraction for status 3 (*(v9 + 0x128) -= word[+0x96]), the status=4
+//        writeback, the tick-counter advance + ChainTickAdvance (when v9 + 0x100 != 0) and
+//        the +0xEC delegate invoke via GetProcessDelegate + AudioDelegateInvoke (the +0xEC byte
+//        is reset unconditionally after).
+//  [NOT byte-identical] placement-dependent (the E8 calls + the indirect vtable
+//  dispatches + the high-VA obj + the high-VA audio-engine global dword_1DDCCD0).
+static DWORD AudioDelegateNodeTeardown(void *obj)
+{
+    DWORD node = (DWORD)obj;
+    DWORD result = 0;
+
+    // ---- (1) the vtable[12] dispatch on the +0x10 holder
+    DWORD holder = *(DWORD *)(node + 0x10);
+    typedef int (__thiscall *VTabCall12)(DWORD holder);
+    result = (DWORD)((VTabCall12)((DWORD *)(*(DWORD *)holder))[12])(holder);
+
+    // ---- (2) the node-list walk (the iterator chain at +0x20)
+    DWORD iterator = *(DWORD *)(node + 0x20);
+    DWORD slot = node + 0x20;
+    while (iterator != 0)
+    {
+        if (*(DWORD *)(iterator + 8) == slot)
+        {
+            DWORD v5 = *(DWORD *)(iterator + 4);
+            DWORD v6 = *(DWORD *)iterator;
+            if (v5 != 0)
+            {
+                if (v6 != 0)
+                {
+                    *(DWORD *)v5 = v6;
+                    *(DWORD *)(v6 + 4) = v5;
+                }
+                else
+                {
+                    *(DWORD *)(node + 0x24) = v5;
+                    *(DWORD *)v5 = 0;
+                }
+            }
+            else if (v6 != 0)
+            {
+                *(DWORD *)slot = v6;
+                *(DWORD *)(v6 + 4) = 0;
+            }
+            else
+            {
+                *(DWORD *)slot = 0;
+                *(DWORD *)(node + 0x24) = 0;
+            }
+            *(DWORD *)(iterator + 4) = 0;
+            *(DWORD *)iterator = 0;
+            *(DWORD *)(iterator + 8) = 0;
+        }
+        DWORD v7 = *(DWORD *)(iterator + 0x10);
+        if (v7 != 0)
+        {
+            DWORD victim = *(DWORD *)v7;
+            typedef void (__thiscall *VTabCall1)(DWORD victim);
+            ((VTabCall1)((DWORD *)victim)[1])(v7);
+        }
+        *(DWORD *)(iterator + 0x10) = 0;
+        *(DWORD *)(iterator + 0x0C) = 0;
+        LHFree((void *)iterator);
+        iterator = *(DWORD *)slot;
+        (*(DWORD *)(node + 0x80))--;
+    }
+
+    // ---- (3) the tail block
+    DWORD status = *(DWORD *)(node + 0xC8);
+    if (status != 4u)
+    {
+        DWORD v9 = g_dword_1DDCCD0;
+        if (status == 2u)
+        {
+            DWORD v10 = *(DWORD *)(node + 0xBC);
+            DWORD v11 = 0;
+            if ((int)v10 > 1)
+                v11 = (v10 - 2u > 0x3E5u) ? 2u : 1u;
+            DWORD *slot148 = (DWORD *)(v9 + 4u * v11 + 328u);
+            if (*slot148 != 0)
+                *slot148 = *slot148 - 1u;
+        }
+        result = AudioEngineChainSelect(v9, (int)status);
+        if (result != 0)
+        {
+            DWORD slot1 = node;
+            result = sub_147DF10(&slot1, result);
+        }
+        if (status == 3u)
+        {
+            DWORD target = v9 + 296u;
+            if (target != 0)
+                *(DWORD *)target = *(DWORD *)target - (DWORD)(unsigned int)(*(WORD *)(node + 0x96));
+            result = target;
+        }
+        *(DWORD *)(node + 0xC8) = 4u;
+        DWORD tick_ptr = v9 + 256u;
+        if (tick_ptr != 0)
+        {
+            DWORD limit = node;
+            DWORD outSlot[3];
+            (void)ChainTickAdvance(tick_ptr, (DWORD)outSlot, (DWORD)&limit);
+        }
+        if (*(BYTE *)(node + 0xEC) != 0)
+        {
+            DWORD dlg = (DWORD)GetProcessDelegate();
+            AudioDelegateInvoke(*(DWORD *)(dlg + 0x0C), *(DWORD *)(node + 0xE0), *(DWORD *)(node + 0xE4));
+        }
+        *(BYTE *)(node + 0xEC) = 0;
+    }
+    return result;
+}
+
+//  AudioDelegateNodeFullDrain  (0x1478980 - 0x1478A5F)  -- the +0x34-slot full-
+//  drain step (the GetVfsDesc / AudioQueueBlockRelease / LHFree chain).  The
+//  tail-dispatch step for the +0x00-[0x34] dispatch chain (the AudioDelegateNode
+//  Process tail).  Calls the object's vtable[14] (the +0x34 slot, thiscall --
+//  self = the holder, the 32-byte scratch pointer on the stack), reads the global
+//  GetVfsDesc() twice (the first result discarded, the second returned on the
+//  early-out path), then builds the ring-cursor divisor v10 = GetVfsDesc()[4] *
+//  (word at +0x96).  When `(v10 + v13 - v12) != 0` (v12/v13 = the two scratch slots
+//  at esp+0x28 / esp+0x2c) and the +0x20 slot holds a live block chain, drains
+//  every block held at the +0x20 slot: accumulates the block sum into +0x14,
+//  carries the quota accounting at +0x88/+0x70/+0x74, releases each fully-consumed
+//  block (the +0x80 decrement, AudioQueueBlockRelease + the block's vtable[1] +
+//  LHFree), then dispatches the object's vtable[11] (the emit method: self = the
+//  holder, stack words 0 / v4 / 0 / 0 / 0), accumulates the drained count into the
+//  64-bit counter at +0x78 (unsigned), subtracts it from the 64-bit counter at
+//  +0x70 (unsigned, with borrow), and computes the ring cursor +0x84 = (+0x84 + 1)
+//  % v10 (returning the integer quotient).  On the early-out path (the condition
+//  not met or the +0x20 slot empty) the function returns the GetVfsDesc() pointer.
+//  [NOT byte-identical] placement-dependent (the relative calls to GetVfsDesc /
+//  AudioQueueBlockRelease / LHFree, the two indirect vtable dispatches (the scratch
+//  written by the vtable[14] call + the emit thiscall), and the stack scratch);
+//  declared as a plain free function.
+static DWORD AudioDelegateNodeFullDrain(void *obj)
+{
+    BYTE *o = (BYTE *)obj;
+    DWORD holder = *(DWORD *)(o + 16);
+
+    typedef void (__thiscall *VTab14Fn)(DWORD holder, DWORD *scratch);
+    DWORD scratch[8];      // 32 bytes -- the stack scratch passed to vtable[14]
+    ((VTab14Fn)((DWORD *)(*(DWORD *)holder))[14])(holder, scratch);   // 0x1478995
+
+    (void)GetVfsDesc();    // 0x1478997 -- result discarded
+    DWORD *vdesc = GetVfsDesc();   // 0x147899c -- returned on the early-out path
+
+    DWORD v3 = *(DWORD *)(o + 32);
+    DWORD v10 = (DWORD)vdesc[4] * (DWORD)((unsigned int)(*(WORD *)(o + 150)));
+    DWORD cond = v10 + scratch[7] - scratch[6];   // v13 - v12 + v10 (32-bit wraparound)
+    if (cond != 0 && v3 != 0)
+    {
+        DWORD v4 = 0;                 // the drained count
+        for (;;)
+        {
+            DWORD v5 = *(DWORD *)(o + 140);   // the quota at +0x8c
+            if (v4 >= v5)
+                break;
+            DWORD v6 = v5 - v4;
+            DWORD block_6 = *(DWORD *)(v3 + 24);   // block[6]
+            if (v6 > block_6)
+                v6 = block_6;
+            *(DWORD *)(v3 + 20) += v6;            // block[5] += v6
+            v4 += v6;
+            bool v7 = (block_6 == v6);             // the block is fully consumed
+            *(DWORD *)(v3 + 24) -= v6;             // block[6] -= v6
+            if (v7)
+            {
+                *(DWORD *)(o + 128) -= 1;         // +0x80 -= 1
+                AudioQueueBlockRelease((char *)(o + 32), (DWORD *)v3);
+                DWORD v8 = *(DWORD *)(v3 + 16);   // block[4]
+                if (v8 != 0)
+                    ((void (__thiscall *)(DWORD))(void *)(*(DWORD *)v8 + 4))(v8);   // block vtable[1]
+                *(DWORD *)(v3 + 16) = 0;           // block[4] = 0
+                *(DWORD *)(v3 + 12) = 0;           // block[3] = 0
+                LHFree((void *)v3);
+                v3 = *(DWORD *)(o + 32);           // re-read the +0x20 slot
+            }
+            if (v3 == 0)
+                break;
+        }
+
+        // the emit dispatch (vtable[11], slot 11 = byte +0x2c): self = holder,
+        // stack words 0 / v4 / 0 / 0 / 0
+        DWORD vt = *(DWORD *)holder;
+        AudioQueueItemEmitFn fn = (AudioQueueItemEmitFn)((DWORD *)vt)[11];
+        fn(holder, 0, (int)v4, 0, 0, 0);
+
+        // the 64-bit counter at +0x78 += v4 (unsigned)
+        DWORD lo = *(DWORD *)(o + 120);
+        DWORD hi = *(DWORD *)(o + 124);
+        DWORD carry = (lo + v4 < lo) ? 1u : 0u;
+        *(DWORD *)(o + 120) = lo + v4;
+        *(DWORD *)(o + 124) = hi + carry;
+
+        // the 64-bit counter at +0x70 -= v4 (unsigned, with borrow)
+        DWORD lo2 = *(DWORD *)(o + 112);
+        DWORD hi2 = *(DWORD *)(o + 116);
+        DWORD borrow = (lo2 < v4) ? 1u : 0u;
+        *(DWORD *)(o + 112) = lo2 - v4;
+        *(DWORD *)(o + 116) = hi2 - borrow;
+
+        DWORD result = (*(DWORD *)(o + 132) + 1u) / v10;   // +0x84: (+0x84 + 1) % v10
+        *(DWORD *)(o + 132) = (*(DWORD *)(o + 132) + 1u) % v10;
+        return result;
+    }
+    return (DWORD)vdesc;   // the early-out path returns the GetVfsDesc() pointer
+}
+
+//  AudioQueueInsertLockFree  (0x5BBFC0 - 0x5BC1B3)  -- the lock-free audio-queue insert (thiscall;
+//  this = the 0x20-byte queue control block, a1 = the data pointer on the stack).
+//  Acquires the lock at this + 0x14, allocates a 16-byte item via LHAlloc, zeroes its
+//  +0x8 / +0xC fields, stamps the data into its +0, increments the +0x10 count, then
+//  walks the tail: for the current tail (this+8 / this+12) the tail item's +8
+//  next-pointer is read -- when it carries a next pointer (tail-advance), the tail
+//  pair is CAS'd to {next, tail-count + 1} and the loop restarts; when it is null,
+//  the tail item's +8 field is CAS'd to {new item, next-count + 1} and, on success,
+//  the tail pair is CAS'd to {new item, tail-count + 1} and the lock is released,
+//  returning 1.  A lost CAS (either step) retries from the loop head.  On OOM the
+//  lock is released and 0 is returned.
+//  [NOT byte-identical] -- the 64-bit CAS / the interlocked count increment / the
+//  relative E8 calls to SpinlockAcquire / SpinlockRelease + LHAlloc; the retry
+//  loop and the cookie frame are C++-visible.
+static int AudioQueueInsertLockFree(void *obj, DWORD a2)
+{
+    DWORD *ctrl = (DWORD *)obj;
+    DWORD *lock = (DWORD *)((char *)obj + 0x14);
+    SpinlockAcquire(lock);
+    DWORD newItem = (DWORD)LHAlloc(16);
+    if (newItem == 0)
+    {
+        SpinlockRelease(lock);
+        return 0;
+    }
+    *(DWORD *)((char *)newItem + 8) = 0;            // +0x8 = 0
+    *(DWORD *)((char *)newItem + 12) = 0;           // +0xC = 0
+    *(DWORD *)((char *)newItem + 8) = 0;            // (the second zeroing of the same fields)
+    *(DWORD *)((char *)newItem + 12) = 0;
+    *(DWORD *)newItem = a2;                         // +0 = the data
+    InterlockedIncrement((volatile LONG *)((char *)ctrl + 0x10));   // the +0x10 count
+
+    for (;;)
+    {
+        DWORD tail = ctrl[2];
+        DWORD tailCount = ctrl[3];
+        DWORD next = *(DWORD *)((char *)tail + 8);       // the tail item's +8 next pointer
+        DWORD nextCount = *(DWORD *)((char *)tail + 12);  // the tail item's +0xC next count
+        if (next != 0)
+        {
+            // tail-advance: move the tail pair forward to the next pointer
+            _InterlockedCompareExchange64((__int64 *)&ctrl[2],
+                ((__int64)(tailCount + 1) << 32) | (DWORD)next,
+                ((__int64)tailCount << 32) | (DWORD)tail);
+            continue;
+        }
+        // insert: point the tail item's +8 at the new item
+        __int64 comparand = ((__int64)nextCount << 32) | (DWORD)next;
+        __int64 desired = ((__int64)(nextCount + 1) << 32) | (DWORD)newItem;
+        if (_InterlockedCompareExchange64((__int64 *)((char *)tail + 8), desired, comparand) == comparand)
+        {
+            // commit: move the tail pair to the new item
+            __int64 comparand2 = ((__int64)tailCount << 32) | (DWORD)tail;
+            __int64 desired2 = ((__int64)(tailCount + 1) << 32) | (DWORD)newItem;
+            _InterlockedCompareExchange64((__int64 *)&ctrl[2], desired2, comparand2);
+            SpinlockRelease(lock);
+            return 1;
+        }
+        // the CAS was lost -- retry from the loop head
+    }
+}
+
+//  AudioQueueNoDispatchInsert  (0x150D2E0 - 0x150D310)  -- the no-dispatch insert path (thiscall;
+//  this = unk_1DDCF40 + 0x20, one stack arg = the +0x40 slot pointer, retn 4).
+//  Re-checks the three required slots at a1+0 / a1+0x10 / a1+0x18; on null returns 0.
+//  Otherwise zeroes the +0x1C / +0x20 / +0x2C slots and runs the lock-free queue
+//  insert (AudioQueueInsertLockFree) against the global control block at unk_1DDCF40 + 0x20,
+//  returning 1.
+//  [NOT byte-identical] placement-dependent (the E8 call to AudioQueueInsertLockFree + the
+//  high-VA global unk_1DDCF40); declared as a plain free function.
+static int AudioQueueNoDispatchInsert(void *a1)
+{
+    if (*(DWORD *)a1 == 0 || *(DWORD *)((char *)a1 + 16) == 0 || *(DWORD *)((char *)a1 + 24) == 0)
+        return 0;
+    *(DWORD *)((char *)a1 + 28) = 0;   // +0x1C
+    *(DWORD *)((char *)a1 + 32) = 0;   // +0x20
+    *(BYTE *)((char *)a1 + 44) = 0;    // +0x2C
+    AudioQueueInsertLockFree((char *)g_unk_1DDCF40 + 0x20, (DWORD)a1);
+    return 1;
+}
+
+//  AudioQueueInsertStep  (0x150D320 - 0x150D37A)  -- the audio queue dispatcher (cdecl; one
+//  stack arg = the +0x40 slot pointer).  When the vtable slot at a1+0x04 carries a
+//  live vtable, dispatches its vtable[3] (thiscall); if the result is 1 or 2, runs
+//  the no-dispatch insert path (AudioQueueNoDispatchInsert).  Otherwise re-checks the three
+//  required slots (a1+0 / a1+0x10 / a1+0x18) against zero; on null returns 0, else
+//  zeroes the +0x1C / +0x20 / +0x2C slots and runs the lock-free queue insert
+//  (AudioQueueInsertLockFree) against the global control block at unk_1DDCED8, returning 1.
+//  [NOT byte-identical] placement-dependent (the E8 calls to AudioQueueNoDispatchInsert /
+//  AudioQueueInsertLockFree + the high-VA globals unk_1DDCF40 / unk_1DDCED8); declared as a
+//  plain free function.
+static int AudioQueueInsertStep(void *a1)
+{
+    DWORD v1 = *(DWORD *)((char *)a1 + 4);
+    if (v1 != 0)
+    {
+        typedef int (__thiscall *VTab3Fn)(DWORD obj);
+        DWORD v2 = (DWORD)((VTab3Fn)((DWORD *)(*(DWORD *)v1))[3])(v1);
+        if (v2 != 0 && (unsigned int)(v2 - 1) <= 1u)
+            return AudioQueueNoDispatchInsert(a1);
+    }
+    if (*(DWORD *)a1 == 0 || *(DWORD *)((char *)a1 + 16) == 0 || *(DWORD *)((char *)a1 + 24) == 0)
+        return 0;
+    *(DWORD *)((char *)a1 + 28) = 0;   // +0x1C
+    *(DWORD *)((char *)a1 + 32) = 0;   // +0x20
+    *(BYTE *)((char *)a1 + 44) = 0;    // +0x2C
+    AudioQueueInsertLockFree(g_unk_1DDCED8, (DWORD)a1);
+    return 1;
+}
+
+//  AudioNodeAssignMove  (0x147A800 - 0x147A83A)  -- the +0xAC / +0x10 assign-or-move helper
+//  (thiscall; this in ECX, one stack arg, retn 4).  When the argument is not the
+//  slot itself: dispatch the argument's (at +4) object's vtable[0], then the
+//  slot's (at +4) object's vtable[1], then copy the argument's two words (+0 / +4)
+//  into the slot and return the slot.  When argument == the slot this is a no-op
+//  and the slot is returned unchanged.
+//  [NOT byte-identical] placement-dependent (the indirect vtable dispatches +
+//  the stack arg the original pushes); declared as a plain free function.
+static void *AudioNodeAssignMove(void *obj, DWORD arg)
+{
+    if (arg != (DWORD)obj)
+    {
+        DWORD arg4 = *(DWORD *)((char *)arg + 4);
+        if (arg4 != 0)
+        {
+            typedef void (__thiscall *VTab0Fn)(DWORD obj);
+            ((VTab0Fn)((DWORD *)(*(DWORD *)arg4))[0])(arg4);
+        }
+        DWORD this4 = *(DWORD *)((char *)obj + 4);
+        if (this4 != 0)
+        {
+            typedef void (__thiscall *VTab1Fn)(DWORD obj);
+            ((VTab1Fn)((DWORD *)(*(DWORD *)this4))[1])(this4);
+        }
+        *(DWORD *)((char *)obj + 4) = arg4;
+        *(DWORD *)obj = *(DWORD *)arg;
+    }
+    return obj;
+}
+
+//  AudioDelegateNodeIncrementalDrain  (0x1478500 - 0x14785FA)  -- the +0x34-slot incremental-drain step.
+//  The vtable[14] dispatch on the +0x10 holder (the 24-byte stack scratch written
+//  by the dispatch), then the incremental-drain accounting: when the +0x38 - +0x34
+//  delta is a non-zero multiple of 4, the drain step runs -- reads the VFS descriptor
+//  (GetVfsDesc()[4]), computes the row/column divisor from the object at +0x20,
+//  selects the item at (+0x34 + 4 * quotient) of the +0x34 slot, clamps the
+//  difference against the block at +0x20 + 0x18, moves the object at +0x20 + 0x0C
+//  via AudioNodeAssignMove (the slot at +0x44), snapshots the +0x20 + 0x14 count / the
+//  +0x80 item / the +0x88 difference into the +0x4C / +0x50 / +0x54 / +0x58 slots,
+//  and runs the lock-free queue insert (AudioQueueInsertStep) at +0x40 -- stamping the byte
+//  at +0xCE.  On the early-out paths the function returns the virtual-call result
+//  (or the VFS descriptor pointer, per the branch).
+//  [NOT byte-identical] placement-dependent (the E8 calls to GetVfsDesc /
+//  AudioNodeAssignMove / AudioQueueInsertStep + the indirect vtable dispatch + the high-VA global
+//  g_dword_1D6A720); declared as a plain free function.
+static DWORD AudioDelegateNodeIncrementalDrain(void *obj)
+{
+    BYTE *o = (BYTE *)obj;
+    DWORD holder = *(DWORD *)(o + 16);   // +0x10
+
+    typedef int (__thiscall *VTab14Fn)(DWORD holder, DWORD *scratch);
+    DWORD scratch[8];                     // 32 bytes -- the 24-byte scratch written by the vtable[14] dispatch (the tail words are uninitialized)
+    DWORD result = (DWORD)((VTab14Fn)((DWORD *)(*(DWORD *)holder))[14])(holder, scratch);
+
+    DWORD diff = *(DWORD *)(o + 56) - *(DWORD *)(o + 52);   // +0x38 - +0x34
+    DWORD v3 = 0;
+    if ((diff & 0xFFFFFFFCu) != 0)
+    {
+        result = (DWORD)GetVfsDesc();     // 0x1478527 -- result = the VFS descriptor
+        v3 = GetVfsDesc()[4] * (diff >> 2);
+    }
+    DWORD cond = v3 + scratch[7] - scratch[6];   // v14 - v13 + v3 (32-bit wraparound)
+    if (cond != 0)
+    {
+        result = diff;
+        if ((result & 0xFFFFFFFCu) != 0)
+        {
+            DWORD v4 = *(DWORD *)(o + 32);
+            if (v4 != 0)
+            {
+                DWORD v5 = GetVfsDesc()[4];
+                DWORD v6 = *(DWORD *)(o + 132) / v5;                 // +0x84 / v5
+                DWORD v11 = *(DWORD *)(o + 132) % v5;                // +0x84 % v5
+                if (v6 >= (DWORD)(diff >> 2))
+                    F3InvalidParam();                                // original: __invalid_parameter_noinfo (no return)
+                DWORD v7 = *(DWORD *)((char *)*(DWORD *)(o + 52) + 4 * v6) + v11 * *(DWORD *)(o + 140);   // (+0x34 + 4 * v6) + v11 * (+0x8C)
+                DWORD v8 = *(DWORD *)(o + 140) - *(DWORD *)(o + 136);
+                if (v8 > *(DWORD *)(v4 + 24))
+                    v8 = *(DWORD *)(v4 + 24);
+                AudioNodeAssignMove(o + 0x44, v4 + 12);
+                DWORD v9 = *(DWORD *)(v4 + 20);
+                DWORD v10 = *(DWORD *)(o + 136);
+                *(DWORD *)(o + 100) = 0;
+                *(DWORD *)(o + 104) = 0;
+                *(DWORD *)(o + 76) = v9;
+                *(DWORD *)(o + 80) = v7;
+                *(DWORD *)(o + 84) = v10;
+                *(DWORD *)(o + 88) = v8;
+                result = (DWORD)AudioQueueInsertStep(o + 64);
+                *(BYTE *)(o + 206) = (BYTE)result;
+            }
+        }
+    }
+    return result;
+}
 
 //  AudioDelegateNodeProcess  (0x1479800 - 0x1479A57)  -- the audio delegate
 //  node-list per-node audio processing (thiscall, obj in ECX = the consumed
@@ -14089,18 +17124,20 @@ static DWORD sub_1478500(void *obj) { (void)obj; return 0; }
 //      the +0xD0 / +0xD4 accumulate / reset at +0xD8 / +0xDC);
 //  (2) the always-called audio step (AudioDelegateNodeAudioStep: the node's
 //      +0xC0 / +0xC4 counter updates driven by the vtable[13] dispatch);
-//  (3) the +0xCE / +0xCF byte dispatches (+0x6C arm / sub_14796A0 teardown);
+//  (3) the +0xCE / +0xCF byte dispatches (+0x6C arm / AudioDelegateNodeTeardown teardown);
 //  (4) the tail block (the vtable[7] dispatch at slot 7 = byte +0x1C; the
 //      node-node vtable[2] call at the +0x0C node; the audio-queue insertion
-//      via sub_1478D20; the +0xC8 status / decrement chain over the audio-
+//      via AudioQueueInsert; the +0xC8 status / decrement chain over the audio-
 //      engine +0x148 status table; the audio-chain selector via
 //      AudioEngineChainSelect; the +0x128 fader-counter subtraction; the
-//      status = 1 write; the tick-counter advance + sub_147DDE0; the +0xEC
-//      delegate invoke (GetProcessDelegate + sub_1483D70); the +0xEC reset);
-//  (5) the final +0x20 / +0x00-[0x34] dispatch chain (sub_1478980 / sub_1478500).
-//  The deep callees (sub_14796A0 / sub_1478D20 / sub_147DF10 / sub_147DDE0 /
-//  sub_1483D70 / sub_1478980 / sub_1478500) are remaining no-op stubs;
-//  AudioDelegateNodeAudioStep / AudioEngineChainSelect / GetProcessDelegate are implemented.
+//      status = 1 write; the tick-counter advance + ChainTickAdvance; the +0xEC
+//      delegate invoke (GetProcessDelegate + AudioDelegateInvoke); the +0xEC reset);
+//  (5) the final +0x20 / +0x00-[0x34] dispatch chain (AudioDelegateNodeFullDrain / AudioDelegateNodeIncrementalDrain).
+//  The deep callee sub_147DF10 is a remaining no-op stub;
+//  AudioDelegateNodeIncrementalDrain (sub_1478500 -- the +0x34-slot incremental-drain
+//  step) is now implemented; AudioDelegateNodeTeardown / AudioDelegateNodeAudioStep /
+//  AudioEngineChainSelect / GetProcessDelegate / AudioQueueInsert /
+//  AudioDelegateInvoke are implemented.
 //  [NOT byte-identical] placement-dependent (the E8 calls + the indirect
 //  vtable dispatches + the high-VA audio-engine global dword_1DDCCD0).
 static DWORD AudioDelegateNodeProcess(void *obj, DWORD a2)
@@ -14148,7 +17185,7 @@ static DWORD AudioDelegateNodeProcess(void *obj, DWORD a2)
         return result;
     }
     if (*(BYTE *)(node + 0xCF) != 0)
-        return sub_14796A0((void *)node);
+        return AudioDelegateNodeTeardown((void *)node);
 
     // ---- (4) the tail block
     DWORD node_holder = *(DWORD *)(node + 0x10);
@@ -14169,7 +17206,7 @@ static DWORD AudioDelegateNodeProcess(void *obj, DWORD a2)
             }
         }
         // the audio-queue insertion (the +0x96 word + the &(node + 0x28) arg)
-        result = sub_1478D20(g_dword_1DDCCD0, (DWORD)(unsigned int)(*(WORD *)(node + 0x96)), node + 0x28);
+        result = AudioQueueInsert(g_dword_1DDCCD0, (DWORD)(unsigned int)(*(WORD *)(node + 0x96)), node + 0x28);
         DWORD v8 = *(DWORD *)(node + 0xC8);
         if (v8 != 1u)
         {
@@ -14203,15 +17240,16 @@ static DWORD AudioDelegateNodeProcess(void *obj, DWORD a2)
             DWORD tick_addr = v9 + (DWORD)((unsigned int)(*(WORD *)(v9 + 0x144)) + 1u) * 32u;
             if (tick_addr != 0)
             {
-                DWORD slot3 = node;
-                result = sub_147DDE0(tick_addr, &slot3);
+                DWORD limit = node;
+                DWORD outSlot[3];
+                (void)ChainTickAdvance(tick_addr, (DWORD)outSlot, (DWORD)&limit);
             }
             if (*(BYTE *)(node + 0xEC) != 0)
             {
                 DWORD dlg = (DWORD)GetProcessDelegate();
                 DWORD vE0 = *(DWORD *)(node + 0xE0);
                 DWORD vE4 = *(DWORD *)(node + 0xE4);
-                result = sub_1483D70(*(DWORD *)(dlg + 0x0C), vE0, vE4);
+                AudioDelegateInvoke(*(DWORD *)(dlg + 0x0C), vE0, vE4);
             }
             *(BYTE *)(node + 0xEC) = 0;
         }
@@ -14224,8 +17262,8 @@ static DWORD AudioDelegateNodeProcess(void *obj, DWORD a2)
         DWORD fn = *(DWORD *)(v + 0x34);
         typedef unsigned char (__thiscall *NodeFn)(DWORD node);
         if ((unsigned char)((NodeFn)fn)(node) != 0)
-            return sub_1478980((void *)node);
-        return sub_1478500((void *)node);
+            return AudioDelegateNodeFullDrain((void *)node);
+        return AudioDelegateNodeIncrementalDrain((void *)node);
     }
     return result;
 }
@@ -14785,6 +17823,86 @@ static BYTE  g_byte_1DDCE78 = 0;                // 0x1DDCE78: the XWMA worker-ca
 static DWORD g_dword_1D80B70 = 0;               // 0x1D80B70: the XWMA worker callback pointer (sub_150B110 -- stubbed)
 static DWORD g_off_1D80B6C[2] = { kCProcessDelegateStaticVftable, 0 };  // 0x1D80B6C: the {vtable, type_info} pair (vtable slot real, fn slot high-VA stubbed)
 
+//  ClearNodeWords  (0x150C560) -- thiscall.  Zero the words 0, 1, 2 and 4 of
+//  the node segment at obj (bytes 0/4/8/16).  [NOT byte-identical] trivial
+//  port of the original 4-word zero idiom.
+static void ClearNodeWords(void *obj)
+{
+    DWORD *p = (DWORD *)obj;
+    p[0] = 0; p[1] = 0; p[2] = 0; p[4] = 0;
+}
+
+//  ComponentNodeCount  -- the wrapper-list node-build count the original
+//  reads from the component's vtable[2] (the original dispatches that high-VA
+//  virtual on the component; the vftable contents are not addressable in this
+//  build, so the constant is looked up by the component's vftable address,
+//  verified from the original binary: all source-program components return 2,
+//  except NCrescendo / MusicalNotes / CWaveforms / CSpeechWaveforms which
+//  return 1; all effect-program components return 1).  Returns 0 for an
+//  unknown component (the node build is skipped).
+static int ComponentNodeCount(DWORD vftable)
+{
+    switch (vftable) {
+    case kVfsNAtmosComponentVftable:
+    case kVfsNMapSolverComponentVftable:
+    case kVfsNMusicSolverComponentVftable:
+    case kVfsNChannelMachinesComponentVftable:
+    case kVfsQueuedSequenceComponentVftable:
+    case kVfsQueuePopperComponentVftable:
+    case kVfsSequenceComponentVftable:
+    case kVfsNSVComponentVftable:
+    case kVfsSmartVariationsComponentVftable:
+    case kVfsNSourceBlenderComponentVftable:
+    case kVfsSplittersComponentVftable:
+        return 2;
+    case kVfsNCrescendoComponentVftable:
+    case kVfsMusicalNotesComponentVftable:
+    case kVfsCWaveformsComponentVftable:
+    case kVfsCSpeechWaveformsComponentVftable:
+    case kVfsNFaderDuckerComponentVftable:
+    case kVfsNFaderPitchDuckerComponentVftable:
+    case kVfsNLinkToFaderComponentVftable:
+    case kVfsNRandomLevelModulatorComponentVftable:
+        return 1;
+    }
+    return 0;
+}
+
+//  WrapListNodeBuild  (0x14B2350 - 0x14B23D2)  -- the 48-byte wrapper-list
+//  node build behind the VFS source/effect component registration helpers
+//  (the 0x146DF00 / 0x146DEF0 paths): this = the 40-byte
+//  CRegisteredComponent block, stack = componentMap+0x18 (source) /
+//  componentMap+0x24 (effect) -- the component-map block slot the caller
+//  pushes as its arg.  Reads the component off [block+36] (the original
+//  dispatches the block's vtable[0], sub_14B3430, which returns *(this+9) --
+//  the getter is equivalent to reading [block+36] directly here), then
+//  builds `count` 48-byte wrapper-list nodes: LHAlloc(48) each, zero [node+0]
+//  [node+4] [node+8..24] [node+28..44] (ClearNodeWords twice, words 2/3/4/6
+//  then words 7/8/9/11), then [node+4] = the component and [node+0] = the
+//  iteration index (written last, as the original does).  The component-map
+//  insertion (sub_150C060, itself with its sub_150BAF0 / sub_150BA10 chain)
+//  is a documented no-op stub and is not performed.  [NOT byte-identical]
+//  thiscall + relative LHAlloc call; the block's vtable[0] dispatch is
+//  equivalently read from [block+36].
+static int WrapListNodeBuild(DWORD block, DWORD mapBase, int count)
+{
+    DWORD component = *(DWORD *)((char *)block + 36);
+    (void)mapBase;
+    for (int i = 0; i < count; ++i) {
+        DWORD node = (DWORD)LHAlloc(48);
+        if (node == 0)
+            continue;   // the original wild-writes [0]/[4] on OOM; this build
+                        // skips the node (matching the simulated load failure)
+        DWORD *n = (DWORD *)node;
+        n[0] = 0; n[1] = 0;
+        ClearNodeWords((void *)(node + 8));    // ClearNodeWords: words 2, 3, 4, 6
+        ClearNodeWords((void *)(node + 28));   // ClearNodeWords: words 7, 8, 9, 11
+        n[1] = component;                       // [node+4] = component
+        n[0] = (DWORD)i;                        // [node+0] = iteration index
+    }
+    return 0;
+}
+
 //  VfsAllocSourceProgramComponent  -- the shared body of the 15 per-provider
 //  allocation subs (sub_14F8BC0 / sub_14F1570 / ... / sub_14B3870): LHAlloc(4)
 //  a bare 4-byte vftable holder; nullptr on allocation failure.
@@ -14803,27 +17921,36 @@ static void *VfsAllocSourceProgramComponent(DWORD vftable)
 //  CRegisteredComponent slot is overwritten), [4] CMap vtable (the temp CBase
 //  vtable is overwritten), [8..28] the two-node intrusive CMap base via
 //  CMapBaseCtor (0x150C5A0), [16..24]/[32] words 0-2-4-8 zeroed, [36] the
-//  component.  The deep leaves are documented stubs in this build: the 48-byte
-//  wrapper-list node build (sub_14B2350) and the intrusive CMap insert
-//  (sub_150C060, itself with its sub_150BAF0 / sub_150BA10 chain).  The original
-//  stores the component at block[9] unconditionally, which would crash on
-//  allocation failure; this build skips the registration (returns 0) on OOM.
+//  component.  The wrapper-list node build (WrapListNodeBuild) is implemented
+//  here (WrapListNodeBuild, called as WrapListNodeBuild(this=block, arg=componentMap+0x18)):
+//  it allocates and zeroes 1 or 2 48-byte wrapper-list nodes per the component's
+//  vftable[2].  The intrusive CMap insert (sub_150C060, itself with its
+//  sub_150BAF0 / sub_150BA10 chain) remains a documented no-op stub.  The
+//  original stores the component at block[9] unconditionally, which would crash
+//  on allocation failure; this build skips the registration (returns 0) on OOM.
 static int VfsRegisterSourceComponent(void *wrapper, void *component)
 {
     DWORD block = (DWORD)LHAlloc(40);   // 40-byte CRegisteredSourceProgramComponent
-    (void)wrapper;
+    DWORD componentMap = wrapper != 0 ? *(DWORD *)wrapper : 0;  // the 48-byte component map block
     if (block != 0) {
         DWORD *b = (DWORD *)block;
         b[0] = kCRegisteredSourceProgramComponentVftable;
         b[1] = kCMapTableLookupVftable;
         CMapBaseCtor((void *)(block + 8));                 // 0x150C5A0
-        b[4] = 0; b[5] = 0; b[6] = 0; b[8] = 0;            // sub_150C560: words 0-2-4
+        ClearNodeWords((void *)(block + 16));               // ClearNodeWords: words 0-2-4
         b[9] = (DWORD)component;                          // [block+36] = component
+        // the 48-byte wrapper-list node build (WrapListNodeBuild, this=block,
+        // arg=componentMap+0x18): allocates and zeroes 1 or 2 wrapper-list
+        // nodes per the component's vftable[2]; no map insert is performed
+        // (sub_150C060, its sub_150BAF0 / sub_150BA10 chain, is the documented
+        // no-op stub here).  No observable effect in this build.
+        WrapListNodeBuild(block, componentMap + 0x18,
+                          component != 0 ? ComponentNodeCount(*(DWORD *)component) : 0);
     }
-    // (sub_14B2350(this=block, arg=wrapper+0x18) and sub_150C060(this=wrapper+4,
-    //  args={block, wrapper}) are the documented no-op stubs here; the original
-    //  registers the component into the wrapper's 48-byte component map through
-    //  them.  No observable effect in this build.)
+    // (sub_150C060(this=componentMap+4, args={block, componentMap}) is the
+    //  documented no-op stub here; the original registers the component into
+    //  the wrapper's 48-byte component map through it.  No observable effect
+    //  in this build.)
     return 0;
 }
 
@@ -14888,31 +18015,41 @@ static void *VfsAllocEffectProgramComponent36(DWORD vftable)
 //  Component vtable (the temp CRegisteredComponent slot is overwritten), [4] CMap
 //  vtable (the temp CBase vtable is overwritten), [8..28] the two-node intrusive
 //  CMap base via CMapBaseCtor (0x150C5A0), [16..24]/[32] words 0-2-4-8 zeroed
-//  (sub_150C560), [36] the component.  The deep leaves are documented stubs in
-//  this build: the 48-byte wrapper-list node build (sub_14B2350, called as
-//  sub_14B2350(this=block, a2=componentMap+0x24)) and the intrusive CMap insert
-//  (sub_150C060, this=componentMap+0x10 / a2=componentMap+0x0C / a3=block), both
-//  whose deep bodies are out of scope; here componentMap is the first DWORD of
-//  the 4-byte wrapper (*wrapper, the 48-byte component-map block built by
+//  (ClearNodeWords), [36] the component.  The wrapper-list node build (WrapListNodeBuild)
+//  is implemented here (WrapListNodeBuild, called as
+//  WrapListNodeBuild(this=block, arg=componentMap+0x24)): it allocates and zeroes the
+//  48-byte wrapper-list node (the effect components return 1 from their
+//  vtable[2]).  The intrusive CMap insert (sub_150C060, this=componentMap+0x10 /
+//  a2=componentMap+0x0C / a3=block, with its sub_150BAF0 / sub_150BA10 chain)
+//  remains a documented no-op stub.  componentMap is the first DWORD of the
+//  4-byte wrapper (*wrapper, the 48-byte component-map block built by
 //  VfsComponentMapCtor).  The original stores the component at block[9]
 //  unconditionally, which would crash on allocation failure; this build skips
 //  the registration (returns 0) on OOM.
 static int VfsRegisterEffectProgramComponent(void *wrapper, void *component)
 {
     DWORD block = (DWORD)LHAlloc(40);   // 40-byte CRegisteredEffectProgramComponent
-    (void)wrapper;
+    DWORD componentMap = wrapper != 0 ? *(DWORD *)wrapper : 0;  // the 48-byte component map block
     if (block != 0) {
         DWORD *b = (DWORD *)block;
         b[0] = kVfsCRegisteredEffectProgramComponentVftable;
         b[1] = kCMapTableLookupVftable;
         CMapBaseCtor((void *)(block + 8));                 // 0x150C5A0
-        b[4] = 0; b[5] = 0; b[6] = 0; b[8] = 0;            // sub_150C560: words 0-2-4
+        ClearNodeWords((void *)(block + 16));               // ClearNodeWords: words 0-2-4
         b[9] = (DWORD)component;                          // [block+36] = component
+        // the 48-byte wrapper-list node build (WrapListNodeBuild, this=block,
+        // arg=componentMap+0x24): allocates and zeroes the wrapper-list node
+        // (the effect components return 1 from their vtable[2]); no map
+        // insert is performed (sub_150C060, its sub_150BAF0 / sub_150BA10
+        // chain, is the documented no-op stub here).  No observable effect
+        // in this build.
+        WrapListNodeBuild(block, componentMap + 0x24,
+                          component != 0 ? ComponentNodeCount(*(DWORD *)component) : 0);
     }
-    // (sub_14B2350(this=block, a2=componentMap+0x24) and sub_150C060(this=
-    //  componentMap+0x10, a2=componentMap+0x0C, a3=block) are the documented
-    //  no-op stubs here; the original registers the component into the wrapper's
-    //  48-byte component map through them.  No observable effect in this build.)
+    // (sub_150C060(this=componentMap+0x10, args={block, componentMap+0x0C}) is
+    //  the documented no-op stub here; the original registers the component
+    //  into the wrapper's 48-byte component map through it.  No observable
+    //  effect in this build.)
     return 0;
 }
 
@@ -15009,7 +18146,7 @@ static void *VfsAllocCodecXwmaComponent(void)
 //  thiscall registration call) and refs the original high-VA codec vftables.
 //  The deep leaves -- the component's vtable[0] virtual dispatch (the original
 //  high-VA codec vftable), the sub_150BD30 intrusive-map search (its
-//  sub_150C560/sub_150C060 chain) and the sub_147EEF0 node registration
+//  ClearNodeWords/sub_150C060 chain) and the sub_147EEF0 node registration
 //  (LHAlloc(0x18) + set [node+0x14] = component + the sub_150C060 insert) --
 //  are documented no-op stubs in this build, exactly like the deep leaves of
 //  RegisterVfsGroup1/2.  This build returns 0 for a null component; the PCM /
@@ -15165,15 +18302,108 @@ static void Vec4Set(void *out, float x, float y, float z)
     v[3] = 0.0f;
 }
 
-// QuerySoundSystem  (0x145DD40 - 0x145DD54)  -- the sound-system query
-//  (calls sub_146EAA0 on the sound object, returns the object back). The
-//  audio subsystem is a remaining stub in this build, so it reports no
-//  sound object (0).
-static void *QuerySoundSystem(void *soundObj, void **out)
+//  StageAddEntity  (sub_1461530, 0x1461530 - 0x1461558)  -- the audio-comms
+//  command stager (thiscall-in-ECX the cache, one stack arg a1): stage a
+//  1-slot allocation in the main audio-comms cache (g_unk_1DDC830, 0x1DDC830)
+//  via VfsAllocCacheAlloc (wait = 1) -- returns 0 pre-VFS-init (the cache
+//  object is zero BSS in this build, so the stage is a no-op); on success
+//  the staged object's +0x04 word = a1 and its +0x00 slot = the CAddEntity
+//  vftable (0 until the NFramework vftables land), then the stage is
+//  committed with VfsAllocCacheFinalize (which releases the critical section).
+//  [NOT byte-identical] placement-dependent (relative calls to
+//  VfsAllocCacheAlloc / VfsAllocCacheFinalize).
+static void StageAddEntity(void *a1)
 {
-    (void)soundObj;
-    if (out) *out = 0;   // no sound slot while the audio subsystem is stubbed
-    return 0;
+    DWORD *v1 = (DWORD *)VfsAllocCacheAlloc(g_unk_1DDC830, 1);
+    if (v1 != 0)
+    {
+        v1[1] = (DWORD)a1;
+        v1[0] = 0;   // &CAddEntity vftable (0 until the NFramework vftables land)
+        VfsAllocCacheFinalize(g_unk_1DDC830);
+    }
+}
+
+//  SoundEntityCtor  (sub_146E8B0, 0x146E8B0 - 0x146E903)  -- the 20-byte
+//  CAPIEntity-like object constructor (thiscall-in-ECX, plain retn): install
+//  the CAPIEntity vftable (+0x00, 0 until the NFramework vftables land), the
+//  CAutoDeleteMeManagement vftable (+0x04, 0 likewise), 0 at +0x0C, the
+//  self-link at +0x08, then the 12-byte node: LHAlloc(0xC), +0x10 = the node
+//  (or 0 on failure), then StageAddEntity(node). Returns this (the object).
+//  [NOT byte-identical] placement-dependent (relative calls to LHAlloc /
+//  StageAddEntity).
+static void *SoundEntityCtor(void *obj)
+{
+    DWORD *t = (DWORD *)obj;
+    t[0x00 / 4] = 0;   // &CAPIEntity vftable (0 until the NFramework vftables land)
+    t[0x04 / 4] = 0;   // &CAutoDeleteMeManagement vftable (0 until the NFramework vftables land)
+    t[0x0C / 4] = 0;
+    t[0x08 / 4] = (DWORD)obj;   // the self-link
+    void *v2 = LHAlloc(0xC);
+    if (v2 != 0)
+    {
+        *(DWORD *)v2 = 0;
+        *(DWORD *)((char *)v2 + 4) = 0;
+        *(BYTE *)((char *)v2 + 8) = 0;
+        *(DWORD *)((char *)obj + 0x10) = (DWORD)v2;
+        StageAddEntity(v2);
+    }
+    else
+    {
+        *(DWORD *)((char *)obj + 0x10) = 0;
+        StageAddEntity(0);
+    }
+    return obj;
+}
+
+//  BindSoundSlot  (sub_146EAA0, 0x146EAA0 - 0x146EB0A) -- the cdecl (one &a1
+//  stack arg) sound-slot binding worker: LHAlloc(0x14) a 20-byte block,
+//  construct the object in it (SoundEntityCtor), then bind the sound object
+//  (a1): a1[0] = the constructed object, a1[1] = the +0x04 auto-delete slot
+//  of that object, returning the input object.  [NOT byte-identical]
+//  placement-dependent (relative calls to LHAlloc / SoundEntityCtor).
+static void *BindSoundSlot(void *a1)
+{
+    DWORD *v1 = (DWORD *)LHAlloc(0x14);
+    if (v1 != 0)
+    {
+        DWORD *v2 = (DWORD *)SoundEntityCtor(v1);
+        if (v2 != 0)
+        {
+            DWORD *v5 = (DWORD *)((char *)v2 + 4);   // the +0x04 auto-delete slot
+            DWORD *a = (DWORD *)a1;
+            a[0] = 0;
+            a[1] = 0;
+            if ((DWORD)v2 + 4 != 0)                   // v2 != -4
+                (void)0;   // (**v5)(v2 + 4) -- CAutoDeleteMeManagement vftable
+                           // slot 0 on (v2 + 4).  [STUB] the audio subsystem is
+                           // not implemented -- no-op.
+            DWORD v6 = a[1];                          // the sound object's +0x04 word
+            if (v6 != 0)
+                (void)0;   // (*(void(__thiscall**)(int))(*(DWORD*)v6 + 4))(v6)
+                           // -- the vftable slot 1 call on the +0x04 object.
+                           // [STUB] the audio subsystem is not implemented --
+                           // no-op.
+            a[1] = (DWORD)v5;
+            a[0] = (DWORD)v2;
+            return a1;
+        }
+    }
+    DWORD *a = (DWORD *)a1;
+    a[0] = 0;
+    a[1] = 0;
+    return a1;
+}
+
+// QuerySoundSystem  (0x145DD40 - 0x145DD54)  -- the sound-system query
+//  (a __stdcall wrapper: push the &soundObj arg, call BindSoundSlot
+//  (cdecl), return the arg).  Faithful semantics: the worker constructs the
+//  20-byte CAPIEntity-like object and binds it into the sound object.
+//  [NOT byte-identical] placement-dependent (relative call to BindSoundSlot
+//  -- the original's E8 is not reproduced).
+static int __stdcall QuerySoundSystem(int soundObj)
+{
+    BindSoundSlot((void *)(DWORD)soundObj);
+    return soundObj;
 }
 
 // ============================================================
@@ -15183,10 +18413,13 @@ static void *QuerySoundSystem(void *soundObj, void **out)
 //
 //  +0x00 the NSound::CSoundPlayer vtable (0 until NSound lands), +0x10..
 //  +0x1C the four vec4 words, +0x20..+0x2C 0, +0x30 a 4-byte heap node
-//  (*node = +0x30), +0x34 a 24-byte self-linked head, +0x38 0. The +0x20/
+//  (*node = +0x30), +0x44 a 24-byte self-linked head, +0x48 0. The +0x20/
 //  +0x24 sound slot pair is then (re)bound from QuerySoundSystem on the
-//  manager's +0x1C object; while that is stubbed to 0 the pair stays 0
-//  (the original would bind the live sound slot here).
+//  8-byte local slot it leaves in the caller (+0x20 = the constructed
+//  CAPIEntity-like object, +0x24 = its +0x04 auto-delete slot); the
+//  vftable-slot release calls are [STUB] no-ops while the audio subsystem
+//  is stubbed. The original's dead load of the manager's +0x1C object is
+//  discarded (fnv-discarded here, as before).
 //  [NOT byte-identical] placement-dependent (relative calls to LHAlloc /
 //  QuerySoundSystem) and the NSound::CSoundPlayer vtable refs high-VA data.
 static void *CSoundPlayerCtor(void *obj, const float *vec)
@@ -15204,7 +18437,7 @@ static void *CSoundPlayerCtor(void *obj, const float *vec)
     void *head = LHAlloc(24);
     if (head != 0)
         *(void **)head = head;
-    if (head != 0)
+    if ((DWORD)head + 4 != 0)       // head != -4 -- the self-link guard
         *(void **)((char *)head + 4) = head;
     o[0x44 / 4] = (DWORD)head;
     o[0x48 / 4] = 0;
@@ -15212,20 +18445,25 @@ static void *CSoundPlayerCtor(void *obj, const float *vec)
     o[0x14 / 4] = (DWORD)vec[1];
     o[0x18 / 4] = (DWORD)vec[2];
     o[0x1C / 4] = (DWORD)vec[3];
-    void *slot = 0;
-    void *r = QuerySoundSystem(*(void **)((char *)g_dword_2075ED8 + 0x1C), &slot);
-    if (r != 0 && r != (char *)obj + 0x20)
+    DWORD localSlot[2];                    // the 8-byte local slot (v10/v11)
+    void *soundSys = (void *)(DWORD)QuerySoundSystem((DWORD)&localSlot[0]);
+    if (soundSys != (char *)obj + 0x20)
     {
-        void *r1 = *(void **)((char *)r + 4);
-        if (r1 != 0)
-            F3CallVtable(r1, 0);                          // release the previous slot object
+        // (***...)(localSlot + 4) -- CAutoDeleteMeManagement vftable slot 0
+        // on (localSlot + 4) (the new auto-delete slot).  [STUB] the audio
+        // subsystem is not implemented -- no-op.
+        if (localSlot[1] != 0)
+            (void)0;   // [STUB] CAutoDeleteMeManagement vftable slot 0 -- no-op
+        // release the previous +0x24 slot object (vftable slot 1).  [STUB]
+        // the audio subsystem is not implemented -- no-op.
         if (o[0x24 / 4] != 0)
-            F3CallVtable((void *)o[0x24 / 4], 1);
-        o[0x20 / 4] = (DWORD)*(void **)r;
-        o[0x24 / 4] = (DWORD)*(void **)((char *)r + 4);
-        if (slot != 0)
-            F3CallVtable(slot, 1);
+            (void)0;   // [STUB] previous +0x24 slot, vftable slot 1 -- no-op
+        o[0x24 / 4] = localSlot[1];
+        o[0x20 / 4] = localSlot[0];
     }
+    if (localSlot[1] != 0)
+        (void)0;   // release the new auto-delete slot (vftable slot 1).  [STUB]
+                   // the audio subsystem is not implemented -- no-op
     return obj;
 }
 
@@ -15329,13 +18567,92 @@ static void InitManagerFields(void)
     *(DWORD *)((char *)g + 0x88) = 0;
 }
 
-// SetFadeRate  (0x469ED0 - 0x469EFC)  -- audio fade request (forwards to
-//  sub_40DFC0). The audio subsystem is a remaining stub in this build.
-static int SetFadeRate(float, float) { return 0; }
+// SetFadeRate  (0x469ED0 - 0x469EED)  -- audio fade-rate request (forwards to
+//  sub_40DFC0). cdecl, two float stack args; the callee returns the double
+//  pow(base, exponent) in st0 (the caller ApplyManagerFadeRates ignores the
+//  result -- the fade computation is a no-op in this build). [NOT
+//  byte-identical] placement-dependent (the relative E8 call to sub_40DFC0)
+//  and the callee's custom x87 __CIpow routine is a remaining stub, so this
+//  reimplements the effective semantics (power of two floats) via the CRT.
+static double SetFadeRate(float a1, float a2)
+{
+    return pow((double)a1, (double)a2);
+}
 
-// SoundSetChannelLevel  (0x145D810 - 0x145D828)  -- audio channel level
-//  setter (forwards to sub_14610F0). Remaining stub in this build.
-static int SoundSetChannelLevel(int, float, int) { return 0; }
+//  CSetGameMixerDtor  (0x14636D0 - 0x14636EF)  -- the CSetGameMixer
+//  ICommand deleting-destructor slot (thiscall, retn 4: the object in ECX, the
+//  free flag on the stack): overwrite the vtable with the ICommand one
+//  (0x01B6F458), LHFree the object when the free flag is set, return this.
+//  [NOT byte-identical] placement-dependent (the LHFree call).
+static void *CSetGameMixerDtor(void *obj, int free)
+{
+    *(DWORD *)obj = 0x01B6F458;   // &NLHAudio::NThreading::ICommand::`vftable' (original VA)
+    if (free & 1)
+        LHFree(obj);
+    return obj;
+}
+
+//  CSetGameMixerSize  (0x1462360 - 0x1462366)  -- the ICommand "size getter"
+//  (slot 1 of the CSetGameMixer vftable): returns the object size (16).  No
+//  args, no globals, no calls -- [BYTE-IDENTICAL] placement-independent.
+static __declspec(naked) int CSetGameMixerSize(void)
+{
+    __asm {
+        mov eax, 16
+        retn
+    }
+}
+
+//  CSetGameMixerExec  (0x14604B0 - 0x14604CB)  -- the ICommand command-exec
+//  slot (slot 2 of the CSetGameMixer vftable, thiscall): the original loads the
+//  object's three stored fields (a1 at +0x04, a2 float at +0x08, a3 at +0x0C)
+//  and delegates to sub_146E0F0 -> sub_147F8D0 -> sub_150E250 (the process-
+//  delegate invoke -- a deep unimplementable chain here).  [STUB] the delegate
+//  invoke is unimplemented here, treated as its 0 return value (same
+//  convention as CLoadMasteringProfilesExec / CApplyMasteringProfileExec).
+static int CSetGameMixerExec(void *obj)
+{ (void)obj; return 0; }
+
+static const void *kCSetGameMixerVftable[] = {
+    (const void *)CSetGameMixerDtor,   // 0x14636D0
+    (const void *)CSetGameMixerSize,   // 0x1462360
+    (const void *)CSetGameMixerExec,   // 0x14604B0
+    (const void *)0x01C41534           // rdata entry, original VA
+};
+
+//  StageSetGameMixer  (0x14610F0 - 0x146112A)  -- the SetGameMixer command
+//  staging worker (ecx cache + 3 stack args: a1 / a2 / a3): stage a 16-byte
+//  slot from the main audio-comms command-wrapper allocation cache
+//  (g_unk_1DDC830, 0x01DDC830) via VfsAllocCacheAlloc (wait = 1); when one is
+//  staged, install the CSetGameMixer vftable, the a1 int (+0x04), the a2 float
+//  (+0x08) and the a3 int (+0x0C), then finalize the cache (VfsAllocCacheFinalize
+//  -- tail-call in the original) and return its result; on failure (cache not
+//  initialised) returns 0 with no finalize.
+//  [NOT byte-identical] placement-dependent (relative calls to
+//  VfsAllocCacheAlloc / VfsAllocCacheFinalize) and refs the high-VA global
+//  g_unk_1DDC830 (0x01DDC830).
+static int StageSetGameMixer(int a1, float a2, int a3)
+{
+    DWORD *staged = (DWORD *)VfsAllocCacheAlloc(g_unk_1DDC830, 1);
+    if (staged == 0)
+        return 0;
+    staged[0] = (DWORD)kCSetGameMixerVftable;
+    staged[1] = (DWORD)a1;
+    *(float *)(staged + 2) = a2;
+    staged[3] = (DWORD)a3;
+    return VfsAllocCacheFinalize(g_unk_1DDC830);
+}
+
+//  SoundSetChannelLevel  (0x145D810 - 0x145D82D)  -- the SetGameMixer stdcall
+//  command-object wrapper (3 stack args, retn 0x0C): pushes the a1 int, the a2
+//  float and the a3 int and forwards them to StageSetGameMixer (sub_14610F0),
+//  returning its result.  [NOT byte-identical] placement-dependent (the
+//  relative E8 call to StageSetGameMixer) and refs the high-VA global
+//  g_unk_1DDC830 via StageSetGameMixer.
+static int SoundSetChannelLevel(int a1, float a2, int a3)
+{
+    return StageSetGameMixer(a1, a2, a3);
+}
 
 // ============================================================
 //  ApplyManagerFadeRates  (0x18FA8C0 - 0x18FA996)  -- the manager's
