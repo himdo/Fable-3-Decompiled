@@ -362,7 +362,7 @@ extern void CXMLReadStreamCtor(F3XmlStream *obj)
 }
 
 
-// sub_17DBD00 (0x17DBD00 - 0x17DBDB8): open + parse the XML file into the stream
+//  OpenXmlFile  (0x17DBD00 - 0x17DBD4C)  -- open + parse an XML file into the stream
 extern char OpenXmlFile(F3XmlStream *obj, const char *fileName)
 {
     DWORD *old = obj->fileBuf;
@@ -374,23 +374,35 @@ extern char OpenXmlFile(F3XmlStream *obj, const char *fileName)
     DWORD *block = (DWORD *)XmlHeapAlloc(8);
     obj->fileBuf = (block != 0) ? InitXmlFileBlock(block) : 0;
     // sub_17E6AD0: the CXMLDocumentParser parse. [remaining stub] the LHXML
-    // parse engine is out of scope, so no file is ever read and the tree is
-    // never populated; the parse is reported to have succeeded only when the
-    // file exists (as it does for the game's well-formed config files), and
-    // the section search then finds nothing (see FindXmlSection below).
+    // parse engine is out of scope. The original makes the call
+    // sub_17E6AD0(this = obj->fileBuf, FileName, ElementCount = obj->flags
+    // (0x8000)): it opens and reads the file (32 KB chunks), parses the node
+    // tree, and returns 1 on success / 0 on failure -- exactly the original.
+    // Here no file is ever read and the tree is never populated; the parse is
+    // reported to have succeeded only when the file exists (as it does for
+    // the game's well-formed config files), so the section search below finds
+    // nothing (see FindXmlSection below).
     return (GetFileAttributesA(fileName) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
 }
 
 
 // sub_17E4350 (0x17E4350 - 0x17E438A): resolve an interned XML string handle
-static const char *ResolveXmlString(DWORD *handle)
-{
-    (void)handle;
-    return "";   // [remaining stub] no strings are interned in this build
-}
+// (defined after the table-array globals and InternXmlString below)
+static const char *ResolveXmlString(DWORD *handle);
 
 
-// sub_17DC2E0 (0x17DC2E0 - 0x17DC39C): search a section / element node by name
+//  SearchXmlSection  (0x17DC2E0 - 0x17DC39C)  -- search a section / element
+//  node by name, returning 1 on a match (obj->section / obj->sectionInfo /
+//  obj->sectionFound updated) or 0 otherwise. The search starts at `step`
+//  (the caller's entry node); with wrap != 0 and step == 0 the start is the
+//  current section node's +0x14 field (this is the FindXmlSection /
+//  XmlCheckRootSection path, which pass obj->sectionInfo as step). The loop
+//  walks the sibling chain (node + 0x04); when the sibling is null it wraps
+//  back to the current section node's +0x14 field (wrap != 0 only), and a
+//  stop at the starting node returns 0. The root path (no current section)
+//  checks the file-buffer root node (*fileBuf) instead, gated on
+//  `wrap != 0 || sectionFound == 0` -- on a match it publishes the root node,
+//  its +0x14 field as sectionInfo, and sets sectionFound.
 static char SearchXmlSection(F3XmlStream *obj, const char *name, DWORD step, char wrap)
 {
     DWORD *node = (DWORD *)obj->section;
@@ -406,17 +418,21 @@ static char SearchXmlSection(F3XmlStream *obj, const char *name, DWORD step, cha
                        (const unsigned char *)name) == 0)
         {
             obj->section = root;
-            obj->sectionInfo = *(DWORD *)root + 5;
-            *(DWORD *)&obj->sectionFound = 1;
+            obj->sectionInfo = ((DWORD *)root)[5];
+            obj->sectionFound = 1;
             return 1;
         }
         return 0;
     }
+    DWORD start;
     if (wrap != 0 && step == 0)
-        step = obj->sectionInfo;
-    if (step == 0)
+        start = ((DWORD *)obj->section)[5];
+    else
+        start = step;
+    if (start == 0)
         return 0;
-    for (DWORD *n = (DWORD *)step; ; n = *(DWORD **)(n + 1))
+    DWORD *n = (DWORD *)start;
+    for (;;)
     {
         if (_mbscmp((const unsigned char *)ResolveXmlString((DWORD *)n + 2),
                     (const unsigned char *)name) == 0)
@@ -425,13 +441,14 @@ static char SearchXmlSection(F3XmlStream *obj, const char *name, DWORD step, cha
             obj->sectionInfo = n[5];
             return 1;
         }
-        if (*(DWORD **)(n + 1) == 0)
+        n = (DWORD *)((DWORD *)n)[1];   // node + 0x04 (the sibling)
+        if (n == 0)
         {
             if (wrap == 0)
                 return 0;
-            n = (DWORD *)obj->sectionInfo;
+            n = (DWORD *)((DWORD *)obj->section)[5];   // wrap back to the current section node
         }
-        if (n == (DWORD *)step)
+        if (n == (DWORD *)start)
             return 0;
     }
 }
@@ -1177,8 +1194,11 @@ static void XmlWriteInt2(F3XmlStream *obj, int *out)
 static void XmlWriteInt(F3XmlStream *obj, int *out)
 {
     int slot = *out;
-    void (__thiscall *writer)(F3XmlStream *, int *) =
-        (void (__thiscall *)(F3XmlStream *, int *))((void **)obj->vtable)[8];
+    // The reconstructed flattened vtable installs XmlWriteInt2 as a normal
+    // cdecl function at slot 8. Calling it as __thiscall leaves the pushed
+    // argument on the stack, so XmlWriteInt returns through that stack data.
+    void (__cdecl *writer)(F3XmlStream *, int *) =
+        (void (__cdecl *)(F3XmlStream *, int *))((void **)obj->vtable)[8];
     writer(obj, &slot);
 }
 
@@ -1437,6 +1457,41 @@ extern void InternXmlString(DWORD *outHandle, const char *src)
     }
 
     LeaveCriticalSection(&g_stru_1E2C718);
+}
+
+
+// sub_17E4350 (0x17E4350 - 0x17E438A): resolve an interned XML string handle
+// [NOT byte-identical] placement-dependent (relative calls to EnterCriticalSection
+// and LeaveCriticalSection) + the inter-section globals the intern-table machinery
+// mutates (0x1E2C738 table-array struct, 0x1E2C740 historical count, 0x1E2C718
+// critical section).  The handle is (tableIndex << 24) | bucket: the high byte
+// selects the table struct in the global table-array, the low 24 bits the bucket
+// index inside that table's buffer; the returned pointer is the string bytes in
+// the node (node[0] is the counted length, so the string starts at node + 4).
+static const char *ResolveXmlString(DWORD *handle)
+{
+    if (g_byte_1E2C730 == 0)
+    {
+        InitializeCriticalSection(&g_stru_1E2C718);
+        g_byte_1E2C730 = 1;
+    }
+    EnterCriticalSection(&g_stru_1E2C718);
+
+    const char *result = "";
+    unsigned int tableIndex = handle[0] >> 24;
+    if (g_xmlTableArrayBuffer != 0 && tableIndex < g_xmlTableArrayCount)
+    {
+        XmlStringTable *table = (XmlStringTable *)((unsigned int *)g_xmlTableArrayBuffer)[tableIndex];
+        if (table != 0 && table->buffer != 0)
+        {
+            DWORD node = (unsigned int)((DWORD *)table->buffer)[handle[0] & 0xFFFFFFu];
+            if (node != 0)
+                result = (const char *)((DWORD *)node + 1);  // skip the counted-length dword (node[0])
+        }
+    }
+
+    LeaveCriticalSection(&g_stru_1E2C718);
+    return result;
 }
 
 

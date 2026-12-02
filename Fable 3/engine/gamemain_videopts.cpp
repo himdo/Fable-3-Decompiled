@@ -252,37 +252,314 @@ static DWORD g_stubIntOptionValue = 0;
 
 static DWORD g_stubFloatOptionValue = 0;
 
-static F3SharedBuffer *g_stubDetailValueSlot = 0;
+static DWORD g_stubDetailValue = 0;
 
 
-// sub_777150 (0x777150 - 0x777220): find / insert the key in the Int map
+// SpeechBankStrCompare (0x403F10, formerly sub_403F10) - the generic byte-wise
+// C string compare: 0 equal / -1 less / 1 greater (byte-wise signed compare of
+// the two payloads, length not part of the comparison).  Static copy of the one
+// in gamemain_banks.cpp (kept local so this module need not depend on the bank
+// file).
+static int F3OptionStrCompare(const char *a1, const char *a2)
+{
+    while (1)
+    {
+        char v4 = *a1;
+        if (*a1 == 0 && *a2 == 0)
+            return 0;
+        if (v4 < *a2)
+            return -1;
+        if (v4 > *a2)
+            break;
+        ++a1;
+        ++a2;
+    }
+    return 1;
+}
+
+
+//  F3OptionLookupKey  (0x4122E0 - 0x412332)  -- the option-tree key lookup
+//
+//  Descends the option-map red-black tree from the sentinel's left child
+//  (root->link1, +0x04 of the sentinel node) toward the slot key.  At each
+//  node the original dispatches:
+//    - the node's key block == the slot's block  -> remember the node, descend
+//      left (link0)
+//    - the node's key block == null              -> descend right (link2)
+//    - the slot's key block == null              -> remember the node, descend
+//      left (link0)
+//    - the node's key string >= the slot's        -> remember the node, descend
+//      left (link0)
+//    - otherwise                                 -> descend right (link2)
+//  and loops until a leaf (leaf flag +0x15) is reached; returns the deepest
+//  node remembered (the sentinel when no node matched).  No relative calls /
+//  high-VA refs beyond the inlined F3OptionStrCompare, so this is byte-exact in
+//  control flow.
+static F3OptionNode *F3OptionLookupKey(F3OptionMap *obj, F3SharedBuffer **keySlot)
+{
+    F3OptionNode *sentinel = obj->root;                 // EAX = [this + 0x18]
+    F3OptionNode *child = sentinel->link1;              // child = [sentinel + 0x04]
+    if (child->leaf != 0)
+        return sentinel;                                 // leaf child -- not found
+
+    F3SharedBuffer *slotKey = *keySlot;                  // the slot's key block
+
+    F3OptionNode *found = sentinel;
+    for (;;)
+    {
+        F3SharedBuffer *childKey = child->key;          // node's key block (+0x0C)
+        if (slotKey == childKey)
+        {
+            found = child;
+            child = child->link0;                        // found: descend left
+        }
+        else if (childKey == 0)
+        {
+            child = child->link2;                        // descend right
+        }
+        else if (slotKey == 0)
+        {
+            found = child;
+            child = child->link0;                        // found: descend left
+        }
+        else if (F3OptionStrCompare(childKey->data, slotKey->data) >= 0)
+        {
+            found = child;
+            child = child->link0;                        // found: descend left
+        }
+        else
+        {
+            child = child->link2;                        // descend right
+        }
+        if (child->leaf != 0)
+            break;
+    }
+    return found;
+}
+
+
+//  FindIntOptionValue  (0x777150 - 0x777220)  -- find / insert the key in the Int map
+//
+//  The int-option map's get-or-insert.  Validates obj / wrapper, validates the
+//  lookup (F3OptionLookupKey, 0x4122E0), and reads the tree's insertion
+//  condition:
+//    insert when the lookup returned the sentinel, OR the node's key differs
+//    from the slot's key (and the slot's key is null, or the node's key string
+//    is worse than the slot's -- compare < 0).
+//  - found path: returns the value slot (node + 0x10); the sentinel case is
+//    kept as the invalid-parameter trap (never reachable there).
+//  - insert path: copies the key into a fresh shared slot (the original's
+//    RefSharedSlot / ReleaseSharedSlot around the insert) and would build a
+//    new node through sub_776BF0 -- [remaining stub] the red-black insert
+//    machinery (sub_776BF0 / sub_776930 / sub_776470 with its rotations and
+//    rebalancing) is out of scope, so the value store lands in a static word
+//    exactly like the sibling option readers.
+//  The __invalid_parameter_noinfo checks are reproduced as F3InvalidParam
+//  (a no-op stand-in; the original never returns).  The security-cookie
+//  prologue is not reproduced (project convention).
 static DWORD *FindIntOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
 {
-    (void)obj;
-    (void)keySlot;
-    // [remaining stub] the tree key lookup / insert (sub_4122E0 / SpeechBankStrCompare /
-    // sub_776BF0) is out of scope; the value store lands in a static word.
+    if (obj == 0)                                        // no map
+    {
+        F3InvalidParam();
+        return 0;
+    }
+
+    F3OptionNode *node = F3OptionLookupKey(obj, keySlot);
+    F3SharedBuffer *slotKey = *keySlot;                  // the slot's key block
+
+    DWORD *wrapper = obj->wrapper;
+    if (wrapper == 0)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+
+    F3OptionNode *sentinel = obj->root;                  // [this + 0x18]
+    F3SharedBuffer *nodeKey = node->key;                 // [node + 0x0C]
+
+    bool needInsert =
+        (node == sentinel)
+        || (nodeKey != slotKey
+            && (slotKey == 0
+                || (nodeKey != 0 && F3OptionStrCompare(slotKey->data, nodeKey->data) < 0)));
+
+    if (!needInsert)
+    {
+        // found path -- the value lives at node + 0x10 (the int map's value
+        // slot, formerly "keyLen" in the layout); the sentinel case is the
+        // invalid-parameter trap in the original (never reachable here).
+        if (node == sentinel)
+        {
+            F3InvalidParam();
+            return 0;
+        }
+        return (DWORD *)((BYTE *)node + 0x10);
+    }
+
+    // insert path: the fresh shared-slot copy of the key (RefSharedSlot around
+    // sub_776BF0 in the original) -- the actual node build is the remaining stub.
+    F3SharedBuffer *tmpKey = 0;
+    RefSharedSlot(&tmpKey, keySlot);
+    ReleaseSharedSlot(&tmpKey);
     return &g_stubIntOptionValue;
 }
 
 
-// sub_777220 (0x777220 - 0x7772A0?): find / insert the key in the Float map
+//  FindFloatOptionValue  (0x777220 - 0x7772F1)  -- find / insert the key in the Float map
+//
+//  The float-option map's get-or-insert.  The original (sub_412360, identical in
+//  logic to F3OptionLookupKey / 0x4122E0) descends the option-tree and returns the
+//  deepest node remembered at the sentinel's leaf; the insertion condition is the
+//  same as the Int map's:
+//    insert when the lookup returned the sentinel, OR the node's key differs
+//    from the slot's key (and the slot's key is null, or the node's key string
+//    is worse than the slot's -- compare < 0).
+//  - found path: returns the value slot (node + 0x10); the sentinel case is
+//    kept as the invalid-parameter trap (never reachable there).
+//  - insert path: the original copies the key into a fresh shared slot
+//    (RefSharedSlot / ReleaseSharedSlot around the insert) and builds the new
+//    node through sub_776DE0 (the float-map red-black insert).  [remaining stub]
+//    the insert machinery (sub_776DE0 / sub_7766D0 / sub_412180 / sub_776210 /
+//    sub_411490 / sub_410970 / sub_776A90) is out of scope, so -- as with
+//    FindIntOptionValue -- the shared-slot copy happens and the value store lands
+//    in a static word exactly like the sibling option readers.
+//  The original's __invalid_parameter_noinfo checks are reproduced as
+//  F3InvalidParam (a no-op stand-in; the original never returns).  The
+//  security-cookie prologue is not reproduced (project convention).  Note the
+//  original runs the lookup before the obj-null check (the lookup would crash
+//  on a null obj before the check fires); this implementation mirrors the Int
+//  reader's safe order -- the check first -- which is equivalent for every
+//  non-null obj.
 static DWORD *FindFloatOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
 {
-    (void)obj;
-    (void)keySlot;
-    // [remaining stub] as FindIntOptionValue; the value store is a static word.
+    if (obj == 0)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+
+    F3OptionNode *node = F3OptionLookupKey(obj, keySlot);
+    F3SharedBuffer *slotKey = *keySlot;
+
+    DWORD *wrapper = obj->wrapper;
+    if (wrapper == 0)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+
+    F3OptionNode *sentinel = obj->root;                  // [this + 0x18]
+    F3SharedBuffer *nodeKey = node->key;                 // [node + 0x0C]
+
+    bool needInsert =
+        (node == sentinel)
+        || (nodeKey != slotKey
+            && (slotKey == 0
+                || (nodeKey != 0 && F3OptionStrCompare(slotKey->data, nodeKey->data) < 0)));
+
+    if (!needInsert)
+    {
+        // found path -- the float value lives at node + 0x10 (the float map's value
+        // slot, formerly "keyLen" in the layout); the sentinel case is the
+        // invalid-parameter trap in the original (never reachable here).
+        if (node == sentinel)
+        {
+            F3InvalidParam();
+            return 0;
+        }
+        return (DWORD *)((BYTE *)node + 0x10);
+    }
+
+    // insert path: the fresh shared-slot copy of the key (RefSharedSlot around
+    // sub_776DE0 in the original) -- the actual node build is the remaining stub.
+    F3SharedBuffer *tmpKey = 0;
+    RefSharedSlot(&tmpKey, keySlot);
+    ReleaseSharedSlot(&tmpKey);
     return &g_stubFloatOptionValue;
 }
 
 
-// sub_75FE80 (0x75FE80 - 0x75FEE0?): find / insert the key in the Detail map
+//  FindDetailOptionValue  (0x75FE80 - 0x75FF75)  -- find / insert the key in the Detail map
+//
+//  The detail-option map's get-or-insert.  The original (sub_4123E0, the Detail map's
+//  inlined option-tree lookup, identical in logic to F3OptionLookupKey / 0x4122E0) descends the
+//  option-tree from the sentinel's left child (root->link1) toward the slot key; the insertion
+//  condition is the same as the Int / Float readers:
+//    insert when the lookup returned the sentinel, OR the node's key differs from the slot's
+//    key (and the slot's key is null, or the node's key string is worse than the slot's --
+//    compare < 0).
+//  - found path: returns the value slot (node + 0x10); the sentinel case is kept as the
+//    invalid-parameter trap (never reachable there).  The value cell is a 4-byte slot cell
+//    (holds a F3SharedBuffer *), which is what the Detail readers / SetSaveGamePath expect.
+//  - insert path: the original null-inits a slot (InitSharedSlot, g_Addend++), copies the key
+//    into a fresh slot (RefSharedSlot over the key, g_Addend++), copies the fresh null slot
+//    into another slot (RefSharedSlot, g_Addend++), and then builds the new node through
+//    sub_75EE80 (the seek-free red-black insert over the whole option tree).  [remaining stub]
+//    the insert machinery (sub_75EE80 / sub_75C9D0 / sub_412180 / sub_75DC10 / sub_755CD0 /
+//    sub_411500 / sub_410A20) is out of scope, so the three slots are created and released
+//    exactly the way the original does (keeping the g_Addend accounting) and the value store
+//    lands in a static word exactly like the sibling option readers.
+//  The __invalid_parameter_noinfo checks are reproduced as F3InvalidParam (a no-op stand-in;
+//  the original never returns).  The security-cookie prologue is not reproduced (project
+//  convention).  Note the original runs the lookup before the obj-null check (the lookup
+//  would crash on a null obj before the check fires); this implementation mirrors the Int
+//  reader's safe order -- the check first -- which is equivalent for every non-null obj.
 extern DWORD *FindDetailOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
 {
-    (void)obj;
-    (void)keySlot;
-    // [remaining stub] as FindIntOptionValue; the value slot is a static word.
-    return (DWORD *)&g_stubDetailValueSlot;
+    if (obj == 0)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+
+    F3OptionNode *node = F3OptionLookupKey(obj, keySlot);
+    F3SharedBuffer *slotKey = *keySlot;
+
+    DWORD *wrapper = obj->wrapper;
+    if (wrapper == 0)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+
+    F3OptionNode *sentinel = obj->root;                  // [this + 0x18]
+    F3SharedBuffer *nodeKey = node->key;                 // [node + 0x0C]
+
+    bool needInsert =
+        (node == sentinel)
+        || (nodeKey != slotKey
+            && (slotKey == 0
+                || (nodeKey != 0 && F3OptionStrCompare(slotKey->data, nodeKey->data) < 0)));
+
+    if (!needInsert)
+    {
+        // found path -- the value lives at node + 0x10 (the detail map's value slot, a
+        // 4-byte slot cell like the sibling readers); the sentinel case is the
+        // invalid-parameter trap in the original (never reachable here).
+        if (node == sentinel)
+        {
+            F3InvalidParam();
+            return 0;
+        }
+        return (DWORD *)((BYTE *)node + 0x10);
+    }
+
+    // insert path: the null-slot InitSharedSlot + the key copy (RefSharedSlot around the insert)
+    // + the surrounding releases -- the actual node build is the remaining stub.
+    F3SharedBuffer *slotA = 0;
+    InitSharedSlot(&slotA);                   // &v11 -- null the slot, g_Addend++
+    F3SharedBuffer *slotB = 0;
+    RefSharedSlot(&slotB, keySlot);           // &v9  -- copy the key, g_Addend++
+    F3SharedBuffer *slotC = 0;
+    RefSharedSlot(&slotC, &slotA);            // &v10 -- copy the null slot, g_Addend++
+    // sub_75EE80(this=obj, &v13, wrapper, node, &slotB) -- remaining stub: the
+    // red-black insert machinery (sub_75EE80 / sub_75C9D0 / sub_412180 / sub_75DC10 /
+    // sub_755CD0 / sub_411500 / sub_410A20) is out of scope.
+    ReleaseSharedSlot(&slotC);                // &v10
+    ReleaseSharedSlot(&slotB);                // &v9
+    ReleaseSharedSlot(&slotA);                // &v11
+    return &g_stubDetailValue;
 }
 
 

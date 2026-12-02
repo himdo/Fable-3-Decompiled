@@ -72,6 +72,11 @@ void F3InvalidParam(void);
 // getter (obj unused).
 void *GetFileSubsystem(void *obj);
 
+// sub_718140 (0x718140 - 0x7181EC): release the leftover "lip%u" culture
+// file entries (the dword_1DC27F8 count).  cdecl, plain retn; exported
+// here for the package-import cluster.
+int ReleaseLipCultures(void);
+
 // 0x718690 - 0x718BCC: register the game's standard asset packages into the
 // language / VFS resource table (called from InitLipCultures).
 int RegisterStandardAssets(void);

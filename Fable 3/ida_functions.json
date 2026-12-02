@@ -72597,7 +72597,7 @@
     },
     "0x0056fb30": {
       "size": 120,
-      "name": "sub_56FB30"
+      "name": "RecordArrayAppend"
     },
     "0x0056fbc0": {
       "size": 3,
@@ -125753,7 +125753,7 @@
     },
     "0x006afd50": {
       "size": 640,
-      "name": "sub_6AFD50"
+      "name": "InitGuiObject"
     },
     "0x006affd0": {
       "size": 3,
@@ -140337,7 +140337,7 @@
     },
     "0x00719ca0": {
       "size": 196,
-      "name": "sub_719CA0"
+      "name": "ReloadTextBookBank"
     },
     "0x00719d70": {
       "size": 45,
@@ -623089,7 +623089,7 @@
     },
     "0x01806060": {
       "size": 171,
-      "name": "sub_1806060"
+      "name": "LookupBnk"
     },
     "0x01806110": {
       "size": 107,

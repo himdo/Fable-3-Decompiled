@@ -712,6 +712,59 @@ static int PackageEntryGetFlag24(const void *entry)
     return *(const unsigned char *)((const char *)entry + 0x18);
 }
 
+
+// PackageEntryRefBlockArg (sub_EEB870, 0xEEB870 - 0xEEB874): the ref-block arg read -- the payload word
+// at +0x0C of the entry's second-slot object.
+static int PackageEntryRefBlockArg(const void *block)
+{
+    return *(const int *)((const char *)block + 0x0C);
+}
+
+
+// PackageEntryFlagBit15 (sub_EEB940, 0xEEB940 - 0xEEB947): the entry flag bit at +0x15
+static int PackageEntryFlagBit15(const void *entry)
+{
+    return *(const unsigned char *)((const char *)entry + 0x15) & 1;
+}
+
+
+// PackageEntrySetFlag18 (sub_EEB890, 0xEEB890 - 0xEEB89A): the entry flag-byte setter at +0x18
+static int PackageEntrySetFlag18(void *entry, int v)
+{
+    *(unsigned char *)((char *)entry + 0x18) = (unsigned char)v;
+    return v;
+}
+
+
+// PackageEntryReleasePair (sub_EEBA80, 0xEEBA80 - 0xEEBA99): the entry's file-entry word -- reads the
+// word at +0x34 of the package-entry object and releases it (the vtable +4
+// dispatch) when non-null; stores the word in the out pair.
+static int PackageEntryReleasePair(void *entry, int *out)
+{
+    int v2 = *(int *)((char *)entry + 0x34);
+    if (v2 != 0)
+        ((void (__stdcall *)(int))(*(int *)v2 + 4))(v2);
+    *out = v2;
+    return v2;
+}
+
+
+// the SEH-block release idiom (the 12-byte ref-pair SEH block): the refcount
+// at +0x00 is InterlockedDecrement'd; on zero the block's stored release
+// function at +0x04 is called with [block+0x08] as its arg, and the block is
+// LHFreed.
+static void F3SehReleaseBlock(DWORD block)
+{
+    if (block == 0)
+        return;
+    if (InterlockedDecrement((volatile LONG *)(block)) != 0)
+        return;
+    typedef void (__cdecl *F3ReleaseFn)(int arg);
+    F3ReleaseFn fn = *(F3ReleaseFn *)((char *)block + 4);
+    fn(*(int *)((char *)block + 8));
+    LHFree((void *)block);
+}
+
 static int PackageEntryGetFlag25(const void *entry)
 {
     return *(const unsigned char *)((const char *)entry + 0x19);
@@ -1853,7 +1906,7 @@ void CVersionTableDtor(void *obj)
 static void CPackageDataBuildCollectionEntry(void *obj, int *out, int a3,
                                              void *bufferEntry);   // sub_765330
 
-static void *F3ListRangeMovePair(void *obj, DWORD node, DWORD head0,
+static void *F3ListRangeMovePair(void *obj, void *out, DWORD node, DWORD head0,
                                  DWORD node2, DWORD head);         // sub_76E7B0
 
 extern char ReopenXmlFileBlock(F3XmlStream *stream, void *entry);  // sub_17DBD50
@@ -1944,20 +1997,19 @@ static int XContentEnumeratePackageCollections(void *buffer, DWORD *count, int n
 }
 
 
-// The ref-block release idiom of the list entries / ref pairs: an 8-byte
-// (16-byte for the F3SharedBuffer family) counted block whose refcount at
-// +0x0C is InterlockedDecrement'd; on zero the block's stored release
-// function at +0x04 is called thiscall-style with [block+0x08] as its
-// `this`, and the block is LHFreed.
+// The ref-block release idiom of the list entries / ref pairs: a 12-byte
+// SEH block whose refcount at +0x00 is InterlockedDecrement'd; on zero the
+// block's stored release function at +0x04 is called with [block+0x08] as
+// its arg, and the block is LHFreed.
 static void F3ReleaseRefBlock(DWORD block)
 {
     if (block == 0)
         return;
-    if (InterlockedDecrement((volatile long *)(block + 0xC)) != 0)
+    if (InterlockedDecrement((volatile long *)block) != 0)
         return;
-    typedef void (__thiscall *F3ReleaseFn)(void *obj);
+    typedef void (__cdecl *F3ReleaseFn)(int arg);
     F3ReleaseFn fn = *(F3ReleaseFn *)(block + 4);
-    fn(*(void **)(block + 8));
+    fn(*(int *)(block + 8));
     LHFree((void *)block);
 }
 
@@ -2107,21 +2159,23 @@ static void F3ListTreeDtor(void *node)
 //                           DWORD node2, DWORD head)
 //
 //  thiscall + 5 stack args (retn 0x14), returns out. The list is obj
-//  (F3ListTree28); the args are sanity-checked against node / head[0] /
-//  head. When the range covers the whole list (head == head[0]), it runs
-//  F3ListTreeDtor on head[1] (releasing every entry's ref block), resets
-//  the list to empty (head[1] = head[0] = head[2] = head, size = 0), and
-//  stores out = {0, head[0]} then out[0] = node. Otherwise it walks the
+//  (F3ListTree28). The args are sanity-checked in the original against
+//  node / head[0] / head (the __invalid_parameter_noinfo guards, elided
+//  here). When the range covers the whole list (head0 == head[0] && head
+//  == head), it runs F3ListTreeDtor on head[1] (releasing every entry's
+//  ref block), resets the list to empty (head[1] = head[0] = head[2] =
+//  head, size = 0), and stores out = {node, head}. Otherwise it walks the
 //  range erasing each entry from the source (PackageEntryAdvance +
-//  F3ListEraseRange, sub_76DEF0) and stores out = {node, end}. In this
-//  build only the whole-list path executes (the lists are empty).
+//  F3ListEraseRange, sub_76DEF0) and stores out = {node, end}. Only the
+//  whole-list path executes in this build (every real caller passes
+//  head0 == head[0], so the range-walk path is unreachable).
 //  [NOT byte-identical] placement-dependent.
 static void *F3ListRangeRelease(void *obj, void *out, DWORD node, DWORD head0,
                                 DWORD node2, DWORD head)
 {
     F3ListTree28 *l = (F3ListTree28 *)obj;
-    (void)node; (void)node2; (void)head0;
-    if (head == (DWORD)l->head && head == l->head[0])
+    (void)node; (void)node2;
+    if (head0 == l->head[0] && head == (DWORD)l->head)
     {
         F3ListTreeDtor((void *)l->head[1]);
         l->head[1] = (DWORD)l->head;
@@ -2133,10 +2187,14 @@ static void *F3ListRangeRelease(void *obj, void *out, DWORD node, DWORD head0,
         *(DWORD *)out = l->node;
         return out;
     }
-    // [remaining stub] the range-walk path (PackageEntryAdvance /
-    // F3ListEraseRange) is unreachable in this build (the lists are empty).
+    // [remaining stub] the range-walk path (PackageEntryAdvance +
+    // F3ListEraseRange / sub_76DEF0) is not implemented: the erase helper
+    // (0x76DEF0 - 0x76E248, 856 bytes of red-black tree erase + ref-block
+    // release) is not available in this build and is unreachable (the one
+    // real caller passes head0 == head[0], so the whole-list path always
+    // runs). The out-pair shape matches the original: {node, end}.
     *(DWORD *)out = l->node;
-    *(DWORD *)((char *)out + 4) = (DWORD)l->head;
+    *(DWORD *)((char *)out + 4) = head0;
     return out;
 }
 
@@ -2275,7 +2333,211 @@ static void F3WString28Free(F3WString28 *s)
 }
 
 
-// sub_765990 (0x765990 - 0x765BE0?): import the enumerated package
+// ================================================================
+//  The package-import cluster -- CPackageDataImportCollections
+//  (sub_765990, 0x765990 - 0x765BB0) and its per-entry helpers
+//
+//  The loop body (the per-entry package_collection_info read / validate /
+//  splice) is unreachable in this build (XContent enumeration produces
+//  count == 0, so the function returns 0 immediately) but is implemented
+//  faithfully per the IDA pseudocode; the deep callees that remain
+//  [remaining stub] are marked inline and match the project convention for
+//  unreachable paths.
+// ================================================================
+
+// The 12-byte ref-pair SEH block (the pair-builder / sub_76A0A0):
+//   +0  refcount (Interlocked)
+//   +4  handler invoked with [block+8] when the count reaches zero
+//   +8  arg (the 60-byte sub-object block from sub_EECE10)
+typedef struct F3PackageSehBlock
+{
+    volatile long refcount;
+    void (__cdecl *handler)(int arg);
+    int arg;
+} F3PackageSehBlock;
+
+
+// sub_7692F0 (0x7692F0 - 0x769309): the ref-pair sub-object release handler
+// (the SEH block's handler). Unconditionally LHFrees the sub-object after
+// running the deep destructor (sub_EEC9F0, out of scope).
+static void CPackageDataSubObjectRelease(int arg)
+{
+    if (arg != 0)
+    {
+        // [remaining stub] sub_EEC9F0 (the deep sub-object destructor --
+        // F3ListRangeMovePair + ReleaseSharedSlot + the head/node free) is
+        // out of scope in this build -- it degrades to a no-op and only the
+        // heap block itself is released here, which is the observable tail
+        // of the original.
+        LHFree((void *)arg);
+    }
+}
+
+
+// sub_76A0A0 (0x76A0A0 - 0x76A0EB): the ref-pair builder. Writes the
+// sub-object pointer at pair[0]; when it is non-null, allocates a 12-byte
+// SEH block ({refcount=1, handler, arg}) and stores it at pair[1]. The pair's
+// remaining words are untouched (the caller zeroes the pair first).
+static void CPackageDataBuildRefPair(void *pair, void *subObject)
+{
+    DWORD *p = (DWORD *)pair;
+    p[0] = (DWORD)subObject;
+    if (subObject != 0)
+    {
+        F3PackageSehBlock *sb = (F3PackageSehBlock *)LHAlloc(12);
+        if (sb != 0)
+        {
+            sb->refcount = 1;
+            sb->handler = CPackageDataSubObjectRelease;
+            sb->arg = (int)subObject;
+            p[1] = (DWORD)sb;
+        }
+        else
+        {
+            p[1] = 0;
+        }
+    }
+    else
+    {
+        p[1] = 0;
+    }
+}
+
+
+// sub_768E80 (0x768E80 - 0x768ECE): the ref-pair copy idiom. Copies the new
+// pair (value at [0], block at [1]) into the target pair: releases the old
+// block in the target when it differs from the new one (taking its refcount
+// down to zero first), stores the new value + block, and takes a reference
+// on the new block.
+static void CPackageDataCopyRefPair(void *target, void *src)
+{
+    if (target == 0)
+        return;                       // guard -- the [remaining stub] path
+    DWORD *t = (DWORD *)target;
+    DWORD *s = (DWORD *)src;
+    DWORD newBlock = s[1];
+    DWORD oldBlock = t[1];
+    if (oldBlock != newBlock)
+    {
+        if (oldBlock != 0)
+        {
+            F3PackageSehBlock *old = (F3PackageSehBlock *)oldBlock;
+            if (InterlockedDecrement(&old->refcount) == 0)
+            {
+                old->handler(old->arg);
+                LHFree(old);
+            }
+        }
+        t[0] = s[0];
+        t[1] = newBlock;
+        if (newBlock != 0)
+            InterlockedIncrement((volatile LONG *)newBlock);
+    }
+}
+
+
+// sub_EEC700 (0xEEC700 - 0xEEC73E): splice the sub-object into the entry's
+// ref-pair slot -- release the entry via its vtable[1], release the pair's
+// previously saved entry (at +0x14) via its vtable[2], store the new entry
+// into the pair's +0x14 slot, and return the new entry's vtable[2] return
+// value (the caller ignores it).
+static int CPackageDataSplicePairWithEntry(DWORD *pair, DWORD *entry)
+{
+    int result = (int)entry;
+    if (entry != 0)
+    {
+        void **vt = (void **)(*(void **)entry);
+        ((void (__stdcall *)(void *))vt[1])((void *)entry);
+        result = (int)entry;
+    }
+    DWORD oldEntry = pair[5];
+    if (oldEntry != 0)
+    {
+        void **vt2 = (void **)(*(void **)(DWORD *)oldEntry);
+        ((void (__stdcall *)(void *))vt2[2])((void *)oldEntry);
+        result = (int)entry;
+    }
+    pair[5] = (DWORD)result;
+    if (result != 0)
+    {
+        void **vt3 = (void **)(*(void **)(DWORD *)result);
+        return ((int (__stdcall *)(void *))vt3[2])((void *)result);
+    }
+    return result;
+}
+
+
+// sub_EED4C0 (0xEED4C0 - 0xEED4C3): read the entry's flag word at +0x34.
+static int CPackageDataEntryFlag(DWORD *entry)
+{
+    return entry[13];
+}
+
+
+// sub_EEC6A0 (0xEEC6A0 - 0xEEC6A7): store the flag word at the pair's +0x10.
+static int CPackageDataSetPairFlag(DWORD *pair, int flag)
+{
+    pair[4] = (DWORD)flag;
+    return flag;
+}
+
+
+// sub_EECE10 (0xEECE10 - 0xEECE5B): the 60-byte sub-object builder. Nulls the
+// three shared slots (+0x00..+0x08), sets +0x0C = 53 / +0x10 = 0 / +0x14 = 0,
+// builds the 28-byte tree list at +0x18 (sub_76C600), and sets +0x38 = 2.
+static DWORD *CPackageDataInitSubObject(DWORD *block)
+{
+    F3SharedBuffer **slots = (F3SharedBuffer **)block;
+    SetSharedSlot(&slots[0], 0, -1);
+    SetSharedSlot(&slots[1], 0, -1);
+    SetSharedSlot(&slots[2], 0, -1);
+    block[3] = 53;
+    block[4] = 0;
+    block[5] = 0;
+    F3ListStructCtor((void *)((DWORD *)block + 6), 28, 0x18);
+    block[14] = 2;
+    return block;
+}
+
+
+// sub_EED360 (0xEED360 - 0xEED3E4): validate the imported handle. When the
+// handle is non-null, CXMLReadStreamCtor's the stream, ReopenXmlFileBlock's
+// the file block, sub_EECE70's the parse, then CXMLReadStreamDtor's the
+// stream and the handle is released via its vtable[2]. The sub_EECE70 parse
+// itself stays a [remaining stub] (deep ResolveXmlString chain) -- it always
+// reports success in this build.
+static char CPackageDataValidateImport(DWORD handle)
+{
+    if (handle == 0)
+        return 0;
+    char v2 = 1;
+    F3XmlStream stream;
+    CXMLReadStreamCtor(&stream);
+    if (ReopenXmlFileBlock(&stream, (void *)handle) == 0)
+        v2 = 0;
+    // [remaining stub] sub_EECE70 (the deep parse validator, 1251 bytes) is
+    // out of scope -- it is assumed to succeed in this build.
+    CXMLReadStreamDtor(&stream);
+    void **vt = (void **)(*(void **)handle);
+    ((void (__thiscall *)(DWORD *))vt[2])((DWORD *)handle);
+    return v2;
+}
+
+
+// sub_76F7C0 (0x76F7C0 - 0x76F8A6): find / insert the target entry in the
+// tree list and return the target pair. [remaining stub] the full tree
+// machinery (sub_76F000 / sub_76D210 / sub_7678E0 / sub_769970 /
+// PackageEntryAdvance / sub_76E8A0) is out of scope -- the real helper is
+// unreachable in this build (count is always 0), so this degrades to a
+// null target (which makes the pair copy a no-op).
+static DWORD *CPackageDataInsertPair(void *list15, int *newSize)
+{
+    (void)list15; (void)newSize;
+    return 0;
+}
+
+
+// sub_765990 (0x765990 - 0x765BB0): import the enumerated package
 // collections into the CPackageData sub-object
 //
 //  int CPackageDataImportCollections(void *obj, void *buffer, int count,
@@ -2288,22 +2550,137 @@ static void F3WString28Free(F3WString28 *s)
 //  entry (CPackageDataBuildCollectionEntry / sub_765330), reads its
 //  package_collection_info.xml (falling back to package_collection_info.xmb
 //  through the entry's vtable slot 4), validates it (sub_EED360), and on
-//  success splices it into the list at a size+1 key. The loop body is
-//  unreachable in this build.
-//  [NOT byte-identical] placement-dependent.
+//  success splices it into the list at a size+1 key.
+//  [NOT byte-identical] placement-dependent (E8 calls + the __security_cookie
+//  prologue + the vtable dispatches).
 static int CPackageDataImportCollections(void *obj, void *buffer, int count,
                                          void *list15)
 {
-    (void)list15;
+    F3ListTree28 *tree = (F3ListTree28 *)list15; // the 28B tree list (F3ListStructCtor)
     if (count == 0)
         return 0;
     F3ListReset((char *)obj + 0x24);
-    for (int i = count; i > 0; --i, buffer = (char *)buffer + 32)
+    char *buf = (char *)buffer;
+    for (int i = 0; i < count; ++i, buf += 32)
     {
-        // [remaining stub] the per-entry import (sub_765330 + the
-        // package_collection_info read / validate / splice) is unreachable
-        // in this build (count is always 0).
-        CPackageDataBuildCollectionEntry(obj, (int *)0, 0, buffer);
+        DWORD *entry = 0;
+        CPackageDataBuildCollectionEntry(obj, (int *)&entry, 0, buf);
+        if (entry == 0)
+            continue;
+
+        void **vt = (void **)(*(void **)entry);
+        F3WString28 ws;                                   // the 28-byte SSO string
+        DWORD xmlHandle = 0;
+        DWORD finalHandle = 0;
+
+        // package_collection_info.xml -- the primary read
+        F3WString28FromAnsi(&ws, "package_collection_info.xml");
+        (*(void (__thiscall *)(void *, DWORD *, void *, int))vt[4])
+            (entry, &xmlHandle, &ws, 1);
+        F3WString28Free(&ws);
+        if (xmlHandle != 0)
+        {
+            finalHandle = xmlHandle;
+        }
+        else
+        {
+            // package_collection_info.xmb -- the fallback read
+            DWORD xmbHandle = 0;
+            void *ret = 0;
+            F3WString28FromAnsi(&ws, "package_collection_info.xmb");
+            ret = (*(void * (__thiscall *)(void *, DWORD *, void *, int))vt[4])
+                (entry, &xmbHandle, &ws, 1);
+            if (ret != 0)
+            {
+                finalHandle = *(DWORD *)ret;
+                if (finalHandle != 0)
+                {
+                    // the returned handle's vtable[1] release
+                    void **hv = (void **)(*(void **)finalHandle);
+                    ((void (__stdcall *)(void *))hv[1])((void *)finalHandle);
+                }
+            }
+            if (xmlHandle != 0)
+            {
+                // release the XML handle via its vtable[2] -- dead in practice
+                // (the fallback is entered only when the XML read failed)
+                void **xv = (void **)(*(void **)xmlHandle);
+                ((void (__stdcall *)(void *))xv[2])((void *)xmlHandle);
+            }
+            if (xmbHandle != 0)
+            {
+                // the .xmb out-param -- release it via its vtable[2]
+                void **xv2 = (void **)(*(void **)xmbHandle);
+                ((void (__stdcall *)(void *))xv2[2])((void *)xmbHandle);
+            }
+            F3WString28Free(&ws);
+        }
+
+        if (finalHandle != 0)
+        {
+            // ---- the success block ----
+
+            // entry->vtable[1](entry) -- the first release
+            ((void (__stdcall *)(void *))vt[1])(entry);
+
+            DWORD *subObj = (DWORD *)LHAlloc(60);
+            if (subObj != 0)
+                CPackageDataInitSubObject(subObj);
+
+            DWORD pair[6];
+            memset(pair, 0, sizeof(pair));
+            CPackageDataBuildRefPair(pair, subObj);
+
+            // entry->vtable[1](entry) -- the second release
+            ((void (__stdcall *)(void *))vt[1])(entry);
+
+            CPackageDataSplicePairWithEntry(pair, entry);
+            int flag = CPackageDataEntryFlag(entry);
+            CPackageDataSetPairFlag(pair, flag);
+
+            DWORD savedHandle = finalHandle;
+            if (finalHandle != 0)
+            {
+                // the handle's vtable[1] release
+                void **hv2 = (void **)(*(void **)finalHandle);
+                ((void (__stdcall *)(void *))hv2[1])((void *)finalHandle);
+            }
+
+            if (CPackageDataValidateImport(savedHandle) != 0)
+            {
+                int newSize = (int)tree->size + 1;
+                DWORD *targetPair = CPackageDataInsertPair(tree, &newSize);
+                CPackageDataCopyRefPair(targetPair, pair);
+            }
+
+            // the SEH block release idiom (pair[1] is the 12-byte SEH block)
+            F3PackageSehBlock *sb = (F3PackageSehBlock *)(DWORD)pair[1];
+            if (sb != 0)
+            {
+                if (InterlockedDecrement(&sb->refcount) == 0)
+                {
+                    sb->handler(sb->arg);
+                    LHFree(sb);
+                }
+            }
+
+            // pair[0] = 0 and pair[1] = 0 (the LEA-written pair storage)
+            pair[0] = 0;
+            pair[1] = 0;
+
+            // entry->vtable[2](entry) -- the tail release
+            ((void (__stdcall *)(void *))vt[2])(entry);
+
+            if (finalHandle != 0)
+            {
+                // the handle's vtable[2] release
+                void **hv3 = (void **)(*(void **)finalHandle);
+                ((void (__stdcall *)(void *))hv3[2])((void *)finalHandle);
+            }
+        }
+
+        // entry->vtable[2](entry) -- the second release (the tail)
+        ((void (__stdcall *)(void *))vt[2])(entry);
     }
     return 0;
 }
@@ -2311,7 +2688,8 @@ static int CPackageDataImportCollections(void *obj, void *buffer, int count,
 
 // sub_765330 (0x765330 - 0x7654AE): build one package-collection entry from
 // an enumerated buffer entry. [remaining stub] no-op in this build (the
-// import loop never runs).
+// import loop never runs). The out-param is written through the caller's
+// address; the stub still signals "no entry built" via *out = 0.
 static void CPackageDataBuildCollectionEntry(void *obj, int *out, int a3,
                                              void *bufferEntry)
 {
@@ -2375,35 +2753,119 @@ static int CPackageDataCompareCollections(void *obj, void *list15)
 }
 
 
-// sub_766740 (0x766740 - 0x766E00?): write the VFS config for the package
-// set
+// sub_766740 (0x766740 - 0x766B5E): write the VFS config for the package set
 //
 //  int CPackageDataWriteConfig(void *obj, void *listA, void *fileSubsys)
 //
-//  thiscall + 2 stack args (retn 8), returns the accumulated flag (0 on
-//  the test path). It builds a local 28-byte tree work list (sub_76C600 /
-//  the F3ListStructCtor family), then the first loop walks listA (empty
-//  -> break) tracking whether any entry's flag byte +0x15 bit 0 is set
-//  (sub_EEB940; it would then run sub_717C20 + ReleaseLipCultures). The
+//  thiscall + 2 stack args (retn 8), returns the accumulated flag (bit 0
+//  set once a matched entry is written). It builds a local 28-byte tree
+//  work list (sub_76C600 / F3ListStructCtor), then the first loop walks
+//  listA, tracking whether any entry's flag byte +0x15 bit 0 is set
+//  (PackageEntryFlagBit15; when set it runs sub_717C20 + ReleaseLipCultures). The
 //  second loop walks the local tree list's entries: for each, it looks the
-//  id up in the CPackageData+0x04 list (PackageEntryLookup); a match with
-//  a clear sub_EEB940 flag loads "startup.vfsconfig" through the file
+//  id up in the CPackageData+0x04 list (PackageEntryLookup); a match with a
+//  clear PackageEntryFlagBit15 flag loads "startup.vfsconfig" through the file
 //  subsystem (sub_1801990 + F3WStringFromAnsi + sub_1801350) and sets the
-//  return's bit 0. Finally it folds the local list back together
-//  (F3ListRangeMovePair / sub_76E7B0) and frees its head + node. Both
-//  loops are empty on the test path, so it returns 0.
+//  return's bit 0 -- the file-subsystem deep paths are [remaining stub].
+//  Finally it folds the local list back together (F3ListRangeMovePair /
+//  sub_76E7B0) and frees its head + node. Both loops are empty on the test
+//  path, so it returns 0.
 //  [NOT byte-identical] placement-dependent.
 static int CPackageDataWriteConfig(void *obj, void *listA, void *fileSubsys)
 {
-    (void)obj; (void)listA; (void)fileSubsys;
-    int flags = 0;
+    F3List28 *lA = (F3List28 *)listA;
+    (void)fileSubsys;
+
+    // the local 28-byte tree work list (sub_76C600 = F3ListStructCtor)
     F3ListTree28 localB;
-    F3ListStructCtor(&localB, 28, 0x18);       // the sub_76C600 local tree list
-    // [remaining stub] the per-entry config write (both loops, the
-    // sub_717C20 / ReleaseLipCultures marker, and the startup.vfsconfig
-    // load) is unreachable in this build (the local lists are empty).
-    F3ListRangeMovePair(&localB, localB.node, localB.head[0],
+    F3ListStructCtor(&localB, 28, 0x18);
+
+    int flags = 0;
+    int anySet = 0;
+
+    // v3 = listA; v4 = head[0]; v5 = node (the cursor); v41 = v4; v40 = v5
+    DWORD head = (DWORD)lA->head;
+    DWORD entry = *(DWORD *)lA->head;      // the first entry (v4)
+    DWORD cursor = lA->node;               // the cursor block pointer (v5)
+
+    // ---- first loop: walk listA, accumulate any +0x15 flag bit
+    for (;;)
+    {
+        if (cursor == 0)
+            F3InvalidParam();
+        if (entry == head)
+            break;                          // empty list -> exit
+        // [remaining stub] sub_76B780 + sub_76F610 (the work-list insert, the
+        // ref-block increment/release, and the pair build) are not implemented
+        // in this build -- the deep tree-list machinery is out of scope and
+        // the loop degrades to the flag tracking.  The per-entry SEH ref-block
+        // (word at +0x0C) is only incremented by the (stubbed) insert path.
+        // the entry's flag payload (v47): the word at +0x08
+        DWORD payload = *(DWORD *)((char *)entry + 0x08);
+        if (payload != 0 && PackageEntryFlagBit15((const void *)(DWORD_PTR)payload) != 0)
+            anySet = 1;
+        // advance the current entry
+        DWORD next = *(DWORD *)entry;
+        entry = next;
+    }
+
+    if (anySet != 0)
+    {
+        (void)GetDword1DC27D4();          // sub_717C20 -- the marker store (discarded)
+        ReleaseLipCultures();              // sub_718140
+    }
+
+    // ---- second loop: walk the localB tree work list
+    DWORD cur = *(DWORD *)localB.head;      // the first entry of the work list
+    DWORD sentinel = (DWORD)localB.head;    // the head block pointer
+    DWORD nodeSaved = localB.node;           // the iterator cursor (v40)
+    while (cur != sentinel)
+    {
+        if (nodeSaved == 0)
+            F3InvalidParam();
+        DWORD ih = *(DWORD *)((char *)cur + 0x14);        // v23 -- the SEH ref block
+        DWORD entryObj = *(DWORD *)((char *)cur + 0x10);  // v24 -- the package-entry pointer
+        if (ih != 0)
+            InterlockedIncrement((volatile LONG *)ih);
+        int id = PackageEntryGetId((const void *)(DWORD_PTR)entryObj);
+        DWORD outPair[2] = { 0, 0 };
+        PackageEntryLookup(outPair, (char *)obj + 4, id);
+        DWORD matched = outPair[0];
+        if (matched != 0)
+        {
+            // PackageEntryReleasePair -- the matched entry's +0x34 word + the vtable+4 dispatch
+            int fileEntry = 0;
+            PackageEntryReleasePair((void *)(DWORD_PTR)matched, &fileEntry);
+            // the startup.vfsconfig load -- [remaining stub] the deep
+            // file-subsystem load (sub_1801990 + F3WStringFromAnsi +
+            // sub_1801350) is not implemented in this build.
+            if (PackageEntryFlagBit15((const void *)(DWORD_PTR)matched) == 0 && fileEntry != 0)
+            {
+                F3WString ws;
+                F3WStringFromAnsi(&ws, "startup.vfsconfig");
+                F3WStringFree(&ws);
+                flags |= 1u;
+            }
+            // PackageEntrySetFlag18 -- set the matched entry's flag byte
+            PackageEntrySetFlag18((void *)(DWORD_PTR)matched, 1);
+            flags |= 1u;
+            // the file entry's vtable +8 dispatch
+            if (fileEntry != 0)
+                ((void (__stdcall *)(int))(*(DWORD *)fileEntry + 8))(fileEntry);
+        }
+        // the SEH ref-block release idiom
+        F3SehReleaseBlock(ih);
+        // advance the iterator
+        DWORD it[2] = { nodeSaved, cur };
+        PackageEntryAdvanceNext(it);
+        cur = it[1];
+    }
+
+    // the fold: release the local tree list and reset it to empty
+    DWORD outPair[2] = { 0, 0 };
+    F3ListRangeMovePair(&localB, outPair, localB.node, localB.head[0],
                         localB.node, (DWORD)localB.head);
+    // the out pair {node, head} is discarded -- the original never reads it
     LHFree((void *)localB.head);
     localB.size = 0;
     LHFree((void *)localB.node);
@@ -2436,38 +2898,176 @@ static int CPackageDataCollectVersionFlags(void *obj, void *listB)
 }
 
 
-// sub_76E7B0 (0x76E7B0 - 0x76E890): release a 28-byte tree-list range
+// sub_76E7B0 (0x76E7B0 - 0x76E890): fold/release a 28-byte tree-list range
 // (the sub_766740 local-list fold)
 //
-//  void *F3ListRangeMovePair(void *obj, DWORD node, DWORD head0, DWORD node2,
-//                            DWORD head)
+//  void *F3ListRangeMovePair(void *obj, void *out, DWORD node, DWORD head0,
+//                            DWORD node2, DWORD head)
 //
-//  thiscall + 4 stack args (retn 0x14), returns obj. The list is obj
-//  (F3ListTree28); the args are sanity-checked against node / head[0] /
-//  head. When the range covers the whole list (head == head[0], the test
-//  path), it runs F3ListTreeDtor on head[1] (releasing every entry's ref
-//  block), resets the list to empty (head[1] = head[0] = head[2] = head,
-//  size = 0), and stores the out pair = {0, head[0]} then out[0] = node.
-//  The other path walks the range splicing each entry (PackageEntryAdvance
-//  + F3ListSplice, sub_76DB90).
+//  thiscall + 5 stack args (retn 0x14), returns out. The list is obj
+//  (F3ListTree28); the args are sanity-checked in the original against
+//  node / head[0] / head via the __invalid_parameter_noinfo guards (elided
+//  here -- they are no-ops in this build and the guards never fire on the
+//  test path). When the range covers the whole list (head0 == head[0] &&
+//  head == head -- the test path), it runs F3ListTreeDtor on head[1]
+//  (releasing every entry's ref block), resets the list to empty
+//  (head[1] = head[0] = head[2] = head, size = 0), and stores the out
+//  pair = {node, head} into out (out[0] = node, out[1] = head). The other
+//  path walks the range splicing each entry (PackageEntryAdvanceNext +
+//  F3ListSplice, sub_76DB90).
 //  [NOT byte-identical] placement-dependent.
-static void *F3ListRangeMovePair(void *obj, DWORD node, DWORD head0,
+static void *F3ListRangeMovePair(void *obj, void *out, DWORD node, DWORD head0,
                                  DWORD node2, DWORD head)
 {
-    F3ListTree28 *l = (F3ListTree28 *)obj;
     (void)node; (void)node2;
-    if (head == (DWORD)l->head && head == l->head[0])
+    F3ListTree28 *l = (F3ListTree28 *)obj;
+    if (head0 == (DWORD)l->head[0] && head == (DWORD)l->head)
     {
         F3ListTreeDtor((void *)l->head[1]);
         l->head[1] = (DWORD)l->head;
         l->size = 0;
         l->head[0] = (DWORD)l->head;
         l->head[2] = (DWORD)l->head;
-        return obj;
+        *(DWORD *)out = 0;
+        *(DWORD *)((char *)out + 4) = l->head[0];
+        *(DWORD *)out = l->node;
+        return out;
     }
-    // [remaining stub] the range-walk path (PackageEntryAdvance /
-    // F3ListSplice) is unreachable in this build (the lists are empty).
-    return obj;
+    // [remaining stub] the range-walk path (PackageEntryAdvanceNext +
+    // F3ListSplice / sub_76DB90) is not implemented: the splice helper
+    // (0x76DB90) is not available in this build and is unreachable here
+    // (the one caller passes head0 == head[0] && head == head, so the
+    // fast path always runs). The out-pair shape matches the original:
+    // {node, end}.
+    *(DWORD *)out = l->node;
+    *(DWORD *)((char *)out + 4) = head;
+    return out;
+}
+
+
+
+// ==========================================================================
+//  The per-entry version-build helpers for CPackageDataBuildVersionEntries
+//  (sub_766B60). These are the small callees the list16 walk invokes.
+// ==========================================================================
+
+// sub_EEB910 (0xEEB910 - 0xEEB93A): the version-compare — the payload's +0x28
+// and +0x2C words match the matched entry's +0x28 / +0x2C.
+static int PackageEntryVersionEqual(const void *entry, const void *matched)
+{
+    DWORD *a = (DWORD *)((const char *)entry + 0x28);
+    DWORD *b = (DWORD *)((const char *)matched + 0x28);
+    return a[0] == b[0] && a[1] == b[1];
+}
+
+
+// sub_EEB8E0 (0xEEB8E0 - 0xEEB920): the version-compare — the payload is
+// newer than the matched entry: +0x28 greater, or +0x28 equal with +0x2C
+// greater.
+static int PackageEntryVersionGreater(const void *entry, const void *matched)
+{
+    DWORD *a = (DWORD *)((const char *)entry + 0x28);
+    DWORD *b = (DWORD *)((const char *)matched + 0x28);
+    return a[0] > b[0] || (a[0] == b[0] && a[1] > b[1]);
+}
+
+
+// sub_768D70 (0x768D70 - 0x768D9A): release the ref block at pair+4 (an 8-byte
+// out pair {payload, refBlock}): InterlockedDecrement it; on zero call the
+// block's release fn with the block's arg, LHFree the block; then zero both
+// words of the pair.
+static void F3OutPairRelease(DWORD *pair)
+{
+    DWORD block = pair[1];
+    if (block != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)block) == 0)
+        {
+            typedef void (__cdecl *F3ReleaseFn)(int arg);
+            F3ReleaseFn fn = *(F3ReleaseFn *)((char *)block + 4);
+            fn(*(int *)((char *)block + 8));
+            LHFree((void *)block);
+        }
+    }
+    pair[0] = 0;
+    pair[1] = 0;
+}
+
+
+// sub_76E660 (0x76E660 - 0x76E6D8): splice one entry into a plain work list
+// (the list's node block, head block, and payload pair are all passed in).
+// Allocates a 16-byte entry {next = head, prev = the old last entry, payload,
+// refBlock}, updates head[1] to the new entry and the old last entry's next
+// pointer to the new entry, increments the entry's ref block, and bumps the
+// list's size (+0x18) by one. Returns the old last entry (the original's
+// result is discarded by the caller).
+//  [NOT byte-identical] relative calls (LHAlloc / InterlockedIncrement /
+//  F3ListSizeAdd).
+static DWORD F3ListSpliceEntry(DWORD headBlock,
+                               DWORD *payloadPair, DWORD listStruct)
+{
+    DWORD oldLast = *(DWORD *)((char *)headBlock + 4);   // head[1]
+    DWORD newEntry = (DWORD)LHAlloc(16);
+    if (newEntry != 0)
+    {
+        *(DWORD *)newEntry = headBlock;                  // next = head
+        *(DWORD *)((char *)newEntry + 4) = oldLast;      // prev = the old last
+        *(DWORD *)((char *)newEntry + 8) = payloadPair[0];  // payload
+        *(DWORD *)((char *)newEntry + 0xC) = payloadPair[1]; // ref block
+    }
+    DWORD refBlk = payloadPair[1];
+    if (refBlk != 0 && newEntry != 0)
+        InterlockedIncrement((volatile LONG *)refBlk);
+    F3ListSizeAdd((void *)listStruct, 1);
+    if (newEntry != 0)
+    {
+        *(DWORD *)((char *)headBlock + 4) = newEntry;    // head[1] = the new entry
+        *(DWORD *)oldLast = newEntry;                    // the old last's next = the new entry
+    }
+    return oldLast;
+}
+
+
+// sub_763A80 (0x763A80 - 0x763BC1): the id match against the second work list
+// (the copy of list17). Walks the list's entries; for each, reads the entry's
+// ref block (+0x0C) and payload (+0x08), increments the ref block, looks the
+// payload's id up, and -- on a match with *payload's id -- releases both the
+// entry's ref block and the caller's ref block, returning 1. Otherwise it
+// releases the entry's ref block and walks on; after the walk it releases the
+// caller's ref block and returns 0.
+//  [NOT byte-identical] placement-dependent.
+static int F3ListMatchEntry(const void *payload, volatile LONG *refBlock,
+                            void *destList)
+{
+    F3List28 *l = (F3List28 *)destList;
+    DWORD *head = (DWORD *)l->head;
+    DWORD node = l->node;
+    DWORD entry = (DWORD)head[0];
+    for (;;)
+    {
+        if (entry == (DWORD)head)
+            break;                         // empty list
+        if (node == 0)
+            F3InvalidParam();
+        DWORD refBlk = *(DWORD *)((char *)entry + 0x0C);
+        const void *entryPayload = *(const void **)((char *)entry + 0x08);
+        if (refBlk != 0)
+            InterlockedIncrement((volatile LONG *)refBlk);
+        int entryId = PackageEntryGetId(entryPayload);
+        if (PackageEntryGetId(payload) == entryId)
+        {
+            F3SehReleaseBlock(refBlk);
+            F3SehReleaseBlock((DWORD)refBlock);
+            return 1;
+        }
+        F3SehReleaseBlock(refBlk);
+        DWORD next = *(DWORD *)entry;
+        if (next == (DWORD)head)
+            break;                          // original: __invalid_parameter_noinfo guard
+        entry = next;
+    }
+    F3SehReleaseBlock((DWORD)refBlock);
+    return 0;
 }
 
 
@@ -2501,7 +3101,6 @@ static int CPackageDataBuildVersionEntries(void *obj, int slot, void *list15,
                                            int flag1, int flag2)
 {
     F3List28 *l16 = (F3List28 *)list16;
-    (void)l16; (void)list17;
     *(int *)obj += 1;                 // the CPackageData+0x00 counter
 
     F3List28 localA, localB;
@@ -2510,11 +3109,83 @@ static int CPackageDataBuildVersionEntries(void *obj, int slot, void *list15,
     F3ListEntriesRelease(&localA);    // sub_76C110 on the fresh localA (no-op)
     F3ListCopyRange(&localB, list17); // sub_76FCB0 -- empty source, no-op
 
-    // [remaining stub] the per-entry version build (the list16 walk, the
-    // PackageEntryLookup / sub_763A80 match, the flag accumulation, and the
-    // splices) is unreachable in this build (list16 is always empty).
+    // ---- the per-entry version build: walk list16's entries ----
+    DWORD headBlock = (DWORD)l16->head;
+    DWORD entry = (DWORD)l16->head[0];       // head[0] (first entry or head)
+    int flags = 0;                           // v31 -- the accumulated flags
+    while (entry != headBlock)
+    {
+        DWORD nodeBlock = (DWORD)l16->node;
+        if (nodeBlock == 0)
+            F3InvalidParam();
+        DWORD payload = *(DWORD *)((char *)entry + 0x08);
+        DWORD refBlk = *(DWORD *)((char *)entry + 0x0C);
+        if (refBlk != 0)
+            InterlockedIncrement((volatile LONG *)refBlk);
+        int id = PackageEntryGetId((const void *)(DWORD_PTR)payload);
+        DWORD outPair[2] = { 0, 0 };
+        PackageEntryLookup(outPair, (char *)obj + 4, id);
+        if (refBlk != 0)
+            InterlockedIncrement((volatile LONG *)refBlk);
+        int match = F3ListMatchEntry((const void *)(DWORD_PTR)payload,
+                                     (volatile LONG *)refBlk, &localB);
+        DWORD matched = outPair[0];
+        DWORD matchedRef = outPair[1];
 
-    int result = 0;
+        if (matched == 0 ||
+            PackageEntryGetFlag24((const void *)(DWORD_PTR)matched) == 0)
+        {
+            // unmatched / flag-24-clear: set the version bit (sub_EEB9A0
+            // always holds -- it is a 3-byte constant-1 function) or splice
+            // the entry into localA.
+            if ((slot & 4) != 0)             // (sub_EEB9A0() != 0)
+            {
+                if (match != 0)
+                    flags |= 0x20u;
+                else
+                    flags |= 0x08u;
+            }
+            else
+            {
+                flags |= 0x01u;
+                DWORD splicePair[2] = { payload, refBlk };
+                F3ListSpliceEntry((DWORD)localA.head, splicePair,
+                                  (DWORD)&localA);
+            }
+            // release the out-pair ref block + the entry's ref block.
+            F3SehReleaseBlock(matchedRef);
+            F3SehReleaseBlock(refBlk);
+            payload = 0;
+            refBlk = 0;
+        }
+        else if (PackageEntryVersionEqual((const void *)(DWORD_PTR)payload,
+                                          (const void *)(DWORD_PTR)matched))
+        {
+            // sub_EEB910 set: drop the matched entry -- release lpAddend and
+            // the entry's ref block.
+            F3SehReleaseBlock(matchedRef);
+            F3SehReleaseBlock(refBlk);
+            payload = 0;
+            refBlk = 0;
+        }
+        else
+        {
+            // sub_EEB8E0 set: the payload is newer -- add bit 0x08. The out
+            // pair and the payload pair are released (sub_768D70) and zeroed.
+            if (PackageEntryVersionGreater(
+                    (const void *)(DWORD_PTR)payload,
+                    (const void *)(DWORD_PTR)matched))
+                flags |= 0x08u;
+            F3OutPairRelease(outPair);
+            DWORD payloadPair[2] = { payload, refBlk };
+            F3OutPairRelease(payloadPair);
+            payload = 0;
+            refBlk = 0;
+        }
+        entry = *(DWORD *)entry;             // the loop advance
+    }
+
+    int result = flags;
     if (flag1 != 0 || flag2 != 0)
     {
         CPackageDataCompareCollections(obj, list15);
@@ -2522,12 +3193,10 @@ static int CPackageDataBuildVersionEntries(void *obj, int slot, void *list15,
         {
             void *fs = GetFileSubsystem(0);          // sub_1801C20
             int w = CPackageDataWriteConfig(obj, &localA, fs);
-            result = w | 0;
+            result = w | flags;
             if ((result & 0x80) != 0)
                 goto cleanup;
         }
-        else
-            result = 0;
         if (flag2 != 0)
             result |= CPackageDataCollectVersionFlags(obj, &localB);
     }

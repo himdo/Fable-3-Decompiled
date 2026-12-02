@@ -3093,9 +3093,15 @@ static DWORD g_dword_1DDCE7C = 0;               // 0x1DDCE7C: the XWMA worker-ca
 
 static BYTE  g_byte_1DDCE78 = 0;                // 0x1DDCE78: the XWMA worker-callback registered flag
 
-static DWORD g_dword_1D80B70 = 0;               // 0x1D80B70: the XWMA worker callback pointer (sub_150B110 -- stubbed)
+static DWORD g_dword_1D80B70 = 0;               // 0x1D80B70: the XWMA worker-callback slot (the pair's [1] word at 0x1D80B70)
 
-static DWORD g_off_1D80B6C[2] = { kCProcessDelegateStaticVftable, 0 };  // 0x1D80B6C: the {vtable, type_info} pair (vtable slot real, fn slot high-VA stubbed)
+static DWORD g_off_1D80B6C[2] = { kCProcessDelegateStaticVftable, 0 };  // 0x1D80B6C: the {vtable, callback} pair (vtable slot real; [1] is the dword_1D80B70 slot, set by the first call of VfsAllocCodecXwmaComponent)
+
+//  the 0x20-byte XWMA audio-queue control block (all 0xFF = empty; 8-byte aligned
+//  for the 64-bit CAS), drained by CodecXwmaWorkerCallback (sub_150B110).
+__declspec(align(8)) static BYTE g_dword_1DDCE88[0x20] = {
+    0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+    0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
 
 
 //  ClearNodeWords  (0x150C560) -- thiscall.  Zero the words 0, 1, 2 and 4 of
@@ -3239,7 +3245,7 @@ static int VfsRegisterSourceComponent(void *wrapper, void *component)
 //  into the refcount wrapper passed in (the 4-byte VfsRefCountCtor object at
 //  dword_1DDC7E4, cdecl, one stack DWORD) through VfsRegisterSourceComponent.
 //  Returns the result of the final registration (the original returns the last
-//  sub_146DF00's result).  [NOT byte-identical] placement-dependent (the 15
+//  VfsRegisterSourceComponent's result).  [NOT byte-identical] placement-dependent (the 15
 //  relative E8 alloc calls plus the thiscall registration call) and refs the
 //  original high-VA component vftables.
 static int RegisterVfsGroup1(DWORD wrapper)
@@ -3343,7 +3349,7 @@ static int VfsRegisterEffectProgramComponent(void *wrapper, void *component)
 //  into the refcount wrapper passed in (the 4-byte VfsRefCountCtor object at
 //  dword_1DDC7E4, cdecl, one stack DWORD) through
 //  VfsRegisterEffectProgramComponent.  Returns the result of the final
-//  registration (the original returns the last sub_146DEF0's result).  [NOT
+//  registration (the original returns the last VfsRegisterEffectProgramComponent's result).  [NOT
 //  byte-identical] placement-dependent (the four relative E8 alloc calls plus
 //  the thiscall registration call) and refs the original high-VA component
 //  vftables.
@@ -3398,14 +3404,56 @@ static void *VfsAllocCodecComponent(DWORD vftable)
 }
 
 
+//  CodecXwmaItemCheck  (sub_150ADB0, 0x150ADB0 - 0x150AE86)  -- [STUB] the deep
+//  XWMA item check behind the worker callback: thiscall (this = the item).  The
+//  original dispatches through the item's vtable-held object (sub_1509DB0: the
+//  ini-header thunk -- raw -> byteswap -> a vtable[12] read-out into the 4-byte
+//  out buffer, then the sub_1509DB0's own argv-like walk), then copies 5 qwords
+//  via sub_1518AD0, looks up a default through sub_18A4230 (the singleton's
+//  vftable-backed map), dispatches the item's vtable[9] (the (int, int *)
+//  thiscall) and compares the result against the map entry, writing the bool
+//  to the item+0x8C byte, freeing an optional 4-byte out through the item's
+//  vtable[2], and -- only when the 2-byte state word (item+0x58) is 1, 2 or 6 --
+//  runs the sub_1518D20 state query (this+0x2C, 0, &v6) and returns its bool
+//  (the original returns 0 for a null-check miss and a 0/1 bool otherwise).
+//  [STUB] -- the deep chain is not implemented here; the stub returns 0 (the
+//  check fails), so the worker callback writes the 2-word literal 2 into the
+//  item's +0x90 slot on every non-empty item.
+static int CodecXwmaItemCheck(int obj)
+{
+    (void)obj;
+    return 0;
+}
+
+
+//  CodecXwmaWorkerCallback  (0x150B110 - 0x150B14F)  -- the XWMA audio-queue
+//  worker callback (the pair's [1] fn slot at 0x1D80B70, registered in worker
+//  slot 6 by VfsAllocCodecXwmaComponent): drain the XWMA audio queue (the
+//  0x20-byte control block at 0x1DDCE88) -- for each popped item whose word at
+//  +0x08 is non-zero, write 2 - (CodecXwmaItemCheck(item) != 0) to [item + 0x90]
+//  (i.e. 2 when the check fails, 1 when it succeeds); then pop the next item
+//  and repeat until the queue drains.  Returns 0.
+static int CodecXwmaWorkerCallback(void)
+{
+    int item = AudioQueuePop(&g_dword_1DDCE88);  // 0x5BC1C0
+    while (item != 0)
+    {
+        if (*(DWORD *)((char *)item + 8) != 0)
+            *(DWORD *)((char *)item + 0x90) = (DWORD)(2 - (CodecXwmaItemCheck(item) != 0));
+        item = AudioQueuePop(&g_dword_1DDCE88);
+    }
+    return 0;
+}
+
+
 //  VfsAllocCodecXwmaComponent  (0x150AFF0)  -- the sub_150AFF0 body: LHAlloc(4),
 //  store the XWMA class's vftable; nullptr on allocation failure.  On the first
 //  call (the refcount at dword_1DDCE7C == 0 and the flag at byte_1DDCE78 == 0)
-//  the XWMA worker callback is registered as well: the sub_150B110 callback
-//  pointer is stored at dword_1D80B70 and the static {vtable, type_info} pair
-//  at off_1D80B6C is handed to VfsWorkerCallbackRegister(pair, 6); the refcount
-//  is then bumped and the flag set.  On a repeat call only the refcount is
-//  bumped.
+//  the XWMA worker callback is registered as well: the CodecXwmaWorkerCallback
+//  pointer (sub_150B110) is stored at dword_1D80B70 -- the pair's [1] word at
+//  0x1D80B70 -- and the static {vtable, callback} pair at off_1D80B6C is handed
+//  to VfsWorkerCallbackRegister(pair, 6); the refcount is then bumped and the
+//  flag set.  On a repeat call only the refcount is bumped.
 static void *VfsAllocCodecXwmaComponent(void)
 {
     void *p = LHAlloc(4);
@@ -3413,7 +3461,8 @@ static void *VfsAllocCodecXwmaComponent(void)
         return 0;
     *(DWORD *)p = kVfsCodecXwmaVftable;
     if (g_dword_1DDCE7C == 0 && g_byte_1DDCE78 == 0) {
-        g_dword_1D80B70 = 0;                          // the sub_150B110 callback pointer (0 -- stubbed)
+        g_dword_1D80B70 = (DWORD)CodecXwmaWorkerCallback;  // the sub_150B110 callback pointer
+        g_off_1D80B6C[1] = g_dword_1D80B70;                 // the pair's fn slot (same memory in the original)
         VfsWorkerCallbackRegister(g_off_1D80B6C, 6);  // 0x1476D00
         g_dword_1DDCE7C += 1;
         g_byte_1DDCE78 = 1;

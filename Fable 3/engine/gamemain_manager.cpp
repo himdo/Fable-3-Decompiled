@@ -189,14 +189,15 @@ static int __stdcall QuerySoundSystem(int soundObj)
 //  `retn 4`)
 //
 //  +0x00 the NSound::CSoundPlayer vtable (0 until NSound lands), +0x10..
-//  +0x1C the four vec4 words, +0x20..+0x2C 0, +0x30 a 4-byte heap node
-//  (*node = +0x30), +0x44 a 24-byte self-linked head, +0x48 0. The +0x20/
-//  +0x24 sound slot pair is then (re)bound from QuerySoundSystem on the
-//  8-byte local slot it leaves in the caller (+0x20 = the constructed
-//  CAPIEntity-like object, +0x24 = its +0x04 auto-delete slot); the
-//  vftable-slot release calls are [STUB] no-ops while the audio subsystem
-//  is stubbed. The original's dead load of the manager's +0x1C object is
-//  discarded (fnv-discarded here, as before).
+//  +0x1C the four vec4 words (copied as raw 16-bit words -- the original
+//  reads 4 DWORD slots from the stack-passed vec4, not float-truncated
+//  values), +0x20..+0x2C 0, +0x30 a 4-byte heap node (*node = +0x30),
+//  +0x44 a 24-byte self-linked head, +0x48 0. The +0x20/+0x24 sound slot
+//  pair is then (re)bound from QuerySoundSystem on the 8-byte local slot it
+//  leaves (+0x20 = the constructed CAPIEntity-like object, +0x24 = its
+//  +0x04 auto-delete slot); the vftable-slot release calls are [STUB]
+//  no-ops while the audio subsystem is stubbed. The original's dead load of
+//  the manager's +0x1C object is discarded.
 //  [NOT byte-identical] placement-dependent (relative calls to LHAlloc /
 //  QuerySoundSystem) and the NSound::CSoundPlayer vtable refs high-VA data.
 static void *CSoundPlayerCtor(void *obj, const float *vec)
@@ -218,10 +219,7 @@ static void *CSoundPlayerCtor(void *obj, const float *vec)
         *(void **)((char *)head + 4) = head;
     o[0x44 / 4] = (DWORD)head;
     o[0x48 / 4] = 0;
-    o[0x10 / 4] = (DWORD)vec[0];
-    o[0x14 / 4] = (DWORD)vec[1];
-    o[0x18 / 4] = (DWORD)vec[2];
-    o[0x1C / 4] = (DWORD)vec[3];
+    memcpy((char *)obj + 0x10, vec, 16);   // the four vec4 words, raw bits
     DWORD localSlot[2];                    // the 8-byte local slot (v10/v11)
     void *soundSys = (void *)(DWORD)QuerySoundSystem((DWORD)&localSlot[0]);
     if (soundSys != (char *)obj + 0x20)

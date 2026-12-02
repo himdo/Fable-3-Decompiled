@@ -1050,6 +1050,87 @@ extern int VfsWorkerPoolInit(DWORD dwIdealProcessor, int a2)
 }
 
 
+// EventStringCtor  (0x18C4690 - 0x18C46D5)  -- thiscall + retn 0Ch.  The 0x84-byte
+//  event-wrapper string writer: copies Source into the 0x80-byte Destination buffer
+//  (strcpy_s), then creates a Win32 event at Destination+0x80
+//  (manualReset = a3 == 1, initialState = a4 != 0).  Returns Destination.
+static void *EventStringCtor(void *Destination, const char *Source, int a3, int a4)
+{
+    strcpy_s((char *)Destination, 0x80, Source);
+    *(HANDLE *)((char *)Destination + 0x80) =
+        CreateEventA(NULL, (a3 == 1) ? 1 : 0, (a4 != 0) ? 1 : 0, NULL);
+    return Destination;
+}
+
+
+// EventStringDuplicate  (0x18C45F0 - 0x18C4640)  -- thiscall + retn 4.  Re-points the
+//  target event wrapper at Source's event: closes the handle at Destination+0x80,
+//  duplicates the Source+0x80 handle into it (DUPLICATE_SAME_ACCESS = 2, inheritable),
+//  and copies Source's string into Destination (strcpy_s).  Returns Destination.
+static void *EventStringDuplicate(void *Destination, const char *Source)
+{
+    CloseHandle(*(HANDLE *)((char *)Destination + 0x80));
+    HANDLE CurrentProcess = GetCurrentProcess();
+    HANDLE SourceHandle = *(HANDLE *)((char *)Source + 0x80);
+    HANDLE w = GetCurrentProcess();
+    DuplicateHandle(w, SourceHandle, CurrentProcess,
+                    (HANDLE *)((char *)Destination + 0x80), 0, 1, 2);
+    strcpy_s((char *)Destination, 0x80, Source);
+    return Destination;
+}
+
+
+// EventStringClose  (0x18C45E0 - 0x18C45EE)  -- thiscall + retn.  Close the handle at
+//  this+0x80.
+static BOOL EventStringClose(void *obj)
+{
+    return CloseHandle(*(HANDLE *)((char *)obj + 0x80));
+}
+
+
+// RingBufferEventProbe  (0x1473B50 - 0x1473CCC)  -- thiscall + retn.  The 268-byte
+//  control block's ring-buffer READ/WRITE event probe over the 0x84-byte event
+//  wrapper at Destination (obj+4 of the caller's block):
+//   1. the READ string  "LH_RingBuffer_READ_0x%p_%u_%u_%u" is formatted into a
+//      0x80-byte scratch with Destination / GetCurrentProcessId / GetCurrentThreadId /
+//      rand() (sprintf_s);
+//   2. the WRITE string "LH_RingBuffer_WRITE_0x%p_%u_%u_%u" likewise with
+//      Destination / the PID / GetCurrentThreadId / rand();
+//   3. the READ wrapper is built from the READ string (EventStringCtor over a 132-byte
+//      local array), duplicated into Destination+132 (the second wrapper, obj+0x88),
+//      and the local READ handle is closed (EventStringClose);
+//   4. the WRITE wrapper is built from the WRITE string, duplicated into Destination
+//      (the first wrapper, obj+4), and the local WRITE handle is closed.
+//  Returns 1.  [NOT byte-identical] the strcpy_s / sprintf_s / rand / GetCurrent*Id
+//  / EventStringCtor / EventStringDuplicate / EventStringClose chain are relative E8
+//  calls, so the body cannot be emitted naked; it is a C++ mirror instead.
+static int RingBufferEventProbe(void *Destination)
+{
+    DWORD CurrentProcessId = GetCurrentProcessId();
+    int v8 = rand();
+    DWORD CurrentThreadId = GetCurrentThreadId();
+    char Buffer[128];
+    char Source[128];
+    HANDLE Destinationa[33];
+
+    sprintf_s(Buffer, 0x80, "LH_RingBuffer_READ_0x%p_%u_%u_%u",
+              Destination, CurrentProcessId, CurrentThreadId, (unsigned int)v8);
+    int v9 = rand();
+    DWORD v4 = GetCurrentThreadId();
+    sprintf_s(Source, 0x80, "LH_RingBuffer_WRITE_0x%p_%u_%u_%u",
+              Destination, CurrentProcessId, v4, (unsigned int)v9);
+
+    void *v5 = EventStringCtor(Destinationa, Buffer, 0, 0);
+    EventStringDuplicate((char *)Destination + 132, (const char *)v5);
+    EventStringClose(Destinationa);
+
+    void *v6 = EventStringCtor(Destinationa, Source, 0, 0);
+    EventStringDuplicate(Destination, (const char *)v6);
+    EventStringClose(Destinationa);
+    return 1;
+}
+
+
 // VfsAllocCacheBlockCtor  (0x14741A0 - 0x147421F)  -- the 268-byte per-block
 //  control-block constructor (thiscall, retn 8: obj in ECX, a2/a3 on the
 //  stack).  Stores the caller's (block + a2 + 4) address at obj+0x00, stamps
@@ -1057,19 +1138,13 @@ extern int VfsWorkerPoolInit(DWORD dwIdealProcessor, int a2)
 //  (manualReset=1, initialState=0, via EventObjCtor), writes the block's
 //  usable-space word -- a3 - 272 = outer capacity * element size -- at
 //  block+(a2+4)+0x100 (the address stored in obj+0x00), then zeroes the
-//  trailing +0x10C/+0x108/+0x104 words, and calls the event-probe routine
-//  sub_1473B50 (a remaining stub: the hard-coded "LH_RingBuffer_READ/WRITE"
-//  string + event-duplicate probe over obj+4, whose callees sub_18C4690 /
-//  sub_18C45F0 / sub_18C45E0 remain unimplemented -- its event slots
-//  (obj+0x84 / obj+0x108) are not replaced and the scratch strings are not
-//  written).
+//  trailing +0x10C/+0x108/+0x104 words, and runs the ring-buffer READ/WRITE
+//  event-duplicate probe (RingBufferEventProbe, the 0x1473B50 chain) over obj+4.
 //  Returns obj (the control block).  [NOT byte-identical] the two EventObjCtor
-//  calls plus the sub_1473B50 call are relative E8 calls, so the body cannot
-//  be emitted naked; it is a C++ mirror instead.
+//  calls plus the RingBufferEventProbe call are relative E8 calls, so the body
+//  cannot be emitted naked; it is a C++ mirror instead.
 static void *VfsAllocCacheBlockCtor(void *obj, int a2, int a3)
 {
-    if (obj == 0)
-        return obj;
     BYTE *v4 = (BYTE *)obj + 4;
     *(DWORD *)obj = (DWORD)a2;
     EventObjCtor((char *)obj + 4, 1, 0);           // the obj+4 event wrapper
@@ -1079,10 +1154,7 @@ static void *VfsAllocCacheBlockCtor(void *obj, int a2, int a3)
     *(DWORD *)(blockAddr + 0x10C) = 0;
     *(DWORD *)(blockAddr + 0x108) = *(DWORD *)(blockAddr + 0x10C);
     *(DWORD *)(blockAddr + 0x104) = *(DWORD *)(blockAddr + 0x108);
-    // [STUB] sub_1473B50(v4): the ring-buffer event-duplicate probe over obj+4.
-    // Its callees (sub_18C4690 / sub_18C45F0 / sub_18C45E0) are unimplemented,
-    // so this is a no-op and the events created above stand as-is.
-    (void)v4;
+    RingBufferEventProbe(v4);                       // 0x1473B50
     return obj;
 }
 

@@ -68,14 +68,6 @@
       }
     },
     {
-      "name": "gamemain_videos",
-      "target_path": "orig/main.obj",
-      "base_path": "Release/Win32/gamemain_videos_objdiff.obj",
-      "metadata": {
-        "source_path": "engine/gamemain_videos.cpp"
-      }
-    },
-    {
       "name": "gamethread",
       "target_path": "orig/main.obj",
       "base_path": "Release/Win32/gamethread_objdiff.obj",

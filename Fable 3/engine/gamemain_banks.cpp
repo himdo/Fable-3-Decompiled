@@ -420,9 +420,10 @@ static void *FileDataInputStreamCtor(void *stream, void *legacyFile, int size)
 // the StreamWindowAdvance
 // window-advance helper (0x1891170).  The wide-load step (WideLoadStream, 0x1922280)
 // is implemented
-// here -- its deep dispatch chain (BuildWideLoadBlock / StreamBufferRead / sub_19230E0 /
-// sub_1913F40 / sub_1913690 / sub_1912E10 / sub_19124C0 / sub_5493E0) is [remaining
-// stub]s, so the stream-consuming path stays dormant.  The stream-object finalize
+// here -- its deep dispatch chain (BuildWideLoadBlock -- implemented, with its
+// deep stream-object chain sub_1893DA0 [remaining stub] / StreamBufferRead /
+// sub_19230E0 / sub_1913F40 / sub_1913690 / sub_1912E10 / sub_19124C0 / sub_5493E0)
+// keeps the stream-consuming path dormant.  The stream-object finalize
 // step (FileDataInputStreamDtor, 0x18917A0) is implemented.  The stream object is
 // local and discarded at the end of
 // the function, so the stubs keep the call graph honest without fabricating
@@ -643,7 +644,7 @@ static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
         }
 
         // === the this block (the block BankCacheNodeInit fills; this = &thisBlock) ===
-        DWORD thisBlock[5] = { 0, 0, 0, 0, 0 };
+        DWORD thisBlock[6] = { 0, 0, 0, 0, 0, 0 };
 
         // === the out-param slot (passed to sub_626AA0 as a4) + the hash slot ===
         DWORD outParam = 0;                      // the out-param (the disasm's [esp+0x2C] slot)
@@ -665,6 +666,7 @@ static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
         }
         thisBlock[3] = 0;
         thisBlock[4] = 0;
+        thisBlock[5] = 0;
 
         // === the hash slot (the disasm's second LHFree call) ===
         LHFree((void *)hashSlot);
@@ -1212,33 +1214,36 @@ static void *RecordTableOp(DWORD *block2, DWORD *outSlot)
 }
 
 
-//  RecordCollectionOp  (0x18A5410 - 0x18A5484)  -- the record-collection op: the
-//  region-bound sanity check on the record block (this[12] - this[11] must be
-//  < 28, else return 0), the a2 == 0 trap (int 3 / debugbreak, return 0), the
+//  RecordCollectionOp  (0x18A5410 - 0x18A5484)  -- the record-collection op:
+//  the region-bound sanity check on the record block (this[12] - this[11] must
+//  be a multiple of 28, else return 0 -- the magic-multiply division 0x92492493
+//  is the signed /28 idiom), the a2 == 0 trap (int 3 / debugbreak, return 0), the
 //  vtable-slot-1 (AddRef) dispatch on the bank handle a2 (stdcall: (bank)), the
-//  a3 stack out-slot, the record-table helper (RecordTableOp, sub_5B6670 --
-//  edi = the block's +0x08 slot, the 2-DWORD out-slot on the stack: +0x00 = the
-//  third argument, +0x04 = the bank handle -- a deep dependency chain, so it is
-//  a remaining stub that leaves the out-slot untouched), the vtable-slot-2
+//  2-DWORD stack out-slot (+0x00 = the bank handle a2, stored before the
+//  slot-1 dispatch; +0x04 = the third argument a3, stored after), the
+//  record-table helper (RecordTableOp, sub_5B6670 -- edi = the block's +0x08
+//  slot, a deep dependency chain through sub_5B7150 / sub_5B8150 / sub_5B99E0, so
+//  it stays a remaining stub that leaves the out-slot untouched -- in this build
+//  the out-slot always holds the original bank handle), the vtable-slot-2
 //  (Release) dispatch on the surviving record handle, and returns 1.
 //  __thiscall in the original (this in ECX, two stack args: a2 / a3, retn 8);
 //  declared object-first here.  [NOT byte-identical] placement-dependent (the
-//  relative call to sub_5B6670 + the vtable slot-1 / slot-2 dispatches + the
+//  E8 call to sub_5B6670 + the vtable slot-1 / slot-2 dispatches + the
 //  __security_cookie prologue).
 static char RecordCollectionOp(DWORD *obj, int a2, int a3)
 {
     DWORD region = obj[12] - obj[11];
-    if ((int)region / 28 != 0)
+    if ((int)region / 28 != 0)                          // the magic /28 idiom
         return 0;
     if (a2 == 0)
     {
-        __debugbreak();
+        __debugbreak();                                 // int 3
         return 0;
     }
-    DWORD v5[2];              // the 2-DWORD out-slot (v5[0] = the third arg, v5[1] = the bank handle)
-    v5[1] = (DWORD)a2;        // the bank handle -- stored before the slot-1 dispatch (this + 0x04)
+    DWORD v5[2];              // the 2-DWORD out-slot (v5[0] = the bank handle, v5[1] = the third arg)
+    v5[0] = (DWORD)a2;        // the bank handle -- stored BEFORE the slot-1 dispatch (this + 0x00)
     ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)a2)[1])((void *)(DWORD)a2);   // the bank's vtable slot 1
-    v5[0] = (DWORD)a3;        // the third arg -- stored after the slot-1 dispatch (this + 0x00)
+    v5[1] = (DWORD)a3;        // the third arg -- stored AFTER the slot-1 dispatch (this + 0x04)
     RecordTableOp(obj + 2, v5);   // sub_5B6670 [remaining stub]
     if (v5[0] != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)v5[0])[2])((void *)(DWORD)v5[0]);   // the slot-2 (Release)
@@ -1246,19 +1251,332 @@ static char RecordCollectionOp(DWORD *obj, int a2, int a3)
 }
 
 
-//  sub_71BD50  (0x71BD50 - 0x71BDE6) -- the record-array growth chain head.
-//  [remaining stub] -- the deep MSVC debug-array growth chain behind it
-//  (sub_71BAB0 -- the reallocate/copy helper; sub_71B0F0 -- the out-slot
-//  writer; plus the sub_71B980 / sub_71B8C0 / sub_71B3B0 / sub_71AFA0 /
-//  sub_71B630 / sub_71B2C0 / sub_71AAA0 / sub_71B670 leaves) is out of scope;
-//  the growth path is skipped.  The original is __thiscall (this in ECX,
-//  four stack args = &v7, *this, the cursor, the out slot); here a plain
-//  free function returning the DWORD the original leaves in EAX.
-//  [NOT byte-identical] placement-dependent (the E8 calls).
-static DWORD sub_71BD50(DWORD obj, void **a2, DWORD a3, DWORD Source, DWORD a5)
+// =============================================================
+//  The record-array growth chain  (sub_71B980 / sub_71B8C0 /
+//  sub_71B3B0 / sub_71ACC0 / sub_71AFA0 / sub_71B630 /
+//  sub_71B2C0 / sub_71AAA0 / sub_71B670 / sub_71BAB0 /
+//  sub_71B0F0 / sub_71BD50) -- the deep MSVC debug-array
+//  growth chain behind RecordArrayWalk: the guarded
+//  reallocate/copy helper (sub_71BAB0), the out-slot writer
+//  (sub_71B0F0), the LHAlloc wrapper with the bad_alloc throw
+//  (sub_71AAA0), the length_error throw (sub_71B980, noreturn), the
+//  release/shift/insert leaves, and the growth chain head (sub_71BD50)
+//  which re-enters the array growth when the array is full.
+//  The original is __thiscall in most shapes (this in ECX); here a plain
+//  free function per project convention.  [NOT byte-identical]
+//  placement-dependent (the E8 calls + the vtable slot-1/2 dispatches +
+//  the __security_cookie prologue).
+// =============================================================
+
+//  sub_71B670  (0x71B670 - 0x71B6B3)  -- the per-entry release helper:
+//  walk the [a1, a2) range and release each non-null entry through its
+//  vtable slot 2 (offset 8) -- stdcall((void *)(unsigned int)obj).
+static void sub_71B670(DWORD *a1, DWORD *a2)
 {
-    (void)obj; (void)a2; (void)a3; (void)Source; (void)a5;
-    return 0;
+    for (DWORD *i = a1; i != a2; ++i)
+    {
+        if (*i != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)*i)[2])((void *)(DWORD)*i);   // vt[2] (offset 8)
+    }
+}
+
+
+//  sub_71AFA0  (0x71AFA0 - 0x71B0EF)  -- the insert helper: for each slot in
+//  [a1, a2), AddRef the new value (vtable slot 1, offset 4, stdcall),
+//  release the old value (vtable slot 2, offset 8) and overwrite the slot
+//  with the new value.  cdecl, 3 stack args.
+static void sub_71AFA0(DWORD *a1, DWORD *a2, DWORD *a3)
+{
+    for (DWORD *i = a1; i != a2; ++i)
+    {
+        if (*a3 != 0)
+            ((int (WINAPI *)(void *))F3_VT((void *)(DWORD)*a3)[1])((void *)(DWORD)*a3);   // vt[1] (offset 4)
+        if (*i != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)*i)[2])((void *)(DWORD)*i);      // vt[2] (offset 8)
+        *i = *a3;
+    }
+}
+
+
+//  sub_71B2C0  (0x71B2C0 - 0x71B2F7)  -- the memmove+release helper: copy
+//  the [a1, a2) region into [a3, ...), AddRef'ing each old value through
+//  vtable slot 1 (offset 4, stdcall).  If a1 == a2, return a3 as-is.
+//  cdecl, 3 stack args, returns the new target pointer.
+static DWORD *sub_71B2C0(DWORD *a1, DWORD *a2, DWORD *a3)
+{
+    DWORD *v3 = a1;
+    if (a1 == a2)
+        return a3;
+    DWORD *v4 = a3;
+    for (;;)
+    {
+        if (v4 != NULL)
+        {
+            DWORD v5 = *v3;
+            *v4 = *v3;
+            if (v5 != 0)
+                ((int (WINAPI *)(void *))F3_VT((void *)(DWORD)v5)[1])((void *)(DWORD)v5);   // vt[1] (offset 4)
+        }
+        ++v3;
+        ++v4;
+        if (v3 == a2)
+            break;
+    }
+    return v4;
+}
+
+
+//  sub_71B8C0  (0x71B8C0 - 0x71B8E9)  -- the memmove+release thunk
+//  (returns sub_71B2C0(a1, a2, a3)).  stdcall, 3 stack args.
+static DWORD sub_71B8C0(DWORD a1, DWORD a2, DWORD a3)
+{
+    return (DWORD)sub_71B2C0((DWORD *)a1, (DWORD *)a2, (DWORD *)a3);
+}
+
+
+//  sub_71ACC0  (0x71ACC0 - 0x71B01F)  -- the reverse shift-back helper:
+//  walk [a1, a2) in reverse, releasing the live entries through vtable
+//  slot 1 (offset 4, stdcall) and releasing the old values at the target
+//  slots through vtable slot 2 (offset 8).  Returns the final target.
+//  cdecl, 3 stack args.
+static DWORD *sub_71ACC0(DWORD *a1, DWORD *a2, DWORD *a3)
+{
+    DWORD *v3 = a2;
+    if (a1 == a2)
+        return a3;
+    DWORD *v4 = a3;
+    for (;;)
+    {
+        DWORD v5 = *--v3;
+        --v4;
+        if (v5 != 0)
+            ((int (WINAPI *)(void *))F3_VT((void *)(DWORD)v5)[1])((void *)(DWORD)v5);   // vt[1] (offset 4)
+        if (*v4 != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)*v4)[2])((void *)(DWORD)*v4);  // vt[2] (offset 8)
+        *v4 = *v3;
+        if (v3 == a1)
+            break;
+    }
+    return v4;
+}
+
+
+//  sub_71B3B0  (0x71B3B0 - 0x71B3FA)  -- the reverse shift-back wrapper:
+//  run the reverse shift-back, then return the cursor with the size of
+//  the shifted region subtracted (4 * ((a2 - a1) >> 2)).
+//  cdecl, 3 stack args.
+static DWORD sub_71B3B0(DWORD a1, DWORD a2, DWORD a3)
+{
+    sub_71ACC0((DWORD *)a1, (DWORD *)a2, (DWORD *)a3);
+    return (DWORD)((int)a3 - 4 * ((int)(a2 - a1) >> 2));
+}
+
+
+//  sub_71B440  (0x71B440 - 0x71B464)  -- the copy helper: write the new
+//  value into [a1, a1 + 4*a2), AddRef'ing it (vt slot 1, offset 4) once
+//  per slot.  cdecl, 3 stack args.
+static void sub_71B440(DWORD *a1, int a2, DWORD *a3)
+{
+    for (int i = a2; i != 0; ++a1)
+    {
+        if (a1 != NULL)
+        {
+            DWORD v5 = *a3;
+            *a1 = *a3;
+            if (v5 != 0)
+                ((int (WINAPI *)(void *))F3_VT((void *)(DWORD)v5)[1])((void *)(DWORD)v5);   // vt[1] (offset 4)
+        }
+        --i;
+    }
+}
+
+
+//  sub_71B630  (0x71B630 - 0x71B663)  -- the copy wrapper: run the copy
+//  helper, then return the new cursor (a1 + 4 * a2).
+//  stdcall, 3 stack args.
+static DWORD sub_71B630(DWORD *a1, int a2, DWORD *a3)
+{
+    sub_71B440(a1, a2, a3);
+    return (DWORD)((int)a1 + 4 * a2);
+}
+
+
+//  sub_71AAA0  (0x71AAA0 - 0x71AB0E)  -- the LHAlloc wrapper with the
+//  bad_alloc throw: if the element count is non-zero and the unsigned
+//  0xFFFFFFFF / count is < 4 (the addressable-limit guard), throw
+//  std::bad_alloc; otherwise LHAlloc(4 * count).  cdecl, 1 stack arg.
+static DWORD sub_71AAA0(unsigned int a1)
+{
+    if (a1 != 0 && (unsigned int)(0xFFFFFFFFu / a1) < 4)
+        throw std::bad_alloc();
+    return (DWORD)LHAlloc(4 * a1);
+}
+
+
+//  sub_71B980  (0x71B980 - 0x71B9A8)  -- the length_error throw (noreturn):
+//  the "vector<T> too long" throw fired when the growth would exceed the
+//  addressable capacity.  Throw std::length_error with the same message.
+static __declspec(noreturn) void sub_71B980(void)
+{
+    throw std::length_error("vector<T> too long");
+}
+
+
+//  sub_71B0F0  (0x71B0F0 - 0x71B14F)  -- the out-slot writer: validate the
+//  new cursor against the record-array ceiling (the +0x10 dword of the
+//  object at this_[0]) and the floor (the +0x0C dword of this_[0]), then
+//  write the out slot's two DWORDS -- slot[0] = the this_[0] pointer,
+//  slot[1] = the new cursor.  __thiscall in the original (this in ECX);
+//  here a plain free function.  [NOT byte-identical] placement-dependent.
+static DWORD *sub_71B0F0(void *this_, DWORD *a2, int a3)
+{
+    DWORD *v3 = (DWORD *)*(DWORD **)this_;       // block[0] = this_[0]
+    int v4  = (int)*(DWORD **)((char *)this_ + 4);  // block[1] = the NEW array start
+    int v5;
+    if (*(DWORD **)this_ != NULL)
+        v5 = (int)*v3;                           // v5 = *(this_[0])
+    else
+    {
+        F3InvalidParam();
+        v5 = 0;
+    }
+    DWORD v6 = (DWORD)(v4 + 4 * a3);              // the new cursor
+    if (v6 > *((DWORD *)(v5 + 16)) ||
+        (v3 == NULL
+            ? (DWORD)0 < *((DWORD *)12)             // v7 = 0, v6 < *((DWORD *)12)
+            : (v6 < *((DWORD *)(v5 + 12)))))        // v7 = *v3, v6 < *((DWORD *)(v7 + 12))
+        F3InvalidParam();
+    a2[1] = v6;                                   // the out slot's SECOND dword = the new cursor
+    *a2 = (DWORD)v3;                              // the out slot's FIRST dword = this_[0]
+    return (DWORD *)a2;
+}
+
+
+//  sub_71BAB0  (0x71BAB0 - 0x71BDE6)  -- the reallocate/copy helper behind
+//  the growth chain: validate the bounds, grow or insert-in-place.
+//  __thiscall in the original (this in ECX); here a plain free function.
+//  [NOT byte-identical] placement-dependent (the E8 calls + the vtable
+//  slot-1/2 dispatches + the __security_cookie prologue).
+static void sub_71BAB0(DWORD *this_, DWORD a2, DWORD a3, unsigned int a4, DWORD *a5)
+{
+    (void)a2;                                     // the 1st explicit arg (unused)
+    DWORD v6 = this_[3];                            // the array start
+    unsigned int v7 = 0;
+    if (v6 != 0)
+        v7 = (unsigned int)((int)(this_[5] - v6) >> 2);   // the capacity in elements
+    if (a4 != 0)
+    {
+        DWORD v8 = this_[4];                        // the cursor
+        int   v9 = (int)((int)v8 - (int)v6) >> 2;   // the current entry count
+        if (0x3FFFFFFFu - (unsigned int)v9 < a4)
+            sub_71B980();                            // throws length_error (noreturn)
+        unsigned int v10 = a4 + (unsigned int)v9;   // the new capacity (in elements)
+        if (v7 >= v10)
+        {
+            // in-place insert: spare capacity exists
+            DWORD v17 = a3;                          // the cursor (the 2nd explicit arg)
+            if ((unsigned int)((int)v8 - (int)a3) >> 2 >= a4)
+            {
+                DWORD v19 = *a5;                     // the new value
+                DWORD v22 = v19;
+                if (v19 != 0)
+                    ((int (WINAPI *)(void *))F3_VT((void *)(DWORD)v19)[1])((void *)(DWORD)v19);   // vt[1] (offset 4)
+                DWORD v20 = this_[4];                // the cursor
+                DWORD v21 = (DWORD)((int)v20 - 4 * (int)a4);
+                this_[4] = (DWORD)(sub_71B8C0(v21, v20, v20));
+                sub_71B3B0(a3, v21, v20);
+                sub_71AFA0((DWORD *)a3, (DWORD *)((int)a3 + 4 * (int)a4), &v22);
+                if (v22 != 0)
+                    ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)v22)[2])((void *)(DWORD)v22);   // vt[2] (offset 8)
+            }
+            else
+            {
+                DWORD v18 = *a5;
+                DWORD v22 = v18;
+                if (v18 != 0)
+                {
+                    ((int (WINAPI *)(void *))F3_VT((void *)(DWORD)v18)[1])((void *)(DWORD)v18);   // vt[1] (offset 4)
+                    v17 = a3;
+                }
+                this_[4] = (DWORD)(sub_71B8C0(v17, this_[4], (DWORD)(4 * (int)a4 + (int)v17)));
+                sub_71B630((DWORD *)this_[4], (int)(a4 - ((int)(this_[4] - a3) >> 2)), &v22);
+                this_[4] = (DWORD)((int)this_[4] + 4 * (int)a4);
+                sub_71AFA0((DWORD *)a3, (DWORD *)((int)this_[4] - 4 * (int)a4), &v22);
+                if (v18 != 0)
+                    ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)v18)[2])((void *)(DWORD)v18);   // vt[2] (offset 8)
+            }
+        }
+        else
+        {
+            // grow the array: the capacity is < the new capacity
+            unsigned int v11, v22;
+            if (0x3FFFFFFFu - (v7 >> 1) >= v7)
+            {
+                v11 = (v7 >> 1) + v7;                // the 1.5x growth
+                v22 = v11;
+            }
+            else
+            {
+                v22 = 0;
+                v11 = 0;
+            }
+            if (v11 < v10)
+            {
+                v22 = v10;
+                v11 = v10;
+            }
+            DWORD v12 = sub_71AAA0(v11);             // the new buffer
+            int   v13 = (int)((int)a3 - (int)v6) >> 2;   // the current entry count (in elements)
+            sub_71B630((DWORD *)(v12 + 4 * v13), a4, a5);
+            sub_71B2C0((DWORD *)v6, (DWORD *)a3, (DWORD *)v12);
+            sub_71B2C0((DWORD *)a3, (DWORD *)this_[4], (DWORD *)(v12 + 4 * ((int)a4 + (int)v13)));
+            DWORD v14 = this_[3];                    // the old start
+            int   v15 = (int)((int)this_[4] - (int)v14) >> 2;   // the new count (before adding)
+            v15 = v15 + (int)a4;
+            if (v14 != 0)
+            {
+                sub_71B670((DWORD *)v14, (DWORD *)this_[4]);
+                LHFree((void *)v14);
+            }
+            DWORD v16 = (DWORD)((int)v12 + 4 * (int)v22);   // the new limit
+            this_[3] = v12;                         // the new start
+            this_[5] = v16;                         // the new limit
+            this_[4] = (DWORD)((int)v12 + 4 * v15); // the new cursor
+        }
+    }
+}
+
+
+//  sub_71BD50  (0x71BD50 - 0x71BDE6)  -- the record-array growth chain
+//  head: guard the array, grow it (sub_71BAB0), then run the out-slot
+//  writer (sub_71B0F0).  The original is __thiscall (this in ECX = the
+//  array object; four stack args = the internal 8-byte out-slot buffer,
+//  the owner pointer (this_[0]), the cursor, the caller's out slot);
+//  here a plain free function returning the DWORD the original leaves
+//  in EAX.
+//  [NOT byte-identical] placement-dependent (the E8 calls).
+static DWORD sub_71BD50(DWORD *this_, DWORD *a2, DWORD a3, DWORD a4, DWORD a5)
+{
+    DWORD v6 = this_[3];                            // the array start
+    DWORD v7 = 0;
+    if (((DWORD)(this_[4] - v6) & 0xFFFFFFFCu) != 0u)  // (cursor - start) & ~3 != 0
+    {
+        if (v6 > this_[4])
+            F3InvalidParam();
+        if (a3 == 0 || a3 != this_[0])
+            F3InvalidParam();
+        v7 = (DWORD)((int)(a4 - v6) >> 2);          // the current entry count
+    }
+    sub_71BAB0(this_, a3, a4, 1u, (DWORD *)(DWORD)a5);
+    if (this_[3] > this_[4])
+        F3InvalidParam();
+    // the local 8-byte buffer passed as sub_71B0F0's this: [0] = the owner
+    // pointer (this_[0]), [1] = the NEW array start (this_[3] after growth)
+    DWORD buf[2];
+    buf[0] = this_[0];
+    buf[1] = this_[3];
+    sub_71B0F0((void *)buf, a2, (int)v7);
+    return (DWORD)a2;
 }
 
 
@@ -1270,8 +1588,10 @@ static DWORD sub_71BD50(DWORD obj, void **a2, DWORD a3, DWORD Source, DWORD a5)
 //  runs: the record handle is stored into the array slot, the record is
 //  AddRef'd (vtable slot 1, stdcall) and the cursor is advanced in place.
 //  When the array is full, the guarded re-entry of the growth chain
-//  (sub_71BD50 -- [remaining stub]) is made.  The __invalid_parameter_noinfo
-//  guard (start > cursor, unsigned) is kept.
+//  (sub_71BD50 -- implemented: the guarded reallocate/copy chain
+//  sub_71B980 / sub_71BAB0 / sub_71B0F0 + the release/shift/insert leaves)
+//  is made.  The __invalid_parameter_noinfo guard (start > cursor, unsigned)
+//  is kept.
 //  [NOT byte-identical] placement-dependent (the E8 call to sub_71BD50 +
 //  the stdcall vtable slot-1 dispatch + the __security_cookie prologue of
 //  the original).
@@ -1286,11 +1606,11 @@ static DWORD RecordArrayWalk(DWORD *this_, DWORD *outSlot)
     if ((unsigned int)diff >= result)
     {
         // The array is full: guard against a corrupt start cursor and
-        // re-enter the growth chain (sub_71BD50 -- [remaining stub]).
+        // re-enter the growth chain (sub_71BD50).
         if (start > (DWORD)cursor)
             F3InvalidParam();
-        DWORD v7 = 0;
-        return sub_71BD50((DWORD)this_, (void **)&v7, (DWORD)this_[0], (DWORD)cursor, (DWORD)outSlot);
+        DWORD v7[2] = { 0, 0 };
+        return sub_71BD50(this_, (DWORD *)v7, this_[0], (DWORD)cursor, (DWORD)outSlot);
     }
     // The walk path: the record handle is stored into the slot, the record
     // is AddRef'd (vtable slot 1) and the cursor is advanced in place.
@@ -1338,7 +1658,7 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  slot-10 dispatch is dead in this build (the archive slot is null, the
 //  success path is never reached) -- it is reproduced faithfully but would
 //  crash on a null manager handle exactly like the original.
-//  [remaining stubs]: LookupBnk / FileSubsysMountCollection / sub_71BD50 (the record-array growth chain).
+//  [remaining stubs]: LookupBnk / FileSubsysMountCollection (the record-array growth chain is implemented).
 //  [NOT byte-identical] placement-dependent (the E8 calls to F3WStringFromAnsi /
 //  GetVfsArchiveCollection / VfsEntryLoad / LookupBnk / RecordAllocBlock /
 //  RecordCollectionOp / GetArchiveSlot / RecordArrayWalk + the vtable dispatches
@@ -1419,7 +1739,7 @@ static char SpeechCallback(void *this_, int a2, int a3)
             if (v7[0] != 0)
                 ((void (WINAPI *)(void *))F3_VT((void *)v7[0])[2])((void *)v7[0]);   // the archive handle's vtable slot 2
 
-            RecordArrayWalk((DWORD *)this_, (DWORD *)&record);   // sub_71BDF0 -- implemented (growth path = remaining stub)
+            RecordArrayWalk((DWORD *)this_, (DWORD *)&record);   // sub_71BDF0 -- implemented (growth chain = implemented)
             if (record != 0)
                 ((void (WINAPI *)(void *))F3_VT((void *)record)[2])((void *)record);   // the record's vtable slot 2
 
@@ -2158,6 +2478,188 @@ static int SpeechBankRecordMountReload(char **recordNameSlot)
 }
 
 
+//  SpeechBankThrowVectorTooLong  (sub_430EE0, 0x430EE0 - 0x430F6A) -- the
+//  "myvector<T> too long" throw (noreturn): the vector's capacity-overflow
+//  path.  Builds the exception record {length_error vftable, "myvector<T>
+//  too long"}, invokes the dword_1DDCFC8 hook (if armed), dispatches the
+//  vftable slot-+8 destructor and calls std::_Throw.  [NOT byte-identical]
+//  placement-dependent (the dword_1DDCFC8 hook + the vftable slot dispatch +
+//  std::_Throw).
+static __declspec(noreturn) void SpeechBankThrowVectorTooLong(void)
+{
+    throw std::length_error("myvector<T> too long");
+}
+
+
+//  SpeechBankCopyRange  (sub_432E10, 0x432E10 - 0x432E44) -- the memmove_s
+//  cursor helper: given Source, a2 (the end DWORD pointer -- the fill pointer)
+//  and Destination, compute v3 = (a2 - Source) >> 2 (the number of DWORDs to
+//  copy), memmove_s [Source, Source + 4*v3) into Destination and return the
+//  advanced cursor (Destination + 4*v3).  The memmove_s is skipped when v3 <= 0.
+//  cdecl, 3 stack args, returns the new cursor.  [NOT byte-identical]
+//  placement-dependent (the E8 call to _memmove_s).
+static char *SpeechBankCopyRange(void *Source, int a2, char *Destination)
+{
+    int v3 = (a2 - (int)Source) >> 2;
+    char *v4 = &Destination[4 * v3];
+    if (v3 > 0)
+        memmove_s(Destination, 4 * v3, Source, 4 * v3);
+    return v4;
+}
+
+
+//  SpeechBankShiftRange  (sub_432E70, 0x432E70 - 0x432EA3) -- the memmove_s
+//  shift-back helper: given Source, a2 (the new fill-to-shift) and a3 (the
+//  trailing cursor), compute v3 = (a2 - Source) >> 2, memmove_s [Source,
+//  Source + 4*v3) into [a3 - 4*v3, ...) (when v3 > 0) and return a3 - 4*v3.
+//  cdecl, 3 stack args, returns the shifted cursor.  [NOT byte-identical]
+//  placement-dependent (the E8 call to _memmove_s).
+static int SpeechBankShiftRange(void *Source, int a2, int a3)
+{
+    int v3 = (a2 - (int)Source) >> 2;
+    int v4 = a3 - 4 * v3;
+    if (v3 > 0)
+        memmove_s((void *)(a3 - 4 * v3), 4 * v3, Source, 4 * v3);
+    return v4;
+}
+
+
+//  SpeechBankFillRange  (sub_432E50, 0x432E50 - 0x432E6E) -- the fill helper:
+//  write *a3 into every DWORD slot [a1, a2) (a1 == a2 is a no-op) and return
+//  the final cursor (a2).  cdecl, 3 stack args, returns the cursor.
+static DWORD *SpeechBankFillRange(DWORD *a1, DWORD *a2, DWORD *a3)
+{
+    DWORD *result = a1;
+    for (; result != a2; ++result)
+        *result = *a3;
+    return result;
+}
+
+
+//  SpeechBankFillN  (sub_42E850, 0x42E850 - 0x42E87C) -- the count-fill helper:
+//  write *a3 into the a2 slots at [a1, a1 + 4*a2) -- the loop only runs when
+//  a2 > 0, and the return value is a1 + 4*a2 regardless of the sign of a2.
+//  stdcall, 3 stack args, returns the advanced cursor.
+static DWORD *SpeechBankFillN(DWORD *a1, int a2, DWORD *a3)
+{
+    int v3 = a2;
+    if (v3 > 0)
+    {
+        for (DWORD *i = a1; v3 != 0; ++i)
+        {
+            *i = *a3;
+            --v3;
+        }
+    }
+    return (DWORD *)((char *)a1 + 4 * a2);
+}
+
+
+//  SpeechBankVectorGrow  (sub_42FD30, 0x42FD30 - 0x42FEF5) -- the vector grow
+//  core of the record-array insert path: the per-record record-array step over
+//  the [start, end) array (start at record[5], end at record[7], fill at
+//  record[6] -- all in DWORDs).  The original is __thiscall (this in ECX, retn
+//  10h -- callee cleans 4 stack args); here a plain free function per project
+//  convention (this = obj).  The original's dead 4-arg stack layout (a1 = 0,
+//  Source = the fill pointer, a3 = 1 (the inserted element count), a4 = the
+//  out-cell the caller passes) is carried here as (obj, Source, a4, outCell).
+//  [NOT byte-identical] placement-dependent (the E8 calls to sub_430EE0 /
+//  sub_432E10 / sub_432E70 / sub_432E50 / sub_42E850 / sub_4330B0 + the high-VA
+//  heap-table free slot 0x02075B24+0x10 + the __security_cookie prologue).
+//  IDA: sub_42FD30 -> SpeechBankVectorGrow.
+static DWORD *SpeechBankVectorGrow(DWORD *obj, DWORD *Source, int a4, DWORD *outCell)
+{
+    int v7 = (int)obj[2];                       // the array start (record[5])
+    DWORD v18 = *outCell;                       // the reload result int (the out-cell slot)
+    int v8 = 0;                                 // the capacity in DWORDs
+    if (v7 != 0)
+        v8 = ((int)obj[4] - v7) >> 2;
+
+    int v9 = (int)obj[3];                       // the fill pointer (record[6])
+    if (a4 != 0)
+    {
+        int v10 = (v9 - v7) >> 2;               // the used elements in DWORDs
+        if (0x3FFFFFFF - v10 < a4)
+            SpeechBankThrowVectorTooLong();     // the original's sub_430EE0 (noreturn)
+        if (v8 >= v10 + a4)
+        {
+            // === the fits path: in-place insert over the existing array
+            int v17 = 4 * a4;                  // the bytes for the inserted element(s)
+            if ((v9 - (int)Source) >> 2 >= a4)
+            {
+                // === the shrink path (unreachable here: Source == the fill
+                // pointer, so (v9 - Source) is always 0) -- the copy-backwards
+                // memmove over the [v9-4, v9) region.
+                obj[3] = (DWORD)SpeechBankCopyRange((void *)(v9 - v17), v9, (char *)v9);
+                (void)SpeechBankShiftRange(Source, v9 - v17, v9);
+                return SpeechBankFillRange((DWORD *)Source, (DWORD *)((int)Source + v17), (DWORD *)&v18);
+            }
+            // === the grow-in-place path (the only reachable fits branch)
+            (void)SpeechBankCopyRange(Source, v9, (char *)((int)Source + v17));
+            (void)SpeechBankFillN((DWORD *)v9, a4 - ((v9 - (int)Source) >> 2), &v18);
+            obj[3] = (DWORD)(v9 + v17);
+            return SpeechBankFillRange((DWORD *)Source, (DWORD *)Source, (DWORD *)&v18);
+        }
+        else
+        {
+            // === the deep-grow path (the capacity is too small): the new
+            // buffer, the used-range copy to it, the in-place write of the
+            // reload result, the old-buffer free, then the re-bind.
+            int v11 = 0;
+            int v8half = v8 >> 1;
+            if (0x3FFFFFFF - v8half >= v8)
+                v11 = v8half + v8;
+            if (v11 < v10 + a4)
+                v11 = v10 + a4;
+            // the new buffer (the original's sub_4330B0 -- the LHAlloc wrapper
+            // with the bad_alloc throw; 0x4330B0 is AudioBankVecAlloc, a static
+            // in luavm.cpp, not shared -- inlined here)
+            if (v11 != 0 && (unsigned int)(0xFFFFFFFFu / v11) < 4u)
+                throw std::bad_alloc();
+            DWORD *v12 = (DWORD *)LHAlloc(4 * v11);
+            DWORD *v13 = (DWORD *)SpeechBankCopyRange((void *)v7, v9, (char *)v12);
+            (void)SpeechBankFillN(v13, a4, &v18);   // the reload result slot (the cursor is discarded)
+            // (the original's trailing sub_432E10(fill, fill, v13+4) is a 0-byte no-op -- skipped)
+            if (v7 != 0)
+                LHFree((void *)v7);                // the heap-table free slot [dword_2075B24+0x10]
+            int v16 = ((v9 - v7) >> 2) + a4;        // the new used elements in DWORDs
+            obj[2] = (DWORD)v12;                    // the new array start
+            obj[4] = (DWORD)(v12 + v11);             // the new end
+            obj[3] = (DWORD)(v12 + v16);             // the new fill
+            return (DWORD *)(v12 + v16);
+        }
+    }
+    return (DWORD *)0;                 // the dead path: the original's return value (the out-cell slot) is discarded by the caller
+}
+
+
+//  SpeechBankVectorInsert  (sub_42E790, 0x42E790 - 0x42E803) -- the reload
+//  path's vector-insert dispatch helper: the per-record record-array step over
+//  the [record+0x14, record+0x1C) array (start at record[5], end at record[7],
+//  fill at record[6]).  The original is __thiscall (this in ECX, retn 10h --
+//  callee cleans 4 stack args); here a plain free function per project
+//  convention (this = obj).  The body computes v7 = (fill - start) >> 2 (the
+//  used elements, or 0 when the fill is at the start), runs the vector grow
+//  (SpeechBankVectorGrow), then writes the out cell: *out = 0 and out[1] = the
+//  new fill cursor, and returns out.  [NOT byte-identical] placement-dependent
+//  (the E8 call to the SpeechBankVectorGrow helper).
+//  IDA: sub_42E790 -> SpeechBankVectorInsert.
+static void SpeechBankVectorInsert(DWORD *obj, DWORD *out, int a3, DWORD *Source, DWORD *a5)
+{
+    (void)a3;                    // the original's dead 2nd stack arg (0)
+    int v6 = (int)obj[2];        // the array start (record[5])
+    int v7 = 0;
+    if ((((int)obj[3] - v6) & 0xFFFFFFFCu) != 0)
+        v7 = ((int)Source - v6) >> 2;
+
+    (void)SpeechBankVectorGrow(obj, Source, 1, (DWORD *)a5);   // the vector grow (sub_42FD30)
+
+    DWORD v8 = (DWORD)obj[2];    // the array start (re-read after the grow)
+    *out = 0;
+    *((DWORD *)((char *)out + 4)) = (DWORD)((int)v8 + 4 * v7);
+}
+
+
 // SpeechBankRecordMountReloadDispatch  (sub_42D3D0, 0x42D3D0 - 0x42D366) -- the reload
 // path's vector-insert dispatch: the per-record record-array step over the
 // [record+0x14, record+0x1C) array (start at record[5], end at record[7], fill at
@@ -2166,12 +2668,12 @@ static int SpeechBankRecordMountReload(char **recordNameSlot)
 // (*a2 -- the int stored in the out cell the caller passes) is copied into the
 // record's fill slot, the fill pointer is advanced by one element and record[6] is
 // written back, and the reload result (as DWORD) is returned.  The vector-insert
-// path (sub_42E790 -- the vector grow chain: sub_42FD30 -> sub_430EE0 /
-// sub_432E10 / sub_432E70 / sub_432E50 / sub_42E850 / sub_4330B0) is a documented
-// [remaining stub] (deep chain -- out of scope, and unreachable in this build:
-// the record bounds are 0).  [NOT byte-identical] placement-dependent (the E8 call
-// to the sub_42E790 vector-insert helper + the placement-dependent runtime
-// dispatch).
+// path -- when the fill pointer is already at the capacity -- now runs the full
+// vector grow chain (SpeechBankVectorInsert -> SpeechBankVectorGrow ->
+// SpeechBankAllocElements (inlined -- see the VectorGrow comment) / SpeechBankCopyRange / SpeechBankFillN /
+// LHFree / SpeechBankThrowVectorTooLong) instead of returning the documented
+// no-op.  [NOT byte-identical] placement-dependent (the E8 calls to the vector
+// grow / insert helpers + the placement-dependent runtime dispatch).
 // IDA: sub_42D3D0 -> SpeechBankRecordMountReloadDispatch (already named).
 static DWORD SpeechBankRecordMountReloadDispatch(DWORD *obj, DWORD *a2)
 {
@@ -2183,10 +2685,11 @@ static DWORD SpeechBankRecordMountReloadDispatch(DWORD *obj, DWORD *a2)
     if ((unsigned int)(((int)v4 - v2) >> 2) >= (unsigned int)v3)
     {
         // the vector-insert path (sub_42E790): the vector grow over the
-        // [record+0x14, record+0x1C) array -- deep chain [remaining stub].
-        // The out-cell write + return of the sub_42E790 insert path are dead
-        // in this build (the record bounds are 0 so the insert path never runs).
-        return (DWORD)0;
+        // [record+0x14, record+0x1C) array (SpeechBankVectorInsert -- the full
+        // deep-chain growth chain now implemented).
+        DWORD v6[2] = { 0, 0 };               // the 8-byte out-cell the original writes (0, fill)
+        SpeechBankVectorInsert(obj, v6, 0, v4, (DWORD *)a2);
+        return (DWORD)0;                     // the original's &v6 return is dead (the only caller discards it)
     }
     DWORD result = *a2;                       // the reload result (the int in the out cell)
     *v4 = *a2;                                // the record's [6] slot = the reload result
@@ -2202,8 +2705,9 @@ static DWORD SpeechBankRecordMountReloadDispatch(DWORD *obj, DWORD *a2)
 // sub_61B920 callback), the per-element heap-manager / entry dispatches (dead: the
 // begin/end entry iterators are always 0), and the reload path (sub_18FAED0 +
 // sub_42D3D0).  Deep dependency chain (sub_145E440 / sub_145E6A0 / sub_625720 /
-// sub_42FD30 / sub_145D520) -- the per-element dispatch and the reload path are
-// documented stubs.
+// sub_42FD30 / sub_145D520) -- the per-element dispatch is dead (the begin/end
+// entry iterators are always 0) and the reload path is implemented (the reload
+// result is carried in the out cell).
 //  [NOT byte-identical] placement-dependent (the E8 calls + the entry vtable
 //  slot-2 dispatch + the __security_cookie prologue).
 static void SpeechBankRecordMount(const char **nameSlotAddr)
@@ -2296,7 +2800,7 @@ static void SpeechBankRecordMount(const char **nameSlotAddr)
                 LHFree((void *)recordWide.u.ptr);
 
             // === the collection mount (FileSubsysMountCollection with sub_61B920)
-            void *fs = GetFileSubsystem(0);
+            void *fs = GetFileSubsystem((void *)&mountWide);
             void *outEntry = 0;
             FileSubsysMountCollection(fs, &outEntry,
                                       (unsigned char (__cdecl *)(int, int))SpeechBankRecordMountCallback,
@@ -2413,7 +2917,7 @@ static const void *kCLoadAudioBankVftable[] = {
 // stage a 1-slot allocation; on success: the CLoadAudioBank vftable install +
 // InitSharedSlot(this=+0x0C) + +4 = the counter (pre-increment) + +8 = the flag
 // int + SetSaveGamePath(this=+0x0C, Source) + +0x10 = nullptr (a4 != 0) +
-// VfsAllocCacheFinalize), the event close (sub_18C45E0 / CloseHandle on the event
+// VfsAllocCacheFinalize), the event close (EventStringClose / CloseHandle on the event
 // handle at +0x80), and the counter++ (the sub_145D550 tail).  Returns the
 // pre-increment counter value (the same value the original stores into the
 // record's +0x08 word).
@@ -2447,7 +2951,7 @@ static int SpeechBankRecordReloadAudioBank(const char **recordStart, int a2, cha
         if (a3 == 0)
             WaitForEvent(eventObj, 0xFFFFFFFFu, 0);               // the original's a4 == 0 wait
     }
-    CloseHandle(*(HANDLE *)((char *)eventObj + 0x80));            // sub_18C45E0 (CloseHandle(*(var_88 + 0x80)))
+    CloseHandle(*(HANDLE *)((char *)eventObj + 0x80));            // EventStringClose (CloseHandle(*(var_88 + 0x80)))
 
     int ret = (int)g_dword_1D6A6E8;
     g_dword_1D6A6E8++;                                            // the sub_145D550 counter++

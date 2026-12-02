@@ -267,7 +267,7 @@ extern int LoadApplyMasteringProfile(void)
 
 //  WaitForEvent  (0x18C4560 - 0x18C45B3)  -- block on the event stored in
 //  the frontend object (handle at obj+0x80; sibling SetFrontendEvent does
-//  SetEvent on the same slot, sub_18C45E0 does CloseHandle). Wraps
+//  SetEvent on the same slot, EventStringClose does CloseHandle). Wraps
 //  WaitForSingleObjectEx(hEvent, dwMilliseconds, bAlertable != 0) and maps
 //  the wait status: 0 = WAIT_TIMEOUT (0x102), 1 = 0xC0, 2 = WAIT_OBJECT_0 /
 //  WAIT_ABANDONED, and the raw bAlertable argument otherwise.

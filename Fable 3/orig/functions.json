@@ -18,13 +18,91 @@
 "source": "gamemain_audio"
 },
 {
+"name": "?sub_71B980@@YAXXZ",
+"rva": 3258752,
+"size": 137,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71B980@@YAXXZ$0",
+"rva": 3258752,
+"size": 137,
+"source": "gamemain_banks"
+},
+{
 "name": "?sub_626AA0@@YAPAKPAXPAK111@Z",
 "rva": 2255520,
 "size": 405,
 "source": "gamemain_banks"
 },
 {
-"name": "?sub_71BD50@@YAKKPAPAXKKK@Z",
+"name": "?sub_71B670@@YAXPAK0@Z",
+"rva": 3257968,
+"size": 42,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71AFA0@@YAXPAK00@Z",
+"rva": 3256224,
+"size": 62,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71B2C0@@YAPAKPAK00@Z",
+"rva": 3257024,
+"size": 62,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71B8C0@@YAKKKK@Z",
+"rva": 3258560,
+"size": 44,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71ACC0@@YAPAKPAK00@Z",
+"rva": 3255488,
+"size": 75,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71B3B0@@YAKKKK@Z",
+"rva": 3257264,
+"size": 74,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71B440@@YAXPAKH0@Z",
+"rva": 3257408,
+"size": 51,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71B630@@YAKPAKH0@Z",
+"rva": 3257904,
+"size": 54,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71AAA0@@YAKI@Z",
+"rva": 3254944,
+"size": 110,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71B0F0@@YAPAKPAXPAKH@Z",
+"rva": 3256560,
+"size": 97,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71BAB0@@YAXPAKKKI0@Z",
+"rva": 3259056,
+"size": 601,
+"source": "gamemain_banks"
+},
+{
+"name": "?sub_71BD50@@YAKPAK0KKK@Z",
 "rva": 3259728,
 "size": 150,
 "source": "gamemain_banks"
@@ -106,12 +184,6 @@
 "rva": 3244624,
 "size": 1078,
 "source": "gamemain"
-},
-{
-"name": "?sub_72ACE0@@YAKKPAPAXKKK@Z",
-"rva": 3321056,
-"size": 142,
-"source": "gamemain_videos"
 },
 {
 "name": "?sub_718C50@@YAXXZ",

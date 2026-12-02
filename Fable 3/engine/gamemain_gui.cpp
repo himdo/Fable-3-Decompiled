@@ -536,37 +536,205 @@ static char *BuildReloadedObject(char *buffer, void *entry, unsigned int bitscan
     return buffer;
 }
 
+//  SelfRefBlockInit  (sub_4C74F0, 0x4C74F0 - 0x4C7550)  -- the 24-byte
+//  self-ref block init (the sibling of BuildReloadedObject's payload):
+//  LHAlloc(24) the self-ref block; guard the +0x00/+0x04/+0x08 zero stores
+//  (the v2 == 0 / -4 / -8 cases); byte [0x14] = 1; the block's +0x18 word =
+//  the self-ref block; byte [0x15] = 1; the +0x04 / +0x00 / +0x08 words =
+//  the self-ref block; the block's +0x1C word = 0; returns the block.  The
+//  original is thiscall (this = the 32-byte block in ECX); declared
+//  object-first here.  [NOT byte-identical] placement-dependent (the
+//  LHAlloc call).
+static DWORD *SelfRefBlockInit(DWORD *block)
+{
+    DWORD *out = (DWORD *)LHAlloc(24);
+    if (out != 0)
+        out[0] = 0;
+    if (out != (DWORD *)-4)
+        out[1] = 0;
+    if (out != (DWORD *)-8)
+        out[2] = 0;
+    ((BYTE *)out)[0x14] = 1;
+    block[6] = (DWORD)out;
+    ((BYTE *)out)[0x15] = 1;
+    out[1] = (DWORD)out;
+    out[0] = (DWORD)out;
+    out[2] = (DWORD)out;
+    block[7] = 0;
+    return out;
+}
+
+
+//  SelfWrapperInit  (sub_4C7540, 0x4C7540 - 0x4C7570)  -- the self-wrapper:
+//  LHAlloc(4) the 4-byte wrapper block; the block's first word = the this
+//  pointer; the wrapper block is stored in the 32-byte self-ref block's
+//  +0x00 word (or 0 when the wrapper allocation fails); then the 24-byte
+//  self-ref block init (sub_4C74F0) runs over the block.  Returns this.
+//  [NOT byte-identical] placement-dependent (the LHAlloc call + the
+//  SelfRefBlockInit call).
+static DWORD *SelfWrapperInit(DWORD *block)
+{
+    DWORD *wrap = (DWORD *)LHAlloc(4);
+    if (wrap != 0)
+    {
+        wrap[0] = (DWORD)block;
+        block[0] = (DWORD)wrap;
+    }
+    else
+    {
+        block[0] = 0;
+    }
+    SelfRefBlockInit(block);
+    return block;
+}
+
+
+//  SelfRefFreeChain  (sub_4C7640, 0x4C7640 - 0x4C7678)  -- the recursive
+//  free-chain: walk the block's +0x08 word (the block's child), recursing
+//  on each child, then free the current block through the heap-table free
+//  slot (dword_2075B24 + 0x10 -> LHFree).  The walk terminates when the
+//  block's byte [0x15] is set (the leaf marker -- the self-ref block always
+//  carries byte [0x14] = 1 and byte [0x15] = 1, so it short-circuits on the
+//  first check).  The return value is discarded by the caller.
+//  [NOT byte-identical] placement-dependent (the LHFree call).
+static int SelfRefFreeChain(DWORD *block)
+{
+    DWORD *cur = block;
+    int result = 0;
+    for (;;)
+    {
+        if (((BYTE *)cur)[0x15] != 0)
+            break;   // the leaf marker -- the walk ends
+        SelfRefFreeChain((DWORD *)cur[2]);   // the block's third word (+0x08) -- the child
+        DWORD *next = (DWORD *)cur[0];
+        LHFree((void *)cur);        // the current block via the heap-table free slot
+        cur = next;
+    }
+    return result;
+}
+
+
+//  SelfRefCollectionIterate  (sub_4C8020, 0x4C8020 - 0x4C80B5)  -- the
+//  self-ref collection iteration over the 32-byte self-ref block: validate
+//  the first word of the block (the wrapper block -- non-null), collapse
+//  the self-referencing walk (the loop body is never taken for the
+//  self-referencing block -- the walk's first check always fires), then
+//  run the release chain: the happy-path sub_4C7B80 (the SelfRefFreeChain
+//  no-op over the self-referencing self-ref block + the no-op rewrites),
+//  the free of the self-ref block through the heap-table free slot, the
+//  [0x18]/[0x1C] word zeroings, and the free of the wrapper block.  The
+//  out block {wrapper, self_ref} built by the happy path is discarded by
+//  the caller.  The original is thiscall (this = the 32-byte block in ECX);
+//  declared object-first here.  [NOT byte-identical] placement-dependent
+//  (the F3InvalidParam stand-in + the LHFree calls).
+static int SelfRefCollectionIterate(DWORD *block)
+{
+    //  v2 = block[0] -- the wrapper block (the original's v2 = *this)
+    if (block[0] == 0)
+        F3InvalidParam();
+
+    DWORD self = block[6];       // the self-ref block (the +0x18 word)
+    if (self != 0)
+    {
+        //  the happy-path sub_4C7B80: the free chain (the leaf marker
+        //  short-circuits) + the no-op rewrites
+        SelfRefFreeChain((DWORD *)self);
+        ((DWORD *)self)[1] = self;    // *(self+4) = self
+        ((DWORD *)self)[0] = self;    // *(self) = self
+        ((DWORD *)self)[2] = self;    // *(self+8) = self
+    }
+    block[7] = 0;                      // block[0x1C] = 0
+
+    //  sub_4C7D00's tail: free the self-ref block, zero the words, free the wrapper
+    if (self != 0)
+        LHFree((void *)self);
+    block[6] = 0;                      // block[0x18] = 0
+    block[7] = 0;                      // block[0x1C] = 0
+    if (block[0] != 0)
+        LHFree((void *)block[0]);
+    return 0;
+}
+
+
+//  SyncStringMemberReplay  (sub_72CE80, 0x72CE80 - 0x72D0AA)  -- the +0x1C
+//  string-collection member sync (a1 = the object as the stack arg, a2 =
+//  the container's +0x1C slot on the stack, stdcall).  Deep dependency chain (sub_72C090 /
+//  sub_72BBC0 / sub_726D00 / sub_728270 / sub_72B820 / sub_72A280 /
+//  sub_724C40 / CreateBankStringElement / LHAlloc / LHFree -- [remaining stubs]).
+//  Returns 0.  [remaining stub]
+static int SyncStringMemberReplay(DWORD *object, const void *containerMember)
+{
+    (void)object; (void)containerMember;
+    return 0;
+}
+
+
+//  SyncNameBufferSlotMemberReplay  (sub_72B9A0, 0x72B9A0 - 0x72BA90)  -- the
+//  +0x58 member sync (a1 = the object as the stack arg, a2 = the container's
+//  +0x58 slot on the stack, stdcall).  Deep dependency chain (sub_727430 / sub_4C5CF0 /
+//  sub_7285F0 / sub_727AC0 / sub_72B400 -- [remaining stubs]).
+//  Returns 0.  [remaining stub]
+static int SyncNameBufferSlotMemberReplay(DWORD *object, const void *containerMember)
+{
+    (void)object; (void)containerMember;
+    return 0;
+}
+
+
+//  SyncSubNodeMemberReplay  (sub_72D9C0, 0x72D9C0 - 0x72DAB4)  -- the +0x74
+//  (SubNode) member sync (a1 = the object as the stack arg, a2 = the
+//  container's +0x74 slot on the stack, stdcall).  Deep dependency chain (SubNodeFreeSubtree /
+//  sub_4C5CF0 / sub_72D700 / sub_72D520 / SubNodeIterNext / LHFree --
+//  [remaining stubs]).  Returns 0.  [remaining stub]
+static int SyncSubNodeMemberReplay(DWORD *object, const void *containerMember)
+{
+    (void)object; (void)containerMember;
+    return 0;
+}
+
+
+//  SyncNameMapMemberReplay  (sub_72BA90, 0x72BA90 - 0x72BBB3)  -- the +0x94
+//  (NameMap) member sync (a1 = the object as the stack arg, a2 = the
+//  container's +0x94 slot on the stack, stdcall).  Deep dependency chain (NameMapFreeSubtree /
+//  sub_4C5CF0 / sub_724C40 / sub_7282F0 / sub_5AA950 / NameMapIterNext /
+//  LHFree -- [remaining stubs]).  Returns 0.  [remaining stub]
+static int SyncNameMapMemberReplay(DWORD *object, const void *containerMember)
+{
+    (void)object; (void)containerMember;
+    return 0;
+}
+
 
 //  SyncReloadedEntryObject  (sub_721840, 0x721840 - 0x7218E1)  -- the
 //  critical-section-guarded member sync over the just-reloaded container:
 //  CsGuardAcquire on container + 0xB4, then the +0x1C / +0x58 / +0x74 /
-//  +0x94 member chain (sub_72CE80 / sub_72B9A0 / sub_72D9C0 / sub_72BA90 --
-//  [remaining stubs]), each returning a byte stored back at [v6+4] and
-//  stopping the chain on zero.  Returns the final byte at [v6+4].
+//  +0x94 member chain (SyncStringMemberReplay / SyncNameBufferSlotMemberReplay /
+//  SyncSubNodeMemberReplay / SyncNameMapMemberReplay -- [remaining stubs]),
+//  each returning a byte stored back at [v6+4] and stopping the chain on zero.
+//  Returns the final byte at [v6+4].
 //  The original is thiscall (the container in ECX, the out pointer on the
 //  stack).  [NOT byte-identical] placement-dependent (the E8 calls to the
 //  member-sync leaves + CsGuardAcquire / CsGuardRelease).
 static char SyncReloadedEntryObject(void *container, DWORD *object, BYTE *flag)
 {
-    (void)object;   // the object slot (the &v6) -- only the flag byte is read back in this build
     F3CsGuard guard;
     CsGuardAcquire(&guard, (CRITICAL_SECTION *)((char *)container + 0xB4), 0);
     if (*flag != 0)
     {
         //  sub_72CE80 -- the +0x1C (string) member sync -- [remaining stub]
-        *flag = 0;
+        *flag = (BYTE)SyncStringMemberReplay(object, (const char *)container + 0x1C);
         if (*flag != 0)
         {
             //  sub_72B9A0 -- the +0x58 member sync -- [remaining stub]
-            *flag = 0;
+            *flag = (BYTE)SyncNameBufferSlotMemberReplay(object, (const char *)container + 0x58);
             if (*flag != 0)
             {
                 //  sub_72D9C0 -- the +0x74 (SubNode) member sync -- [remaining stub]
-                *flag = 0;
+                *flag = (BYTE)SyncSubNodeMemberReplay(object, (const char *)container + 0x74);
                 if (*flag != 0)
                 {
                     //  sub_72BA90 -- the +0x94 (NameMap) member sync -- [remaining stub]
-                    *flag = 0;
+                    *flag = (BYTE)SyncNameMapMemberReplay(object, (const char *)container + 0x94);
                 }
             }
         }
@@ -582,13 +750,15 @@ static char SyncReloadedEntryObject(void *container, DWORD *object, BYTE *flag)
 //  the entry's vtable slot 7 (thiscall), runs the reload chain
 //  (sub_18A6660 -- LHAlloc(72) + the 72-byte object build + the reloaded
 //  object's vt[1] AddRef), then -- when it produced a reloaded object --
-//  dispatches its slot 1 (AddRef), runs the SEH-guarded member sync
-//  (sub_721840 -- [remaining stubs]) and the self-ref collection iteration
-//  (sub_4C8020 -- [remaining stub]), releases the entry (slot 2) and the
-//  reloaded object (slot 2), and returns the member-sync result byte.  The
-//  original is thiscall + retn 4 (the container in ECX, the entry as the
-//  stack arg, callee-cleanup retn 4).  [NOT byte-identical] placement-dependent
-//  (the E8 calls + the __security_cookie prologue).
+//  dispatches its slot 1 (AddRef), sets the flag byte at [v8+4] (= 1), runs
+//  the self-wrapper (sub_4C7540 -- the 4-byte wrapper block + the 24-byte
+//  self-ref block init), runs the SEH-guarded member sync
+//  (SyncReloadedEntryObject -- [remaining stubs]) and the self-ref collection
+//  iteration (sub_4C8020 -- the release chain), releases the entry (slot 2)
+//  and the reloaded object (slot 2), and returns the member-sync result byte.
+//  The original is thiscall + retn 4 (the container in ECX, the entry as
+//  the stack arg, callee-cleanup retn 4).  [NOT byte-identical]
+//  placement-dependent (the E8 calls + the __security_cookie prologue).
 static char ReloadBankContainerEntry(void *container, int entry)
 {
     if (entry == 0)
@@ -600,63 +770,54 @@ static char ReloadBankContainerEntry(void *container, int entry)
     //  the reload chain (sub_18A6660) -- entry != 0 -> LHAlloc(72) -> the
     //  72-byte object build (BuildReloadedObject) -> the reloaded object's
     //  vt[1] dispatch (the second vt[1] below is the caller's dispatch).
-    int v5 = 0;
+    DWORD v7 = 0;
     if (entry != 0)
     {
         void *buffer = LHAlloc(72);
         if (buffer != 0)
         {
-            v5 = (int)BuildReloadedObject((char *)buffer, (void *)entry, v2);
-            if (v5 != 0)
-                ((void (WINAPI *)(void *))F3_VT((void *)v5)[1])((void *)v5);   // the reloaded object's vt[1]
+            v7 = (DWORD)BuildReloadedObject((char *)buffer, (void *)entry, v2);
+            if (v7 != 0)
+                ((void (WINAPI *)(void *))F3_VT((void *)v7)[1])((void *)v7);   // the reloaded object's vt[1]
         }
     }
 
-    if (v5 == 0)
+    if (v7 == 0)
         return 0;
 
-    int v6 = v5;
+    DWORD v8 = v7;
 
     //  the reloaded object's vt[1] -- the caller's AddRef dispatch
-    ((void (WINAPI *)(void *))F3_VT((void *)v6)[1])((void *)v6);
+    ((void (WINAPI *)(void *))F3_VT((void *)v7)[1])((void *)v7);
 
-    //  the self-wrapper (sub_4C7540): LHAlloc(4); *block = &v4; v4 = block
-    //  (then the 24-byte self-ref block init -- sub_4C74F0 -- [remaining stub]).
-    DWORD v4 = 0;
-    BYTE  v7 = 1;                       // the byte flag at [v6+4]
-    BYTE  flag5 = 1;                    // the second flag byte (at [v6+5] in the original)
-    void *blk = LHAlloc(4);
-    if (blk != 0)
-    {
-        *(void **)blk = &v4;            // the block holds &v4 (the this pointer)
-        v4 = (DWORD)blk;                // v4 = the block (the self-ref wrapper)
-    }
-    else
-    {
-        v4 = 0;
-    }
-    (void)v4;                           // the wrapper's result is never read back
-    //  sub_4C74F0(&v4) -- the 24-byte self-ref block init -- [remaining stub]
+    //  the 32-byte self-ref block: the +0x00 word is the wrapper block, the
+    //  +0x18 word is the 24-byte self-ref block, the +0x1C word is cleared.
+    //  The flag byte read by the member sync (byte at [v8+4] in the
+    //  original) and the second flag byte (dead) are both stored as 1.
+    DWORD block[8];
+    memset(block, 0, sizeof(block));
+    BYTE flagV9 = 1;      // the flag byte read by the member sync
+    SelfWrapperInit(block);   //  sub_4C7540 -- the wrapper + the 24-byte init
+    BYTE flagV10 = 1;     // the second flag byte (dead in the original)
 
     //  the critical-section-guarded member sync (sub_721840) -- the flag
-    //  byte at [v6+4] is stored before the sync (the original stores bl = 1
-    //  here, then again after the sync block's self-wrapper call)
-    v7 = 1;
-    (void)flag5;
-    char v3 = SyncReloadedEntryObject(container, (DWORD *)&v6, &v7);
+    //  byte at [v8+4] (flagV9) is stored before the sync
+    char v5 = SyncReloadedEntryObject(container, (DWORD *)&v8, &flagV9);
 
-    //  sub_4C8020(&v9) -- the self-ref collection iteration over the 32-byte
-    //  self-ref block.  Deep chain (sub_4C7F90 / sub_4C7D00 -- the iterator
-    //  advance + the release chain) -- out of scope.  Stub.  [remaining stub]
-    BYTE v9[32];
-    memset(v9, 0, sizeof(v9));
-    (void)v9;
+    //  sub_4C8020 (SelfRefCollectionIterate) -- the self-ref collection
+    //  iteration over the 32-byte self-ref block: validate the wrapper,
+    //  collapse the self-referencing walk, run the release chain (the free
+    //  of the self-ref block + the wrapper block)
+    SelfRefCollectionIterate(block);
 
-    if (v6 != 0)
-        ((void (WINAPI *)(void *))F3_VT((void *)v6)[2])((void *)v6);
-    if (v5 != 0)
-        ((void (WINAPI *)(void *))F3_VT((void *)v5)[2])((void *)v5);
-    return v3;
+    //  the reloaded object (v8 = v7) -- the vt[2] release dispatch
+    if (v8 != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)v8)[2])((void *)v8);
+    //  the reloaded object (v7) -- the vt[2] release dispatch
+    if (v7 != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)v7)[2])((void *)v7);
+    (void)flagV10;
+    return v5;
 }
 
 //  sub_72C5F0 -- the +0x1C string-collection member replay (thiscall, the
@@ -767,16 +928,47 @@ static char **g_unk_1DBD0E8 = 0;
 
 
 //  the forward declarations for the deep leaves (declared later in the file)
-//  sub_56FB30 (0x56FB30 - 0x56FBA8) -- the record-array append helper: takes
-//  the 64-byte record at +0x28 of the out block (the 4-byte self-ref wrapper),
-//  and the out slot for the record's new value (&v10).  Writes the record
-//  through the array, releasing the old value's vtable slot 1 (AddRef) on the
-//  overflow path (sub_571B10).  Deep dependency chain (sub_571B10 -- the
-//  archive-manager reload step) -- out of scope.  Stub.  [remaining stub]
+//  RecordArrayAppend  (sub_56FB30, 0x56FB30 - 0x56FBA8) -- the record-array
+//  append helper: takes the array record (this = &record + 0x2C for the
+//  speech-bank record, this = &outblock + 0x28 for the out block) and the out
+//  slot for the record's new value (&v10).  Writes the new value into the
+//  array slot the write position points at (slot = [this+0x10]), AddRefs it
+//  through its vtable slot 1 (offset 4, stdcall), then advances the write
+//  position.  The overflow path -- the record-array growth chain
+//  (sub_571B10 -> sub_5733C0 / sub_573B10 -> sub_573600 / sub_574870 /
+//  sub_575950 / sub_5759A0 / sub_576340 / sub_571C40, with the dword_2075B24
+//  heap-table free slot) -- is [remaining stub], out of scope.  The growth
+//  chain is dead in this build (the bank handle is 0, so the slot-10 dispatch
+//  block -- and with it the call site -- never fires).
+//  The original is a __thiscall function with one stack arg (the out slot).
 static DWORD RecordArrayAppend(DWORD *rec, DWORD *outSlot)
 {
-    (void)rec; (void)outSlot;
-    return 0;
+    unsigned int v3 = rec[3];                          // the count
+    unsigned int v5raw = rec[4];                       // the write position
+    unsigned int result;
+    //  the capacity value (the SAR idiom: arithmetic shift on the signed difference)
+    if (v3 != 0)
+        result = (unsigned int)((int)(rec[5] - v3) >> 2);
+    else
+        result = 0;
+    unsigned int *v5 = (unsigned int *)v5raw;
+    //  the overflow path fires when the write position stays at/past capacity
+    unsigned int gap = (unsigned int)((int)(v5raw - v3) >> 2);
+    if (gap >= result)
+    {
+        //  overflow path -- the record-array growth chain (sub_571B10) is out
+        //  of scope.  [remaining stub]
+        return 0;
+    }
+    if (v5 != 0)
+    {
+        result = *outSlot;
+        *v5 = *outSlot;
+        if (result != 0)
+            result = (unsigned int)((int (__stdcall *)(unsigned int))F3_VT((void *)result)[1])(result);   // the slot's vt[1] (AddRef)
+    }
+    rec[4] = (DWORD)(v5 + 1);
+    return result;
 }
 
 
@@ -794,11 +986,13 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  64-byte out block, resolves the archive slot, registers the entry against
 //  the wide outblock (the GetVfsArchiveCollection / VfsEntryLoad / sub_1806060
 //  / GetArchiveSlot / LHFree / vtable-dispatch chain), and writes the
-//  wide-outblock record over the caller's 64-byte out block.  The deep leaves
-//  (sub_1806060 / sub_56FB30 -- the bank lookup / record-array append) are
-//  [remaining stubs]; in this build the archive slot is null and the bank
-//  handle is 0, so the whole slot-10 dispatch block is dormant (identical to
-//  the no-op tail the original falls through to).
+//  wide-outblock record over the caller's 64-byte out block.  The bank
+//  lookup stays a [remaining stub] (sub_1806060 -- its deep chain: sub_1805950
+//  and its ~15 leaves -- out of scope); the record-array append (RecordArrayAppend,
+//  sub_56FB30) is implemented for the happy path (the overflow growth chain
+//  stays [remaining stub]).  In this build the archive slot is null and the
+//  bank handle is 0, so the whole slot-10 dispatch block is dormant (identical
+//  to the no-op tail the original falls through to).
 //  [NOT byte-identical] placement-dependent (the E8 calls to
 //  GetVfsArchiveCollection / GetArchiveSlot / LHFree / the stubbed leaves +
 //  the __security_cookie prologue).
@@ -860,7 +1054,7 @@ extern unsigned char AnimsBankMount(int entry, int out)
         if (slotOut != 0)
             ((void (WINAPI *)(void *))F3_VT((void *)slotOut)[2])((void *)slotOut);   // the slot's slot 2 (Release)
 
-        RecordArrayAppend((DWORD *)((BYTE *)out + 0x28), &v10);              // sub_56FB30 [remaining stub]
+        RecordArrayAppend((DWORD *)((BYTE *)out + 0x28), &v10);              // sub_56FB30
         if (v10 != 0)
             ((void (WINAPI *)(void *))F3_VT((void *)v10)[2])((void *)v10);   // the record's slot 2 (Release)
     }
@@ -1078,10 +1272,12 @@ static void SpeechBankRecordBuild(F3WString *src, BYTE *rec, DWORD vfsObj)
 //  object directly (not GetArchiveSlot), the SSO wide-string name block is NOT
 //  reset after the slot-10 dispatch, the slot's slot-2 release is NOT repeated
 //  after the dispatch, and the record-array append's this = &record + 0x2C
-//  (not +0x28).  The deep leaves (sub_1806060 / sub_56FB30 -- the bank lookup /
-//  record-array append) are [remaining stubs];
-//  in this build the bank handle is 0 so the whole slot-10 dispatch block is
-//  dormant (identical to the no-op tail the original falls through to).
+//  (not +0x28).  The bank lookup (sub_1806060 -- its deep chain: sub_1805950
+//  and its ~15 leaves -- out of scope) is [remaining stub]; the record-array
+//  append (sub_56FB30) is implemented for the happy path (the overflow growth
+//  chain stays [remaining stub]).  In this build the bank handle is 0 so the
+//  whole slot-10 dispatch block is dormant (identical to the no-op tail the
+//  original falls through to).
 //  The original is a cdecl function with a __security_cookie prologue, this
 //  in ECX for the slot-10 dispatch.  [NOT byte-identical] placement-dependent
 //  (the E8 calls to GetVfsArchiveCollection / LookupBnk / LHFree / the stubbed
@@ -1138,7 +1334,7 @@ static unsigned char SpeechBankMountCallback(int entry, int record)
         if (((DWORD *)nameBlock)[0x18 / 4] >= 8)
             LHFree((void *)((DWORD *)nameBlock)[0x04 / 4]);
 
-        RecordArrayAppend((DWORD *)((BYTE *)record + 0x2C), &v10);              // sub_56FB30 [remaining stub]
+        RecordArrayAppend((DWORD *)((BYTE *)record + 0x2C), &v10);              // sub_56FB30
         if (v10 != 0)
             ((void (WINAPI *)(void *))F3_VT((void *)v10)[2])((void *)v10);   // the record's slot 2 (Release)
     }
@@ -1150,6 +1346,310 @@ static unsigned char SpeechBankMountCallback(int entry, int record)
         LHFree((void *)dest.u.ptr);
 
     return 1;
+}
+
+
+//  CollectionRangeSlotSwap  (sub_5775F0, 0x5775F0 - 0x577714)  -- the
+//  refcounted shared-object swap of two 8-byte collection-range slots:
+//  exchanges the shared-object pointer (the slot's +4 word, i.e. the value the
+//  +4 word holds -- a pointer to the shared object) between the two slots and
+//  rebalances the two objects' refcounts (the object's +4 word), dispatching
+//  the shared object's vtable slot 1 (offset 4, thiscall: the object as the
+//  argument, no stack args) when a refcount reaches zero.  This is the deep
+//  leaf of CollectionRangeKeySwap / CollectionRangePartition.
+//  [NOT byte-identical] placement-dependent (the __security_cookie prologue,
+//  the InterlockedIncrement / InterlockedDecrement IAT slots and the
+//  vtable-slot-1 destructor dispatch).
+static void CollectionRangeSlotSwap(volatile DWORD **a1, volatile DWORD **a2)
+{
+    typedef void (__thiscall *F3DestroyFn)(void *this_);
+    if (a2 == a1)
+        return;
+    volatile DWORD *v2 = *a2;                                // the shared object at slot a2
+    if (v2 != 0)
+        InterlockedIncrement((volatile LONG *)(v2 + 1));     // refcount(v2) + 1
+    volatile DWORD *v3 = *a2;
+    if (*a2 != *a1)
+    {
+        if (v3 != 0)
+        {
+            if (InterlockedDecrement((volatile LONG *)(v3 + 1)) == 0)
+                (*(F3DestroyFn)F3_VT((void *)v3)[1])((void *)v3);
+            *a2 = 0;
+        }
+        volatile DWORD *v4 = *a1;
+        *a2 = *a1;
+        if (v4 != 0)
+            InterlockedIncrement((volatile LONG *)(v4 + 1));
+    }
+    volatile DWORD *v5 = *a1;
+    if (*a1 != v2)
+    {
+        if (v5 != 0)
+        {
+            if (InterlockedDecrement((volatile LONG *)(v5 + 1)) == 0)
+                (*(F3DestroyFn)F3_VT((void *)v5)[1])((void *)v5);
+            *a1 = 0;
+        }
+        *a1 = v2;
+        if (v2 != 0)
+            InterlockedIncrement((volatile LONG *)(v2 + 1));
+    }
+    if (v2 != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)(v2 + 1)) == 0)
+            (*(F3DestroyFn)F3_VT((void *)v2)[1])((void *)v2);
+    }
+}
+
+
+//  CollectionRangeKeySwap  (sub_5770C0, 0x5770C0 - 0x577133)  -- the 3-slot
+//  key permutation of the 8-byte collection-range slots (a3 / a5 / a7 = the
+//  three 8-byte slot pointers; the keys at slot +0 and the shared-object
+//  pointers at slot +4): walks the three slots and, whenever the +0 key at a
+//  slot is smaller than the +0 key at the slot before it, swaps the keys of
+//  the two slots and swaps their shared-object pointers (through
+//  CollectionRangeSlotSwap).  The slots are re-checked after each swap.
+//  [NOT byte-identical] placement-dependent (the __security_cookie prologue,
+//  the CollectionRangeSlotSwap E8 call).
+static void CollectionRangeKeySwap(int a1, int a2, char *a3, int a4, char *a5, int a6, char *a7)
+{
+    (void)a1; (void)a2; (void)a4; (void)a6;
+    char *v7 = a5;
+    DWORD v8 = *(DWORD *)a5;
+    char *v9 = a3;
+    if (*(DWORD *)a5 < *(DWORD *)a3 && a5 != a3)
+    {
+        *(DWORD *)a5 = *(DWORD *)a3;
+        *(DWORD *)a3 = v8;
+        CollectionRangeSlotSwap((volatile DWORD **)(a3 + 4), (volatile DWORD **)(a5 + 4));
+        v7 = a5;
+        v9 = a3;
+    }
+    if (*(DWORD *)a7 < *(DWORD *)v7 && a7 != v7)
+    {
+        DWORD v10 = *(DWORD *)a7;
+        *(DWORD *)a7 = *(DWORD *)v7;
+        *(DWORD *)v7 = v10;
+        CollectionRangeSlotSwap((volatile DWORD **)(v7 + 4), (volatile DWORD **)(a7 + 4));
+        v7 = a5;
+        v9 = a3;
+    }
+    DWORD v11 = *(DWORD *)v7;
+    if (*(DWORD *)v7 < *(DWORD *)v9 && v7 != v9)
+    {
+        *(DWORD *)v7 = *(DWORD *)v9;
+        *(DWORD *)v9 = v11;
+        CollectionRangeSlotSwap((volatile DWORD **)(v9 + 4), (volatile DWORD **)(v7 + 4));
+    }
+}
+
+
+//  CollectionRangeMiddlePartition  (sub_576C60, 0x576C60 - 0x576D8C)  -- the
+//  middle-partition leaf: partitions the [a3, a7) slot range around the
+//  midpoint slot at a5.  When the range is small (<= 40 slots) it runs one
+//  CollectionRangeKeySwap over the whole range; otherwise it derives the row
+//  count v8 = (v7 + 1) / 8 (v7 = the slot count) and partitions the range in
+//  four bands through four CollectionRangeKeySwap calls (the final row [a3,
+//  a3 + 16*v8), the midpoint band [a5 - 8*v8, a5 + 8*v8), the end band
+//  [a7 - 16*v8, a7), and the middle row [a3 + 8*v8, a7 - 8*v8)).  The return
+//  value (the eax leftover of the last call) is ignored by the caller.
+//  [NOT byte-identical] placement-dependent (the __security_cookie prologue,
+//  the CollectionRangeKeySwap E8 calls).
+static int CollectionRangeMiddlePartition(int a1, int a2, char *a3, int a4, char *a5, int a6, char *a7)
+{
+    (void)a1; (void)a2; (void)a4; (void)a6;
+    int v7 = (a7 - a3) >> 3;
+    if (v7 <= 40)
+    {
+        CollectionRangeKeySwap(a1, a2, a3, a4, a5, a6, a7);
+        return 0;
+    }
+    int v8 = (v7 + 1) / 8;
+    int v9 = 16 * v8;
+    int v10 = 8 * v8;
+    CollectionRangeKeySwap(a1, a2, a3, a2, (char *)(8 * v8 + a3), a2, (char *)(16 * v8 + a3));
+    CollectionRangeKeySwap(a1, a4, (char *)(a5 - v10), a4, a5, a4, (char *)(v10 + a5));
+    CollectionRangeKeySwap(a1, a6, (char *)(a7 - v9), a6, (char *)(a7 - v10), a6, a7);
+    CollectionRangeKeySwap(a1, a2, (char *)(a3 + v10), a4, a5, a6, (char *)(a7 - v10));
+    return 0;
+}
+
+
+//  CollectionRangePartition  (sub_576640, 0x576640 - 0x5768C5)  -- the 4-word
+//  out-struct partition of the [a4, a6) range: splits the range at its midpoint
+//  through CollectionRangeMiddlePartition, then walks the equal-key run around
+//  the midpoint (reordering the slots' +0 keys and the +4 shared-object
+//  pointers through CollectionRangeSlotSwap) to find the left/right halves of
+//  the partition.  Writes out = {a3, left, a3, right} (the left/right halves as
+//  slot pointers) and returns out.
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  CollectionRangeMiddlePartition / CollectionRangeSlotSwap + the
+//  __security_cookie prologue).
+static DWORD *CollectionRangePartition(DWORD *out, int a2, int a3, char *a4, int a5, char *a6)
+{
+    char *v6 = &a4[8 * (((a6 - a4) >> 3) / 2)];
+    CollectionRangeMiddlePartition(a2, a3, a4, a3, v6, a5, a6 - 8);
+    char *v7 = v6 + 8;
+    char *i;
+    unsigned int v8;
+    for (i = v6 + 8; a4 < v6; v6 -= 8)
+    {
+        v8 = *((DWORD *)v6 - 2);
+        if (*(DWORD *)v6 > v8)
+            break;
+        if (*(DWORD *)v6 < v8)
+            break;
+    }
+    unsigned int v9;
+    char *v26, *v12, *v15, *v10, *v11, *v18, *v19, *v23;
+    int v13, v16, v17, v20, v21, v22, v24;
+    bool v14;
+    if (v7 < a6)
+    {
+        v9 = *(DWORD *)v6;
+        do
+        {
+            if (v9 > *(DWORD *)v7)
+                break;
+            if (v9 < *(DWORD *)v7)
+                break;
+            v7 += 8;
+        } while (v7 < a6);
+        i = v7;
+    }
+    v10 = v6;
+    v11 = v7;
+    char *v28 = v6;
+    while (1)
+    {
+        while (1)
+        {
+            for (; v11 < a6; v11 += 8)
+            {
+                if (*(DWORD *)v11 <= *(DWORD *)v6)
+                {
+                    if (*(DWORD *)v11 < *(DWORD *)v6)
+                        break;
+                    v12 = v7;
+                    v7 += 8;
+                    i = v7;
+                    if (v12 != v11)
+                    {
+                        v13 = *(DWORD *)v12;
+                        *(DWORD *)v12 = *(DWORD *)v11;
+                        *(DWORD *)v11 = (DWORD)v13;
+                        CollectionRangeSlotSwap((volatile DWORD **)(v12 + 4), (volatile DWORD **)(v11 + 4));
+                        v7 = i;
+                        v10 = v28;
+                    }
+                }
+            }
+            v14 = (v10 == a4);
+            if (v10 > a4)
+            {
+                v15 = v10 - 8;
+                v26 = v10 - 8;
+                do
+                {
+                    if (*(DWORD *)v6 <= *(DWORD *)v15)
+                    {
+                        if (*(DWORD *)v6 < *(DWORD *)v15)
+                            break;
+                        v6 -= 8;
+                        if (v6 != v15)
+                        {
+                            v16 = *(DWORD *)v6;
+                            *(DWORD *)v6 = *(DWORD *)v15;
+                            *(DWORD *)v15 = (DWORD)v16;
+                            CollectionRangeSlotSwap((volatile DWORD **)(v6 + 4), (volatile DWORD **)(v15 + 4));
+                            v7 = i;
+                            v10 = v28;
+                            v15 = v26;
+                        }
+                    }
+                    v10 -= 8;
+                    v15 -= 8;
+                    v28 = v10;
+                    v26 = v15;
+                } while (a4 < v10);
+                v14 = (v10 == a4);
+            }
+            if (v14)
+                break;
+            v10 -= 8;
+            v28 = v10;
+            if (v11 == a6)
+            {
+                v6 -= 8;
+                if (v10 != v6)
+                {
+                    v21 = *(DWORD *)v10;
+                    *(DWORD *)v10 = *(DWORD *)v6;
+                    *(DWORD *)v6 = (DWORD)v21;
+                    CollectionRangeSlotSwap((volatile DWORD **)(v10 + 4), (volatile DWORD **)(v6 + 4));
+                    v7 = i;
+                    v10 = v28;
+                }
+                v7 -= 8;
+                i = v7;
+                if (v6 != v7)
+                {
+                    v22 = *(DWORD *)v6;
+                    *(DWORD *)v6 = *(DWORD *)v7;
+                    *(DWORD *)v7 = (DWORD)v22;
+                    CollectionRangeSlotSwap((volatile DWORD **)(v6 + 4), (volatile DWORD **)(v7 + 4));
+                    v7 = i;
+                    v10 = v28;
+                }
+            }
+            else
+            {
+                v23 = v11;
+                v11 += 8;
+                if (v23 != v10)
+                {
+                    v24 = *(DWORD *)v23;
+                    *(DWORD *)v23 = *(DWORD *)v10;
+                    *(DWORD *)v10 = (DWORD)v24;
+                    CollectionRangeSlotSwap((volatile DWORD **)(v23 + 4), (volatile DWORD **)(v10 + 4));
+                    v7 = i;
+                    v10 = v28;
+                }
+            }
+        }
+        if (v11 == a6)
+            break;
+        if (v7 != v11 && v6 != v7)
+        {
+            v17 = *(DWORD *)v6;
+            *(DWORD *)v6 = *(DWORD *)v7;
+            *(DWORD *)v7 = (DWORD)v17;
+            CollectionRangeSlotSwap((volatile DWORD **)(v6 + 4), (volatile DWORD **)(v7 + 4));
+            v7 = i;
+            v10 = v28;
+        }
+        v18 = v11;
+        v19 = v6;
+        v7 += 8;
+        v11 += 8;
+        v6 += 8;
+        i = v7;
+        if (v19 != v18)
+        {
+            v20 = *(DWORD *)v19;
+            *(DWORD *)v19 = *(DWORD *)v18;
+            *(DWORD *)v18 = (DWORD)v20;
+            CollectionRangeSlotSwap((volatile DWORD **)(v19 + 4), (volatile DWORD **)(v18 + 4));
+            v7 = i;
+            v10 = v28;
+        }
+    }
+    out[3] = (DWORD)v7;
+    out[1] = (DWORD)v6;
+    *out = (DWORD)a3;
+    out[2] = (DWORD)a3;
+    return out;
 }
 
 
@@ -1166,35 +1666,16 @@ static unsigned char SpeechBankMountCallback(int entry, int record)
 //  sub_576DE0) runs when the remaining span still exceeds 8 bytes.  Returns the
 //  remaining-range size in slots (or the consumed value from sub_576EC0 when the
 //  threshold is reached).
-//  The four deep leaves (CollectionRangePartition = sub_576640,
-//  CollectionRangeConsume = sub_576EC0, CollectionRangePopulate = sub_576DE0,
-//  CollectionRangeConsumeTail = sub_576E70) are [remaining stub] -- their
-//  transitive chains (sub_576C60 / sub_5775F0 / sub_576480 / sub_577280 /
+//  The three remaining deep leaves (CollectionRangeConsume = sub_576EC0,
+//  CollectionRangePopulate = sub_576DE0, CollectionRangeConsumeTail = sub_576E70)
+//  are [remaining stub] -- their transitive chains (sub_576480 / sub_577280 /
 //  sub_577160 / sub_577430 and the leaves behind them) are out of scope, so the
-//  recursive structure is reproduced faithfully with the leaves stubbed.
-//  [NOT byte-identical] placement-dependent (the E8 calls to the five leaves
+//  recursive structure is reproduced faithfully with those leaves stubbed.
+//  CollectionRangePartition (sub_576640) and its deep leaves (sub_576C60 /
+//  sub_5770C0 / sub_5775F0) are implemented.
+//  [NOT byte-identical] placement-dependent (the E8 calls to the leaves
 //  + the recursion + the __security_cookie prologue).
 static int CollectionRangeWalk(int a1, int a2, int a3, int a4, int a5, int a6);
-
-
-//  CollectionRangePartition  (sub_576640, 0x576640 - 0x5768C5)  -- the 4-word
-//  out-struct partition of the [a4, a6) range: splits the range at its midpoint
-//  through the sub_576C60 leaf and writes out = {a3, left, a3, right} (the
-//  left/right halves as pointers) and returns out.  Deep dependency chain
-//  (sub_576C60, sub_5775F0) -- out of scope.  Stub.  [remaining stub]
-static DWORD *CollectionRangePartition(DWORD *out, int a2, int a3, char *a4, int a5, char *a6)
-{
-    (void)a2; (void)a4; (void)a5; (void)a6;
-    if (out != NULL)
-    {
-        out[0] = (DWORD)a3;   // the out-struct's unchanged a3 tag
-        out[1] = 0;           // the left-half pointer (unknown: the leaf is stubbed)
-        out[2] = (DWORD)a3;   // the out-struct's unchanged a3 tag
-        out[3] = 0;           // the right-half pointer (unknown: the leaf is stubbed)
-    }
-    return out;
-}
-
 
 //  CollectionRangeConsume  (sub_576EC0, 0x576EC0 - 0x576FEE)  -- the
 //  remaining-range consumer: walks the [a3, a5) slot range, refcounts the
@@ -1515,35 +1996,67 @@ static int BlocksEqual(F3SharedBuffer *a, F3SharedBuffer *b)
 }
 
 
-// BuildWideLoadBlock  (0x1893EB0 - 0x1893FAE)  -- build the wide-load block
-// over the wide-load state slot: build a temp "\r\n" shared block, dispatch
-// the stream-object build (sub_1893DA0 -- [remaining stub]), publish the built
-// block into the out slot via SetSharedSlot, free the stream's data buffer
-// through the heap table, release the temp block (InterlockedDecrement at
-// +12, SharedBufferFree on zero), drop the live-slot counter, and return the
-// out slot.  [NOT byte-identical] placement-dependent (relative calls to
-// SetSharedSlot / SharedBufferFree / LHFree + the InterlockedDecrement IAT
-// slots).  The deep stream-object build (sub_1893DA0 and its chain -- the
-// set-stream-object/vftable-dispatch/heap-table machinery) is out of scope and
-// left as the documented [remaining stub], so the stream object's fields stay
-// null in this build and the out slot receives null (the dormant-path
-// behavior the wide-load consumer relies on).
+//  BuildWideLoadBlock  (0x1893EB0 - 0x1893FAE)  -- build the wide-load block
+//  over the wide-load state slot.  The original is __thiscall + retn 8 (the
+//  `this` object in ECX, the out-slot pointer and the size as the two stack
+//  args, result in EAX) with the __security_cookie prologue:
+//
+//      SetSharedSlot(&v9, "\r\n", -1);        // the temp block (byte_1BCE6FC)
+//      v10 = 0;
+//      v8  = &NFile::CMemoryDataOutputStream::`vftable';
+//      v12 = nullptr; v13 = nullptr; v14 = 0; v15 = 0;
+//      sub_1893DA0(this, &v8, a3);              // the deep stream-object build
+//      v4 = v8[4];                              // vt[4] of the CMemoryDataOutputStream
+//      LOBYTE(v7) = 0;                          //   vftable -> sub_1893710
+//      v4(&v8, &v7, 1);                         // thiscall dispatch, this = &v8
+//      v5 = v12;
+//      if (v13 == v12) v5 = &v11;               // the dormant-path publish
+//      SetSharedSlot(a2, v5, -1);              // publish into the out slot
+//      if (v12 != nullptr) (dword_2075B24 + 16)(v12);   // free the data buffer
+//      v12 = nullptr; v13 = nullptr; v14 = 0;
+//      if (v9 != nullptr) {
+//          if (InterlockedDecrement(v9 + 3) <= 0 && v9 != nullptr)
+//              SharedBufferFree(v9);           // the temp block
+//          v9 = nullptr;
+//      }
+//      InterlockedDecrement(&g_Addend);
+//      return a2;
+//
+//  The stream-object build (sub_1893DA0) and its full chain (sub_4640F0 /
+//  sub_464050 / sub_1893710 / sub_5C7220 + the StreamBufferRead refill loop +
+//  memcpy/memset) is out of scope and left as the documented [remaining stub].
+//  In this build the stream object therefore stays null, so:
+//    - the trailing SetSharedSlot publishes null (the dormant-path behavior the
+//      wide-load consumer, WideLoadStream, relies on) rather than the
+//      original's &v11 -- its low byte is zeroed by the skipped vt[4]
+//      dispatch, so the original publishes an empty string; this build avoids
+//      the uninitialized-stack-read / alloc-free cycle available only on the
+//      dead path (a real stream-object build always leaves v13 != v12);
+//    - the vt[4] (sub_1893710) thiscall dispatch the original runs over the
+//      frame-locals is skipped -- it dereferences `this` = &v8 at this+3/+5/+6/+8
+//      and calls sub_5C7220, a chain that is not modeled in this build;
+//    - the heap-table free of v12 is a no-op (v12 is null).
+//  [NOT byte-identical] placement-dependent (the E8 calls to SetSharedSlot /
+//  SharedBufferFree / the InterlockedDecrement IAT slot).
 static F3SharedBuffer **BuildWideLoadBlock(F3SharedBuffer **out, int a2)
 {
-    (void)a2;
+    (void)a2;    // the size consumed by the stream-object build (sub_1893DA0) -- [remaining stub]
 
-    // the temp "\r\n" block (the first SetSharedSlot of the original)
+    // the temp "\r\n" block (the first SetSharedSlot of the original;
+    // the .rdata literal at 0x1BCE6FC)
     F3SharedBuffer *tmp = 0;
     SetSharedSlot(&tmp, "\r\n", -1);
 
     // the stream-object build (sub_1893DA0) -- [remaining stub]
-    // (the wide-load state slot's fields stay null in this build)
-    char *data_ptr = 0;
+    // In this build the stream object stays null: the built block (the out-slot
+    // src) and the stream's heap data buffer are both null.
+    char *data_ptr = 0;    // the built block (v12) -- null in this build
 
     // publish the built block into the out slot (the trailing SetSharedSlot)
     SetSharedSlot(out, data_ptr, -1);
 
-    // free the stream's data buffer through the heap table
+    // free the stream's data buffer through the heap table (the original:
+    // (dword_2075B24 + 16)(v12)) -- a no-op: v12 is null in this build.
     if (data_ptr != 0)
         LHFree(data_ptr);
 

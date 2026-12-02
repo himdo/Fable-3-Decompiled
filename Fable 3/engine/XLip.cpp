@@ -306,7 +306,7 @@ static void FileSubsysErase(void *fs, F3AString *name)
 //    6. Decrement the counter.
 //  Returns the final counter value (0 once the loop drains it).
 // ============================================================
-static int ReleaseLipCultures(void)
+extern int ReleaseLipCultures(void)
 {
     char Buffer[12];                    // sprintf_s scratch (BufferCount = 10)
     int count = (int)g_dword_1DC27F8;

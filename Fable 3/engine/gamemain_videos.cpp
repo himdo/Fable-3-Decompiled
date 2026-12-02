@@ -1348,17 +1348,251 @@ static DWORD  g_bankStringWriter = 0;  // 0x1DC28C8
 static DWORD  g_destinationSize = 0;   // 0x1DC28CC (DestinationSize)
 
 
-//  sub_72ACE0  (0x72ACE0 - 0x72AD6E)  -- the +0x1C insert-chain worker.
-//  [remaining stub] -- the deep MSVC debug-string-collection insert chain
-//  behind it (sub_729FA0 -> sub_7289F0 / sub_727670 / sub_725A60 / sub_725A40 /
-//  sub_727E40 / sub_722CD0, plus the sub_7255B0 worker) is out of scope; the
-//  insert is skipped.  The original is thiscall (this in ECX, four stack args
-//  = &v7, *this, the element cursor, the element byref); here a plain free
-//  function.  [NOT byte-identical] placement-dependent (the E8 calls).
-static DWORD sub_72ACE0(DWORD obj, void **a2, DWORD a3, DWORD Source, DWORD a5)
+//  BankStringFill  (0x727E40 - 0x727E69)  -- sub_727E40: fill [a1, a1 + a2)
+//  with *a3 (the appended element's value).  The original is __stdcall; here a
+//  plain free function.  [NOT byte-identical] placement-dependent (no calls).
+static void *BankStringFill(void *a1, int a2, void *a3)
 {
-    (void)obj; (void)a2; (void)a3; (void)Source; (void)a5;
-    return 0;
+    DWORD *i = (DWORD *)a1;
+    DWORD value = *(DWORD *)a3;
+    int v3 = a2;
+    while (v3 != 0)
+    {
+        *i++ = value;
+        --v3;
+    }
+    return (void *)((DWORD *)a1 + a2);
+}
+
+
+//  BankStringFillRange  (0x725A40 - 0x725A5D)  -- sub_725A40: fill [a1, a2)
+//  with *a3.  [NOT byte-identical] placement-dependent (no calls).
+static void *BankStringFillRange(void *a1, void *a2, void *a3)
+{
+    DWORD *result = (DWORD *)a1;
+    DWORD *end = (DWORD *)a2;
+    DWORD value = *(DWORD *)a3;
+    while (result != end)
+    {
+        *result++ = value;
+    }
+    return (void *)result;
+}
+
+
+//  BankStringCopy  (0x727670 - 0x7276A1)  -- sub_727670: move
+//  [Source, Source + 4 * ((a2 - Source) >> 2)) bytes from Source to Destination
+//  and return &Destination[4 * ((a2 - Source) >> 2)].  The original is
+//  __stdcall; here a plain free function.  [NOT byte-identical]
+//  placement-dependent (the _memmove_s call).
+static void *BankStringCopy(void *Source, int a2, void *Destination)
+{
+    int v3 = (a2 - (int)Source) >> 2;
+    char *v4 = (char *)Destination + 4 * (DWORD)v3;
+    if (v3 != 0)
+        memmove_s(Destination, 4 * (DWORD)v3, Source, 4 * (DWORD)v3);
+    return (void *)v4;
+}
+
+
+//  BankStringShiftBy  (0x725A60 - 0x725A92)  -- sub_725A60: shift the elements
+//  in [Source, Source + 4 * v3) to (Destination - 4 * v3), where
+//  v3 = (a2 - Source) >> 2; return Destination - 4 * v3.  [NOT
+//  byte-identical] placement-dependent (the _memmove_s call).
+static int BankStringShiftBy(void *Source, int a2, int a3)
+{
+    int v3 = (a2 - (int)Source) >> 2;
+    int v4 = a3 - 4 * v3;
+    if (v3 > 0)
+        memmove_s((void *)((DWORD)a3 - 4 * (DWORD)v3), 4 * (DWORD)v3, Source, 4 * (DWORD)v3);
+    return v4;
+}
+
+
+//  BankStringThrowTooLong  (0x7289F0 - 0x728A??)  -- sub_7289F0: always throws
+//  std::length_error("vector<T> too long"); the non-NULL dword_1DDCFC8
+//  exception hook is invoked first (the same emulation as the sibling
+//  SehVecThrowLengthError path).  [NOT byte-identical] refs the exception
+//  machinery.
+__declspec(noreturn) static void BankStringThrowTooLong()
+{
+    std::length_error err("vector<T> too long");
+    if (g_dword_1DDCFC8 != 0)
+        g_dword_1DDCFC8(&err);
+    throw err;
+}
+
+
+//  BankStringAlloc  (0x722CD0 - 0x722D3D)  -- sub_722CD0: LHAlloc(4 * count);
+//  throws std::bad_alloc when the size overflows (0xFFFFFFFF / count < 4).
+//  [NOT byte-identical] refs the bad_alloc machinery (the exception hook).
+static void *BankStringAlloc(unsigned int count)
+{
+    if (count != 0 && 0xFFFFFFFFu / count < 4u)
+    {
+        std::bad_alloc err;
+        if (g_dword_1DDCFC8 != 0)
+            g_dword_1DDCFC8(&err);
+        throw err;
+    }
+    return LHAlloc(4u * count);
+}
+
+
+//  BankStringVerifyCursor  (0x7255B0 - 0x72560E)  -- sub_7255B0: the
+//  bounds-checked out-block writer.  thisPair = the {tag block, array start}
+//  pair (this[0] -- the +0x1C self-tag block, and the element-array start);
+//  a2 = the out byref ({tag block, new cursor} to publish); count = the new
+//  element count.  The tag block must be non-NULL (the __invalid_parameter_noinfo
+//  path); the new cursor (start + 4 * count) must not exceed the cursor word
+//  (+0x2C) and must not fall below the start word (+0x28); on success the
+//  out byref is published and its address returned.  The original is
+//  __thiscall; here a plain free function.  [NOT byte-identical] placement-
+//  dependent (the __invalid_parameter_noinfo IAT slot).
+static void *BankStringVerifyCursor(void **thisPair, void **a2, int count)
+{
+    DWORD *pair = (DWORD *)thisPair;
+    DWORD tagBlock = pair[0];
+    DWORD start = pair[1];
+    DWORD m = 0;
+    if (tagBlock != 0)
+        m = *(DWORD *)tagBlock;
+    else
+        F3InvalidParam();
+
+    DWORD newCursor = start + 4 * (DWORD)count;
+    if (newCursor > *(DWORD *)(m + 16))
+        F3InvalidParam();
+    if (newCursor < *(DWORD *)(m + 12))
+        F3InvalidParam();
+
+    ((DWORD **)a2)[0] = (DWORD *)tagBlock;
+    ((DWORD **)a2)[1] = (DWORD *)newCursor;
+    return a2;
+}
+
+
+//  BankStringGrowInsert  (0x729FA0 - 0x72A0CD)  -- sub_729FA0: the insert-chain
+//  worker.  The collection is an MSVC debug-mode dynamic array; this = the
+//  +0x1C self-tag block slot (the +0x1C member of the 192-byte bank container):
+//  the array start at this+0x0C, the write cursor at this+0x10 and the
+//  capacity limit at this+0x14 (the start and limit in bytes).  a2 = the tag
+//  block (this[0]); Source = the write cursor; a4 = the appended element
+//  count (1); a5 = the element byref.  When the current capacity holds the
+//  new element the element is filled into the slot and the cursor advanced in
+//  place; otherwise the collection reallocates (grow by 1.5x, clamped to the
+//  count needed, overflow -> bad_alloc), copies the prefix and suffix into
+//  the new storage, destroys and frees the old storage, repoints the
+//  collection and returns the new cursor.  Overflows (0x3FFFFFFF -
+//  currentCount < count) throw std::length_error("vector<T> too long").
+//  The original is __thiscall; here a plain free function.  [NOT
+//  byte-identical] placement-dependent (the E8 calls to LHAlloc / LHFree /
+//  the helper chain).
+static void BankStringGrowInsert(void *coll, int a2, void *Source, int a4, void *a5)
+{
+    DWORD *o = (DWORD *)coll;
+    DWORD start = o[3];
+    int capacity = 0;
+    if (start != 0)
+        capacity = (int)((DWORD)(o[5] - start) >> 2);   // (end - start) >> 2
+
+    if (a4 == 0)
+        return;
+
+    char *cursor = (char *)(DWORD)o[4];
+    int currentCount = (int)((int)cursor - (int)start) >> 2;
+    if (0x3FFFFFFFu - (DWORD)currentCount < (unsigned int)a4)
+        BankStringThrowTooLong();
+
+    if (capacity >= currentCount + a4)
+    {
+        // In-place insert: fill the appended slot(s) with the element value,
+        // then advance the cursor.
+        int v16 = 4 * a4;
+        DWORD elementValue = *(DWORD *)a5;
+        if ((cursor - (char *)Source) >> 2 >= a4)
+        {
+            // Shift the current contents up by `a4` elements and fill the
+            // vacated slots (the original's shift-left path; not taken for a
+            // push_back-style insert).  The original re-publishes the new
+            // cursor (the BankStringCopy return value) in the cursor word.
+            o[4] = (DWORD)BankStringCopy((char *)cursor - v16, (int)cursor, cursor);
+            BankStringShiftBy(Source, (int)cursor - 4 * (DWORD)a4, (int)cursor);
+            BankStringFillRange(Source, (char *)Source + v16, &elementValue);
+        }
+        else
+        {
+            BankStringCopy(Source, (int)cursor, (char *)Source + v16);
+            BankStringFill((void *)(DWORD)o[4], a4 - (((DWORD)o[4] - (int)Source) >> 2), &elementValue);
+            o[4] = (DWORD)((DWORD *)o[4] + (DWORD)a4);
+            BankStringFillRange(Source, (DWORD *)o[4] - (DWORD)a4, &elementValue);
+        }
+    }
+    else
+    {
+        // Reallocation: grow by 1.5x (clamped to the count needed; the
+        // overflow -> bad_alloc path is unreachable here).
+        int growth;
+        if (0x3FFFFFFFu - (DWORD)((DWORD)capacity >> 1) >= (unsigned int)capacity)
+            growth = (capacity >> 1) + capacity;
+        else
+            growth = 0;
+        if (growth < currentCount + a4)
+            growth = currentCount + a4;
+
+        char *newBlock = (char *)BankStringAlloc((unsigned int)growth);
+        int sourceIndex = (int)((int)Source - (int)start) >> 2;
+
+        // Append the element into the new slot.
+        BankStringFill((void *)(newBlock + 4 * sourceIndex), a4, a5);
+        // Move the prefix [start, cursor) into the new block.
+        BankStringCopy((void *)start, (int)Source, newBlock);
+        // Move the suffix [cursor, cursor) into the new block (a no-op).
+        BankStringCopy(Source, (int)o[4], newBlock + 4 * a4 + 4 * sourceIndex);
+        DWORD oldStart = o[3];
+        DWORD oldCursor = o[4];
+        int newTotal = (((DWORD)oldCursor - (DWORD)oldStart) >> 2) + a4;
+        if (oldStart != 0)
+            LHFree((void *)oldStart);
+        o[3] = (DWORD)newBlock;
+        o[5] = (DWORD)(newBlock + 4 * growth);
+        o[4] = (DWORD)(newBlock + 4 * newTotal);
+    }
+}
+
+
+//  BankStringInsertWorker  (0x72ACE0 - 0x72AD6E)  -- sub_72ACE0: the +0x1C
+//  insert-chain worker.  this = the +0x1C slot address (the +0x1C self-tag
+//  block slot); a2 = the out byref ({tag block, new cursor} to publish);
+//  a3 = this[0] (the tag block); Source = the write cursor; a5 = the element
+//  byref.  When (cursor - start) is misaligned (not a multiple of 4) the
+//  current element count is computed and the guards run; otherwise the count
+//  is 0.  The __invalid_parameter_noinfo guards (start > cursor, a3 == 0 /
+//  a3 != this[0]) are kept.  Then the insert worker (BankStringGrowInsert) is
+//  called, the collection is re-validated (start must not exceed the cursor),
+//  and the out byref is published via BankStringVerifyCursor.  The original
+//  is __thiscall; here a plain free function.  [NOT byte-identical]
+//  placement-dependent (the E8 calls).
+static DWORD BankStringInsertWorker(void *coll, void **a2, DWORD a3, DWORD Source, DWORD a5)
+{
+    DWORD *o = (DWORD *)coll;
+    DWORD start = o[3];
+    int v7 = 0;
+    if (((o[4] - start) & 0xFFFFFFFCu) != 0)
+    {
+        if (start > o[4])
+            F3InvalidParam();
+        if (a3 == 0 || a3 != o[0])
+            F3InvalidParam();
+        v7 = (int)((int)Source - (int)start) >> 2;
+    }
+    BankStringGrowInsert(coll, a3, (void *)Source, 1, (void *)a5);
+    if (o[3] > o[4])
+        F3InvalidParam();
+    // The {tag block, array start} pair -- the tag block is o[0], the array
+    // start is re-read from o[3] (the collection may have re-allocated).
+    void *pairData[2] = { (void *)o[0], (void *)o[3] };
+    return (DWORD)BankStringVerifyCursor(pairData, a2, v7);
 }
 
 
@@ -1369,7 +1603,7 @@ static DWORD sub_72ACE0(DWORD obj, void **a2, DWORD a3, DWORD Source, DWORD a5)
 //  current element count ((cursor - start) >> 2) is below the capacity
 //  ((limit - start) >> 2), the element is written into the slot and the
 //  cursor advanced in place; when the collection is full, the guarded
-//  re-entry of the insert chain (sub_72ACE0 -- [remaining stub]) is made.
+//  re-entry of the insert chain (BankStringInsertWorker) is made.
 //  The original is __thiscall (this in ECX = the +0x1C member, a single
 //  stack arg = &element, callee-cleans retn 4); here a plain free function
 //  returning the DWORD result the original leaves in EAX.  The
@@ -1388,11 +1622,11 @@ static DWORD InsertBankString(void *obj, void **a2)
     if ((unsigned int)diff >= v4)
     {
         // The collection is full: guard against a corrupt start cursor and
-        // re-enter the insert chain (sub_72ACE0 -- [remaining stub]).
+        // re-enter the insert chain.
         if (v3 > (DWORD)v5)
             F3InvalidParam();
         DWORD v7 = 0;
-        return sub_72ACE0((DWORD)obj, (void **)&v7, (DWORD)o[0], (DWORD)v5, (DWORD)a2);
+        return BankStringInsertWorker((void *)obj, (void **)&v7, (DWORD)o[0], (DWORD)v5, (DWORD)a2);
     }
     // The fast path: write the element into the slot and advance the cursor.
     *v5 = (DWORD)*a2;
@@ -1401,13 +1635,15 @@ static DWORD InsertBankString(void *obj, void **a2)
 }
 
 
+
+
 //  CreateBankStringElement  (0x72BF00 - 0x72BF64)  -- the +0x34 block init
 //  (the +0x1C string collection's heap-object insert): allocate the 16-byte
 //  string element ([0] = 2, [1] = 0, [2] = 0, [3] = a separately-allocated
 //  0-byte data buffer from LHAlloc), pass its address by reference into the
 //  +0x1C insert (InsertBankString -- the fast path is implemented; the
-//  full-collection slow path re-enters sub_72ACE0, [remaining stub], out of
-//  scope), and return the element in EAX (0 when the 16-byte allocation
+//  full-collection slow path re-enters BankStringInsertWorker), and return the
+//  element in EAX (0 when the 16-byte allocation
 //  failed).  The original is __thiscall (this in ECX, no stack args); here
 //  a plain free function.  [NOT byte-identical] placement-dependent (the E8
 //  calls to LHAlloc / InsertBankString) and refs the __security_cookie
@@ -1437,7 +1673,7 @@ static void *CreateBankStringElement(void *obj)
 //  the two self-referencing 4-byte tag blocks (+0x04 / +0x1C: LHAlloc(4), the
 //  block holds the slot's address, NULL -> the slot stays NULL), zeroes the
 //  +0x10..+0x18 / +0x28..+0x30 words, writes the +0x34 heap object (CreateBankStringElement
-//  -- the insert chain [remaining stub]) and the +0x38 capacity word, then sizes + allocates
+//  -- the insert chain (BankStringInsertWorker)) and the +0x38 capacity word, then sizes + allocates
 //  the bank-string buffer (trunc((unsigned)capacity * 1.1f), the int understood
 //  as unsigned for a negative capacity, with the FPU round-toward-zero), frees
 //  the superseded buffer (dword_1DC48E0, when the new buffer differs),
@@ -1467,7 +1703,7 @@ static void *InitBankStringCollection(void *obj, int capacity)
     *(DWORD *)(base + 0x2C) = 0;
     *(DWORD *)(base + 0x30) = 0;
 
-    // the +0x34 heap object (CreateBankStringElement -- the fast-path insert is implemented; the full-collection slow path re-enters the [remaining stub] sub_72ACE0)
+    // the +0x34 heap object (CreateBankStringElement -- the fast-path insert is implemented and the full-collection slow path re-enters BankStringInsertWorker)
     *(void **)(base + 0x34) = CreateBankStringElement(obj);
 
     // the +0x38 capacity word
