@@ -489,7 +489,7 @@ static void PresentFrame(const DWORD *slotState)
 {
     if (g_dword_1E2EEF4 == 0)
         return;
-    ((void (*)(void *, int, int, int, DWORD, double))
+    ((void (STDMETHODCALLTYPE *)(void *, int, int, int, DWORD, double))
         (*(void ***)g_dword_1E2EEF4)[43])(
         g_dword_1E2EEF4, 0, 0, 1, *slotState, 0.0);
 }
@@ -507,7 +507,7 @@ static void PresentFrame(const DWORD *slotState)
 static void BeginFrame(void)
 {
     if (g_dword_1E2ED7C == 0 && g_dword_1E2EEF4 != 0)
-        ((void (*)(void *))(*(void ***)g_dword_1E2EEF4)[41])(g_dword_1E2EEF4);
+        ((void (STDMETHODCALLTYPE *)(void *))(*(void ***)g_dword_1E2EEF4)[41])(g_dword_1E2EEF4);
     ++g_dword_1E2ED7C;
     FlushFrameStateBuffers();
     memset(g_unk_1DB21F0, 0xFE, 0x3418);
@@ -525,7 +525,7 @@ static int IsDeviceLost(void)
 {
     if (g_dword_1E2EEF4 == 0)
         return 1;
-    int st = (int)(DWORD)((int (*)(void *))(*(void ***)g_dword_1E2EEF4)[3])(g_dword_1E2EEF4);
+    int st = (int)(DWORD)((int (STDMETHODCALLTYPE *)(void *))(*(void ***)g_dword_1E2EEF4)[3])(g_dword_1E2EEF4);
     return (st == 0x88760868 || st == 0x88760869);
 }
 
@@ -538,7 +538,7 @@ static int IsDeviceLost(void)
 static void EndFrame(void)
 {
     if (--g_dword_1E2ED7C == 0 && g_dword_1E2EEF4 != 0)
-        ((void (*)(void *))(*(void ***)g_dword_1E2EEF4)[42])(g_dword_1E2EEF4);
+        ((void (STDMETHODCALLTYPE *)(void *))(*(void ***)g_dword_1E2EEF4)[42])(g_dword_1E2EEF4);
 }
 
 
@@ -558,7 +558,7 @@ static int FlushRenderFrame(void)
 {
     if (g_dword_1E2EEF4 == 0)
         return 1;
-    int st = (int)(DWORD)((int (*)(void *, int, int, int, int))
+    int st = (int)(DWORD)((int (STDMETHODCALLTYPE *)(void *, int, int, int, int))
         (*(void ***)g_dword_1E2EEF4)[17])(g_dword_1E2EEF4, 0, 0, 0, 0);
     if (st == 0x88760868)
         return 0;

@@ -189,11 +189,11 @@ static int AddStateRegistration(int a1, DWORD *a2, int a3, int a4, int a5, int a
     if (obj != 0)
     {
         int count = 0x80;
-        ((void (*)(void *, F3StateDescriptor *, int *))(*(void ***)obj)[4])
+        ((void (STDMETHODCALLTYPE *)(void *, F3StateDescriptor *, int *))(*(void ***)obj)[4])
             (obj, g_stateDescTable, &count);
         obj = (void *)a2[0];          // the original re-reads it after vt[4]
         g_stateDescCount = (DWORD)(count - 1);
-        ((void (*)(void *))(*(void ***)obj)[2])(obj);
+        ((ULONG (STDMETHODCALLTYPE *)(void *))(*(void ***)obj)[2])(obj);
         a2[0] = 0;
     }
 
@@ -248,7 +248,7 @@ static int SubmitStateRegistration(void *record)
 
     int result = 0;
     if (g_dword_1E2EEF4 != 0)   // null-guard; the original would fault pre-device
-        result = ((int (*)(void *, F3StateDescriptor *, void *))
+        result = ((int (STDMETHODCALLTYPE *)(void *, F3StateDescriptor *, void *))
             (*(void ***)g_dword_1E2EEF4)[86])(g_dword_1E2EEF4, g_stateDescTable, record);
     g_stateDescOwner = 0;
     g_stateDescCount = 0;
@@ -530,7 +530,7 @@ static bool CreateTexture(void *objPtr, const unsigned int *dims, int mips,
     if (old != 0)
     {
         void **vt = *(void ***)old;
-        ((void (*)(void *))vt[2])(old);
+        ((ULONG (STDMETHODCALLTYPE *)(void *))vt[2])(old);
         obj[1] = 0;
     }
 
@@ -709,7 +709,7 @@ static F3CsurfaceSlot *ResetCsurfaceRecord(F3CsurfaceSlot *obj, char flags)
     if (surface != 0)
     {
         void **res = (void **)surface;
-        ((void (*)(void *))res[2])(surface);  // vt[2]: release the surface
+        ((ULONG (STDMETHODCALLTYPE *)(void *))res[2])(surface);  // vt[2]: release the surface
         obj->surface = 0;
         obj->type    = 0;
     }
@@ -734,7 +734,7 @@ static F3CsurfaceSlot *ResetCsurfaceRecordCTexture(F3CsurfaceSlot *obj, char fla
     if (surface != 0)
     {
         void **res = (void **)surface;
-        ((void (*)(void *))res[2])(surface);
+        ((ULONG (STDMETHODCALLTYPE *)(void *))res[2])(surface);
         obj->surface = 0;
     }
     // The original's second stage (re-reading the now-zeroed surface and
@@ -805,7 +805,7 @@ static F3CsurfaceSlot *ResetCsurfaceRecordCTextureBase(F3CsurfaceSlot *obj, char
     if (surface != 0)
     {
         void **res = (void **)surface;
-        ((void (*)(void *))res[2])(surface);
+        ((ULONG (STDMETHODCALLTYPE *)(void *))res[2])(surface);
         obj->surface = 0;
     }
     if (flags & 1)
@@ -877,7 +877,7 @@ static F3CsurfaceSlot *RefreshCsurfaceSlot(F3CsurfaceSlot *obj, const void *src,
     void *res = (void *)srcD[1];
     DWORD surface = 0;
     if (res != 0)   // null-guard; the original would fault on an uncreated resource
-        ((DWORD (*)(void *, int, DWORD *))(*(void ***)res)[18])(res, slot, &surface);
+        ((DWORD (STDMETHODCALLTYPE *)(void *, int, DWORD *))(*(void ***)res)[18])(res, slot, &surface);
 
     // Zero the 32-byte wrapper record and set its vtable.
     for (int i = 0; i < 8; ++i)
@@ -924,12 +924,13 @@ static DWORD *CsurfaceGetReadData(const F3CsurfaceSlot *rec, DWORD out[4])
     if (surface != 0)   // null-guard; the original would fault pre-device
     {
         void **vt  = *(void ***)surface;
-        DWORD  buf[2] = { 0, 0 };
-        DWORD  dims[2] = { width, height };
-        if (((int (*)(void *, DWORD *, DWORD *, int))vt[13])(surface, buf, dims, 0) >= 0)
+        D3DLOCKED_RECT locked = { 0, 0 };
+        RECT rect = { 0, 0, (LONG)width, (LONG)height };
+        if (((HRESULT (STDMETHODCALLTYPE *)(void *, D3DLOCKED_RECT *, const RECT *, DWORD))vt[13])
+                (surface, &locked, &rect, 0) >= 0)
         {
-            out[2] = buf[0];
-            out[3] = buf[1];
+            out[2] = (DWORD)locked.Pitch;
+            out[3] = (DWORD)locked.pBits;
         }
     }
     return out;
@@ -1039,7 +1040,7 @@ static int ClearCsurfacePacked(DWORD fmtFlags, const F3CsurfaceSlot *rec,
 
     void *surface = rec->surface;            // +0x04: the wrapped surface
     if (surface != 0)   // null-guard; the original would fault pre-device
-        return ((int (*)(void *))(*(void ***)surface)[14])(surface);
+        return ((int (STDMETHODCALLTYPE *)(void *))(*(void ***)surface)[14])(surface);
     return 0;
 }
 
@@ -1145,7 +1146,7 @@ static int ClearCsurface(const int *color, const F3CsurfaceSlot *rec)
 
     void *surface = rec->surface;            // +0x04: the wrapped surface
     if (surface != 0)   // null-guard; the original would fault pre-device
-        return ((int (*)(void *))(*(void ***)surface)[14])(surface);
+        return ((int (STDMETHODCALLTYPE *)(void *))(*(void ***)surface)[14])(surface);
     return 0;
 }
 
@@ -1176,14 +1177,14 @@ static BOOL CreateCsurface(int flags, int fmt, int *dims, int index)
 {
     if (g_dword_1DB1334 != 0)
     {
-        ((void (*)(void *))((void **)(*(void **)g_dword_1DB1334))[2])(g_dword_1DB1334);
+        ((ULONG (STDMETHODCALLTYPE *)(void *))((void **)(*(void **)g_dword_1DB1334))[2])(g_dword_1DB1334);
         g_dword_1DB1334 = 0;
     }
 
     const DWORD *row = &g_dword_1D9AF60[(size_t)index * 28];
     int r = 0;
     if (g_dword_1E2EEF4 != 0)   // null-guard; the original would fault pre-device
-        r = ((int (*)(void *, int, int, int, int, int, const void *, int, void **, int))
+        r = ((int (STDMETHODCALLTYPE *)(void *, int, int, int, int, int, const void *, int, void **, int))
                 (*(void ***)g_dword_1E2EEF4)[3])(
                 g_dword_1E2EEF4, dims[0], dims[1], 1, dims[2], flags, row, fmt,
                 &g_dword_1DB1334, 0);
@@ -1604,7 +1605,7 @@ static int SetGraphicsProperty(int value, unsigned int slot, int code)
     g_dword_1DB4F58[16u * writeSlot + (unsigned)code] = (DWORD)value;
     int result = 0;
     if (dev != 0)   // null-guard; the original would fault pre-device
-        result = ((int (*)(void *, unsigned int, int, int))
+        result = ((int (STDMETHODCALLTYPE *)(void *, unsigned int, int, int))
             (*(void ***)dev)[69])(dev, slot, code, value);
     return result;
 }
@@ -1658,7 +1659,7 @@ static int SyncGraphicsEntities(void)
             {
                 g_dword_1DB4B58[index] = value;
                 if (g_dword_2075F54 != 0)   // null-guard; fault pre-device
-                    ((void (*)(void *, DWORD, DWORD))
+                    ((void (STDMETHODCALLTYPE *)(void *, DWORD, DWORD))
                         (*(void ***)g_dword_2075F54)[57])(g_dword_2075F54, index, value);
             }
         }
@@ -1743,17 +1744,17 @@ extern void ResetGraphicsSurfaces(void)
     F3CsurfaceSlot *v1 = RefreshCsurfaceSlot(&slot, g_off_1DB12F8, /*slot*/0);
     ClearCsurface(rec, v1);
     if (slot.surface != 0)
-        ((void (*)(void *))((void **)(*(void **)slot.surface))[2])(slot.surface);
+        ((ULONG (STDMETHODCALLTYPE *)(void *))((void **)(*(void **)slot.surface))[2])(slot.surface);
 
     int csurfDims[3] = { 1, 1, 1 };
     CreateCsurface(flags, fmt, csurfDims, /*index*/2);
     if (g_dword_1DB1318 != 0)
     {
-        ((void (*)(void *))((void **)(*(void **)g_dword_1DB1318))[2])(g_dword_1DB1318);
+        ((ULONG (STDMETHODCALLTYPE *)(void *))((void **)(*(void **)g_dword_1DB1318))[2])(g_dword_1DB1318);
         g_dword_1DB1318 = 0;
     }
     if (g_dword_1E2EEF4 != 0)   // null-guard; the original would fault pre-device
-        ((void (*)(void *, int, int, int, DWORD, BOOL, void **, int))
+        ((void (STDMETHODCALLTYPE *)(void *, int, int, int, DWORD, BOOL, void **, int))
             (*(void ***)g_dword_1E2EEF4)[25])(
             g_dword_1E2EEF4, 1, 1, flags, g_dword_1D9B040, fmt, &g_dword_1DB1318, 0);
 
@@ -1763,7 +1764,7 @@ extern void ResetGraphicsSurfaces(void)
         F3CsurfaceSlot *v2 = sub_1A046D0(&slot, (const F3CsurfaceSlot *)g_off_1DB1314, i);
         ClearCsurface(rec, v2);
         if (slot.surface != 0)
-            ((void (*)(void *))((void **)(*(void **)slot.surface))[2])(slot.surface);
+            ((ULONG (STDMETHODCALLTYPE *)(void *))((void **)(*(void **)slot.surface))[2])(slot.surface);
     }
 
     memset(&g_dword_1E2EF10, 0, 0x40);
