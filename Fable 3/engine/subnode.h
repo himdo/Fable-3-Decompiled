@@ -8,8 +8,9 @@
 //  module re-implements the family's range erase
 //  (SubNodeEraseRange, the 0x626770 range erase) and the
 //  single-node erase + rotation / iterator / free-subtree helpers
-//  it depends on.  Only the range erase and the tree-object init are
-//  public; the helpers are static inside subnode.cpp.
+//  it depends on.  The range erase, the iterator advance, the
+//  free-subtree and the tree-object init are public; the other helpers
+//  are static inside subnode.cpp.
 // ============================================================
 #ifndef F3_SUBNODE_H
 #define F3_SUBNODE_H
@@ -31,6 +32,25 @@
 // container's +0x74 tree).
 void *SubNodeEraseRange(void *obj, void *out, void *bound0, void *start,
                         void *bound1, void *end);
+
+// sub_61EBC0 (0x61EBC0 - 0x61EC23) -- advance a red-black tree in-order
+// iterator to its successor (in place).  `iter` is an adjacent {tag, node}
+// pair (tag = the head node block, node = the current node); the tag must be
+// non-zero and the node must not be the sentinel.  Exported (not static)
+// so the SyncSubNodeCollection replay (sub_720250) can advance its in-order
+// walk.
+void SubNodeIterNext(void *iter);
+
+// sub_625C40 (0x625C40 - 0x625C99) -- free every node of the red-black
+// subtree rooted at `node` (the shallow node destroy).  thiscall + `retn 4`
+// (the tree object in ECX, the root node on the stack), declared
+// object-first.  Exported (not static) so the +0x74 member-sync replay
+// (SyncSubNodeMemberReplay, 0x72D9C0) can free the whole tree in its
+// preamble.  Frees the subtree as: recurse the right child (+0x08), free
+// the node's +0x1C entry array when non-null, zero +0x1C / +0x20 / +0x24,
+// free the +0x10 object and the node itself, then advance to the left child
+// (+0x00) and repeat -- stopping (without freeing) at the sentinel.
+void SubNodeFreeSubtree(void *obj, void *node);
 
 // sub_7281F0 (0x7281F0 - 0x728264) -- the SubNode tree object init (the
 // +0x74 SubNode collection's counterpart to SubNodeEraseRange).  thiscall

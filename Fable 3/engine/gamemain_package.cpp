@@ -3208,6 +3208,101 @@ cleanup:
 }
 
 
+// -- the offer-data walk helpers --------------------------------------------
+//  sub_17DC640 (0x17DC640 - 0x17DC679): the current-section check -- the walk's
+//  "has a current section" predicate. The stream's current node is advanced to
+//  the next sibling (obj->section = obj->sectionInfo); when there is no current
+//  section, the root node (*fileBuf) is resolved instead. Returns a non-zero
+//  value when a section is current (the interned name string, resolved), 0
+//  otherwise.
+static int XmlCheckCurrentSection(F3XmlStream *stream)
+{
+    DWORD section = stream->section;
+    if (section != 0)
+    {
+        DWORD sectionInfo = stream->sectionInfo;
+        if (sectionInfo == 0)
+            return 0;
+        stream->section = sectionInfo;
+    }
+    else if (stream->sectionFound == 0)
+    {
+        DWORD root = *(DWORD *)stream->fileBuf;
+        stream->section = root;
+        stream->sectionFound = 1;
+    }
+    section = stream->section;
+    if (section == 0)
+        return 0;
+    stream->sectionInfo = *(DWORD *)(section + 0x14);
+    return (int)ResolveXmlString((DWORD *)(section + 8));
+}
+
+//  sub_17DC140 (0x17DC140 - 0x17DC151): resolve the current node's name string.
+static const char *XmlCurrentNodeName(F3XmlStream *stream)
+{
+    DWORD section = stream->section;
+    if (section == 0)
+        return 0;
+    return ResolveXmlString((DWORD *)(section + 8));
+}
+
+//  sub_403660 (0x403660 - 0x40366A): the slot-string length.
+static int XmlSlotStringLength(F3SharedBuffer **slot)
+{
+    F3SharedBuffer *s = *slot;
+    if (s == 0)
+        return 0;
+    return (int)s->length;
+}
+
+//  sub_1A00C80 (0x1A00C80 - 0x1A00D20): parse an interned/shared-slot hex string
+//  into a 32-bit value (the encoded-date payload). Leading spaces / tabs are
+//  skipped; the remaining chars are parsed as hex digits (0-9, a-f, A-F); an
+//  invalid char stops the parse with the accumulated value.
+static int XmlSlotHexParse(F3SharedBuffer **slot)
+{
+    int result = 0;
+    int index = 0;
+    const char *str = GetSlotString(slot);
+    int length = XmlSlotStringLength(slot);
+    if (length > 0)
+    {
+        while (index < length && (str[index] == ' ' || str[index] == '\t'))
+            ++index;
+    }
+    for (; index < length; )
+    {
+        char c = str[index];
+        int v7;
+        if (c >= '0' && c <= '9')
+            v7 = c - '0';
+        else if (c >= 'a' && c <= 'f')
+            v7 = c - 'W';         // 'a'..'f' -> 10..15
+        else if (c >= 'A' && c <= 'F')
+            v7 = c - '7';         // 'A'..'F' -> 10..15
+        else
+            return result;
+        result = (result << 4) + v7;
+        ++index;
+    }
+    return result;
+}
+
+//  sub_76F9E0 (0x76F9E0 - 0x76FADC): the 8-byte encoded-date record splice.
+//  [remaining stub] the full splice chain (sub_7696A0 / sub_76F380 /
+//  sub_769A40 / sub_769AD0 / sub_767A00 / sub_4BA910 / sub_76D7E0 / sub_76EB50 /
+//  sub_76F000 / sub_76D210 / sub_7678E0 / sub_769970 / sub_76E8A0) is out of
+//  scope -- as in the other deep helpers, it degrades to a no-op. The caller
+//  (the walk below) is unreachable in this build (the LHXML parse is a stub,
+//  so the root section is never found), so it is never reached.
+static void *XmlEncodedDateSplice(void *cpd, const void *date)
+{
+    (void)cpd;
+    (void)date;
+    return 0;
+}
+
 // sub_7654B0 (0x7654B0 - 0x7657E2): parse the marketplace offer data
 //
 //  int CPackageDataLoadOfferData(void *obj)
@@ -3267,10 +3362,108 @@ static int CPackageDataLoadOfferData(void *obj)
         result = 128;
         goto done2;
     }
-    // [remaining stub] the "offer" item walk (sub_17DC640 / sub_17DC140 /
-    // XmlReadAttrInterned (sub_17DC4B0) / sub_1A00C80 / sub_76F9E0) is
-    // unreachable in this build
-    // (the LHXML parse is a stub, so the root section is never found).
+    // The "offer" item walk. Each match reads the offerId / packageCollection /
+    // licenseMask attributes, resolves the two date strings (the offerId date
+    // and the licenseMask date), splices an 8-byte encoded-date record into the
+    // CPackageData+0x9C list, and advances the stream.
+    int v16 = 0;     // the attribute-failure marker (dead in this build)
+    (void)v16;
+    if (XmlCheckCurrentSection(&stream) != 0)
+    {
+        do
+        {
+        const char *nodeName = XmlCurrentNodeName(&stream);
+        if (nodeName == 0)
+            nodeName = "";
+        DWORD nodeNameHandle = 0;
+        InternXmlString(&nodeNameHandle, nodeName);
+
+        // Intern the empty string three times (the original does this before
+        // the attribute reads -- the out handles are reused by the reads).
+        // The first out is the read-out handle (released in the teardown).
+        DWORD emptyHandle0 = 0, emptyHandle1 = 0, emptyHandle2 = 0, emptyHandle3 = 0;
+        InternXmlString(&emptyHandle0, "");
+        InternXmlString(&emptyHandle1, "");
+        InternXmlString(&emptyHandle2, "");
+        fileHandle = emptyHandle0;
+
+        // Resolve the current node's interned handle through the shared slot.
+        const char *attrValue = ResolveXmlString(&nodeNameHandle);
+        if (attrValue == 0)
+            attrValue = "";
+        F3SharedBuffer *slotCurrent = 0;
+        SetSharedSlot(&slotCurrent, attrValue, 0xFFFFFFFF);
+
+        // The "offer" match: the resolved node name matches the "offer"
+        // slot (either pointer-equal, or the same length + string).
+        F3SharedBuffer *offerSlot = g_dword_1DC4A94;
+        int v5 = 0;
+        if (offerSlot == slotCurrent)
+            v5 = 1;
+        else if (offerSlot != 0 && slotCurrent != 0
+                 && offerSlot->length == slotCurrent->length
+                 && SpeechBankStrCompare(offerSlot->data, slotCurrent->data) == 0)
+            v5 = 1;
+        ReleaseSharedSlot(&slotCurrent);
+
+        if (v5
+            && XmlReadAttrInterned(&stream, GetSlotString(&g_dword_1DC4A98),
+                                   &emptyHandle2) != 0
+            && XmlReadAttrInterned(&stream, GetSlotString(&g_dword_1DC4A9C),
+                                   &emptyHandle3) != 0
+            && XmlReadAttrInterned(&stream, GetSlotString(&g_dword_1DC4AA0),
+                                   &emptyHandle1) != 0)
+        {
+            // offerId (the first attribute read): resolve + hex-parse (the
+            // offerId date), and stash the 8-byte encoded-date record.
+            const char *offerId = ResolveXmlString(&emptyHandle2);
+            if (offerId == 0)
+                offerId = "";
+            F3SharedBuffer *offerIdSlot = 0;
+            SetSharedSlot(&offerIdSlot, offerId, 0xFFFFFFFF);
+            DWORD date1 = (DWORD)XmlSlotHexParse(&offerIdSlot);
+            ReleaseSharedSlot(&offerIdSlot);
+            DWORD record[2] = { date1, 0x4D53090A };   // the encoded-date record
+
+            // licenseMask (the third attribute read): resolve + hex-parse.
+            const char *licenseMask = ResolveXmlString(&emptyHandle1);
+            if (licenseMask == 0)
+                licenseMask = "";
+            F3SharedBuffer *licenseSlot = 0;
+            SetSharedSlot(&licenseSlot, licenseMask, 0xFFFFFFFF);
+            DWORD date2 = (DWORD)XmlSlotHexParse(&licenseSlot);
+            ReleaseSharedSlot(&licenseSlot);
+
+            // packageCollection (the second attribute read): resolve + set the
+            // packageCollection slot, take a reference, and splice.
+            const char *packageCollection = ResolveXmlString(&emptyHandle3);
+            if (packageCollection == 0)
+                packageCollection = "";
+            F3SharedBuffer *collectionSlot = 0;
+            SetSharedSlot(&collectionSlot, packageCollection, 0xFFFFFFFF);
+            F3SharedBuffer *collectionRef = 0;
+            RefSharedSlot(&collectionRef, &collectionSlot);
+
+            // The splice: target = this + 0x9C, date = the 8-byte record.
+            DWORD *spliceResult = (DWORD *)XmlEncodedDateSplice((char *)obj + 0x9C, &record);
+            if (spliceResult != 0)
+            {
+                // The licenseMask slot is copied into the splice record and
+                // the packageCollection date is stored at +4.
+                CopySharedSlot((F3SharedBuffer **)spliceResult, &collectionRef);
+                *(DWORD *)((char *)spliceResult + 4) = date2;
+            }
+            ReleaseSharedSlot(&collectionRef);
+            ReleaseSharedSlot(&collectionSlot);
+        }
+        else
+        {
+            v16 = 128;    // the attribute-failure marker
+        }
+        ((int (__thiscall *)(F3XmlStream *))XmlAdvance)(&stream);
+        } while (XmlCheckCurrentSection(&stream) != 0);
+    }
+    ((int (__thiscall *)(F3XmlStream *))XmlAdvance)(&stream);
 done2:
     if (fileData != 0)
         F3CallVtable((void *)fileData, 2);         // the file block Release

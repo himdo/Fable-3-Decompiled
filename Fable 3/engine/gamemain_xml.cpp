@@ -388,7 +388,7 @@ extern char OpenXmlFile(F3XmlStream *obj, const char *fileName)
 
 // sub_17E4350 (0x17E4350 - 0x17E438A): resolve an interned XML string handle
 // (defined after the table-array globals and InternXmlString below)
-static const char *ResolveXmlString(DWORD *handle);
+extern const char *ResolveXmlString(DWORD *handle);
 
 
 //  SearchXmlSection  (0x17DC2E0 - 0x17DC39C)  -- search a section / element
@@ -1468,7 +1468,7 @@ extern void InternXmlString(DWORD *outHandle, const char *src)
 // selects the table struct in the global table-array, the low 24 bits the bucket
 // index inside that table's buffer; the returned pointer is the string bytes in
 // the node (node[0] is the counted length, so the string starts at node + 4).
-static const char *ResolveXmlString(DWORD *handle)
+extern const char *ResolveXmlString(DWORD *handle)
 {
     if (g_byte_1E2C730 == 0)
     {

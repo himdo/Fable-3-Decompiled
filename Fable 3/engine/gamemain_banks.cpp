@@ -422,7 +422,7 @@ static void *FileDataInputStreamCtor(void *stream, void *legacyFile, int size)
 // is implemented
 // here -- its deep dispatch chain (BuildWideLoadBlock -- implemented, with its
 // deep stream-object chain sub_1893DA0 [remaining stub] / StreamBufferRead /
-// sub_19230E0 / sub_1913F40 / sub_1913690 / sub_1912E10 / sub_19124C0 / sub_5493E0)
+// ReadMarkerFloat / WideLoadElementDispatch / WideLoadElementDispatch2 / sub_1912E10 / WideLoadElementDispatch3 / OwnerListDestroy)
 // keeps the stream-consuming path dormant.  The stream-object finalize
 // step (FileDataInputStreamDtor, 0x18917A0) is implemented.  The stream object is
 // local and discarded at the end of
@@ -1884,7 +1884,7 @@ static char SpeechBankFlagRead(void) { return g_byte_1C86C50; }
 // SpeechBankStrCompare (0x403F10, formerly sub_403F10) -- the generic byte-wise
 // C string compare: 0 equal / -1 less / 1 greater (signed 8-bit bytes
 // compared pairwise, length is not part of the comparison).
-static int SpeechBankStrCompare(const char *a1, const char *a2)
+extern int SpeechBankStrCompare(const char *a1, const char *a2)
 {
     while (1)
     {

@@ -106,7 +106,7 @@ static void *SubNodeRightmost(void *node)
 //  the parent chain (+0x04) up until the first ancestor that is not a right
 //  child (or the sentinel).
 // ============================================================
-static void SubNodeIterNext(void *iter)
+void SubNodeIterNext(void *iter)
 {
     if (*(void **)iter == 0)
         F3InvalidParam();
@@ -228,7 +228,7 @@ static void SubNodeRotateRight(void *obj, void *x)
 //  free the +0x10 object and the node itself, then advance to the node's
 //  left child (+0x00) and repeat.  Stops (without freeing) at the sentinel.
 // ============================================================
-static void SubNodeFreeSubtree(void *obj, void *node)
+void SubNodeFreeSubtree(void *obj, void *node)
 {
     for (;;)
     {

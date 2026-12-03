@@ -162,7 +162,7 @@ static void NameMapRotateRight(void *obj, void *x)
 // node is its ancestor's right child.  `__invalid_parameter_noinfo`
 // fires on a null tag or a sentinel node.  [NOT byte-identical]
 // placement-dependent + the E8 call to __invalid_parameter_noinfo.
-static void NameMapIterNext(void *iter)
+void NameMapIterNext(void *iter)
 {
     char *it = (char *)iter;
     if (*(void **)it == 0)
@@ -206,14 +206,15 @@ static void NameMapIterNext(void *iter)
 // wide-string payload first), then continues on the left child,
 // until the sentinel.  [NOT byte-identical] placement-dependent +
 // the E8 calls to itself, LHFree, and the global heap slot.
-static void NameMapFreeSubtree(void *obj, void *node)
+void NameMapFreeSubtree(void *obj, void *node)
 {
+    char *n = (char *)node;
     for (;;)
     {
-        char *n = (char *)node;
         if (*(BYTE *)(n + 0x2D) != 0)           // sentinel
             break;
-        NameMapFreeSubtree(obj, *(void **)(n + 8));   // right subtree
+        char *left = (char *)*(void **)n;       // the left child (read before the free)
+        NameMapFreeSubtree(obj, *(void **)(n + 8));   // right subtree (recursive)
         // Destroy the in-tree wide-string payload.
         if (*(DWORD *)(n + 0x28) >= 8u)         // heap buffer
             LHFree(*(void **)(n + 0x14));
@@ -221,7 +222,7 @@ static void NameMapFreeSubtree(void *obj, void *node)
         *(DWORD *)(n + 0x24) = 0;               // len  = 0
         *(WORD *)(n + 0x14) = 0;                // buffer low word = 0
         LHFree(n);
-        node = *(void **)n;                     // left child
+        n = left;
     }
 }
 

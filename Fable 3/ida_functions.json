@@ -65301,7 +65301,7 @@
     },
     "0x005493e0": {
       "size": 114,
-      "name": "sub_5493E0"
+      "name": "OwnerListDestroy"
     },
     "0x00549460": {
       "size": 76,
@@ -73977,7 +73977,7 @@
     },
     "0x00576de0": {
       "size": 140,
-      "name": "sub_576DE0"
+      "name": "CollectionRangePopulate"
     },
     "0x00576e70": {
       "size": 73,
@@ -74005,7 +74005,7 @@
     },
     "0x00577160": {
       "size": 235,
-      "name": "sub_577160"
+      "name": "CollectionRangePopulateWorker"
     },
     "0x00577280": {
       "size": 71,

@@ -35,6 +35,17 @@ void *NameMapEraseRange(void *obj, void *out, void *bound0, void *start,
                         void *bound1, void *end);
 
 
+// sub_5AC850 (0x5AC850 - 0x5AC8B3) -- the MSVC debug _Rb_tree in-order
+// successor iterator advance (thiscall; the iterator pointer on the stack).
+// Advances the `{tag, node}` iterator's node word (+4) to its in-order
+// successor: the leftmost of the right subtree when the right child is a
+// real node, else walking up from the node while the current node is its
+// ancestor's right child.  `__invalid_parameter_noinfo` fires on a null tag
+// (F3InvalidParam); a sentinel node throws std::out_of_range.  Exposed for
+// the bank-container member-sync replay (SyncNameMapCollection, 0x720010).
+void NameMapIterNext(void *iter);
+
+
 // sub_5AA8F0 (0x5AA8F0 - 0x5AA923) -- the +0x94 name-map tree object init
 // (the SubNode tree's sibling, the bank container's u32 -> wide-string
 // name table).  thiscall + `retn 8` = 2 stack args (the two capacity
@@ -50,3 +61,12 @@ void *NameMapEraseRange(void *obj, void *out, void *bound0, void *start,
 void *InitNameMapTree(void *obj);
 
 #endif  // F3_NAMEMAP_H
+
+// sub_5AC5C0 (0x5AC5C0 - 0x5AC627) -- the recursive free-subtree (the
+// thiscall idiom: the tree object in ECX, the root node on the stack).
+// Walks the right child: frees each non-sentinel node (destroying the in-tree
+// wide-string payload first), then continues on the left child, until the
+// sentinel node (the RB head self-loop).  Exposed for the +0x94 member-sync
+// replay (SyncNameMapMemberReplay, 0x72BA90), whose preamble frees the whole
+// tree and self-loops the sentinel.
+void NameMapFreeSubtree(void *obj, void *node);

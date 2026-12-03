@@ -1573,7 +1573,7 @@ static void BankStringGrowInsert(void *coll, int a2, void *Source, int a4, void 
 //  and the out byref is published via BankStringVerifyCursor.  The original
 //  is __thiscall; here a plain free function.  [NOT byte-identical]
 //  placement-dependent (the E8 calls).
-static DWORD BankStringInsertWorker(void *coll, void **a2, DWORD a3, DWORD Source, DWORD a5)
+extern DWORD BankStringInsertWorker(void *coll, void **a2, DWORD a3, DWORD Source, DWORD a5)
 {
     DWORD *o = (DWORD *)coll;
     DWORD start = o[3];
@@ -1648,7 +1648,7 @@ static DWORD InsertBankString(void *obj, void **a2)
 //  a plain free function.  [NOT byte-identical] placement-dependent (the E8
 //  calls to LHAlloc / InsertBankString) and refs the __security_cookie
 //  prologue.
-static void *CreateBankStringElement(void *obj)
+extern void *CreateBankStringElement(void *obj)
 {
     void *element = LHAlloc(16);
     if (element != 0)

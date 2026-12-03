@@ -425,7 +425,7 @@ extern int EntitySubObject(void *obj)
 //  InitializeCriticalSection / GetNetManager / PauseDebugRegisterPacket).
 //
 //  The pause-debug instance is a 0xA8-byte object, built on first use by
-//  GetPauseDebugInstance (sub_67E460): two -1 owner words, the shared slot
+//  GetPauseDebugInstance: two -1 owner words, the shared slot
 //  at +0x08, the wide slot at +0x50, the critical section at +0x34, the 1.0f
 //  floats at +0x5C / +0x60, the byte flags at +0x54..+0x5A, the linked
 //  owner block at +0x68 (a 4-byte owner block holding &obj+0x68, plus a 24-byte

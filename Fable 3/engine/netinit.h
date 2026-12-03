@@ -145,4 +145,17 @@ DWORD *CNetLuaEventManagerListReset(void *obj);
 // this map and calls the factory. See the implementation in netinit.cpp.
 void RegisterNetStateFactoryRegs(void);
 
+// void EnsureCNetLiveSystemInstalled(void)  (the one-time lazy CNetLiveSystem
+// ctor + atexit teardown -- the "install once" block shared by InitNetworking
+// (0x6A7210) and the multi-player pause-send handler
+// (NetOtherPlayerUIPause, 0x684710).  When the 0x1DBE280 one-time flag is
+// clear, it sets bit 0, constructs the global CNetLiveSystem (the stubbed
+// ctor below) and registers the atexit teardown (CNetLiveSystemAtExit).
+void EnsureCNetLiveSystemInstalled(void);
+
+// 0x1DBDDA8 - the global CNetLiveSystem (spans 0x1DBDDA8..0x1DBE280; the
+// ctor / dtor touch up through +0x4D7).  Exposed read-only-ish (the pause
+// handler fills a shared text slot from the +0x2D1 text / the +0x3A0 flag).
+extern BYTE g_CNetLiveSystem[0x4D8];
+
 #endif  // F3_NETINIT_H

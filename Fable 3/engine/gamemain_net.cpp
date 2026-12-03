@@ -99,6 +99,13 @@ static void *g_CNetStopFMVPacketVtable[6] = { 0 };   // NTools::CNetStopFMVPacke
 
 static void *g_CApplicationPacketVtable[6] = { 0 };   // NTools::CApplicationPacket::`vftable'
 
+// Placeholder for the CGameModePauseDebug vftable (original VA 0x1AF2C00)
+// that the pause-debug instance ctor (PauseDebugCtor)
+// stores into a freshly constructed object. Zeroed, like the other
+// placeholder vtables in this build; the teardown dispatch through it is
+// dead in this build.
+static void *g_CGameModePauseDebugVtable[16] = { 0 };   // CGameModePauseDebug::`vftable'
+
 
 // PauseDebugDNameNodeCtor (0x1898300 - 0x189830F) -- DNameNode::DNameNode
 // the 8-byte base ctor: store the base CBaseTrackingPointer vftable, zero the
@@ -283,8 +290,8 @@ static void PauseDebugA1A530(void *pm, unsigned int id, DWORD *lock, DWORD *obj1
 // documented safe deviation: the original reads [esi+60h] unconditionally
 // (the original game always has a live packet manager), so this build guards
 // it (the packet manager is 0, so no packets are ever delivered).
-static DWORD PauseDebugRegisterPacket(void *pm, int id, void *lock,
-                                      void *callback, void *recv, void *ser)
+extern DWORD PauseDebugRegisterPacket(void *pm, int id, void *lock,
+                                     void *callback, void *recv, void *ser)
 {
     DWORD result = (DWORD)lock;
     if ((unsigned short)id < 0xFE || callback == 0)
@@ -969,7 +976,7 @@ static void *GetPauseDebugInstance(void)
 
 
 
-// sub_67D070 (0x67D070 - 0x67D078) -- thiscall: sets *(this + 0x59) = a2 and
+// TurnOnPauseArmed  (0x67D070 - 0x67D078)  -- thiscall: sets *(this + 0x59) = a2 and
 // returns a2.
 static int TurnOnPauseArmed(void *obj, int a2)
 {
@@ -996,14 +1003,29 @@ static int SendPauseGamePacket(void *obj, int a2, int a3) { (void)obj; (void)a2;
 static int SendPausedState(void *obj) { (void)obj; return 0; }
 
 
+// sub_E5F9D0 (0xE5F9D0 - 0xE5FA95) -- the CGameModePause base ctor step:
+// sets the CGameModeBase vftable, calls sub_67F8C0 (a 2-arg helper),
+// installs the CGameModePause vftable, zeros +0x24, allocates the +0x28
+// sub-object (LHAlloc(4); the alloc's 4 bytes store &(this+0x28) on
+// success, eax = 0 on failure, stored at +0x28), zeroes +0x34/+0x38/+0x3C,
+// builds the +0x14 record via sub_C0E820 through the sub_6E6F60 setter
+// chain, and returns this.  [STUB] the three helper callees (sub_67F8C0 /
+// sub_C0E820 / sub_6E6F60) are unimplemented; out of scope for this pass.
+static void *CGameModePauseCtor(void *obj) { (void)obj; return obj; }
+
+
 // sub_6E4720 (0x6E4720 - 0x6E4739) -- the pause-debug instance ctor step:
-// leaves +0x40 / +0x41 zeroed and installs the CGameModePauseDebug vftable.
-// Its CGameModePause ctor call (sub_E5F9D0) is unimplemented [STUB].
+// calls the CGameModePause base ctor (sub_E5F9D0), leaves +0x40 / +0x41
+// zeroed, installs the CGameModePauseDebug vftable, and returns this (obj).
+// [NOT byte-identical] placement-dependent (relative E8 call to the
+// CGameModePause base ctor) and refs the high-VA CGameModePauseDebug
+// vftable (0x1AF2C00, an opaque marker placeholder here).
 static void *PauseDebugCtor(void *obj)
 {
+    CGameModePauseCtor(obj);
     ((char *)obj)[0x40] = 0;
     ((char *)obj)[0x41] = 0;
-    *(DWORD *)obj = 0;   // [STUB] the CGameModePauseDebug vftable is not modelled
+    *(DWORD *)obj = (DWORD)g_CGameModePauseDebugVtable;
     return obj;
 }
 
@@ -1181,9 +1203,21 @@ static int EntityInstanceTeardown(DWORD *obj, DWORD *local)
 }
 
 
-// sub_61FF10 (0x61FF10 - 0x61FF4B) -- the thunk-record release: decrement the
-// thunk block's refcount; at zero, call the release fn (vtable[0](context, 1))
-// and LHFree the block; zero both words of the local.  Returns the LHFree result.
+//  PauseDebugThunkRelease  (0x61FF10 - 0x61FF4C)  -- the thunk-record release
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  InterlockedDecrement IAT slot (0x01AD52FC) and to LHFree (0x1A032C0),
+//  plus the thiscall-with-ECX-param shape).
+//
+//  long PauseDebugThunkRelease(void **pair)  (pair = the {object, block} local;
+//  thiscall, this in ECX; plain retn)
+//
+//  The release side of the pause-debug thunk record (PauseDebugThunk): read
+//  the 12-byte block at *(this + 1); when non-null, InterlockedDecrement the
+//  block's refcount; at zero, invoke the block's release fn (PauseDebugRelease:
+//  cdecl, 1 stack arg, handler(arg)) and LHFree the block.  Then zero both
+//  words of the local and return the decrement result (the LHFree tail-call is
+//  void in this build, so the result stays the zero-decrement result, not a
+//  garbage free-member return value).
 static DWORD PauseDebugThunkRelease(DWORD *obj)
 {
     DWORD result;
@@ -1382,35 +1416,288 @@ static int SubObjListMatch(int obj, DWORD compareObj, DWORD *out)
 }
 
 
-// sub_684710 (0x684710 - 0x68499E) -- the "other player looking at UI"
-// pause-send handler (thiscall + retn 4): set *(this + 0x98) = 1 and clear
-// *(this + 0x16A); when the +0x11C counter is clear, run the 654-byte
-// shared-string build + pause teardown, then increment the counter.
-// [STUB] the teardown body (the PauseDebugThunk / sub_9EDDB0 / sub_C2B4E0 /
-// sub_C2B090 shared-string build + the CNetLiveSystem install + ~20
-// unimplemented helpers) is out of scope -- the observable byte writes and
-// the counter increment are preserved; the body is a documented no-op.
-// Returns 0 (the original is void; the result is discarded by this build's
-// caller).
+// ============================================================
+//  sub_673ED0 / sub_658EE0 / sub_658F20 / sub_9F6DF0  -- the small thiscall
+//  field readers the "other player looking at UI" teardown drives.
+//  Each is a 7-byte thiscall field read (no calls, no jumps):
+//  sub_673ED0 reads the +0x24 slot of the VM core's +0x0C sub-object
+//  (*(*(this + 0x0C) + 0x24)); sub_658EE0 reads the +0x1C slot of the
+//  sub-object at (this + 4); sub_658F20 reads the +0x24 slot of the same
+//  sub-object; sub_9F6DF0 reads the +0x1364 field minus one.  [NOT
+//  byte-identical] placement-dependent reimplementation.
+// ============================================================
+static int VmCoreSlot0x24(int core)
+{
+    if (core == 0) return 0;
+    return (int)*(DWORD *)(*(DWORD *)(core + 0x0C) + 0x24);
+}
+
+static int SubObjSlot1C(int obj)
+{
+    if (obj == 0) return 0;
+    return (int)*(DWORD *)(*(DWORD *)(obj + 4) + 0x1C);
+}
+
+static int SubObjSlot0x24(int obj)
+{
+    if (obj == 0) return 0;
+    return (int)*(DWORD *)(*(DWORD *)(obj + 4) + 0x24);
+}
+
+static int PausedFieldMinusOne(int obj)
+{
+    if (obj == 0) return 0;
+    return (int)*(DWORD *)(obj + 0x1364) - 1;
+}
+
+//  sub_9EE3E0 / sub_9EE420 (0x9EE3E0 - 0x9EE43C / 0x9EE420 - 0x9EE47C) --
+//  the two VM-state-driven field readers the teardown uses to fill the
+//  +0x114 / +0x15C integer fields.  Both share one body (56 bytes): read
+//  v1 = *(this + 4) (only passed to the vtable dispatch), read
+//  KoreGetVMCore(), dispatch the VM core's vtable slot 6, and -- per the
+//  original's `if (vt6 != 0) return sub_9EE270(...)` (sub_9EE3E0) /
+//  `if (vt6 == 0) return sub_9EE270(...)` (sub_9EE420) -- either take the
+//  vtable-dispatch path ([STUB] sub_9EE270 -> 0) or, when the VM state byte
+//  is live, return VmCoreSlot1C(KoreGetVMCore()).  [STUB] sub_9EE270 (the
+//  0x9EE270 entity-chain walker, ~8 unimplemented callees) is not
+//  implemented here -- it is documented as a no-op returning 0.
+static int VmCoreSlot9EE3E0Or420(int obj, int first)
+{
+    (void)obj;
+    int core = KoreGetVMCore();
+    int vt6 = (core != 0) ? ((int (__thiscall *)(int))(*(DWORD *)core + 24))(core) : 0;
+    if (first ? (vt6 != 0) : (vt6 == 0))
+        return 0;                 // [STUB] sub_9EE270 -- the unimplemented entity-chain walker
+    if (VMStateByte() == 0)
+        return 0;
+    core = KoreGetVMCore();
+    return VmCoreSlot1C(core);
+}
+
+//  sub_C2B4E0 (0xC2B4E0 - 0xC2B4F1) -- the pause-debug UI-object ctor
+//  (thiscall).  [STUB] the real ctor walks sub_67F8C0 (the string builder) +
+//  sub_C0E820 / sub_6E6F60 x4 (the per-list slot construction) -- all
+//  unimplemented here.  The observable effects are the vftable store, the
+//  zeroing of +0x24 / +0x28 / +0x2C and the +0x30 "armed" byte = 1, which
+//  are reproduced verbatim.
+// The placeholder vtable's slot 0 (the deleting destructor) -- a no-op so the
+// PauseDebugRelease dispatch through it is harmless when the block is actually
+// released (only when the VM is absent and the teardown was skipped, since the
+// original's teardown path keeps the block refcount at 1 and leaks it instead).
+static void __cdecl PauseDebugUIDeletingDtor(int freeIt) { (void)freeIt; }
+static void *g_PauseDebugUIVtable[8] = { (void *)PauseDebugUIDeletingDtor, 0, 0, 0, 0, 0, 0, 0 };
+
+static DWORD PauseDebugUICtor(DWORD *obj)
+{
+    *obj = (DWORD)g_PauseDebugUIVtable;
+    *(DWORD *)((char *)obj + 36) = 0;
+    *(BYTE *)((char *)obj + 40) = 0;
+    *(DWORD *)((char *)obj + 44) = 0;
+    *(BYTE *)((char *)obj + 48) = 1;
+    return (DWORD)obj;
+}
+
+//  sub_1A00310 (0x1A00310 - 0x1A00373) -- the wide-slot ctor (thiscall).
+//  [STUB-lite] reproduces the observable effects: null the slot, bump the
+//  wide live-slot counter (g_WideSlotCount), and -- when the wide string is
+//  non-empty -- store a fresh wide block built from the string (the -1
+//  auto-count case, SharedBlockFromWide).  The old-block-release branch of
+//  the original (the `*this != 0` test after the null-store) is dead at this
+//  point -- the slot is always 0.
+static F3SharedBuffer **WideSlotCtor(F3SharedBuffer **slot, const WCHAR *wide)
+{
+    *slot = 0;
+    InterlockedIncrement(&g_WideSlotCount);
+    if (wide != 0 && wide[0] != 0)
+        *slot = SharedBlockFromWide(wide, -1);
+    return slot;
+}
+
+//  sub_B73320 (0xB73320 - 0xB73353) -- fill the slot with the CNetLiveSystem's
+//  +0x2D1 text (when the +0x3A0 dword flag is set) or the empty string.
+//  [STUB-lite] the flag/text read is faithful (against the live CNetLiveSystem
+//  global); the slot is stored via the implemented SetSharedSlot.
+static F3SharedBuffer **LiveSystemTextSlot(F3SharedBuffer **slot)
+{
+    if (*(DWORD *)(g_CNetLiveSystem + 0x3A0) != 0)
+        SetSharedSlot(slot, (const char *)(g_CNetLiveSystem + 0x2D1), -1);
+    else
+        SetSharedSlot(slot, "", -1);
+    return slot;
+}
+
+//  sub_684710 (0x684710 - 0x68499E) -- the "other player looking at UI"
+//  pause-send handler (thiscall + retn 4): set *(this + 0x98) = 1 and clear
+//  *(this + 0x16A); when the +0x11C counter is clear, run the shared-string
+//  build + pause teardown, then increment the counter.
+//  [NOT byte-identical] placement-dependent (relative E8 calls + high-VA
+//  refs) -- C++ reimplementation.
+//
+//  The teardown body (the pause-UI object build + the pause-debug thunk
+//  record + the entity-instance teardown + the thunk-block release + the
+//  paused-state text build + the CNetLiveSystem install + the wide-slot
+//  publish + the two VM-state fields) is implemented against the real
+//  helpers where they exist: PauseDebugThunk / PauseDebugThunkRelease /
+//  EntityInstanceTeardown / SharedSlotToWide / AssignSharedSlotWide /
+//  ReleaseSharedSlot(Wide) / SharedBlockFromWide / SetSharedSlot / the
+//  CNetLiveSystem install.  The remaining sub-steps are documented [STUB]s
+//  (the shared-string format step sub_7D65B0, the UI-rearm step sub_9EDDB0,
+//  the VM-sub-object step sub_9EDE10, the wide-text substitution step
+//  sub_1A00810, the "Global Layer"/"Level Layer" teardown step sub_AB54F0,
+//  the per-teardown-field reader chain's unimplemented leaf sub_9EE270, the
+//  CNetLiveSystem-registration step sub_BBD2E0 (result discarded), the
+//  dword_1DC2558 read step sub_7D4090 (result discarded)).  In this build the
+//  pause handler is never invoked (the multi-player pause worker callback is
+//  dead code) and the VM core is absent, so the teardown's entity-instance /
+//  text-substitution steps are skipped via null-guards -- the observable byte
+//  writes (+0x98 / +0x16A / +0x114 / +0x15C / +0x118) and the counter
+//  increment are preserved.
 static int NetOtherPlayerUIPause(int obj, int a2)
 {
-    (void)a2;
     BYTE *o = (BYTE *)obj;
     if (o == 0)
         return 0;
-    o[0x98] = 1;
-    o[0x16A] = 0;
+
+    *(BYTE *)(o + 0x98) = 1;
+    *(BYTE *)(o + 0x16A) = 0;
+
     DWORD count = *(DWORD *)(o + 0x11C);
     if (count != 0)
     {
         *(DWORD *)(o + 0x11C) = count + 1;
         return 0;
     }
-    // [STUB] the big teardown body -- no-op
+
+    // ---- the teardown body (counter == 0) ------------------------------
+    DWORD thunkPair[2] = { 0, 0 };      // the thunk-local {obj, release block} pair
+    F3SharedBuffer *outWideSlot = 0;     // the wide-slot out (the original var_14)
+    F3SharedBuffer *textSlot = 0;        // the ANSI text slot (the original SubStr)
+    DWORD uiObj = 0;
+
+    // the pause-debug UI-object build (sub_C2B4E0 -- the "other player looking
+    // at UI" UI object whose vtable slot 5 the entity teardown dispatches).
+    DWORD *ui = (DWORD *)LHAlloc(52);
+    if (ui != 0)
+        uiObj = PauseDebugUICtor(ui);
+    else
+        uiObj = 0;
+
+    // the thunk-record writer (sub_61FEC0): *pair = uiObj; when uiObj != 0,
+    // allocate the {1, releaseFn, uiObj} block and store it at pair[1].
+    PauseDebugThunk((DWORD *)thunkPair, (int)uiObj);
+
+    // the VM-state-driven entity teardown (the entity-instance chain).
+    int core = KoreGetVMCore();
+    if (core != 0)
+    {
+        int entity = VMEntityOfCore(core);
+        if (entity != 0 && ((DWORD *)entity)[1] != 0)
+            EntityInstanceTeardown((DWORD *)entity, thunkPair);
+    }
+
+    // the thunk-block release: decrement the block's refcount; on zero,
+    // invoke the release fn (block[1]) with the context (block[2]) and free it.
+    if (thunkPair[1] != 0)
+    {
+        DWORD block = thunkPair[1];
+        if (InterlockedDecrement((volatile LONG *)block) == 0)
+        {
+            DWORD *b = (DWORD *)block;
+            ((int (*)(int))b[1])(b[2]);
+            LHFree((void *)block);
+        }
+    }
+
+    // the pause-UI re-arm step (sub_9EDDB0 [STUB] -> 0 -- the VM-state gate is
+    // not live in this build; the slot stays clear and the second teardown
+    // block is never entered).  sub_9EDE10 (the VM sub-object step) is a
+    // documented [STUB] -- its result is discarded.
+    textSlot = 0;   // [STUB] sub_9EDDB0/sub_9EDE10 -- no effect
+
+    // the paused-state text (SetSharedSlot of the ANSI literal)
+    SetSharedSlot((F3SharedBuffer **)&textSlot,
+                  (a2 != 0) ? "TEXT_GUI_MULTI_PLAYER_OTHER_PLAYER_LOOKING_AT_UI"
+                            : "TEXT_GUI_MULTI_PLAYER_OTHER_PLAYER_PAUSED_GAME",
+                  -1);
+
+    // the wide-text build + publish into the +0x160 wide slot.
+    // sub_7D65B0 [STUB] -- the shared-format step is not implemented; the
+    // out slot is left empty, so the assignment drops any old block at
+    // +0x160 and leaves it 0 (the original assigns the localized text; the
+    // text content is lost here, documented).
+    outWideSlot = 0;
+    AssignSharedSlotWide((F3SharedBuffer **)(o + 0x160), &outWideSlot);
+    ReleaseSharedSlotWide(&outWideSlot);
+    ReleaseSharedSlot(&textSlot);
+
+    // the "%1" wide slot (sub_1A00310 -- the wide-slot ctor)
+    WideSlotCtor((F3SharedBuffer **)&textSlot, L"%1");
+
+    // the CNetLiveSystem one-time install (dword_1DBE280 / byte_1DBDDA8)
+    EnsureCNetLiveSystemInstalled();
+
+    // the CNetLiveSystem text -> wide slot (sub_B73320 + SharedSlotToWide).
+    // The slot is filled from the live CNetLiveSystem global (or the empty
+    // string when its flag is clear); the text is converted into the wide
+    // out slot.
+    LiveSystemTextSlot((F3SharedBuffer **)&thunkPair[0]);
+    outWideSlot = 0;
+    SharedSlotToWide((F3SharedBuffer **)&thunkPair[0], &outWideSlot);
+
+    // the wide-text substitution over the +0x160 slot (sub_1A00810) -- [STUB]
+    // (the "%1" substitution dance + the wide-slot block juggling is not
+    // implemented; the wide slot at +0x160 was assigned above and is left
+    // alone).
+
+    ReleaseSharedSlotWide(&outWideSlot);
+    ReleaseSharedSlot((F3SharedBuffer **)&thunkPair[0]);
+    ReleaseSharedSlotWide(&textSlot);
+
+    // the two VM-state-driven integer fields (+0x114 / +0x15C)
+    core = KoreGetVMCore();
+    if (core != 0)
+    {
+        int v16 = VmCoreSlot0x24(core);
+        int v17 = VmCoreSlot9EE3E0Or420(v16, 1);
+        if (v17 != 0)
+        {
+            int v18 = SubObjSlot1C(v17);
+            *(DWORD *)(o + 0x114) = PausedFieldMinusOne(v18);
+        }
+        else
+            *(DWORD *)(o + 0x114) = 0;
+
+        int v19 = KoreGetVMCore();
+        int v20 = VmCoreSlot0x24(v19);
+        int v21 = VmCoreSlot9EE3E0Or420(v20, 0);
+        if (v21 != 0)
+        {
+            int v22 = SubObjSlot1C(v21);
+            *(DWORD *)(o + 0x15C) = PausedFieldMinusOne(v22);
+        }
+        else
+            *(DWORD *)(o + 0x15C) = 0;
+
+        // sub_658F20 -> sub_AB54F0 (the +0x114/15C chain is already done):
+        // the "Global Layer"/"Level Layer" teardown step sub_AB54F0 is
+        // [STUB] -- ~35 unimplemented callees (sub_AB5320 / sub_AB36E0 /
+        // sub_AB1EF0 / sub_1A35CE0 / sub_11DD1C0 / ...) with its result
+        // discarded; skipped here.
+        (void)SubObjSlot0x24(VmCoreSlot1C(KoreGetVMCore()));
+        // sub_7D4090 / sub_BBD2E0 -- both results discarded; [STUB] no-ops.
+    }
+    else
+    {
+        *(DWORD *)(o + 0x114) = 0;
+        *(DWORD *)(o + 0x15C) = 0;
+    }
+
+    *(BYTE *)(o + 0x118) = 1;
+
+    // the counter increment (always, including the guarded-out teardown)
     ++*(DWORD *)(o + 0x11C);
     return 0;
 }
-
 
 // sub_6AEE30 (0x6AEE30 - 0x6AF266) -- the multi-player pause wait handler
 // (thiscall + retn 8): the 1078-byte "other player looking at UI / paused"
@@ -1561,6 +1848,30 @@ extern int MultiplayerPauseOnVMState(void)
 
 
 
+// PauseGameOnVMState  (0x61A330 - 0x61A407)  -- the VM-state-driven pause
+// worker callback installed on worker slot +0x25C (SetPauseGameOnVMState).
+// [NOT byte-identical] placement-dependent (relative E8 calls throughout) and
+// refs the high-VA VM-core global g_unk_1DBDD4C (via KoreGetVMCore) + the
+// high-VA one-shot flag byte_1DBD9E1 (0x1DBD9E1, kept static in
+// gamemain_mastering.cpp) -- C++ reimplementation.
+//
+// Gate: when VMStateByte() is non-zero, read the VM core's entity sub-object
+// step (KoreGetVMCore -> VMEntityOfCore -> EntitySubObject -> the vtable[1]
+// thiscall dispatch, ecx = the sub-object).  On the result-10 state: install
+// the one-time debug-handler instance (GetPauseDebugInstance) and set the
+// pause-armed byte (+0x59 = TurnOnPauseArmed) -- the pause path below.  On
+// any other result other than 2, when the one-shot release flag byte_1DBD9E1
+// is clear: release the previous pause-debug instance (LHAlloc(0x44) +
+// PauseDebugCtor + PauseDebugThunk {1, releaseFn, object} + EntityInstanceTeardown
+// (VMEntityOfCore -> EntityInstanceTeardown, result discarded) +
+// PauseDebugThunkRelease, InterlockedDecrement-to-zero -> release-fn -> LHFree)
+// and set the flag.  Results 2 / kept-flag paths return early.  Otherwise the
+// shared pause sequence runs: re-read the net manager twice
+// (j_GetNetManager_1 -> GetNetManager + NetManagerSlot10, +0x10) and tail-call
+// SendPauseGamePacket(slot, 1, 1) + SendPausedState(slot).  The worker callback
+// is stored at worker +0x25C via SetPauseGameOnVMState; it is never invoked in
+// this build (the worker's pump loop does not read the slot), so the function is
+// dead code here -- exercised only when the worker setters are wired up.
 extern int PauseGameOnVMState(void)
 {
     int result = VMStateByte();
@@ -1571,11 +1882,12 @@ extern int PauseGameOnVMState(void)
         int v2 = VMEntityOfCore(core);
         int v3 = EntitySubObject((void *)v2);
 
-        // The vtable[1] dispatch (the original calls it unconditionally).
-        // v3 is the real return of EntitySubObject (*(v4 + 8));
+        // The vtable[1] dispatch (thiscall: ecx = v3 -- the original does
+        // `mov ecx, eax; mov eax, [v3 + 4]; call eax`).  v3 is the real
+        // return of EntitySubObject (*(v4 + 8));
         // keep the null guard so the dispatch stays safe when the entity
         // build/validate failed (the original would null-deref on a null v3).
-        result = (v3 != 0) ? ((int (*)(int))((void **)v3)[1])(v3) : 0;
+        result = (v3 != 0) ? ((int (__thiscall *)(DWORD))(*(DWORD *)v3 + 4))(v3) : 0;
 
         if (result == 10)
         {
@@ -1617,7 +1929,7 @@ extern int PauseGameOnVMState(void)
     return result;
 }
 
-// sub_18FAC40 (0x18FAC40 - 0x18FACB9) -- the heap manager's audio-mixer
+// HeapManagerSetArmed  (0x18FAC40 - 0x18FACB9)  -- the heap manager's audio-mixer
 // "armed" level setter (thiscall, retn 4: the heap manager in ECX, the flag
 // byte on the stack).  Under the manager critical section (stru_20FC8AC),
 // when the byte at +0x79 differs from the flag: store it, recompute the
@@ -1662,7 +1974,7 @@ static void HeapManagerSetArmed(void *hm, int a2)
 }
 
 
-// sub_674660 (0x674660 - 0x674764) -- the VM-state pause step: resolve the
+// VMPauseCoreStep  (0x674660 - 0x674764)  -- the VM-state pause step: resolve the
 // VM core's sub-object release (SubObjSlot4 over *(*(core + 0x0C) + 0x1C),
 // SubObjSlotGetRelease over the resolved object), test its +0xAC flag bit 1
 // and +0x2C 0x20 mask, then -- on the pass -- read the +0xA8 dword (or
@@ -1686,8 +1998,8 @@ static int VMPauseCoreStep(int core)
 }
 
 
-// sub_67D090 (0x67D090 - 0x67D097) -- thiscall: sets *(this + 0x5A) = a2 and
-// returns a2.  The +0x5A-byte sibling of TurnOnPauseArmed (sub_67D070, +0x59),
+// PauseDebugArmedSet  (0x67D090 - 0x67D097)  -- thiscall: sets *(this + 0x5A) = a2 and
+// returns a2.  The +0x5A-byte sibling of TurnOnPauseArmed (+0x59),
 // installed on the pause-debug instance by ArmedPauseOnVMState.
 static int PauseDebugArmedSet(void *obj, int a2)
 {
@@ -1696,7 +2008,7 @@ static int PauseDebugArmedSet(void *obj, int a2)
 }
 
 
-// sub_6199C0 (0x6199C0 - 0x619A61) -- the third VM-state-driven worker callback
+// ArmedPauseOnVMState  (0x6199C0 - 0x619A61)  -- the third VM-state-driven worker callback
 // (registered on the worker at +0x264 via SetArmedPauseOnVMState).  The audio-armed /
 // window-placement sibling of the two pause callbacks above: when the worker
 // callback runs with a1 == 0, first arm the heap manager's audio-mixer level
@@ -1707,6 +2019,15 @@ static int PauseDebugArmedSet(void *obj, int a2)
 // the "arm" flag is clear, install the one-time pause-debug instance and set
 // its +0x5A flag to the arm flag (PauseDebugArmedSet) and return it; otherwise
 // return the GetWindowPlacement result.
+//
+// Signature note: IDA shows `char __usercall@<al>(int a1@<edi>, char a2)` --
+// the arm flag is a char stack argument (the original reads it with `mov bl,
+// [esp+38h+arg_0]`) and the int `a1@<edi>` is passed onward to VMPauseCoreStep
+// (its second arg, which the VMPauseCoreStep stub never reads).  This build
+// keeps the project convention for the four worker callbacks (a1 = the arm flag,
+// the result in EAX), and the worker callback is never invoked here, so the
+// a1@<edi> argument is accepted but unused -- same as PauseGameOnVMState /
+// MultiplayerPauseOnVMState / NetHeldCoopFailed.
 // [NOT byte-identical] placement-dependent (relative E8 calls throughout) and
 // refs the high-VA globals g_dword_2075ED8 (via GetHeapManager), g_unk_1DDC830
 // (via the VfsAllocCacheAlloc / VfsAllocCacheFinalize pair in
@@ -1715,12 +2036,12 @@ static int PauseDebugArmedSet(void *obj, int a2)
 extern int ArmedPauseOnVMState(int a1)
 {
     void *hm = GetHeapManager();
-    HeapManagerSetArmed(hm, a1 == 0);   // sub_18FAC40
+    HeapManagerSetArmed(hm, a1 == 0);   // HeapManagerSetArmed
 
     if (a1 == 0 && VMStateByte() != 0)
     {
         int core = KoreGetVMCore();
-        VMPauseCoreStep(core);   // sub_674660 -- [STUB]
+        VMPauseCoreStep(core);   // VMPauseCoreStep -- [STUB]
     }
 
     WINDOWPLACEMENT wndpl;
@@ -1734,8 +2055,8 @@ extern int ArmedPauseOnVMState(int a1)
 
     if (wndpl.showCmd != 2 || a1 == 0)
     {
-        // sub_67E460 + sub_67D090: install the pause-debug instance and set
-        // its +0x5A flag to the arm flag.
+        // GetPauseDebugInstance + PauseDebugArmedSet: install the pause-debug
+        // instance and set its +0x5A flag to the arm flag.
         PauseDebugArmedSet(GetPauseDebugInstance(), a1 == 0);
         return a1 == 0;
     }

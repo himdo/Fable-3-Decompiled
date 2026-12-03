@@ -311,6 +311,8 @@ extern const char *XmlFindAttrValue(DWORD *node, const char *name);
 
 extern void InternXmlString(DWORD *outHandle, const char *src);
 
+extern const char *ResolveXmlString(DWORD *handle);
+
 extern void InitIntOptionMap(F3OptionMap *obj, void *a2, void *a3);
 
 extern void InitFloatOptionMap(F3OptionMap *obj, void *a2, void *a3);
@@ -320,6 +322,8 @@ extern F3SharedBuffer **EngRefSharedSlot(F3SharedBuffer **dst, F3SharedBuffer **
 extern void DestroyOptionMaps(void *obj);
 
 extern const char *GetSlotString(F3SharedBuffer **slot);
+
+extern int SpeechBankStrCompare(const char *a1, const char *a2);
 
 extern DWORD *FindDetailOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot);
 
@@ -478,6 +482,9 @@ extern void *CreateGdbLoader(void);
 extern int LoadGlobalGdbFiles(void *loader);
 
 extern void *InitBankContainer(void *obj, int unused, int capacity);
+
+extern DWORD BankStringInsertWorker(void *coll, void **a2, DWORD a3, DWORD Source, DWORD a5);
+extern void *CreateBankStringElement(void *obj);
 
 extern void *RegisterManagerPlayer(void *mgr, const float *vec);
 
@@ -662,6 +669,17 @@ extern int MultiplayerPauseOnVMState(void);
 extern int PauseGameOnVMState(void);
 
 extern int ArmedPauseOnVMState(int a1);
+
+// PauseDebugRegisterPacket (0xA1AA30 - 0xA1AB5B) -- the pause-debug-instance
+// packet-callback registration on the net manager's packet manager (the
+// CNetManager +0x04 slot): the id/callback guard, the 1st DNameNode + the
+// {ser, recv} handler-pair area, the 2nd DNameNode + the shared-object
+// add-ref, the +0x60 fast-path / +0x58 compare gate, the PauseDebugRegisterCopy
+// + release sequence, then the two finalizers (whose return value is the
+// function's result).  Declared here so the NUI::CGUI activate dispatch
+// (CGuiActivate, slot 1 of g_CGuiVtable) can call it.
+extern DWORD PauseDebugRegisterPacket(void *pm, int id, void *lock,
+                                      void *callback, void *recv, void *ser);
 
 extern int NetHeldCoopFailed(void);
 

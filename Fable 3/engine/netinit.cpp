@@ -36,7 +36,7 @@ DWORD g_dword_1DC2554 = 0;   // 0x1DC2554
 // 0x1DBDDA8 - the global CNetLiveSystem (spans 0x1DBDDA8..0x1DBE280; the
 // ctor / dtor touch up through +0x4D7). The stubbed ctor / dtor below treat
 // it as a zeroed block with a placeholder vtable and the -1 session handle.
-static BYTE g_CNetLiveSystem[0x4D8] = { 0 };   // 0x1DBDDA8
+BYTE g_CNetLiveSystem[0x4D8] = { 0 };   // 0x1DBDDA8 (extern in netinit.h)
 
 // Placeholder vtables for the objects the (stubbed) ctors construct.
 static void *g_CNetLiveSystemVtable[8]       = { 0 };
@@ -141,6 +141,20 @@ static void CNetLiveSystemDtor(void *obj)
 static void __cdecl CNetLiveSystemAtExit(void)
 {
     CNetLiveSystemDtor((void *)g_CNetLiveSystem);
+}
+
+//  EnsureCNetLiveSystemInstalled  -- the one-time lazy CNetLiveSystem
+//  ctor + atexit teardown: sets bit 0 of the 0x1DBE280 flag (when clear),
+//  runs the stubbed ctor and registers the atexit hook.  Shared by
+//  InitNetworking (0x6A7210) and NetOtherPlayerUIPause (0x684710).
+void EnsureCNetLiveSystemInstalled(void)
+{
+    if ((g_dword_1DBE280 & 1) == 0)
+    {
+        g_dword_1DBE280 |= 1;
+        CNetLiveSystemCtor((void *)g_CNetLiveSystem);
+        atexit(CNetLiveSystemAtExit);
+    }
 }
 
 // ============================================================
@@ -702,12 +716,7 @@ int InitNetworking(void)
 
     // 4. One-time CNetLiveSystem construction + process-exit teardown, then
     //    the presence / notification init.
-    if ((g_dword_1DBE280 & 1) == 0)
-    {
-        g_dword_1DBE280 |= 1;
-        CNetLiveSystemCtor((void *)g_CNetLiveSystem);
-        atexit(CNetLiveSystemAtExit);
-    }
+    EnsureCNetLiveSystemInstalled();
     CNetLiveSystemNotifyInit((void *)g_CNetLiveSystem);
 
     // 5. Allocate + construct the 80-byte CNetManager, publish it as the
