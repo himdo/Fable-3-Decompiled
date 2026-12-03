@@ -156,7 +156,21 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `F3Vector4Init` | `sub_4171A0` | `0x4171A0 – 0x417277` | `Fable 3/engine/luavm.cpp:12420` (call site: luavm.cpp:12561) |
 
-| `SpeechBankRecordMountReloadDispatch` | `sub_42D3D0` | `0x42D3D0 – 0x42D366` | `Fable 3/engine/gamemain.cpp:12816` |
+| `SpeechBankRecordMountReloadDispatch` | `sub_42D3D0` (renamed) | `0x42D3D0 – 0x42D366` | `Fable 3/engine/gamemain_banks.cpp` |
+
+| `SpeechBankVectorInsert` | `sub_42E790` (renamed) | `0x42E790 – 0x42E803` | `Fable 3/engine/gamemain_banks.cpp` |
+
+| `SpeechBankVectorGrow` | `sub_42FD30` (renamed) | `0x42FD30 – 0x42FEF5` | `Fable 3/engine/gamemain_banks.cpp` |
+
+| `SpeechBankThrowVectorTooLong` | `sub_430EE0` (renamed) | `0x430EE0 – 0x430F6A` | `Fable 3/engine/gamemain_banks.cpp` |
+
+| `SpeechBankCopyRange` | `sub_432E10` (renamed) | `0x432E10 – 0x432E44` | `Fable 3/engine/gamemain_banks.cpp` |
+
+| `SpeechBankShiftRange` | `sub_432E70` (renamed) | `0x432E70 – 0x432EA3` | `Fable 3/engine/gamemain_banks.cpp` |
+
+| `SpeechBankFillRange` | `sub_432E50` (renamed) | `0x432E50 – 0x432E6E` | `Fable 3/engine/gamemain_banks.cpp` |
+
+| `SpeechBankFillN` | `sub_42E850` (renamed) | `0x42E850 – 0x42E87C` | `Fable 3/engine/gamemain_banks.cpp` |
 
 | `AudioBankVecAlloc` | not stated — likely `sub_4330B0` | `0x4330B0 – 0x4330BA` | `Fable 3/engine/luavm.cpp:10760` |
 
@@ -222,7 +236,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `SpeechBankRecordBuild` | `sub_56E2A0` | `0x56E2A0 – 0x56E323` | `Fable 3/engine/gamemain.cpp:8938` |
 
-| `RecordArrayAppend` | `sub_56FB30` | `0x56FB30 – 0x56FBA8` | `Fable 3/engine/gamemain.cpp:8739` |
+| `RecordArrayAppend` | `RecordArrayAppend` | `0x56FB30 – 0x56FBA8` | `Fable 3/engine/gamemain_gui.cpp:944` |
 
 | `BankCacheSlotReinit` | not stated — likely `sub_571BB0` | `0x571BB0 – 0x571BFF` | `Fable 3/engine/gamemain.cpp:9812` |
 
@@ -752,6 +766,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `AnimsBankMount` | `sub_61B730` | `0x61B730 – 0x61B851` | `Fable 3/engine/gamemain.cpp:8756` |
 
+| `SpeechBankMountCallback` | `SpeechBankMountCallback` | `0x18EC4D0 – 0x18EC5C7` | `Fable 3/engine/gamemain_gui.cpp:1286` |
+
 | `MountAnimsBank` | not stated — likely `sub_61B860` | `0x61B860 – 0x61B91A` | `Fable 3/engine/gamemain.cpp:9095` |
 
 | `SpeechBankRecordMountCallback` | `sub_61B920` | `0x61B920 – 0x61B981` | `Fable 3/engine/gamemain.cpp:10647` |
@@ -1022,7 +1038,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `NetClientWaitForPause` | `sub_6AEE30` | `0x6AEE30 – 0x6AF266` | `Fable 3/engine/gamemain.cpp:19059` |
 
-| `InitGuiObject` | not stated — likely `sub_6AFD50` | `0x6AFD50 – 0x6AFFD0` | `Fable 3/engine/gamemain.cpp:8065`<br>`Fable 3/engine/gamemain.cpp:8179` |
+| `InitGuiObject` | `InitGuiObject` | `0x6AFD50 – 0x6AFFD0` | `Fable 3/engine/gamemain.cpp:8065`<br>`Fable 3/engine/gamemain.cpp:8179` |
 
 | `SubObjListMatch` | `sub_6B6EC0` | `0x6B6EC0 – 0x6B6F5A` | `Fable 3/engine/gamemain.cpp:18999` |
 
@@ -1130,7 +1146,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `RegisterSpeechCallback` | not stated — likely `sub_719C80` | `0x719C80 – 0x719C9C` | `Fable 3/engine/gamemain.cpp:10208` |
 
-| `ReloadTextBookBank` | not stated — likely `sub_719CA0` | `0x719CA0 – 0x719D64` | `Fable 3/engine/gamemain.cpp:8461` |
+| `ReloadTextBookBank` | `ReloadTextBookBank` | `0x719CA0 – 0x719D64` | `Fable 3/engine/gamemain_gui.cpp:870` |
 
 | `RegisterBankContainer` | not stated — likely `sub_719D70` | `0x719D70 – 0x719D9D` | `Fable 3/engine/gamemain.cpp:8704` |
 
@@ -1152,7 +1168,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `SyncImplWithBankContainer` | not stated — likely `sub_7217B0` | `0x7217B0 – 0x721833` | `Fable 3/engine/gamemain.cpp:8661` |
 
-| `SyncReloadedEntryObject` | `sub_721840` | `0x721840 – 0x7218E1` | `Fable 3/engine/gamemain.cpp:8520` |
+| `SyncReloadedEntryObject` | `SyncReloadedEntryObject` | `0x721840 – 0x7218E1` | `Fable 3/engine/gamemain_gui.cpp:599` |
 
 | `ReloadBankContainerEntry` | not stated — likely `sub_721F60` | `0x721F60 – 0x72202A` | `Fable 3/engine/gamemain.cpp:8558` |
 
@@ -1486,7 +1502,9 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `VfsAllocTestFilterComponent` | not stated — likely `sub_15091F0` | `0x15091F0 – 0x1509207` | `Fable 3/engine/gamemain.cpp:14175` |
 
-| `VfsAllocCodecXwmaComponent` | not stated — likely `sub_150AFF0` | `0x150AFF0` (start only) | `Fable 3/engine/gamemain.cpp:14212` |
+| `VfsAllocCodecXwmaComponent` | `VfsAllocCodecXwmaComponent` | `0x150AFF0` (start only) | `Fable 3/engine/gamemain_audio.cpp` |
+
+| `CodecXwmaWorkerCallback` | `sub_150B110` (renamed) | `0x150B110 – 0x150B14F` | `Fable 3/engine/gamemain_audio.cpp` |
 
 | `CMapBaseCtor` | not stated — likely `sub_150C5A0` | `0x150C5A0` (start only) | `Fable 3/engine/gamemain.cpp:12601` |
 
@@ -1718,7 +1736,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `FileSubsysDtor` | `sub_1804620` | `0x1804620 – 0x18046C5` | `Fable 3/engine/gamemain.cpp:21238` |
 
-| `LookupBnk` | `sub_1806060` | `0x1806060 – 0x1806067` | `Fable 3/engine/gamemain.cpp:10012` |
+| `LookupBnk` | `LookupBnk` | `0x1806060 – 0x1806067` | `Fable 3/engine/gamemain_gui.cpp:979` |
 
 | `ScriptHashHasError` | `sub_180AF10` | `0x180AF10 – 0x180AF64` | `Fable 3/engine/luavm.cpp:9682` |
 
@@ -1887,6 +1905,9 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `RefCwdSlot` | not stated — likely `sub_18AEE10` | `0x18AEE10 – 0x18AEEE3` | `Fable 3/engine/gamemain.cpp:3048` |
 
 | `ChdirSlot` | not stated — likely `sub_18AFA80` | `0x18AFA80 – 0x18AFAFD` | `Fable 3/engine/gamemain.cpp:3119` |
+
+
+| `ResolvePathCore` | `sub_18AE050` (renamed) | `0x18AE050 – 0x18AE17D` | `Fable 3/engine/gamemain_path.cpp` |
 
 | `ResolvePathSlot` | `sub_18AFB90` | `0x18AFB90 – 0x18AFBF1` | `Fable 3/engine/gamemain.cpp:2656` |
 

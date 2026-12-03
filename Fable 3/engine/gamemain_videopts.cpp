@@ -860,7 +860,7 @@ extern long SaveVideoOptionsFile(F3VideoOptions *opts, F3SharedBuffer **pathSlot
 //  in a global slot (dword_2122DE4) with a live-wide-slot counter
 //  (dword_2075C4C) sitting next to g_Addend (0x02075C48). The resolver chain
 //  driven by sub_18B0F30 (sub_18AFB90 -> sub_18AF9D0 -> sub_18AEE10 /
-//  sub_19FFAB0 / sub_18AE050) initializes and consults that global. The
+//  sub_19FFAB0 / ResolvePathCore) initializes and consults that global. The
 //  functions below reproduce its observable effects.
 //
 //  Block conventions: a "wide" block's length field holds the wide char
