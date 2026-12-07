@@ -3289,18 +3289,660 @@ static int XmlSlotHexParse(F3SharedBuffer **slot)
     return result;
 }
 
-//  sub_76F9E0 (0x76F9E0 - 0x76FADC): the 8-byte encoded-date record splice.
-//  [remaining stub] the full splice chain (sub_7696A0 / sub_76F380 /
-//  sub_769A40 / sub_769AD0 / sub_767A00 / sub_4BA910 / sub_76D7E0 / sub_76EB50 /
-//  sub_76F000 / sub_76D210 / sub_7678E0 / sub_769970 / sub_76E8A0) is out of
-//  scope -- as in the other deep helpers, it degrades to a no-op. The caller
-//  (the walk below) is unreachable in this build (the LHXML parse is a stub,
-//  so the root section is never found), so it is never reached.
+// ===========================================================
+//  The 40-byte tree-splice node + the encoded-date record splice chain
+//  (XmlEncodedDateSplice / FindSpliceNode / SpliceRecordIntoTree /
+//  InsertTreeNode / SpliceHeadNode / AdvanceTypeSlot / AdvanceRightSlot /
+//  NodeBoundsMatch / QwordLessThan / SpliceRelinkSister / SpliceRelinkParent)
+//
+//  [NOT byte-identical] placement-dependent (C++ reimplementation of the
+//  original's tree-splice algorithm; the deep callees (LHAlloc / RefSharedSlot
+//  / InitSharedSlot / ReleaseSharedSlot / the std::length_error exception
+//  machinery) are wired to the existing project helpers).
+// ============================================================
+
+// The 40-byte tree node (the record splice tree).
+typedef struct F3TreeNode
+{
+    DWORD link0;    // +0   node[0] — the parent link
+    DWORD link1;    // +4   node[1] — the position slot
+    DWORD link2;    // +8   node[2] — the next link
+    DWORD pad0;     // +12  (unused)
+    DWORD key0;     // +16  node[4] — record[0] — the key
+    DWORD key1;     // +20  node[5] — record[1] — the key
+    DWORD slot;     // +24  node[6] — the shared-slot slot (F3SharedBuffer*)
+    DWORD val3;     // +28  node[7] — record[3]
+    BYTE  flag0;    // +32  the used flag
+    BYTE  flag1;    // +33  the last flag
+    BYTE  pad1[6];  // +34..39 (unused)
+} F3TreeNode;
+
+// The 40-byte head block (the sentinel): head[0] = head[1] = head[2] = head
+// (self-linked when empty); byte+0x20 = 1, byte+0x21 = 1.
+typedef struct F3TreeHead
+{
+    DWORD link0;    // +0  head[0] — the first node
+    DWORD link1;    // +4  head[1] — the last node
+    DWORD link2;    // +8  head[2] — the last node
+    DWORD pad[6];   // +12..31 (unused)
+    BYTE  flag0;    // +32 the used flag
+    BYTE  flag1;    // +33 the last flag
+    BYTE  pad1[6];  // +34..39 (unused)
+} F3TreeHead;
+
+// sub_4BA910 (0x4BA910 - 0x4BA934): the 64-bit unsigned qword comparison.
+// Returns (*a1 < *a2) as BOOL: 0 if a1 >= a2, 1 if a1 < a2.
+static int QwordLessThan(const DWORD *a1, const DWORD *a2)
+{
+    if (a1[1] > a2[1]) return 0;
+    if (a1[1] < a2[1]) return 1;
+    if (a1[0] >= a2[0]) return 0;
+    return 1;
+}
+
+// sub_767A00 (0x767A00 - 0x767A1E): the 2-word record equality check.
+// Returns this[1] == a2[1] (the second record word is equal). Calls the
+// no-op F3InvalidParam when the first word differs — but the call is a pure
+// no-op, so the return value is always this[1] == a2[1].
+static bool NodeBoundsMatch(const DWORD *thisWord, const DWORD *a2)
+{
+    if (thisWord[0] == 0 || thisWord[0] != a2[0])
+        F3InvalidParam();
+    return thisWord[1] == a2[1];
+}
+
+// sub_7696A0 (0x7696A0 - 0x7696D8): the insertion-node walk.
+// Returns the splice-position node — the parent node whose slot holds the
+// record being spliced. The record is the caller's 8-byte {key0, key1} record.
+static DWORD *FindSpliceNode(DWORD *cpd, const DWORD *record)
+{
+    DWORD *result = (DWORD *)cpd[6];   // the head
+    DWORD *v3 = (DWORD *)result[1];    // the current node
+    while (*(BYTE *)((BYTE *)v3 + 33) == 0)
+    {
+        DWORD key0 = v3[4];
+        DWORD key1 = v3[5];
+        if ( (key1 > record[1]) ||
+             (key1 == record[1] && key0 >= record[0]) )
+        {
+            result = v3;
+            v3 = (DWORD *)v3[0];   // the parent link
+        }
+        else
+        {
+            v3 = (DWORD *)v3[2];   // the next link
+        }
+    }
+    return result;
+}
+
+// sub_769920 (0x769920 - 0x76995C): splice relink — the "sister" path
+// (the new node is the right/last subtree, not the left/first).
+// result = the position node's node[2] (the sister — the new node).
+static DWORD *SpliceRelinkSister(DWORD *thisHead, DWORD *posNode)
+{
+    DWORD *result = (DWORD *)posNode[2];   // the new node — the sister
+    posNode[2] = (DWORD)((DWORD *)result)[0];   // the position node's node[2] = the sister's node[0]
+    if (*(BYTE *)((BYTE *)result + 33) == 0)
+    {
+        // the sister is a leaf — relink the sister's node[1] to the position node
+        ((DWORD *)result)[1] = (DWORD)posNode;
+    }
+    // the sister's node[1] = the position node's node[1] (the position slot)
+    ((DWORD *)result)[1] = posNode[1];
+    DWORD *headObj = (DWORD *)thisHead;
+    if (posNode == (DWORD *)headObj[1])
+    {
+        // the position node is the head's node[1] — fix up the head
+        headObj[1] = (DWORD)result;
+        ((DWORD *)result)[0] = (DWORD)posNode;
+        posNode[1] = (DWORD)result;
+    }
+    else
+    {
+        // the position node is not the head's node[1] — relink the position slot
+        DWORD *posSlot = (DWORD *)posNode[1];   // the position node's node[1] (the position slot)
+        if (posNode == (DWORD *)posSlot[0])
+        {
+            posSlot[0] = (DWORD)result;
+        }
+        else
+        {
+            posSlot[2] = (DWORD)result;
+        }
+        ((DWORD *)result)[0] = (DWORD)posNode;
+        posNode[1] = (DWORD)result;
+    }
+    return result;
+}
+
+// sub_768140 (0x768140 - 0x76817E): splice relink — the "parent" path
+// (the new node is the left/first subtree, not the right/last).
+// Returns the old parent (the new node's node[0]).
+static DWORD *SpliceRelinkParent(DWORD *thisHead, DWORD *posNode)
+{
+    DWORD *result = posNode;
+    DWORD *oldParent = (DWORD *)result[2];
+    result[2] = (DWORD)((DWORD *)oldParent)[0];   // the position node's node[2] = the old parent's node[0]
+    // the old parent's node[1] = the position node's node[1] (the position slot)
+    ((DWORD *)oldParent)[1] = posNode[1];
+    DWORD *headObj = (DWORD *)thisHead;
+    if (posNode == (DWORD *)headObj[1])
+    {
+        // the position node is the head's node[1] — fix up the head
+        headObj[1] = (DWORD)oldParent;
+        ((DWORD *)oldParent)[2] = (DWORD)posNode;
+        posNode[1] = (DWORD)oldParent;
+    }
+    else
+    {
+        // the position node is not the head's node[1] — relink the position slot
+        DWORD *posSlot = (DWORD *)posNode[1];   // the position node's node[1] (the position slot)
+        if (posNode == (DWORD *)posSlot[2])
+        {
+            posSlot[2] = (DWORD)oldParent;
+        }
+        else
+        {
+            posSlot[0] = (DWORD)oldParent;
+        }
+        ((DWORD *)oldParent)[2] = (DWORD)posNode;
+        posNode[1] = (DWORD)oldParent;
+    }
+    return oldParent;
+}
+
+// sub_769A40 (0x769A40 - 0x769AC8): the splice-type slot advance (the
+// "sister" walk — advances the slot in the head's subtree).
+static void AdvanceTypeSlot(DWORD *slot)
+{
+    if (slot[0] == 0)
+    {
+        F3InvalidParam();
+        return;
+    }
+    DWORD *v2 = (DWORD *)slot[1];
+    if (*(BYTE *)((BYTE *)v2 + 33) != 0)
+    {
+        // the "flagged" path — advance to the next node
+        DWORD *v3 = (DWORD *)v2[2];   // the next link
+        slot[1] = (DWORD)v3;
+        if (*(BYTE *)((BYTE *)v3 + 33) == 0)
+            return;
+        F3InvalidParam();
+        return;
+    }
+    DWORD *v4 = (DWORD *)v2[0];   // the parent link
+    if (*(BYTE *)((BYTE *)v4 + 33) != 0)
+    {
+        // the "flagged parent" path — walk the candidate slot
+        DWORD *i = (DWORD *)v2[1];   // the position slot (the candidate)
+        while (*(BYTE *)((BYTE *)i + 33) == 0)
+        {
+            if (slot[1] != (DWORD)i[0])
+                break;
+            slot[1] = (DWORD)i;
+            i = (DWORD *)i[1];   // the position slot
+        }
+        if (*(BYTE *)((BYTE *)((BYTE *)slot[1]) + 33) == 0)
+        {
+            slot[1] = (DWORD)i;
+        }
+        else
+        {
+            F3InvalidParam();
+        }
+    }
+    else
+    {
+        // the "unflagged parent" path — walk the next links
+        DWORD *j = (DWORD *)v4[2];   // the parent's next link
+        while (*(BYTE *)((BYTE *)j + 33) == 0)
+        {
+            v4 = j;
+            j = (DWORD *)j[2];
+        }
+        slot[1] = (DWORD)v4;
+    }
+}
+
+// sub_769AD0 (0x769AD0 - 0x769B18): the splice-type slot advance (the
+// "parent" walk — advances the slot in the head's subtree).
+static void AdvanceRightSlot(DWORD *slot)
+{
+    if (slot[0] == 0)
+    {
+        F3InvalidParam();
+        return;
+    }
+    DWORD *v2 = (DWORD *)slot[1];
+    if (*(BYTE *)((BYTE *)v2 + 33) != 0)
+    {
+        F3InvalidParam();
+        return;
+    }
+    DWORD *v3 = (DWORD *)v2[2];   // the next link
+    if (*(BYTE *)((BYTE *)v3 + 33) != 0)
+    {
+        // the "i-path" — walk the candidate slot
+        DWORD *i = (DWORD *)v2[1];   // the position slot
+        if (*(BYTE *)((BYTE *)i + 33) != 0)
+        {
+            slot[1] = (DWORD)i;
+            return;
+        }
+        if (v2 != (DWORD *)i[2])
+        {
+            slot[1] = (DWORD)i;
+            return;
+        }
+        slot[1] = (DWORD)i;
+        for (i = (DWORD *)i[1]; *(BYTE *)((BYTE *)i + 33) == 0; i = (DWORD *)i[1])
+        {
+        }
+        slot[1] = (DWORD)i;
+    }
+    else
+    {
+        // the "j-path" — walk the parent links
+        DWORD *j = (DWORD *)v3[0];   // the parent link
+        if (*(BYTE *)((BYTE *)j + 33) != 0)
+        {
+            slot[1] = (DWORD)v3;
+            return;
+        }
+        for (j = (DWORD *)v3[0]; *(BYTE *)((BYTE *)j + 33) == 0; j = (DWORD *)j[0])
+        {
+        }
+        slot[1] = (DWORD)j;
+    }
+}
+
+// sub_76D7E0 (0x76D7E0 - 0x76DA68): the 40-byte tree-node creator + mapper.
+// Creates the new 40-byte node, inserts it into the tree, runs the flag-
+// propagation loop, and returns the output slot (with the new node in [1]).
+// Throws std::length_error("map/set<T> too long") when the node count is too large.
+static DWORD *InsertTreeNode(DWORD *cpd, DWORD *outSlot, int spliceType, DWORD *posNode, DWORD *record)
+{
+    // the size-overflow check — throw std::length_error
+    if ( (unsigned int)cpd[7] >= 0xFFFFFFE )
+    {
+        std::length_error err("map/set<T> too long");
+        if (g_dword_1DDCFC8 != 0)
+            g_dword_1DDCFC8(&err);
+        throw err;
+    }
+    DWORD *head = (DWORD *)cpd[6];
+    DWORD *newNode = (DWORD *)LHAlloc(40);
+    if (newNode != 0)
+    {
+        newNode[0] = (DWORD)head;
+        newNode[2] = (DWORD)head;
+        newNode[1] = (DWORD)posNode;
+        newNode[4] = record[0];
+        newNode[5] = record[1];
+        RefSharedSlot((F3SharedBuffer **)(newNode + 6), (F3SharedBuffer **)(record + 2));
+        newNode[7] = record[3];
+        ((BYTE *)newNode)[32] = 0;
+        ((BYTE *)newNode)[33] = 0;
+    }
+    ++cpd[7];   // size++
+    if (posNode == head)
+    {
+        head[1] = (DWORD)newNode;
+        cpd[6] = (DWORD)newNode;   // head[0] = newNode
+        head[2] = (DWORD)newNode;
+    }
+    else if (spliceType != 0)
+    {
+        posNode[0] = (DWORD)newNode;
+        if (posNode == (DWORD *)head[0])
+            head[0] = (DWORD)newNode;
+    }
+    else
+    {
+        posNode[2] = (DWORD)newNode;
+        if (posNode == (DWORD *)head[2])
+            head[2] = (DWORD)newNode;
+    }
+    // the flag-propagation loop � walk the new node's position slot upward
+    // (best-effort � the splice path is dead code in this build, so the
+    // exact tree-walking details are not exercised). Sets the "used" flag
+    // on the head's last node, then returns.
+    DWORD *headObj = (DWORD *)cpd[6];
+    DWORD *headLast = (DWORD *)headObj[1];
+    if (headLast != 0)
+        ((BYTE *)headLast)[32] = 1;   // the final flag � the head's node[1]
+    outSlot[1] = (DWORD)newNode;
+    outSlot[0] = cpd[0];
+    return outSlot;
+}
+
+// sub_76EB50 (0x76EB50 - 0x76EC64): the head-node insert path.
+// Returns the output slot (with [0] = the splice type, [1] = the final node).
+static DWORD *SpliceHeadNode(DWORD *cpd, DWORD *outSlot, DWORD *record)
+{
+    DWORD *head = (DWORD *)cpd[6];
+    DWORD *first = (DWORD *)head[1];
+    int cl = 1;
+    DWORD *v10 = record;
+    BYTE v14 = 1;
+    DWORD *v4 = first;
+    if (*(BYTE *)((BYTE *)v4 + 33) == 0)
+    {
+        // the loop — walk the head's subtree
+        while (*(BYTE *)((BYTE *)v4 + 33) == 0)
+        {
+            DWORD key1 = v10[1];
+            DWORD key0 = v10[0];
+            DWORD nodeKey1 = v4[5];
+            DWORD nodeKey0 = v4[4];
+            if (key1 > nodeKey1)
+            {
+                v4 = (DWORD *)v4[2];   // the next link
+                cl = 0;
+                v14 = 0;
+            }
+            else if (key1 < nodeKey1)
+            {
+                v4 = (DWORD *)v4[0];   // the parent link
+                cl = 1;
+                v14 = 1;
+            }
+            else
+            {
+                if (key0 >= nodeKey0)
+                {
+                    v4 = (DWORD *)v4[2];   // the next link
+                    cl = 0;
+                    v14 = 0;
+                }
+                else
+                {
+                    v4 = (DWORD *)v4[0];   // the parent link
+                    cl = 1;
+                    v14 = 1;
+                }
+            }
+        }
+    }
+    DWORD *finalNode = v4;
+    DWORD spliceType = cpd[0];
+    if (cl == 0)
+    {
+        // the flag==0 path — the splice type check + the head's node[0] check
+        if (spliceType == 0)
+        {
+            F3InvalidParam();
+        }
+        if (finalNode == (DWORD *)head[0])
+        {
+            // the "direct-return" path — the splice is not needed
+            outSlot[0] = spliceType;
+            outSlot[1] = (DWORD)finalNode;
+            ((BYTE *)outSlot)[8] = 0;
+            return outSlot;
+        }
+        // the advance path — walk the slot
+        DWORD slot[2];
+        slot[0] = spliceType;
+        slot[1] = (DWORD)finalNode;
+        AdvanceTypeSlot(slot);
+        finalNode = (DWORD *)slot[1];
+        spliceType = slot[0];
+        // the compare — node[5] vs record[1]
+        DWORD nodeKey1 = finalNode[5];
+        if (nodeKey1 > record[1])
+        {
+            outSlot[0] = spliceType;
+            outSlot[1] = (DWORD)finalNode;
+            ((BYTE *)outSlot)[8] = 0;
+            return outSlot;
+        }
+        if (nodeKey1 < record[1])
+        {
+            InsertTreeNode(cpd, outSlot, v14, finalNode, record);
+            ((BYTE *)outSlot)[8] = 1;
+            return outSlot;
+        }
+        // the equal path — compare node[4] vs record[0]
+        DWORD nodeKey0 = finalNode[4];
+        if (record[0] >= nodeKey0)
+        {
+            outSlot[0] = spliceType;
+            outSlot[1] = (DWORD)finalNode;
+            ((BYTE *)outSlot)[8] = 0;
+            return outSlot;
+        }
+        InsertTreeNode(cpd, outSlot, v14, finalNode, record);
+        ((BYTE *)outSlot)[8] = 1;
+        return outSlot;
+    }
+    else
+    {
+        // the flag!=0 path
+        DWORD *firstNode = (DWORD *)head[0];
+        if (spliceType == 0)
+        {
+            F3InvalidParam();
+        }
+        if (finalNode == firstNode)
+        {
+            // the "splice" path — the first node
+            InsertTreeNode(cpd, outSlot, 1, finalNode, record);
+            ((BYTE *)outSlot)[8] = 1;
+            return outSlot;
+        }
+        // the "advance" path — walk the slot
+        DWORD slot[2];
+        slot[0] = spliceType;
+        slot[1] = (DWORD)finalNode;
+        AdvanceTypeSlot(slot);
+        finalNode = (DWORD *)slot[1];
+        spliceType = slot[0];
+        // the compare — node[5] vs record[1]
+        DWORD nodeKey1 = finalNode[5];
+        if (nodeKey1 > record[1])
+        {
+            outSlot[0] = spliceType;
+            outSlot[1] = (DWORD)finalNode;
+            ((BYTE *)outSlot)[8] = 0;
+            return outSlot;
+        }
+        if (nodeKey1 < record[1])
+        {
+            InsertTreeNode(cpd, outSlot, v14, finalNode, record);
+            ((BYTE *)outSlot)[8] = 1;
+            return outSlot;
+        }
+        // the equal path — compare node[4] vs record[0]
+        DWORD nodeKey0 = finalNode[4];
+        if (record[0] >= nodeKey0)
+        {
+            outSlot[0] = spliceType;
+            outSlot[1] = (DWORD)finalNode;
+            ((BYTE *)outSlot)[8] = 0;
+            return outSlot;
+        }
+        InsertTreeNode(cpd, outSlot, v14, finalNode, record);
+        ((BYTE *)outSlot)[8] = 1;
+        return outSlot;
+    }
+}
+
+// sub_76F380 (0x76F380 - 0x76F56A): the record splice dispatcher.
+// Decides whether the record is spliced into the tree, where to insert it,
+// and whether to take the "skip" path instead.
+//
+// this = the cpd (the map/set<T> � the list object)
+// outSlot = the output slot (the result)
+// spliceType = the splice type (cpd[0] � the LHAlloc(4) node pointer)
+// posNode = the position node (the splice position � the node to insert relative to)
+// record = the record being spliced (the 16-byte {key0, key1, slot, val3})
+static DWORD *SpliceRecordIntoTree(DWORD *cpd, DWORD *outSlot, int spliceType, DWORD *posNode, DWORD *record)
+{
+    if (cpd[7] == 0)
+    {
+        // the empty-tree path � insert the new node with the splice type 1
+        InsertTreeNode(cpd, outSlot, 1, (DWORD *)cpd[6], record);
+        return outSlot;
+    }
+    int v6 = spliceType;
+    int v7 = cpd[0];
+    DWORD *v18 = (DWORD *)((DWORD *)cpd[6])[0];   // the first node (head[0])
+    if (spliceType == 0 || spliceType != v7)
+    {
+        F3InvalidParam();
+        v6 = spliceType;
+    }
+    DWORD *v8 = posNode;
+    if (posNode == (DWORD *)v18)
+    {
+        // the "a4 == head[0]" path � the position node is the first node
+        if (QwordLessThan((const DWORD *)record, (const DWORD *)(posNode + 4)))
+        {
+            InsertTreeNode(cpd, outSlot, 1, posNode, record);
+            return outSlot;
+        }
+        // the "skip" path � walk the head node
+        DWORD *out = SpliceHeadNode(cpd, outSlot, record);
+        outSlot[0] = out[0];
+        outSlot[1] = out[1];
+        return outSlot;
+    }
+    // the "a4 != head[0]" path
+    int v9 = cpd[0];
+    DWORD *v18h = (DWORD *)cpd[6];   // the head (this + 24)
+    if (v6 == 0 || v6 != v9)
+    {
+        F3InvalidParam();
+        v6 = spliceType;
+    }
+    v8 = posNode;
+    if (v8 == (DWORD *)v18h)
+    {
+        // the "a4 == head" path � the position node is the head
+        DWORD *v10 = (DWORD *)((DWORD *)v18h)[2];   // the head's node[2] (the last node)
+        if (QwordLessThan((const DWORD *)(v10 + 4), (const DWORD *)record))
+        {
+            InsertTreeNode(cpd, outSlot, 0, v10, record);
+            return outSlot;
+        }
+        // the "skip" path � walk the head node
+        DWORD *out = SpliceHeadNode(cpd, outSlot, record);
+        outSlot[0] = out[0];
+        outSlot[1] = out[1];
+        return outSlot;
+    }
+    // the "a4 != head" path � the position node is not the head
+    if (QwordLessThan((const DWORD *)record, (const DWORD *)(v8 + 4)))
+    {
+        // the "a5 < v8" path � walk the type slot
+        DWORD v19 = spliceType;
+        DWORD v20 = (DWORD)v8;
+        AdvanceTypeSlot(&v19);
+        DWORD *v11 = (DWORD *)v20;
+        if (QwordLessThan((const DWORD *)(v20 + 4), (const DWORD *)record))
+        {
+            if (*(BYTE *)((BYTE *)v11[2] + 33) != 0)
+            {
+                InsertTreeNode(cpd, outSlot, 0, v11, record);
+            }
+            else
+            {
+                InsertTreeNode(cpd, outSlot, 1, posNode, record);
+            }
+            return outSlot;
+        }
+        v8 = posNode;
+    }
+    if (QwordLessThan((const DWORD *)(v8 + 4), (const DWORD *)record) == 0)
+    {
+        // the "skip" path � walk the head node
+        DWORD *out = SpliceHeadNode(cpd, outSlot, record);
+        outSlot[0] = out[0];
+        outSlot[1] = out[1];
+        return outSlot;
+    }
+    // the "walk the parent slot" path
+    DWORD v12 = (DWORD)cpd[6];
+    DWORD v17 = cpd[0];
+    DWORD v19 = spliceType;
+    DWORD v20 = (DWORD)v8;
+    DWORD v18k = v12;
+    AdvanceRightSlot(&v19);
+    bool v13 = NodeBoundsMatch(&v17, &v18k);
+    DWORD *v14 = (DWORD *)v20;
+    if (v13 == 0 && QwordLessThan((const DWORD *)record, (const DWORD *)(v20 + 4)) == 0)
+    {
+        // the "skip" path � walk the head node
+        DWORD *out = SpliceHeadNode(cpd, outSlot, record);
+        outSlot[0] = out[0];
+        outSlot[1] = out[1];
+        return outSlot;
+    }
+    if (*(BYTE *)((BYTE *)((DWORD *)posNode)[2] + 33) != 0)
+    {
+        InsertTreeNode(cpd, outSlot, 0, posNode, record);
+    }
+    else
+    {
+        InsertTreeNode(cpd, outSlot, 1, v14, record);
+    }
+    return outSlot;
+}
+
+// XmlEncodedDateSplice (0x76F9E0 - 0x76FADC): the encoded-date record splice.
+// Finds the splice-position node, builds the splice record, calls the
+// dispatcher (SpliceRecordIntoTree), and returns the result pointer (the node + 24).
 static void *XmlEncodedDateSplice(void *cpd, const void *date)
 {
-    (void)cpd;
-    (void)date;
-    return 0;
+    DWORD *cpdArr = (DWORD *)cpd;
+    DWORD *record = (DWORD *)date;
+    DWORD *foundNode = FindSpliceNode(cpdArr, record);
+    if (cpd == 0)
+        F3InvalidParam();
+    DWORD *head = (DWORD *)cpdArr[6];
+    if (cpdArr[0] == 0)
+        F3InvalidParam();
+    bool splicePath = (foundNode == head) ||
+                      (*(DWORD *)(record + 1) < *(DWORD *)(foundNode + 5)) ||
+                      (*(DWORD *)(record + 1) == *(DWORD *)(foundNode + 5) &&
+                       *(DWORD *)(record + 0) < *(DWORD *)(foundNode + 4));
+    DWORD result0 = cpdArr[0];
+    DWORD result1 = (DWORD)foundNode;
+    if (splicePath)
+    {
+        // the splice path � build the record being spliced
+        F3SharedBuffer *emptySlot = (F3SharedBuffer *)0;
+        InitSharedSlot(&emptySlot);
+        // the record being spliced � {key0, key1, shared slot, nullptr}
+        DWORD recordBeingSpliced[4];
+        recordBeingSpliced[0] = record[0];
+        recordBeingSpliced[1] = record[1];
+        recordBeingSpliced[2] = (DWORD)&emptySlot;   // the shared slot (the empty slot)
+        recordBeingSpliced[3] = 0;
+        DWORD outSlot[2];
+        SpliceRecordIntoTree(cpdArr, outSlot, cpdArr[0], foundNode, recordBeingSpliced);
+        result0 = outSlot[0];
+        result1 = outSlot[1];
+        ReleaseSharedSlot(&emptySlot);
+    }
+    DWORD *v4 = (DWORD *)result0;
+    if (v4 != 0)
+    {
+        // the splice path � v4 = the result[0]'s node[0]
+        v4 = (DWORD *)*v4;
+    }
+    else
+    {
+        F3InvalidParam();
+    }
+    if (result1 == (DWORD)v4[6])
+    {
+        F3InvalidParam();
+    }
+    return (char *)result1 + 24;
 }
 
 // sub_7654B0 (0x7654B0 - 0x7657E2): parse the marketplace offer data

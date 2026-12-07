@@ -111397,7 +111397,7 @@
     },
     "0x00659320": {
       "size": 55,
-      "name": "sub_659320"
+      "name": "CGuiMaybeCoreValue"
     },
     "0x00659360": {
       "size": 22,
@@ -126641,7 +126641,7 @@
     },
     "0x006b3690": {
       "size": 231,
-      "name": "sub_6B3690"
+      "name": "CGuiPauseDebugSer1"
     },
     "0x006b3780": {
       "size": 257,
@@ -333505,7 +333505,7 @@
     },
     "0x00d9afa0": {
       "size": 33,
-      "name": "sub_D9AFA0"
+      "name": "CGuiMaybeReleaseHandle"
     },
     "0x00d9afd0": {
       "size": 15,

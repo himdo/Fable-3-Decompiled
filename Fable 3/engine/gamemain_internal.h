@@ -634,6 +634,8 @@ extern void *g_CFullScreenMoviePlayerVtable[2];
 
 extern void *g_CHeroUniqueIDVtable[2];
 
+extern void *CHeroUniqueIDCtor(void *obj);
+
 extern void *F3BaseClassNonCopyableCtor(void *obj);
 
 extern void *CPackageManagerCtor(void *obj);
@@ -680,6 +682,33 @@ extern int ArmedPauseOnVMState(int a1);
 // (CGuiActivate, slot 1 of g_CGuiVtable) can call it.
 extern DWORD PauseDebugRegisterPacket(void *pm, int id, void *lock,
                                       void *callback, void *recv, void *ser);
+
+// The shared pause-debug helpers the CGuiPauseDebugSer1/Ser2/Ser3 serialize
+// handlers run (defined in gamemain_net.cpp): the two binary-search halves and
+// the shared-object node release, plus the CApplicationPacket vftable the
+// vftable-reset thunk writes back.  Declared here so the NUI::CGUI pause-debug
+// handlers in gamemain_gui.cpp can call them.
+extern int PauseDebugSer519LowerSearch(DWORD *obj, int *a2, unsigned short *a3);
+
+extern int PauseDebugSer519UpperSearch(DWORD *obj, int *a2, unsigned short *a3);
+
+extern DWORD PauseDebugSharedNodeRelease(DWORD *obj);
+
+//  The pause-debug thunk helpers the CGuiFrameUpdate VM-state block runs
+//  (defined in gamemain_net.cpp): the thunk-record writer (sub_61FEC0), the
+//  entity-instance teardown dispatch (sub_6E2F20), the thunk-block release
+//  (sub_61FF10), and the pause-debug UI-object ctor (sub_C2B4E0, the
+//  PauseDebugUICtor static).  Declared here so the NUI::CGUI frame-update
+//  chain in gamemain_gui.cpp can call them.
+extern DWORD *PauseDebugThunk(DWORD *obj, int a2);
+
+extern int EntityInstanceTeardown(DWORD *obj, DWORD *local);
+
+extern DWORD PauseDebugThunkRelease(DWORD *obj);
+
+extern DWORD PauseDebugUICtor(DWORD *obj);
+
+extern void *g_CApplicationPacketVtable[6];
 
 extern int NetHeldCoopFailed(void);
 

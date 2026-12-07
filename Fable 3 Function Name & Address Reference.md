@@ -70,11 +70,11 @@ stub. The two binaries are listed separately:
 
 
 
-- **Fable3.exe** — Section A (named): 1065, Section B (unnamed): 11 — total 1076
+- **Fable3.exe** — Section A (named): 1076, Section B (unnamed): 11 — total 1087
 
 - **FableLauncher.exe** — Section A (named): 1, Section B (unnamed): 96 — total 97
 
-- **Grand total**: 1173 documented functions
+- **Grand total**: 1184 documented functions
 
 - With a full address range: 1100
 
@@ -183,6 +183,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `SetFadeRate` | `SetFadeRate` (already IDA-named) | `0x469ED0 – 0x469EED` | `Fable 3/engine/gamemain.cpp:18570` |
 
 | `SharedSlotVecPush` | `sub_488910` | `0x488910 – 0x48896E` | `Fable 3/engine/XLip.cpp:3424` |
+
+| `QwordLessThan` | `sub_4BA910` (renamed) | `0x4BA910 – 0x4BA934` | `Fable 3/engine/gamemain_package.cpp` |
 
 | `GdbHashGrow` | not stated — likely `sub_50A160` | `0x50A160 – 0x50A213` | `Fable 3/engine/gamemain.cpp:7507` |
 
@@ -1220,6 +1222,26 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `F3ListSizeAdd` | `sub_76CE80` | `0x76CE80 – 0x76CF90` | `Fable 3/engine/gamemain.cpp:15219` |
 
+| `NodeBoundsMatch` | `sub_767A00` (renamed) | `0x767A00 – 0x767A1E` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `SpliceRelinkParent` | `sub_768140` (renamed) | `0x768140 – 0x76817E` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `FindSpliceNode` | `sub_7696A0` (renamed) | `0x7696A0 – 0x7696D8` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `SpliceRelinkSister` | `sub_769920` (renamed) | `0x769920 – 0x76995C` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `AdvanceTypeSlot` | `sub_769A40` (renamed) | `0x769A40 – 0x769AC8` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `AdvanceRightSlot` | `sub_769AD0` (renamed) | `0x769AD0 – 0x769B18` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `InsertTreeNode` | `sub_76D7E0` (renamed) | `0x76D7E0 – 0x76DA68` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `SpliceHeadNode` | `sub_76EB50` (renamed) | `0x76EB50 – 0x76EC64` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `SpliceRecordIntoTree` | `sub_76F380` (renamed) | `0x76F380 – 0x76F56A` | `Fable 3/engine/gamemain_package.cpp` |
+
+| `XmlEncodedDateSplice` | `sub_76F9E0` (renamed) | `0x76F9E0 – 0x76FADC` | `Fable 3/engine/gamemain_package.cpp` |
+
 | `F3RbRotateLeft` | not stated — likely `sub_76FEC0` | `0x76FEC0 – 0x770020` | `Fable 3/engine/netinit.cpp:1297` |
 
 | `F3RbRotateRight` | not stated — likely `sub_76FF50` | `0x76FF50 – 0x76FFB6` | `Fable 3/engine/netinit.cpp:1326` |
@@ -2153,7 +2175,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `SpeechBankRecordReloadAudioBank` | `sub_18FADD0` | `0x18FADD0 – 0x18FAE16` | `Fable 3/engine/gamemain.cpp:10964` |
 
-| `SpeechBankRecordMountReload` | `sub_18FAED0` | `0x18FAED0 – 0x18FAF7E` | `Fable 3/engine/gamemain.cpp:10768` |
+| `SpeechBankRecordMountReload` | `sub_18FAED0` (renamed) | `0x18FAED0 – 0x18FAF7E` | `Fable 3/engine/gamemain_banks.cpp` |
 
 | `LoadApplyMasteringProfile` | not stated — likely `sub_18FB930` | `0x18FB930 – 0x18FB9AC` | `Fable 3/engine/gamemain.cpp:17547` |
 

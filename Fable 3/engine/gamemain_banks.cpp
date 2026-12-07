@@ -422,7 +422,7 @@ static void *FileDataInputStreamCtor(void *stream, void *legacyFile, int size)
 // is implemented
 // here -- its deep dispatch chain (BuildWideLoadBlock -- implemented, with its
 // deep stream-object chain sub_1893DA0 [remaining stub] / StreamBufferRead /
-// ReadMarkerFloat / WideLoadElementDispatch / WideLoadElementDispatch2 / sub_1912E10 / WideLoadElementDispatch3 / OwnerListDestroy)
+// ReadMarkerFloat / WideLoadElementDispatch / WideLoadElementDispatch2 / WideLoadElementDispatch4 / WideLoadElementDispatch3 / OwnerListDestroy)
 // keeps the stream-consuming path dormant.  The stream-object finalize
 // step (FileDataInputStreamDtor, 0x18917A0) is implemented.  The stream object is
 // local and discarded at the end of
@@ -2364,7 +2364,7 @@ extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src,
 
     if (dst == src)
     {
-        // the self-assign path (sub_435A80(offset + v5, -1) + sub_435A80(0, offset)):
+        // the self-assign path (WideStringErase(offset + v5, -1) + WideStringErase(0, offset)):
         // truncate the string to `offset + v5` chars.  Never taken here; documented.
         return dst;
     }

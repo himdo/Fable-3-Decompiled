@@ -12276,7 +12276,7 @@ static int sub_19C0400(int obj, double a2)
 // (sub_19C0660 / sub_19D63F0 / sub_19D1570) is unimplemented, so those calls
 // are documented no-ops and the effective behavior is the lock + the flag
 // capture.
-static void WorkerWaitAndFlush(void)
+void WorkerWaitAndFlush(void)
 {
     DWORD tid = GetCurrentThreadId();
     if (tid != g_dword_1E2E7D0)
@@ -12360,7 +12360,7 @@ static int KoreMaterialFloatStore(int a1, int a2, int a3, float a4)
 //  path, so it is held and initialized before WorkerCommit runs; the leave is
 //  guarded on the init flag so a direct call on an un-initialized section is a
 //  documented no-op rather than UB.
-static int WorkerCommit(void)
+int WorkerCommit(void)
 {
     if (g_cs_20B68B0Init != 0)
         LeaveCriticalSection(&g_cs_20B68B0);
@@ -12450,8 +12450,8 @@ static DWORD g_cs_20B6554_inited = 0;
 static int g_dword_1DADB40 = 0;      // 0x1DADB40
 // 0x20B685C / 0x20B6860: the two region cells -- the table base pointer / the
 // table end pointer (both contents are zero in a fresh process; BSS).
-static int g_unk_20B685C = 0;        // 0x20B685C: the table base
-static int g_unk_20B6860 = 0;        // 0x20B6860: the table end
+int g_unk_20B685C = 0;        // 0x20B685C: the table base
+int g_unk_20B6860 = 0;        // 0x20B6860: the table end
 
 // sub_19DD840 (0x19DD840 - 0x19DD8BA) -- the selected-primitive read path
 // (usercall in the original: ESI = the local pointer; *a1 is written in

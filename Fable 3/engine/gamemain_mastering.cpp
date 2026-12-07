@@ -349,7 +349,7 @@ extern int __stdcall SetSoundHWND(int hwnd)
 // one-shot release flag is clear, releases the previous pause-debug instance
 // (LHAlloc(0x44) + the +0x40/+0x41/+0x59 setup) and then runs the pause
 // sequence.  The pause sequence (shared by both) re-reads the net manager
-// twice, sends the pause packet through sub_687D90(v, 1, 1) and tail-calls
+// twice, sends the pause packet through SendPauseGamePacket(v, 1, 1) and tail-calls
 // sub_685520 with the +0x10 sub-object.  Returns the send's result; returns
 // the raw state byte when the VM reports nothing.  Calls that are no-ops in
 // this build (the worker callback is stored at +0x25C via SetPauseGameOnVMState

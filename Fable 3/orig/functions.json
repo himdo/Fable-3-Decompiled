@@ -114,39 +114,75 @@
 "source": "gamemain_graphics"
 },
 {
-"name": "?sub_6321F0@@YAEXZ",
-"rva": 2302448,
+"name": "?sub_658EE0@@YAHH@Z",
+"rva": 2461408,
+"size": 7,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_658E80@@YAHH@Z",
+"rva": 2461312,
+"size": 7,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_71C3F0@@YAHXZ",
+"rva": 3261424,
 "size": 6,
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_71C410@@YAEXZ",
-"rva": 3261456,
-"size": 16,
+"name": "?sub_71C4C0@@YAHH@Z",
+"rva": 3261632,
+"size": 10,
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_7D4090@@YAKXZ",
-"rva": 4014224,
-"size": 6,
+"name": "?sub_6835B0@@YAPAEH@Z",
+"rva": 2635184,
+"size": 4,
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_19056A0@@YAXPAKK0@Z",
-"rva": 22042272,
-"size": 223,
+"name": "?sub_9F6DF0@@YAHH@Z",
+"rva": 6254064,
+"size": 8,
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_190D070@@YAXPAKK0@Z",
-"rva": 22073456,
-"size": 222,
+"name": "?sub_6B2040@@YAHH@Z",
+"rva": 2826304,
+"size": 26,
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_1912E10@@YAXPAX@Z",
-"rva": 22097424,
-"size": 339,
+"name": "?sub_640AC0@@YAPAKPAK00@Z",
+"rva": 2362048,
+"size": 92,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_6ACB40@@YAHPAD@Z",
+"rva": 2804544,
+"size": 73,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_6ACAD0@@YAXPAD@Z",
+"rva": 2804432,
+"size": 106,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_6ACC40@@YAHPADH@Z",
+"rva": 2804800,
+"size": 226,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_190F9D0@@YAXPAKK@Z",
+"rva": 22084048,
+"size": 460,
 "source": "gamemain_gui"
 },
 {

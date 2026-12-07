@@ -97,7 +97,17 @@ static void *g_CNetPlayFMVPacketVtable[6] = { 0 };   // NTools::CNetPlayFMVPacke
 
 static void *g_CNetStopFMVPacketVtable[6] = { 0 };   // NTools::CNetStopFMVPacket::`vftable' (0x1AEF740)
 
-static void *g_CApplicationPacketVtable[6] = { 0 };   // NTools::CApplicationPacket::`vftable'
+void *g_CApplicationPacketVtable[6] = { 0 };   // NTools::CApplicationPacket::`vftable'
+
+// Placeholder for the PauseGamePacket vftable (original VA 0x1AEF9E0) that the
+// pause-game packet build stores into the stack packet before serializing it.
+// The PauseGamePacket vftable[0] method (sub_A25170) writes its +4/+5 byte
+// fields and dispatches the packet-info call, vftable[1] (sub_680E30) returns
+// the packet id (235), and vftable[2..5] are the packet release/finalize
+// helpers -- none of which are dispatched in this build (the send chain below
+// is a documented [STUB]), so the zeroed placeholder preserves the observable
+// behavior, like the other placeholder vtables in this build.
+static void *g_PauseGamePacketVtable[6] = { 0 };   // PauseGamePacket::`vftable'
 
 // Placeholder for the CGameModePauseDebug vftable (original VA 0x1AF2C00)
 // that the pause-debug instance ctor (PauseDebugCtor)
@@ -105,6 +115,17 @@ static void *g_CApplicationPacketVtable[6] = { 0 };   // NTools::CApplicationPac
 // placeholder vtables in this build; the teardown dispatch through it is
 // dead in this build.
 static void *g_CGameModePauseDebugVtable[16] = { 0 };   // CGameModePauseDebug::`vftable'
+
+// Placeholder for the base CGameModeBase vftable (original VA 0x1AEF7AC)
+// that CGameModePauseCtor stores into a freshly constructed object before
+// calling the sub-object builder. Zeroed, like the other placeholder vtables
+// in this build (nothing dispatches through it in this build).
+static void *g_CGameModeBaseVtable[16] = { 0 };   // CGameModeBase::`vftable'
+
+// Placeholder for the CGameModePause vftable (original VA 0x1B31D60) that
+// the CGameModePauseCtor replaces the base vftable with after the sub-object
+// builder runs. Zeroed, like the other placeholder vtables in this build.
+static void *g_CGameModePauseVtable[16] = { 0 };   // CGameModePause::`vftable'
 
 
 // PauseDebugDNameNodeCtor (0x1898300 - 0x189830F) -- DNameNode::DNameNode
@@ -142,7 +163,7 @@ static DWORD PauseDebugSharedNodeFinalize(DWORD *obj)
 // PauseDebugSharedNodeRelease (0x1898310 - 0x1898348) -- the shared-object node release:
 // decrement the node's refcount (freeing the block when it hits zero and the
 // stored value is null), zero the node word, and return the old node.
-static DWORD PauseDebugSharedNodeRelease(DWORD *obj)
+DWORD PauseDebugSharedNodeRelease(DWORD *obj)
 {
     DWORD result = obj[1];
     if (result != 0)
@@ -454,7 +475,7 @@ static int PauseDebugRecv519(void *pkt, void *obj)
 // to the next entry and recomputes the count (v4 += -1 - v4 / 2); otherwise
 // the count is halved (the target is in the first half).  [NOT byte-identical]
 // placement-dependent (the inline division-by-20 magic + the relative E8 calls).
-static int PauseDebugSer519LowerSearch(DWORD *obj, int *a2, unsigned short *a3)
+int PauseDebugSer519LowerSearch(DWORD *obj, int *a2, unsigned short *a3)
 {
     int v3 = *(obj + 2);                       // the list start (+8)
     int v4 = (*(obj + 3) - v3) / 20;           // the entry count
@@ -487,7 +508,7 @@ static int PauseDebugSer519LowerSearch(DWORD *obj, int *a2, unsigned short *a3)
 // halves the count; otherwise the search advances to the next entry and
 // recomputes the count (v4 += -1 - (v4 >> 1)).  [NOT byte-identical]
 // placement-dependent (the inline division-by-20 magic + the relative E8 calls).
-static int PauseDebugSer519UpperSearch(DWORD *obj, int *a2, unsigned short *a3)
+int PauseDebugSer519UpperSearch(DWORD *obj, int *a2, unsigned short *a3)
 {
     int v3 = *(obj + 2);                       // the list start (+8)
     int v4 = (*(obj + 3) - v3) / 20;           // the entry count
@@ -992,30 +1013,210 @@ static int NetManagerSlot10(void *obj)
 }
 
 
-// sub_687D90 (0x687D90 - 0x687DD5) -- the PauseGamePacket build + send step.
-// [STUB] the PauseGamePacket serializer (sub_9EDBB0 / sub_686DE0 / sub_9EDB40)
-// is unimplemented; its result is discarded by both callers.
-static int SendPauseGamePacket(void *obj, int a2, int a3) { (void)obj; (void)a2; (void)a3; return 0; }
+// sub_687D90 (0x687D90 - 0x687DD5) -- the PauseGamePacket build + send step:
+// gate on the net-state flags (byte* +0x3C && byte* +0x3E || dword* +0x94);
+// when the byte at +0x169 is set, clear it; otherwise build the 6-byte
+// PauseGamePacket {vftable, (BYTE)a2, (BYTE)a3} and serialize it, then reset
+// the packet vftable to CApplicationPacket::`vftable'.  [NOT
+// byte-identical] placement-dependent (relative E8 calls to the serializer
+// chain sub_9EDBB0 / sub_686DE0 / sub_9EDB40) and refs the high-VA
+// PauseGamePacket vftable (0x1AEF9E0).
+//
+// [STUB] the packet-send chain (sub_686DE0: the CApplicationPacketHeader vftable
+// call, the CBinaryStreaming /
+// CWriteStream staging, the packet vftable[0] serialize call, and the send
+// tail-call sub_685930 (a3 = 1)) is unimplemented -- it dispatches the
+// PauseGamePacket vftable methods and the LIONHEAD packet-streaming stack,
+// which is out of scope for this build.  The packet is a stack local and is
+// never read by the caller, so the send has no observable effect here; the
+// function's observable behavior is the gate (byte* +0x3C/+0x3E/+0x94) and
+// the +0x169 byte-clear, both preserved exactly.
+static int SendPauseGamePacket(void *obj, int a2, int a3)
+{
+    if ((*(BYTE *)((char *)obj + 0x3C) != 0 && *(BYTE *)((char *)obj + 0x3E) != 0) ||
+        *(DWORD *)((char *)obj + 0x94) != 0)
+    {
+        if (*(BYTE *)((char *)obj + 0x169) != 0)
+        {
+            *(BYTE *)((char *)obj + 0x169) = 0;
+        }
+        else
+        {
+            // The packet: vftable at +0, the two byte fields at +4 (a2) and
+            // +5 (a3).  (The original sub_9EDBB0 thunk first writes
+            // &CApplicationPacket::`vftable' into the slot and is immediately
+            // overwritten below, so only the PauseGamePacket vftable matters.)
+            BYTE packet[6];
+            memset(packet, 0, sizeof(packet));
+            *(DWORD *)(packet + 0) = (DWORD)g_PauseGamePacketVtable;
+            packet[4] = (BYTE)a2;
+            packet[5] = (BYTE)a3;
+
+            // [STUB] the send chain (sub_686DE0) -- documented no-op, like the
+            // PauseDebugSer519/520 packet-filling stubs.  The packet is never
+            // read afterwards (its vftable is reset below).
+            (void)packet;
+
+            // sub_9EDB40: the packet vftable reset (the first word back to the
+            // CApplicationPacket vftable).
+            *(DWORD *)(packet + 0) = (DWORD)g_CApplicationPacketVtable;
+        }
+    }
+    return 0;
+}
 
 
-// sub_685520 (0x685520 - 0x685534) -- thiscall: the paused-state send tail-call.
-// [STUB] the packet-send chain (sub_6850A0 / sub_684F10) is unimplemented.
-static int SendPausedState(void *obj) { (void)obj; return 0; }
+// SendPausedStateSendA (sub_6850A0, 0x6850A0 - 0x685235) -- the pause-state send pass: the first
+// thiscall step inside SendPausedState (a2 = 1).  [STUB] unimplemented -- the
+// full send chain (the +0x138 object double-deref / +0x124 object walk, the
+// +0x9D byte gate, GetEngineTime, the word-mode switch on +0x0C, the +0x30
+// counter write, the +0xF0 buffer read, the CBuffer size/data reads, the
+// CNetManagerGetSlot24 + sub_C1AAB0 serialize call, the +0x42 increment and
+// the sub_69CCD0 list advance) is out of scope for this build.  Documented
+// no-op, like the packet-send chain inside SendPauseGamePacket.
+static void SendPausedStateSendA(void *obj) { (void)obj; }
 
 
-// sub_E5F9D0 (0xE5F9D0 - 0xE5FA95) -- the CGameModePause base ctor step:
-// sets the CGameModeBase vftable, calls sub_67F8C0 (a 2-arg helper),
+// SendPausedStateSendB (sub_684F10, 0x684F10 - 0x685093) -- the paused-state send tail: the second
+// thiscall step inside SendPausedState (a2 = 1).  [STUB] unimplemented -- the
+// full send chain (GetEngineTime math vs the +0x5C + 50 gate, the +0x9D byte
+// gate, the +0x154 double-deref / +0x140 object walk, the sub_C1E5C0 buffer
+// stage, the CBuffer size/data reads, the CNetManagerGetSlot24 + sub_C1AAB0
+// serialize, the +0x5C timer write and the sub_C1E430 / sub_69BBC0 release) is
+// out of scope for this build.  Documented no-op, like the packet-send chain
+// inside SendPauseGamePacket.
+static int SendPausedStateSendB(void *obj) { (void)obj; return 0; }
+
+
+// SendPausedState (0x685520 - 0x685534) -- thiscall: the paused-state send tail-call.
+// [NOT byte-identical] placement-dependent (relative E8 calls to the two send
+// steps) -- the body is a naked-asm-style tail-call structure: push ESI;
+// push 1 (the a2 char arg); mov ESI, ECX (preserve the this-pointer across
+// the call); call SendPausedStateSendA; push 1; mov ECX, ESI; call
+// SendPausedStateSendB; pop ESI; retn (plain, no stack cleanup -- the callees
+// are callee-cleanup thiscalls, retn 4).  Both steps are documented no-op
+// stubs, so the observable behavior is: run step A, return step B's result
+// (0); the this-pointer and the char arg 1 are preserved exactly.
+static int SendPausedState(void *obj)
+{
+    SendPausedStateSendA(obj);
+    return SendPausedStateSendB(obj);
+}
+
+
+// GameModeSubObjectInit (sub_67F8C0, 0x67F8C0 - 0x67F932) -- the base sub-object
+// installer the CGameModePauseCtor (0xE5F9D0) calls with this = the base object + 0x4
+// (ECX = this; plain retn 8, so it cleans the two ignored stack args).
+// Allocates the 4-byte block whose first word is the sub-object base pointer
+// (stored at base+0x4 when the allocation succeeds; NULL otherwise), then the
+// 0x44-byte self-referencing block: first three dwords = the block itself,
+// bytes [0x28]/[0x29] = 1, stored at base+0x1C (base+0x20 is zeroed).
+// [NOT byte-identical] placement-dependent (relative E8 call to LHAlloc).
+// Deviation on the allocation-failure path: the original then writes zeroes
+// to addresses computed from the null pointer (a latent bug that would
+// corrupt memory); this keeps the observable success path identical and
+// skips the failing writes, so on failure only base+0x4 = 0 and base+0x1C
+// = 0 are observable (as the original does on its second-half failure).
+static void *GameModeSubObjectInit(void *obj)
+{
+    DWORD *p = (DWORD *)obj;
+
+    DWORD *block4 = (DWORD *)LHAlloc(4);
+    if (block4 != 0)
+        block4[0] = (DWORD)p;
+    p[0] = (DWORD)block4;                       // base + 0x4
+
+    DWORD *block44 = (DWORD *)LHAlloc(0x2C);   // 44 bytes
+    if (block44 != 0)
+    {
+        block44[0] = 0;
+        block44[1] = 0;
+        block44[2] = 0;
+        ((BYTE *)block44)[0x29] = 0;
+        ((BYTE *)block44)[0x28] = 1;
+        ((BYTE *)block44)[0x29] = 1;
+        block44[0] = (DWORD)block44;
+        block44[1] = (DWORD)block44;
+        block44[2] = (DWORD)block44;
+    }
+    p[6] = (DWORD)block44;                     // base + 0x1C
+    p[7] = 0;                                  // base + 0x20
+
+    return obj;
+}
+
+// sub_C0E820 (0xC0E820 - 0xC0EB29) -- the +0x14 record builder.  [STUB] the
+// full body (the sub_C0EE20 slot parse, the 4-byte/0x30-byte sub-object
+// build, the LHFree/LHAlloc pair and the v5 + 4 record) is unimplemented
+// here -- the transitive callees (sub_C0EE20 / sub_C0F790 / sub_C0F110) are
+// out of scope.  The result (the record pointer) is unused by every caller
+// in this build, so the documented no-op is preserved.
+static void *GameModePauseRecordBuild(void *obj, int a2)
+{
+    (void)obj; (void)a2;
+    return 0;
+}
+
+// sub_6E6F60 (0x6E6F60 - 0x6E6FA0) -- the per-slot list writer (thiscall +
+// retn 4).  [STUB] the body walks the +0x10 list and the sub_6E6CE0 helper
+// (which depends on sub_6E69B0 / sub_6E57C0, all unimplemented here) -- the
+// arguments are accepted and ignored.
+static unsigned int GameModePauseListSlot(void *obj, DWORD *a2)
+{
+    (void)obj; (void)a2;
+    return 0;
+}
+
+// CGameModePauseCtor (sub_E5F9D0, 0xE5F9D0 - 0xE5FA95) -- the CGameModePause base ctor step:
+// sets the CGameModeBase vftable, calls the sub-object installer (GameModeSubObjectInit),
 // installs the CGameModePause vftable, zeros +0x24, allocates the +0x28
 // sub-object (LHAlloc(4); the alloc's 4 bytes store &(this+0x28) on
 // success, eax = 0 on failure, stored at +0x28), zeroes +0x34/+0x38/+0x3C,
 // builds the +0x14 record via sub_C0E820 through the sub_6E6F60 setter
-// chain, and returns this.  [STUB] the three helper callees (sub_67F8C0 /
-// sub_C0E820 / sub_6E6F60) are unimplemented; out of scope for this pass.
-static void *CGameModePauseCtor(void *obj) { (void)obj; return obj; }
+// chain, and returns this.  [NOT byte-identical] placement-dependent
+// (relative E8 calls to GameModeSubObjectInit / LHAlloc / sub_C0E820 / sub_6E6F60) and
+// refs the high-VA vftables (0x1AEF7AC / 0x1B31D60, zeroed placeholders here).
+static void *CGameModePauseCtor(void *obj)
+{
+    BYTE *p = (BYTE *)obj;
+
+    *(DWORD *)p = (DWORD)g_CGameModeBaseVtable;
+
+    GameModeSubObjectInit((char *)obj + 4);
+
+    *(DWORD *)p = (DWORD)g_CGameModePauseVtable;
+
+    *(DWORD *)(p + 0x24) = 0;
+
+    DWORD *block = (DWORD *)LHAlloc(4);
+    if (block != 0)
+        block[0] = (DWORD)(p + 0x28);
+    DWORD subObj = (block != 0) ? (DWORD)block : 0;
+
+    *(DWORD *)(p + 0x28) = subObj;
+
+    *(DWORD *)(p + 0x34) = 0;
+    *(DWORD *)(p + 0x38) = 0;
+    *(DWORD *)(p + 0x3C) = 0;
+
+    void *record = GameModePauseRecordBuild(obj, 1);   // sub_C0E820 [STUB]
+
+    // sub_6E6F60 x5 -- the per-slot writes through the record setter
+    // (12 / 10 / 9 / 11 / 1).  [STUB] documenting no-op; the record is 0.
+    {
+        DWORD v7 = 12; GameModePauseListSlot(record, &v7);
+        v7 = 10;      GameModePauseListSlot(record, &v7);
+        v7 = 9;       GameModePauseListSlot(record, &v7);
+        v7 = 11;      GameModePauseListSlot(record, &v7);
+        v7 = 1;       GameModePauseListSlot(record, &v7);
+    }
+
+    return obj;
+}
 
 
 // sub_6E4720 (0x6E4720 - 0x6E4739) -- the pause-debug instance ctor step:
-// calls the CGameModePause base ctor (sub_E5F9D0), leaves +0x40 / +0x41
+// calls the CGameModePause base ctor (CGameModePauseCtor), leaves +0x40 / +0x41
 // zeroed, installs the CGameModePauseDebug vftable, and returns this (obj).
 // [NOT byte-identical] placement-dependent (relative E8 call to the
 // CGameModePause base ctor) and refs the high-VA CGameModePauseDebug
@@ -1057,7 +1258,7 @@ static __declspec(naked) int PauseDebugRelease(int)
 // sub_61FEC0 (0x61FEC0 - 0x61FF0B) -- the 12-byte thunk-record writer:
 // *this = a2; when a2 != 0, allocate the {1, releaseFn, a2} block and store
 // it at *(this+4); otherwise leave *(this+4) = 0.  Returns this.
-static DWORD *PauseDebugThunk(DWORD *obj, int a2)
+extern DWORD *PauseDebugThunk(DWORD *obj, int a2)
 {
     *obj = (DWORD)a2;
     if (a2 == 0)
@@ -1184,7 +1385,7 @@ static DWORD *EntityInstanceReleaseBlock(DWORD *obj, DWORD *local)
 // function's return.  [STUB] the callers (pause-debug teardown) are dead in
 // this build (the worker callback is never invoked), so this is exercised
 // only when the worker setters are wired up.
-static int EntityInstanceTeardown(DWORD *obj, DWORD *local)
+extern int EntityInstanceTeardown(DWORD *obj, DWORD *local)
 {
     DWORD *P = (DWORD *)obj[1];
     if (P[6] != 0)
@@ -1218,7 +1419,7 @@ static int EntityInstanceTeardown(DWORD *obj, DWORD *local)
 //  words of the local and return the decrement result (the LHFree tail-call is
 //  void in this build, so the result stays the zero-decrement result, not a
 //  garbage free-member return value).
-static DWORD PauseDebugThunkRelease(DWORD *obj)
+extern DWORD PauseDebugThunkRelease(DWORD *obj)
 {
     DWORD result;
 
@@ -1475,9 +1676,11 @@ static int VmCoreSlot9EE3E0Or420(int obj, int first)
 }
 
 //  sub_C2B4E0 (0xC2B4E0 - 0xC2B4F1) -- the pause-debug UI-object ctor
-//  (thiscall).  [STUB] the real ctor walks sub_67F8C0 (the string builder) +
-//  sub_C0E820 / sub_6E6F60 x4 (the per-list slot construction) -- all
-//  unimplemented here.  The observable effects are the vftable store, the
+//  (thiscall).  [STUB] the real ctor walks GameModeSubObjectInit (the base
+//  sub-object installer) + sub_C0E820 / sub_6E6F60 x4 (the per-list slot
+//  construction) -- only the sub-object installer is implemented here; the
+//  record builder / per-slot writer are out of scope.  The observable effects
+//  are the vftable store, the
 //  zeroing of +0x24 / +0x28 / +0x2C and the +0x30 "armed" byte = 1, which
 //  are reproduced verbatim.
 // The placeholder vtable's slot 0 (the deleting destructor) -- a no-op so the
@@ -1487,7 +1690,7 @@ static int VmCoreSlot9EE3E0Or420(int obj, int first)
 static void __cdecl PauseDebugUIDeletingDtor(int freeIt) { (void)freeIt; }
 static void *g_PauseDebugUIVtable[8] = { (void *)PauseDebugUIDeletingDtor, 0, 0, 0, 0, 0, 0, 0 };
 
-static DWORD PauseDebugUICtor(DWORD *obj)
+extern DWORD PauseDebugUICtor(DWORD *obj)
 {
     *obj = (DWORD)g_PauseDebugUIVtable;
     *(DWORD *)((char *)obj + 36) = 0;
@@ -1546,7 +1749,7 @@ static F3SharedBuffer **LiveSystemTextSlot(F3SharedBuffer **slot)
 //  sub_1A00810, the "Global Layer"/"Level Layer" teardown step sub_AB54F0,
 //  the per-teardown-field reader chain's unimplemented leaf sub_9EE270, the
 //  CNetLiveSystem-registration step sub_BBD2E0 (result discarded), the
-//  dword_1DC2558 read step sub_7D4090 (result discarded)).  In this build the
+//  dword_1DC2558 read step GetCGuiThisObject (result discarded)).  In this build the
 //  pause handler is never invoked (the multi-player pause worker callback is
 //  dead code) and the VM core is absent, so the teardown's entity-instance /
 //  text-substitution steps are skipped via null-guards -- the observable byte
@@ -1684,7 +1887,7 @@ static int NetOtherPlayerUIPause(int obj, int a2)
         // sub_AB1EF0 / sub_1A35CE0 / sub_11DD1C0 / ...) with its result
         // discarded; skipped here.
         (void)SubObjSlot0x24(VmCoreSlot1C(KoreGetVMCore()));
-        // sub_7D4090 / sub_BBD2E0 -- both results discarded; [STUB] no-ops.
+        // GetCGuiThisObject / sub_BBD2E0 -- both results discarded; [STUB] no-ops.
     }
     else
     {
@@ -2074,7 +2277,7 @@ extern int ArmedPauseOnVMState(int a1)
 // slot-136/140 guard + sub_68F700, then the coop-failed branch (the one-time
 // CNetLiveSystem install + SetSharedSlot("GUI_SCREEN_COOP_FAILED") + the
 // Slot24 / sub_C1A150 / SetSaveGamePath chain + the VMStateByte / sub_6743D0 /
-// sub_71C410 / sub_7D6E60 / sub_7D4090 / sub_B80A00 / sub_6743A0 screen
+// StartupComponentGateByte / sub_7D6E60 / GetCGuiThisObject / sub_B80A00 / sub_6743A0 screen
 // dispatch + the CGameVersionCtor / GetGameEngine / sub_761110 / sub_68F6B0 /
 // sub_623280 tail + the final one-time CNetLiveSystem install).  [STUB] the
 // ~35 unimplemented VM-internal callees (sub_687050, KoreGetVMCore,
@@ -2083,7 +2286,7 @@ extern int ArmedPauseOnVMState(int a1)
 // sub_B73360, SharedSlotToWide, ReleaseSharedSlot, sub_68F700,
 // CNetLiveSystemCtor, CNetLiveSystemAtExit, SetSharedSlot,
 // CNetManagerGetSlot24, sub_C1A150, SetSaveGamePath, VMStateByte,
-// sub_6743D0, sub_71C410, sub_7D6E60, sub_7D4090, sub_B80A00, sub_6743A0,
+// sub_6743D0, StartupComponentGateByte, sub_7D6E60, GetCGuiThisObject, sub_B80A00, sub_6743A0,
 // CGameVersionCtor, GetGameEngine, GetGameEngineVersionTable, sub_761110,
 // sub_68F6B0, sub_623280, ReleaseSharedSlot, _invalid_parameter_noinfo) are
 // not implemented in this build -- the whole body is documented as a no-op
@@ -2435,7 +2638,7 @@ extern void StartTextureStreamer(void)
 //  on the wide-string slot at +0x20 (the wide-shared-slot null-ctor). The
 //  original is thiscall (obj in ECX, plain retn); declared here as a plain
 //  free function per the project convention.
-static void *CHeroUniqueIDCtor(void *obj)
+void *CHeroUniqueIDCtor(void *obj)
 {
     DWORD *m = (DWORD *)obj;
     *(void **)obj = g_CHeroUniqueIDVtable;

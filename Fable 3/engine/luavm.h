@@ -35,6 +35,24 @@ int ReinitEngineLua(void *obj, int flag);
 int Sub6281C0(size_t Size, int v3, int length, F3SharedBuffer **pathSlot,
               F3SharedBuffer **msgSlot);
 
+// void WorkerWaitAndFlush(void)   (sub_19D8250, 0x19D8250 - 0x19D8317)
+// -- the a5<=0 path's wait/flush step (GetCurrentThreadId + the 4-slot
+// dword_20B6BB8 walk + the byte_1E2E7B8 capture + sub_19C0660 -- the lock +
+// the dispatch).  Calls no callees itself beyond the dispatch / flush chain.
+void WorkerWaitAndFlush(void);
+
+// int WorkerCommit(void)   (sub_19D0DC0, 0x19D0DC0 - 0x19D0E27)
+// -- the a5<=0 path's commit: LeaveCriticalSection(0x20B68B0) + the
+// GetCurrentThreadId walk + the byte_1E2E7B8 capture + the sub_19C0400
+// dispatch.  Returns the thread id / dispatch result.
+int WorkerCommit(void);
+
+// int g_unk_20B685C;  (0x20B685C) -- the two region cells -- the table base pointer
+// (shared with gamemain_gui.cpp's +0xE4 container-walk release step).
+// int g_unk_20B6860;  (0x20B6860) -- the table end pointer
+extern int g_unk_20B685C;
+extern int g_unk_20B6860;
+
 // void ResetEngineTest(int luaModule)   (nullsub_28, 0x70DBB0)
 // -- the one-byte `retn` no-op paired with RegisterEngineTest (the argument
 // is unused; ReinitEngineLua pushes the Lua module, RunFrontEnd does not).
