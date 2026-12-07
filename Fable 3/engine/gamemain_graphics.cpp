@@ -1163,9 +1163,16 @@ static int ClearCsurface(const int *color, const F3CsurfaceSlot *rec)
 //     vtable slot 2 and clear the global.
 //  2. Look up row `index` of the texture source-descriptor table
 //     (dword_1D9AF60, 0x70-byte rows) and create the surface through device
-//     vtable[3] (offset 0x60): (device, dims[0], dims[1], 1, dims[2], flags,
-//     &row, fmt, &dword_1DB1334, 0) -- the surface is returned in the out
-//     parameter; null-guarded pre-device (the original would fault).
+//     vtable[24] (offset 0x60, the volume-texture create): (device,
+//     dims[0], dims[1], dims[2], 1, flags, &row, fmt, &dword_1DB1334, 0) --
+//     the surface is returned in the out parameter; null-guarded pre-device
+//     (the original would fault).
+//
+//     [FIXED] this used to dispatch slot [3] (the status query) with `1` and
+//     dims[2] swapped.  Slot [3] takes one argument, so it cleaned only 4 of
+//     the 40 bytes pushed here; the trailing `ret` then popped dims[0] (= 1)
+//     as the return address and jumped to 0x00000001 (AV c0000005, execute
+//     non-executable address 1) on the GameThread.
 //  3. Return success (the device result >= 0).
 //
 //  Sole caller: ResetGraphicsSurfaces (0x18E6D40), with dims {1,1,1}, row 2,
@@ -1185,8 +1192,8 @@ static BOOL CreateCsurface(int flags, int fmt, int *dims, int index)
     int r = 0;
     if (g_dword_1E2EEF4 != 0)   // null-guard; the original would fault pre-device
         r = ((int (STDMETHODCALLTYPE *)(void *, int, int, int, int, int, const void *, int, void **, int))
-                (*(void ***)g_dword_1E2EEF4)[3])(
-                g_dword_1E2EEF4, dims[0], dims[1], 1, dims[2], flags, row, fmt,
+                (*(void ***)g_dword_1E2EEF4)[24])(
+                g_dword_1E2EEF4, dims[0], dims[1], dims[2], 1, flags, row, fmt,
                 &g_dword_1DB1334, 0);
     return r >= 0;
 }

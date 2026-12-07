@@ -2026,6 +2026,28 @@ void GameThread(void *a1)
     {
         g_dword_1DBD00C = 1;
     }
+
+    // 8b. Join the "Permanent Bank Mounter" thread before tearing the engine
+    //     down.  The original (0x615380) stores its handle at engine +0x80
+    //     and never reads it again, so the thread is fire-and-forget -- but
+    //     the CGameEngine it works on is ArgList, a local of THIS thread, and
+    //     _threadstarte frees this stack the moment we return.  When the
+    //     mounter is still early in its work (it does real file-subsystem I/O
+    //     in MountAnimsBank) it then dereferences the dead stack: the
+    //     first-chance c0000005 at MountVideoFile+0x6e reading [obj+0x3C].
+    //     Waiting here -- while the engine is still fully constructed and
+    //     before CGameEngineDestroy releases its members -- removes the race
+    //     without changing what the mounter itself does.
+    {
+        HANDLE bankThread = (HANDLE)((DWORD *)ArgList)[0x80 / 4];
+        if (bankThread != 0)
+        {
+            WaitForSingleObject(bankThread, INFINITE);
+            CloseHandle(bankThread);
+            ((DWORD *)ArgList)[0x80 / 4] = 0;
+        }
+    }
+
     CGameEngineDestroy((CGameEngine *)ArgList);
 
     // 9. Free the debug handler (release the local SEH-block reference).

@@ -316,11 +316,106 @@ static void ReleaseBankObject(void *obj)
 extern BYTE  g_FileSystemFlags = 0;
 
 
-// Placeholder vtables for the stream object's dead vtable stores (the original
-// refs the NFile::CFileDataInputStream / NTools::CBaseClass vftables at their
-// .rdata VAs; the stream object is discarded before anything dispatches
-// through it).
-static void *g_CFileDataInputStreamVtable[10] = { 0 };   // 0x1BF90CC
+static unsigned int StreamWindowAdvance(void *stream, unsigned int a2);
+
+
+//  FileDataInputStreamCounter  (0x502580 - 0x502583) -- the stream object's
+//  vtable slot 2: return the +0x04 byte counter (thiscall in the original,
+//  result in EAX).  The refill / give-up slots below read their position
+//  through it, so it is spelled out here rather than re-read inline.
+static int WINAPI FileDataInputStreamCounter(void *self)
+{
+    return (int)((DWORD *)self)[1];                       // +0x04
+}
+
+
+//  FileDataInputStreamRefill  (0x1891260 - 0x18912B5) -- the stream object's
+//  vtable slot 7, the refill step behind StreamBufferRead's refill loop.  It
+//  takes the current +0x04 counter position, computes how many bytes are left
+//  in the source window (+0x08 minus the position) and clamps that against the
+//  +0x24 buffer size, handing the result back through the out-count param and
+//  the buffer pointer through the out-data param (which is the +0x20 buffer the
+//  ctor allocated).  Both halves go through the legacy-file object stored at
+//  +0x1C: its vtable slot 5 (offset 0x14, CLegacyMemoryFileSetCounter) seeks to
+//  the position, then its vtable slot 3 (offset 0x0C, CLegacyMemoryFileReadChunk)
+//  fills the buffer.  Returns the buffer pointer.
+//
+//  Convention: like Win32FileSystemOpen in engine/gamemain_filesys.cpp the slot
+//  takes the object as its first argument and is WINAPI (stdcall), so the
+//  vtable below is dispatched with stdcall pointers rather than the original's
+//  __thiscall -- the same form FileDataInputStreamDtor already uses for vt[2].
+static int WINAPI FileDataInputStreamRefill(void *self, DWORD **outData, int *outCount)
+{
+    DWORD *o   = (DWORD *)self;
+    int    pos = FileDataInputStreamCounter(self);        // vt[2]: the +0x04 counter
+    int    avail = (int)o[2] - pos;                       // +0x08 - position
+    int    count;
+
+    if (avail < (int)o[9])                                // fits inside the +0x24 window
+        count = avail;
+    else
+        count = (int)o[9];
+    *outCount = count;
+
+    void *file = (void *)o[7];                            // the +0x1C legacy-file object
+    ((void (__thiscall *)(void *, int))F3_VT(file)[5])(file, pos);          // SetCounter
+    ((void (__thiscall *)(void *, DWORD *, int, int))F3_VT(file)[3])(file,
+            (DWORD *)o[8], count, 0);                     // ReadChunk
+
+    DWORD data = (DWORD)o[8];                             // +0x20: the read buffer
+    *outData = (DWORD *)data;
+    return (int)data;
+}
+
+
+//  FileDataInputStreamRequestFits  (0x1891040 - 0x502588) -- the stream object's
+//  vtable slot 8, the request-check slot StreamBufferRead consults before it
+//  refills: the request must fit the +0x24 buffer size.
+static int WINAPI FileDataInputStreamRequestFits(void *self, int request)
+{
+    return (request < (int)((DWORD *)self)[9]) ? 1 : 0;
+}
+
+
+//  FileDataInputStreamGiveUp  (0x1891230 - 0x1891260) -- the stream object's
+//  vtable slot 9, invoked when the request-check slot says the request cannot
+//  be served from the window: seek the legacy-file object to the current
+//  position and read straight into the caller's destination buffer, bypassing
+//  the internal window entirely.  Returns the read slot's result.
+static int WINAPI FileDataInputStreamGiveUp(void *self, void *dst, int count)
+{
+    DWORD *o    = (DWORD *)self;
+    int    pos  = FileDataInputStreamCounter(self);       // vt[2]
+    void  *file = (void *)o[7];
+
+    ((void (__thiscall *)(void *, int))F3_VT(file)[5])(file, pos);          // SetCounter
+    return ((int (__thiscall *)(void *, void *, int, int))F3_VT(file)[3])(file,
+            dst, count, 0);                                            // ReadChunk
+}
+
+
+// The NFile::CFileDataInputStream vftable (0x1BF90CC).  Slots 1-3 and 7-9 are
+// the ones the stream actually dispatches (StreamBufferRead drives 7/8/9 and
+// the ctor drives the legacy file's 9/7 directly); slots 0 and 4-6 belong to
+// the deep stream-object chain (sub_5C6F50 / sub_1893FB0 / sub_1893560 /
+// sub_18938C0) whose sub_1893DA0 member is still a remaining stub.
+//
+// Convention: every slot takes the object as its first argument and is WINAPI
+// (stdcall) -- see the FileDataInputStreamRefill note -- so StreamBufferRead
+// dispatches through stdcall pointers rather than the original's __thiscall.
+static void *g_CFileDataInputStreamVtable[10] =
+{
+    0,                              // 0  sub_5C6F50 (scalar deleting dtor) -- unused
+    (void *)StreamWindowAdvance,    // 1  0x1891170
+    (void *)FileDataInputStreamCounter,        // 2  0x502580
+    (void *)FileDataInputStreamDtor,           // 3  0x18917A0
+    0,                              // 4  sub_1893FB0 -- deep chain, stubbed
+    0,                              // 5  sub_1893560 -- deep chain, stubbed
+    0,                              // 6  sub_18938C0 -- deep chain, stubbed
+    (void *)FileDataInputStreamRefill,         // 7  0x1891260
+    (void *)FileDataInputStreamRequestFits,    // 8  0x1891040
+    (void *)FileDataInputStreamGiveUp          // 9  0x1891230
+};
 
 static void *g_NToolsCBaseClassVtable[10]    = { 0 };    // 0x1AF6E74
 
@@ -390,13 +485,29 @@ static void *FileDataInputStreamCtor(void *stream, void *legacyFile, int size)
         void *buffer = LHAlloc((unsigned int)size);                 // LHAlloc(size)
         o[8] = (DWORD)buffer;                                       // +0x20
         o[9] = (DWORD)size;                                         // +0x24
-        int v4 = (int)((int (WINAPI *)(void *))F3_VT(legacyFile)[9])(legacyFile);   // vt[9] slice
+        // vt[9] is CLegacyMemoryFileGetLength (sub_17FDD50), a naked
+        // thiscall (`mov ecx,[ecx+8]` first): the object must arrive in ECX,
+        // so the slot is dispatched through a __thiscall pointer, not a
+        // stdcall one -- a stdcall call leaves ECX undefined and the naked
+        // body then dereferences stack garbage.
+        // vt[9] (CLegacyMemoryFileGetLength, sub_17FDD50) is the one slot of
+        // this vtable with no null guard: `mov ecx,[ecx+8] / mov eax,[ecx]`
+        // walks straight into the inner CMemoryFile.  Slot 7 already tests its
+        // own +8, so only this one needs the guard -- when the disk open found
+        // nothing (no file-system root path on the wrapper, and the file is
+        // not in the tree) the legacy file keeps its zeroed handle and the
+        // length is simply 0, which is what an empty CMemoryFile would return.
+        int v4 = (((DWORD *)legacyFile)[2] != 0)
+                   ? (int)((int (__thiscall *)(void *))F3_VT(legacyFile)[9])(legacyFile)
+                   : 0;
         o[3] = o[8];                                               // +0x0C = the buffer
         o[2] = (DWORD)v4;                                          // +0x08
         o[1] = 0;                                                   // +0x04
         o[4] = 0;                                                   // +0x10
         o[5] = 0;                                                   // +0x14
-        int v5 = (int)((int (WINAPI *)(void *))F3_VT(legacyFile)[7])(legacyFile);   // vt[7] slice
+        // vt[7] is CLegacyMemoryFileGetCounter (sub_17FDD40), the same naked
+        // thiscall reading ECX.
+        int v5 = (int)((int (__thiscall *)(void *))F3_VT(legacyFile)[7])(legacyFile);   // vt[7] slice
         StreamWindowAdvance(stream, (unsigned int)v5);
     }
     return stream;

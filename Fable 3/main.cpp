@@ -57,14 +57,24 @@ static BYTE g_byte_1C86BD9 = 0;  // 0x1C86BD9: set 0 when -loadsavegame is given
 //
 //  Controlled by the FABLE3_WAIT_DEBUGGER_MS environment variable
 //  (inherited through CreateProcess by the launch chain):
-//      unset          -> 60000 (default: wait up to 60 s for a debugger)
+//      unset          -> 10000 (default: wait up to 10 s for a debugger)
 //      FABLE3_WAIT_DEBUGGER_MS=0    -> no wait (run immediately)
 //      FABLE3_WAIT_DEBUGGER_MS=-1   -> wait indefinitely until a debugger attaches
 //      FABLE3_WAIT_DEBUGGER_MS=<n>  -> wait up to <n> ms
+//
+//  The default used to be 60000.  It is deliberately short now: when the game
+//  is started for play nothing ever attaches, and during the whole of that
+//  minute Fable3.exe sits at the top of WinMain doing nothing but
+//  IsDebuggerPresent() + Sleep(50) -- still at its ~10 MB pre-init footprint.
+//  The FableLauncher -> F3Secu -> Fable3 chain waits for the game to come up
+//  and gives up around the 60 s mark, so it tears the whole chain down and the
+//  window appears only to close again moments later.  A 10 s budget still
+//  covers an attach-by-name (and run_and_debug.bat, the crash-hunt loop, sets
+//  60000 explicitly because cdb attaches to a pid it discovers itself).
 // ============================================================
 static void WaitForDebuggerOrTimeout(void)
 {
-    long timeoutMs = 60000;   // default: wait up to 60 seconds
+    long timeoutMs = 10000;   // default: wait up to 10 seconds
     const char *env = getenv("FABLE3_WAIT_DEBUGGER_MS");
     if (env != NULL && *env != '\0')
         timeoutMs = strtol(env, NULL, 10);

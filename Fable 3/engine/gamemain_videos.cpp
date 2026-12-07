@@ -371,7 +371,6 @@ extern int MountVideoFile(void *obj, F3SharedBuffer **slotId)
     void *buf = LHAlloc(16);
     if (buf != 0)
         video = (void *)CLegacyMemoryFileCtor(buf, slotId, 1, 2);
-    void *value   = video;
     void *wrapper = 0;
     if (video != 0)
     {
@@ -384,7 +383,16 @@ extern int MountVideoFile(void *obj, F3SharedBuffer **slotId)
             wrapper = w;
         }
     }
-    SehVecPushBack((char *)obj + 0x30, &value);
+    // The pushed element is the 8-byte {obj, refblock} pair, and the original
+    // forms it implicitly: sub_61BFE0 keeps `v8` (the CLegacyMemoryFile) and
+    // `lpAddend` (the 12-byte wrapper) in adjacent stack slots at [esp+8h] /
+    // [esp+0Ch] and passes &v8, so the pair it hands SehVecPushBack is
+    // {video, wrapper}.  Spelling the pair out here keeps the refblock word
+    // defined instead of reading whatever local happens to follow.
+    void *value[2];
+    value[0] = video;
+    value[1] = wrapper;
+    SehVecPushBack((char *)obj + 0x30, value);
     int result = 0;
     if (wrapper != 0)
     {

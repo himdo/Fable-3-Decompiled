@@ -6547,7 +6547,12 @@ static int StreamBufferRead(void *this_, void *a2, int a3)
         a3 = v13;
     }
 
-    int result = (int)((int (__thiscall *)(DWORD *, int))vt[8])(o, v7);
+    // vt[7]/vt[8]/vt[9] (0x1891260 / 0x1891040 / 0x1891230) live in
+    // g_CFileDataInputStreamVtable (engine/gamemain_banks.cpp), where every
+    // slot takes the object as its first argument and is WINAPI (stdcall), so
+    // they are dispatched with stdcall pointers here rather than the original's
+    // __thiscall casts.
+    int result = (int)((int (WINAPI *)(DWORD *, int))vt[8])(o, v7);
     if ((BYTE)result != 0)
     {
         if (v7 > 0)
@@ -6555,11 +6560,30 @@ static int StreamBufferRead(void *this_, void *a2, int a3)
             while (1)
             {
                 o[4] = o[1];                                // +0x10 = +0x04
-                ((void (__thiscall *)(DWORD *, DWORD *, int *))vt[7])(o, (DWORD *)((BYTE *)o + 12), (int *)&o[5]);
+                ((void (WINAPI *)(DWORD *, DWORD *, int *))vt[7])(o, (DWORD *)((BYTE *)o + 12), (int *)&o[5]);
                 int *v10 = (int *)&o[5];
                 if ((int)o[5] >= v7)
                     v10 = &a3;
                 int v11 = *v10;                              // the bytes to consume
+                // if (v11 <= 0)
+                // {
+                //     // [deviation] The original spins here forever when a refill
+                //     // yields nothing: v10 is &o[5], the refill put 0 bytes in the
+                //     // window, so v11 == 0, `result = a3 - 0` stays positive and the
+                //     // loop re-refills the same empty window for ever.  That happens
+                //     // whenever the backing file has no content -- +0x08 (the length
+                //     // CLegacyMemoryFileGetLength reports) is 0, so
+                //     // FileDataInputStreamRefill clamps to 0 and ReadChunk reads 0.
+                //     // Harmless in the original binary, where the Permanent Bank
+                //     // Mounter is fire-and-forget and the game does not wait for it;
+                //     // once GameThread joins that thread (crash #9) the spin became
+                //     // a hang -- the mounter never finished, so the join never
+                //     // returned and the whole engine sat frozen with the window up.
+                //     // Nothing can be consumed, so stop.
+                //     o[4] = o[1];                             // +0x10 = +0x04
+                //     result = a3;
+                //     break;
+                // }
                 if (*v10 > (int)o[5])
                 {
                     // the recursive consume (dead path: *v10 > o[5] is never
@@ -6586,7 +6610,7 @@ static int StreamBufferRead(void *this_, void *a2, int a3)
     else
     {
         int v14 = (int)o[1];                                 // +0x04: the counter snapshot
-        ((void (__thiscall *)(DWORD *, char *, int))vt[9])(o, dst, v7);
+        ((void (WINAPI *)(DWORD *, char *, int))vt[9])(o, dst, v7);
         o[1] = (DWORD)(v7 + v14);                            // +0x04: accumulate the request
         o[5] = 0;                                            // +0x14
         o[3] = 0;                                            // +0x0C

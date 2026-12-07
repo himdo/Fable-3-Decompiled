@@ -1,0 +1,783 @@
+# FoundCrashes
+
+Crashes found while running the debug build of `Fable 3` under `cdb`, and the
+fixes applied. One `##` section per crash, newest last.
+
+---
+
+## 1. `CreateCsurface` dispatched the wrong device vtable slot — jump to `0x00000001` (2026-12-06)
+
+- **Symptom:** first-chance access violation `c0000005`, *"Attempt to execute
+  non-executable address 00000001"*, on the **GameThread** during start-up.
+  `!analyze -v`:
+
+  ```
+  ExceptionAddress: 00000001
+     ExceptionCode: c0000005 (Access violation)
+     Parameter[0]: 00000008   (Parameter[1]: 00000001)
+  Attempt to execute non-executable address 00000001
+  FAULTING_THREAD:  00008050      ->  # 4  Id: ... "GameThread"
+  ```
+
+  Registers: `eip=00000001 esp=<stack> ebp=00000000`, and the process died
+  right after (no window ever appeared).
+
+- **Stack:** `k` could not unwind (frame IP not in any module), so the call
+  site was recovered from `dps @esp` plus breakpoint tracing:
+
+  ```
+  033ed9fc  00000001                     <- esp; the value `ret` popped
+  033eda00  00000001
+  033eda04  00000001
+  033eda08  00000000
+  033eda0c  00f069e0  Fable3!g_dword_1D9AF60+0xe0   (texture row 2)
+  033eda10  00000001
+  033eda14  011271d4  Fable3!g_dword_1DB1334        (surface out-param)
+  033eda18  00000000
+  033eda1c  00e93c75  Fable3!ResetGraphicsSurfaces+0xd5   <- live frame
+  ...
+  033eda80  00e8d05e  Fable3!RunFrontEnd+0x3ce
+  ```
+
+  Breakpoint trace pinned it exactly:
+
+  ```
+  === CCS about to call device vt3 ===      (00e9303f: push ecx / call eax)
+  === CCS device vt3 RETURNED ===           (00e93042)
+      esp = 0345d5ac + 4   -> callee cleaned only 4 bytes
+  === AT ret ===  [esp] = 00000001
+  (3700.1cd4): Access violation - eip=00000001
+  ```
+
+  Call chain: `RunFrontEnd` -> `ResetGraphicsSurfaces` -> `CreateCsurface`
+  -> device `lpVtbl[3]` -> (stack left 36 bytes dirty) -> `ret` -> `0x1`.
+
+- **Root cause:** two transcription errors in `CreateCsurface`
+  (`engine/gamemain_graphics.cpp`):
+
+  1. **Wrong vtable slot.** The original (`Fable3.exe` `CreateCsurface`,
+     `0x1A042B0`) dispatches `*(_DWORD*)dword_1E2EEF4 + 0x60` — **slot 24**
+     (the volume-texture create). The reconstruction used `[3]`, the status
+     query. Confirmed against the original for every sibling device dispatch:
+     `SubmitStateRegistration` 344/4=86, `CreateTexture` 92/4=23,
+     `ResetGraphicsSurfaces` 100/4=25, `IsDeviceLost` 12/4=3,
+     `EndFrame` 168/4=42, `BeginFrame` 164/4=41, `PresentFrame` 172/4=43,
+     `FlushRenderFrame` 68/4=17, `IsDisplayReady` 12/4=3 — all already
+     correct; only `CreateCsurface` was wrong.
+
+  2. **Swapped arguments.** The original pushes
+     `(device, dims[0], dims[1], dims[2], 1, flags, row, fmt, &out, 0)`
+     (`[esi]`, `[esi+4]`, `[esi+8]`, then `1`). The reconstruction pushed
+     `(..., dims[0], dims[1], 1, dims[2], ...)` — depth and mipmap level
+     swapped.
+
+  The slot error is what made it fatal: the slot-3 method takes one argument,
+  so it cleaned 4 of the 40 bytes `CreateCsurface` had pushed. `CreateCsurface`
+  then executed its `ret` with `dims[0]` (= 1) sitting on top of the stack and
+  jumped to address `0x00000001`.
+
+- **Fix:** `Fable 3/engine/gamemain_graphics.cpp`, `CreateCsurface`
+  - dispatch slot `[3]` -> `[24]` (offset `0x60`), matching the original's
+    `*(_DWORD*)dword_1E2EEF4 + 0x60`;
+  - argument order `dims[0], dims[1], 1, dims[2]` ->
+    `dims[0], dims[1], dims[2], 1` (width, height, depth, then level).
+
+  With 10 pushed args (40 bytes) and a 9-parameter callee (`ret 36`) the stack
+  is now balanced, and `ecx` already holds the device for the COM `this`.
+
+- **Verification:** see the retry entry below / final run state.
+---
+
+## 2. `CManagerWin32_SetFlag` (naked thiscall) called through a cdecl pointer — bad `ECX` (2026-12-06)
+
+- **Symptom:** first-chance access violation `c0000005`, *"Attempt to write to
+  address `bbb5e185`"*, on the **GameThread** shortly after start-up
+  (this is *past* crash #1 — the game got further).
+
+  ```
+  ExceptionAddress: 001592c4 (Fable3!CManagerWin32_SetFlag+0x00000004)
+     ExceptionCode: c0000005 (Access violation)
+     Parameter[0]: 00000001   Parameter[1]: bbb5e185
+  Attempt to write to address bbb5e185
+  ```
+
+- **Stack:**
+
+  ```
+  02dddbbc 001592c4 Fable3!CManagerWin32_SetFlag+0x4
+  02dddd4c 0015b7aa Fable3!GameThread+0x35a
+  02ddfef4 00196d8e Fable3!_callthreadstart+0x1b
+  02ddff2c 00196e2a Fable3!_threadstart+0x76
+  ```
+
+  Faulting instruction and registers:
+
+  ```
+  eax=00159280 ebx=02dddd78 ecx=bbb5e159 edx=00000000 esi=001e4a90 edi=00000000
+  eip=001592c4
+  Fable3!CManagerWin32_SetFlag+0x4:
+  001592c4 88412c   mov byte ptr [ecx+2Ch],al    ds:002b:bbb5e185=??
+  ```
+
+- **Root cause:** calling-convention mismatch at the `vt[10]` dispatch in
+  `RunFrontEnd` (`engine/gamemain.cpp`).
+
+  `CManagerWin32_SetFlag` is `__declspec(naked)` and byte-identical to the
+  original's slot-10 body:
+
+  ```asm
+  mov al, [esp+4]      ; the single stack argument (the flag)
+  mov byte ptr [ecx+2Ch], al
+  retn 4
+  ```
+
+  i.e. a **thiscall**: `this` in `ECX`, one argument at `[esp+4]`, and the
+  callee cleans 4 bytes. The call site cast it to a plain C function pointer:
+
+  ```c
+  ((void (*)(void *, int))vt[10])(mgr, (unsigned char)g_byte_1DBD01F);
+  ```
+
+  A cdecl cast pushes *both* `mgr` and the flag and leaves `ECX` undefined, so
+  inside the naked body `[esp+4]` held `mgr` instead of the flag and
+  `[ecx+0x2C]` wrote through whatever garbage `ECX` happened to hold
+  (`0xbbb5e159`).
+
+- **Fix:** `Fable 3/engine/gamemain.cpp`, `RunFrontEnd` step 11 — dispatch
+  slot 10 through a `__thiscall` function-pointer type so MSVC stages `mgr`
+  in `ECX` and pushes only the flag:
+
+  ```c
+  ((void (__thiscall *)(void *, int))vt[10])(mgr, (unsigned char)g_byte_1DBD01F);
+  ```
+
+  Slot 8 (`CManagerWin32_GetWindow`) on the next line is a plain C function in
+  this build that ignores its argument, so it deliberately keeps the cdecl
+  form (noted in a comment at the call site).
+
+- **Verification:** see the retry entry below / final run state.
+
+---
+
+## 3. `KoreHeapInitGrow` wrote the API-table flag through `h[1]` without the indirection — heap overrun (2026-12-06)
+
+- **Symptom:** first-chance access violation `c0000005`, *"Attempt to write to
+  address `033ffa10`"*, on the **GameThread** during Lua re-init inside
+  `RunFrontEnd`.
+
+  ```
+  ExceptionAddress: 00dd28c6 (Fable3!KoreHeapInitGrow+0x000002f6)
+     ExceptionCode: c0000005 (Access violation)
+     Parameter[0]: 00000001   Parameter[1]: 033ffa10
+  Attempt to write to address 033ffa10
+  ```
+
+- **Stack:** (this one unwound cleanly)
+
+  ```
+  034fd45c 00dd28c6 Fable3!KoreHeapInitGrow+0x2f6
+  034fd4d0 00dd926c Fable3!KoreModulePacing+0x8c
+  034fd4f0 00dd93ab Fable3!CLuaManagerImplRunSerialiseScript+0xeb
+  034fd528 00ddd750 Fable3!ReinitEngineLua+0xb0
+  034fd53c 00dad8ab Fable3!RunFrontEnd+0xc1b
+  034fd6c4 00dab7aa Fable3!GameThread+0x35a
+  ```
+
+  Faulting instruction and the preceding context:
+
+  ```
+  eax=0009001f ebx=033f1f74 ecx=033fef50 edx=ffff7fc0 esi=00000000 edi=0000001f
+  00dd28c0 8b4b04        mov ecx,dword ptr [ebx+4]        ; ecx = h[1]
+  00dd28c3 83c418        add esp,18h
+  00dd28c6 c681c00a000001 mov byte ptr [ecx+0AC0h],1      ; ds:002b:033ffa10=??
+  ```
+
+- **Root cause:** two compounding mistakes on the *"set the API-table +0x2B0
+  flag"* store in `KoreHeapInitGrow` case 6
+  (`engine/luavm.cpp`):
+
+  ```c
+  *(char *)((int *)h[1] + 0x2B0) = 1;
+  ```
+
+  1. **Missing indirection.** The API table lives *behind* the heap's +0x04
+     word. The original is `*(_BYTE *)(*(_DWORD *)v16 + 688) = 1;` with
+     `v16 = h[1]` — i.e. `*(int *)h[1]` first. `case 1` of the same function
+     already dereferenced correctly (`int table = *(int *)h[1];`), and so does
+     the original's low-memory-warn dispatch
+     (`**(_DWORD **)(v5 + 4) + 692`).
+  2. **Scaled offset.** `0x2B0` is a *byte* offset, but adding it to an
+     `int *` scaled it by four to `0xAC0` (2752).
+
+  Together the store went to `h[1] + 2752` instead of `*(int*)h[1] + 688`,
+  running off the end of the block into uncommitted memory.
+
+- **Fix:** `Fable 3/engine/luavm.cpp`, `KoreHeapInitGrow` — three accesses to
+  the API table corrected to go through `*(int *)h[1]` with byte offsets:
+
+  ```c
+  // case 6, low-memory printer   (original: **(_DWORD **)(v5+4) + 692)
+  int *table = *(int **)h[1];
+  // case 6, the +0x2B0 flag      (original: *(_BYTE *)(*(_DWORD *)v16 + 688) = 1)
+  *(char *)((char *)(*(int *)h[1]) + 0x2B0) = 1;
+  // epilogue, the +0x2A8/+0x2AC QPC counter (original: v21 = *v18; (v21+680))
+  int *table = *(int **)h[1];
+  ```
+
+- **Verification:** see the retry entry below / final run state.
+
+## 4. KoreFindFreeBlock runs off the block table (missing cell indirection)
+
+**Symptom** -- first-chance `c0000005` *reading* an unmapped address inside
+`Fable3!KoreFindFreeBlock+0x27` (`cmp dword ptr [esi+eax*4+4],edi`), reached
+from `ReinitEngineLua` on GameThread. `ecx`/`eax` held an index around
+`0x0386_9BB2`, so `[rows + idx*20]` landed ~1.2 GB past the row array.
+
+**Stack**
+
+```
+Fable3!KoreFindFreeBlock+0x27
+Fable3!KoreFindGlobalRow+0x56
+Fable3!KoreTableSet+0x83
+Fable3!KoreArraySet+0x2a
+Fable3!KoreLookupSlotByIndex+0x18a   (KoreSlotSet inlined)
+Fable3!ReinitEngineLua+0x11d
+Fable3!RunFrontEnd+0xc1b
+Fable3!GameThread+0x35a
+```
+
+**Root cause** -- `KoreSlotSet` (engine/luavm.cpp, original `sub_407A90` ->
+`sub_5E0630`) treats the value-array cell as the table itself. The cell is a
+`{payload, type}` *pair*: `cell[1] == 5` marks it as "holds a table", and the
+payload word `cell[0]` is the actual table descriptor. The original
+(`sub_5E0630`) is
+
+```c
+if ( a2[1] == 5 )  KoreArraySet(*a2, Size, ArgList, a4);
+else { v4 = KoreEnsureBackingTable(*a2, Size, 0, 0, ArgList);
+       KoreArraySet(v4, Size, ArgList, a4); }
+```
+
+while the reconstruction passed `cell` (the pair address). Everything then
+read the pair as a table: `t[1]` was the constant `5` (used as the hash mask),
+`t[2]` was the following heap word, and `t[3]`/`t[4]` were unrelated fields.
+Measured at the fault, the "table" was
+
+```
++0x00 02c023f8   <- the real descriptor (never read)
++0x04 00000005   <- read as the hash mask
++0x08 02c02458   <- read as the row array (actually heap string data)
++0x0C 00100000   +0x10 02c02428
+```
+
+so the first row's `next` field was the ASCII word `"INDI"` (0x49444E49) and
+`(next - rows) / 20` produced the bogus index 0x0386_9BB2.
+
+**Fix** -- engine/luavm.cpp `KoreSlotSet`: pass `cellp[0]` (the payload word)
+to `KoreArraySet` / `KoreEnsureBackingTable` instead of the cell address; the
+cell address is still used only for the `cellp[1] == 5` type test.
+
+**Verification** -- pending.
+
+## 5. KoreLookupBuiltinValue dereferences an uninitialised pair (EngineLuaGlobalTable stub)
+
+**Symptom** -- first-chance `c0000005` *reading* address `0x0000000C` at
+`Fable3!KoreLookupBuiltinValue+0x44` (`mov ecx,dword ptr [ecx+0Ch]`, ecx = 0),
+on GameThread during the Lua re-init.
+
+**Stack**
+
+```
+Fable3!KoreLookupBuiltinValue+0x44
+Fable3!EngineLuaEnsureTable+0x1b
+Fable3!RegisterEngineTest+0x26      (EngineLuaDebugTable inlined)
+Fable3!RunFrontEnd+0xe15
+Fable3!GameThread+0x35a
+```
+
+**Root cause** -- `EngineLuaGlobalTable` (engine/luavm.cpp, original
+`sub_67C390`) was a pure no-op stub:
+
+```c
+static void EngineLuaGlobalTable(int *obj, int luaModule) { (void)obj; (void)luaModule; }
+```
+
+The original appends `"_G"` to the module string pool, resolves it through the
+builtin string op (`sub_5E4E10`) and assembles the `{value, ctrl}` pair into
+its first argument with `sub_67C090` (`"GlobalTable"`). Because the stub never
+wrote the output, `EngineLuaDebugTable` left `RegisterEngineTest`'s
+`classPair[2]` local **uninitialised**, and the very next call
+(`EngineLuaEnsureTable(classPair, testPair, "EngineTest")`) fed that stack
+garbage to `KoreLookupBuiltinValue`. Measured at the fault the "pair" was
+
+```
+thisPair 0305d7a0 -> { 0305d960, 004ac598 }   both stack/image garbage
+table    0305d960 -> { 02f57fe8, 0, ... }
+buffer   02f57fe8 -> { 0305d960, ... }
+```
+
+so `buffer[0] + 0xCC` landed on a zero `{value, tag}` cell; `KoreGlobalGetBy-
+IntPair` took the non-type-5 branch and `KoreGlobalGetByIntIndirect` read
+`[0 + 0x0C]`.
+
+**Fix** -- engine/luavm.cpp: `EngineLuaGlobalTable` now zeroes the output pair,
+matching the documented "`{value, ctrl}` pair always stays `{0, 0}`" stub
+behaviour of its siblings (`EngineLuaStoreGlobalName` and the registration
+family). `sub_5E4E10` remains unimplemented, so the global-table registration
+is still a no-op, but the pair is now well defined instead of garbage.
+
+**Verification** -- pending.
+
+## 6. MountVideoFile pushes a half-initialised vector element (garbage refblock)
+
+**Symptom** -- first-chance `c0000005` *writing* to `00f121a5` at
+`KERNEL32!InterlockedIncrement+0xb` (`lock xadd dword ptr [ecx],eax`), reached
+from the video-vector push during `RunFrontEnd`. The target address is
+unaligned and sits inside the image's code section, so the write faults.
+
+**Stack**
+
+```
+KERNEL32!InterlockedIncrement+0xb
+Fable3!SehVecFill+0x25
+Fable3!SehVecInsert+0x124
+Fable3!MountVideoFile+0xa1
+Fable3!RunFrontEnd+0xe3b
+Fable3!GameThread+0x35a
+```
+
+**Root cause** -- `MountVideoFile` (engine/gamemain_videos.cpp, original
+`0x61BFE0`) appended to the +0x30 video vector through
+
+```c
+void *value = video;
+...
+SehVecPushBack((char *)obj + 0x30, &value);
+```
+
+but `SehVecPushBack`/`SehVecInsert`/`SehVecFill` all treat their element
+argument as an 8-byte `{obj, refblock}` **pair** and `InterlockedIncrement`
+the second word. `value` was a single pointer, so the refblock word was
+whatever stack slot happened to follow it -- measured at the fault as
+`0x00f121a5`, an unaligned address inside `Fable3!.text`.
+
+The original gets the pair right by stack adjacency: `sub_61BFE0` keeps the
+`CLegacyMemoryFile` pointer `v8` at `[esp+8h]` and the 12-byte wrapper
+`lpAddend` at `[esp+0Ch]`, then passes `&v8`, so the pair is
+`{video, wrapper}`.
+
+**Fix** -- build the pair explicitly:
+
+```c
+void *value[2];
+value[0] = video;
+value[1] = wrapper;
+SehVecPushBack((char *)obj + 0x30, value);
+```
+
+which reproduces the original's `{video, wrapper}` regardless of stack
+layout (and still yields `{0, 0}` when the file or the wrapper alloc fails).
+
+**Verification** -- pending.
+
+## 7. KoreDumpVMStats reads the module block as if it were the VM
+
+**Symptom** -- two different failures in the post-pump teardown, both inside
+the Lua-module release, varying between runs:
+
+* `c0000374` *Critical error* (heap corruption) reported by `RtlFreeHeap`
+  from `Fable3!free` under `CLuaManagerImplDtor` <- `CGameEngineCleanup+0x58`;
+* `c0000005` *reading* `032ef01c` at `Fable3!KoreDumpVMStats+0x5`
+  (`mov ebx,dword ptr [esi+0CCh]`, esi = 032eef50) under
+  `DestroyLuaModuleBody+0x1e` <- `CGameEngineCleanup+0x9e`.
+
+**Stack**
+
+```
+Fable3!KoreDumpVMStats+0x5
+Fable3!DestroyLuaModuleBody+0x1e
+Fable3!CGameEngineCleanup+0x9e
+Fable3!GameThread+0x36f
+```
+
+**Root cause** -- `KoreDumpVMStats` (engine/luavm.cpp, original `sub_5DEB70`)
+bound its VM pointer to the module block itself:
+
+```c
+static void KoreDumpVMStats(int mod)
+{
+    int *vm = (int *)mod;          // <-- the block, not the VM
+    ...
+    int registrySize = KoreFindFirstFreeAlloc(vm[0xCC / 4]);
+```
+
+The original dereferences first -- `v2 = *a1;` and then reads
+`*(_DWORD *)(*a1 + 204)`, `*(*a1 + 692)`, `v2[48]`, `v2[49]`, `*(*a1 + 8)` --
+so every stat field lives one indirection deeper, at `*mod`. The module block
+is only 176 bytes (0x32EEF50..0x32EF000 measured), so `mod + 0xCC` ran off the
+end of the allocation into the next (unmapped) page; the bogus
+`KoreFindFirstFreeAlloc` argument then also wrote through a stray pointer,
+which is what the heap manager later reported as corruption.
+
+**Fix** -- engine/luavm.cpp:
+
+```c
+int *vm = (int *)*(int *)mod;
+```
+
+The `vm == 0` guard now tests `*mod`, which keeps the same stub-world
+zeroed-block no-op behaviour. All the other fields in the function were
+already expressed relative to `vm` and are unchanged.
+
+**Verification** -- pending.
+
+## Crash #8 -- heap corruption c0000374 in CLuaManagerImplDtor (wrong wrapper slots)
+
+**Symptom.** `Critical error detected c0000374` (heap corruption) raised inside the
+CRT/ntdll heap manager during `free` on the GameThread, reproducibly at the start of
+the engine teardown.
+
+**Stack.**
+```
+free
+ <- Fable3!CLuaManagerImplDtor+0x9e4
+ <- Fable3!CLuaManagerDeletingDtor+0x11
+ <- Fable3!CGameEngineCleanup+0x58
+ <- Fable3!GameThread+0x36f
+ <- _callthreadstart / _threadstart
+```
+
+**Root cause.** `CLuaManagerImplDtor` (engine/luavm.cpp, original sub_6F7680) freed the
+wrong member word in two clusters. IDA ground truth:
+
+```
+; the +0x214 cluster
+006F773D  lea ebx,[esi+214h]
+006F774E  call sub_6EDDE0
+006F7753  mov ecx,[ebx+18h]      ; this[0x22C]
+006F7757  call LHFree
+006F775C  mov edx,[ebx]          ; this[0x214]   <-- the wrapper
+006F7765  call LHFree
+
+; the +0xE4 cluster
+006F7DE5  lea ebx,[esi+0E4h]
+006F7DF6  call sub_7088A0
+006F7DFB  mov edx,[ebx+18h]      ; this[0xFC]
+006F7DFF  call LHFree
+006F7E04  mov eax,[ebx]          ; this[0xE4]    <-- the wrapper
+006F7E0D  call LHFree
+```
+
+The reconstruction used `this8[85]` (+0x154) and `this8[58]` (+0xE8) where the
+original uses `this[0x214]` (this8[133]) and `this[0xE4]` (this8[57]).
+
+`+0x154` is the owner block of the 0x158 shared slot, so it was released *here* and
+then released a second time by the shared-slot walk further down
+(`ReleaseSharedSlot(&this8[86]); OwnerBlockRelease(&this8[85])`) -- a double free, which
+is exactly what the heap manager reports as c0000374. `+0xE8` is one word past the head
+of its cluster and is not a heap block at all.
+
+Cross-checking the rest of the destructor against the original also showed that the
+owner-block walk was missing four entries: the original releases owner blocks
+`this[0x1EC]`, `this[0x19C]`, `this[0x14C]` and `this[0x12C]` (with their size words
+`this[0x1E8]`, `this[0x198]`, `this[0x148]`, `this[0x128]` zeroed) in between the
+shared-slot pairs. Those were leaks rather than corruption, but are now reproduced.
+
+**Fix.** engine/luavm.cpp `CLuaManagerImplDtor`:
+- `this8[85]` -> `this8[133]` for the +0x214 wrapper,
+- `this8[58]` -> `this8[57]` for the +0xE4 wrapper,
+- four `OwnerBlockRelease(&this8[123|103|83|75]); this8[122|102|82|74] = 0;` lines added
+  at the positions the original disassembles them.
+
+**Verification.** pending -- rebuild and re-run under cdb.
+
+## Crash #9 -- Permanent Bank Mounter faults on the freed GameThread stack
+
+**Symptom.** First-chance `c0000005` reading `????????` at
+`Fable3!MountVideoFile+0x6e` (`mov ecx,dword ptr [ebx+3Ch]`, ebx = the CGameEngine
+pointer) on the thread named "Permanent Bank Mounter". The heap-corruption break of
+crash #8 was gone by this point, so this was the only remaining fault, and it always
+occurred after the GameThread had already finished.
+
+**Stack.**
+```
+Fable3!MountVideoFile+0x6e
+ <- Fable3!MountPermanentBanks+0x97
+ <- Fable3!_callthreadstart / _threadstart
+```
+
+`~*k` at the fault showed the main thread already inside
+`WinMain -> RunGame -> PumpWorker -> NtUserWaitMessage` and **no thread named
+"GameThread"** in the process at all -- the GameThread had returned.
+
+**Root cause.** Thread lifetime, not a transcription defect. `GameThread`
+(original 0x615380) keeps the whole 356-byte `CGameEngine` in the stack local
+`char ArgList[356]`, and `RunFrontEnd` publishes the bank-mounting thread with
+
+```c
+dw[0x80 / 4] = (DWORD)_beginthread(MountPermanentBanks, 0x40000u, obj);
+```
+
+so the mounter works on a pointer into the GameThread's stack. Nothing in the
+original ever reads engine +0x80 again (verified across GameThread, RunGame,
+RunFrontEnd, MountPermanentBanks, CGameEngineShutdown / Cleanup / Destroy), so the
+thread is fire-and-forget: `_threadstarte` releases the 256 KB stack as soon as
+`GameThread` returns, and the mounter -- which does real file-subsystem I/O in
+`MountAnimsBank` -- then dereferences freed (unmapped) memory. In the original the
+mounter normally wins the race and the fault is never seen.
+
+**Fix.** engine/gamethread.cpp: after `RunFrontEnd` / `CGameEngineShutdown` /
+`CGameEngineCleanup` and before `CGameEngineDestroy`, join the mounter thread
+(`WaitForSingleObject` on engine +0x80, then `CloseHandle` and clear the slot).
+The engine is still fully constructed at that point, so the mounter sees a valid
+object and the teardown still runs afterwards. This is a deliberate, commented
+deviation from the original's byte stream -- the original simply never loses the
+race.
+
+**Verification.** pending -- rebuild and re-run under cdb.
+
+## Crash #10 -- CLegacyMemoryFileGetLength dereferences an undefined ECX
+
+**Symptom.** First-chance `c0000005` reading `????????` at
+`Fable3!CLegacyMemoryFileGetLength+0x3` (`mov eax,dword ptr [ecx]`, ecx =
+`0xcccce2ff`) on the "Permanent Bank Mounter" thread.
+
+**Stack.**
+```
+Fable3!CLegacyMemoryFileGetLength+0x3
+ <- Fable3!FileDataInputStreamCtor+0x46
+ <- Fable3!OpenDataStreamFile+0xcd
+ <- Fable3!MountPermanentBanks+0x108
+ <- Fable3!_callthreadstart / _threadstart
+```
+
+(The GameThread was still alive here, parked in the new join from crash #9, so the
+mounter got as far as step 3 -- opening `particle_bank.bnk`.)
+
+**Root cause.** Another naked-thiscall-dispatched-as-stdcall defect, the same class
+as crash #2. `CLegacyMemoryFileGetLength` (engine/gamemain_filesys.cpp, original
+sub_17FDD50) is `__declspec(naked)` and its first instruction is
+`mov ecx,[ecx+8]` -- the object arrives in ECX, thiscall style. But
+`FileDataInputStreamCtor` (engine/gamemain_banks.cpp) dispatched it as
+
+```c
+int v4 = (int)((int (WINAPI *)(void *))F3_VT(legacyFile)[9])(legacyFile);
+```
+
+`WINAPI` is `__stdcall`, so the object went on the stack and ECX was never set; the
+naked body then read `[garbage+8]` and dereferenced the result. The neighbouring
+vt[7] slot (`CLegacyMemoryFileGetCounter`, sub_17FDD40) is the same naked-thiscall
+shape and had the same defect on the next line.
+
+**Fix.**
+- engine/gamemain_banks.cpp `FileDataInputStreamCtor`: dispatch vt[9] and vt[7]
+  through `int (__thiscall *)(void *)` casts.
+- engine/luavm.cpp `LogScriptError`: the same function is called *directly* there,
+  which is a cdecl call and leaves ECX undefined too; it now goes through a
+  `__thiscall` pointer as well.
+
+**Verification.** pending -- rebuild and re-run under cdb.
+
+## Crash #11 -- CLegacyMemoryFileGetLength walks into a null inner file handle
+
+**Symptom.** First-chance `c0000005` reading address 0 at
+`Fable3!CLegacyMemoryFileGetLength+0x3` (`mov eax,dword ptr [ecx]`, ecx = 0) on the
+"Permanent Bank Mounter" thread. Same site as crash #10, but ECX is now correct --
+the object really is the `CLegacyMemoryFile` and its inner handle is null.
+
+**Stack.**
+```
+Fable3!CLegacyMemoryFileGetLength+0x3
+ <- Fable3!FileDataInputStreamCtor+0x47
+ <- Fable3!OpenDataStreamFile+0xcd
+ <- Fable3!MountPermanentBanks+0x108
+```
+
+**Root cause.** Not a transcription defect this time -- a missing-input one.
+A breakpoint on `Win32FileSystemOpen` showed every disk open in the run handed it a
+*relative* name and failed:
+
+```
+"build_version.txt"
+"data\art\videos\microsoft_logo.bik"
+"data\art\videos\lionhead_logo.bik"
+"particle_bank.bnk"
+```
+
+Two things conspire:
+
+1. `CreateFileSystemWrapper` (engine/gamemain_filesys.cpp, original sub_18ABA60) is
+   a documented **remaining stub** -- it builds a 48-byte wrapper with the vtable and
+   refcount only, so the wrapper's root-path `F3WString` at +0x8 keeps cap 0 / len 0
+   and `Win32FileSystemOpen` prefixes an empty root.
+2. Neither `particle_bank.bnk` nor the two logo `.bik` files exist anywhere in the
+   tree, so even a correct root would not find them.
+
+`CLegacyMemoryFileOpen` (mode 1) therefore leaves the object's +8 inner handle at
+zero, and `CLegacyMemoryFileGetLength` -- unlike its sibling
+`CLegacyMemoryFileGetCounter`, which tests `[ecx+8]` before reading `[ecx+0Ch]` --
+is unguarded: `mov ecx,[ecx+8] / mov eax,[ecx] / mov edx,[eax+1Ch] / jmp edx`.
+The original is byte-identical here and is protected only by the file being present.
+
+**Fix.** engine/gamemain_banks.cpp `FileDataInputStreamCtor`: dispatch vt[9] only
+when the legacy file actually has an inner handle, otherwise take the length as 0 --
+which is exactly what the empty `CMemoryFile` the reconstruction's own comment
+expects would return. Slot vt[7] needs no guard (it null-checks internally).
+
+**Status:** the crash is fixed, but the underlying gap stays open: implementing
+sub_18ABA60 / sub_18AB850 (the path-description singleton sub_18C4270, the 304-byte
+CFileSystem sub_18A4670 and the wrapper builder) would give the wrapper a real root
+path and let `data\...` opens succeed again.
+
+**Verification.** run 34 (run_and_debug.bat cdb_cmds28.txt cdb_session34.log, BUILD OK, Fable3.exe pid 39920): the `CLegacyMemoryFileGetLength+0x3` fault is gone and the Permanent Bank Mounter now runs past `OpenDataStreamFile` into `WideLoadStream` -- exposing crash #12 below.
+
+
+## Crash #12 -- eip = 0 in StreamBufferRead (the all-zero stream vtable)
+
+**Symptom.** First-chance `c0000005` with **eip = 00000000** (a call through a null
+function pointer) on the "Permanent Bank Mounter" thread, one step deeper than
+crash #11.
+
+**Stack.**
+```
+0x0
+ <- Fable3!StreamBufferRead+0x5f
+ <- Fable3!WideLoadStreamWork+0x64
+ <- Fable3!WideLoadStream+0x7e
+ <- Fable3!OpenDataStreamFile+0xd5
+ <- Fable3!MountPermanentBanks+0x108
+```
+
+**Root cause.** `g_CFileDataInputStreamVtable` (engine/gamemain_banks.cpp, original
+.rdata 0x1BF90CC) was declared `static void *[10] = { 0 }` -- a placeholder whose
+comment read *"the stream object is discarded before anything dispatches through
+it"*. That held only while the deep wide-load chain stayed dormant; once crash #11
+let the mounter into `WideLoadStream` the chain became live and
+`StreamBufferRead`'s very first dispatch -- `vt[8]`, the request-check slot --
+called through a null slot.
+
+The original vtable is:
+
+```
+[0] sub_5C6F50        [1] StreamWindowAdvance     (0x1891170, implemented)
+[2] sub_502580        [3] FileDataInputStreamDtor (0x18917A0, implemented)
+[4] sub_1893FB0       [5] sub_1893560             [6] sub_18938C0
+[7] sub_1891260       [8] sub_1891040             [9] sub_1891230
+```
+
+**Fix.** engine/gamemain_banks.cpp now implements the four slots the stream
+actually drives and fills the table in:
+
+* `FileDataInputStreamCounter` (vt[2], sub_502580, 4 bytes) -- the +0x04 counter.
+* `FileDataInputStreamRefill` (vt[7], sub_1891260) -- clamps the remaining window
+  (`+0x08` minus the position) against the `+0x24` buffer size, hands the count
+  back through the out-count param and the `+0x20` buffer through the out-data
+  param, then seeks + reads through the legacy-file object at `+0x1C`
+  (its vt[5] SetCounter / vt[3] ReadChunk).
+* `FileDataInputStreamRequestFits` (vt[8], sub_1891040) -- `request < +0x24`.
+* `FileDataInputStreamGiveUp` (vt[9], sub_1891230) -- seeks to the current
+  position and reads straight into the caller's buffer, bypassing the window.
+
+Slots 1 and 3 point at the already-implemented `StreamWindowAdvance` /
+`FileDataInputStreamDtor`; slots 0 and 4-6 stay null (the deep stream-object
+chain whose sub_1893DA0 member is still a remaining stub).
+
+**Calling convention.** Every new slot takes the object as its first argument and
+is `WINAPI` (stdcall), matching both the existing `Win32FileSystemOpen` slot in
+engine/gamemain_filesys.cpp and the `int (WINAPI *)(void *)F3_VT(obj)[2]` dispatch
+that `FileDataInputStreamDtor` already used -- *not* the original's `__thiscall`.
+The three `vt[7]`/`vt[8]`/`vt[9]` casts in `StreamBufferRead`
+(engine/gamemain_gui.cpp) were switched from `__thiscall` to `WINAPI` to match;
+without that this would have been another crash-#2-class naked/ECX mismatch.
+
+**Verification.** run 35 (run_and_debug.bat cdb_cmds28.txt cdb_session35.log,
+BUILD OK, Fable3.exe pid 38596) and run 38 (cdb_cmds38.txt, pid 22684): the only
+break in either run is the debugger-attach `int 3` -- no access violation, no heap
+error, and the game stays alive in its message loop at ~40 MB (up from ~10 MB in
+the earlier runs). First fully clean pass of the loop.
+
+## The game closing after a while (two separate causes)
+
+After crashes #1-#12 the crash-hunt loop ran clean but the game still shut itself
+down a short while after starting. Two independent causes, both measured.
+
+### A. The engine froze behind the bank-mounter join
+
+**Symptom.** The window stayed up and the process lived, but nothing moved. Thread
+dump of a living game (cdb_session49.log) showed 19 threads: the main thread
+healthy in `RunGame -> PumpWorker -> NtUserWaitMessage`, the GameThread parked in
+`WaitForSingleObject` at `GameThread+0x397` -- the Permanent Bank Mounter join
+added for crash #9 -- and the mounter itself (thread 17) *running*, not waiting, at
+
+    Fable3!StreamBufferRead+0xb2
+      <- Fable3!WideLoadStreamWork <- Fable3!WideLoadStream
+      <- Fable3!OpenDataStreamFile <- Fable3!MountPermanentBanks
+
+**Root cause.** `StreamBufferRead` (engine/gamemain_gui.cpp) loops
+
+    vt[7](o, &o[3], &o[5]);          // refill the window
+    v10 = (o[5] >= v7) ? &a3 : &o[5];
+    v11 = *v10;                       // bytes to consume
+    ...
+    result = a3 - v11;
+    if (result <= 0) break;
+
+`FileDataInputStreamRefill` (crash #12) clamps the refill to the bytes actually
+available, and the available count comes from `+0x08`, the length
+`CLegacyMemoryFileGetLength` reports. When the backing file has no content -- which
+is every asset that fails to resolve: `particle_bank.bnk`,
+`data\art\videos\microsoft_logo.bik`, `data\art\videos\lionhead_logo.bik`, plus the
+`CreateFileSystemWrapper` stub leaving the wrapper root path empty so the `data\...`
+opens compose a bad name -- `+0x08` is 0, the refill puts 0 bytes in the window,
+`v11` is 0, `result = a3 - 0` stays positive, and the loop re-refills the same empty
+window for ever. A burned core, invisible in the original binary because the
+Permanent Bank Mounter is fire-and-forget there; fatal once crash #9 made GameThread
+wait for it.
+
+**Fix.** `if (v11 <= 0) break;` before the consume, with a comment explaining the
+deviation. Nothing can be consumed, so stop.
+
+### B. A 60 second debug-only startup wait that the launcher chain did not survive
+
+**Measurement** (leftovers killed first, `tasklist` polled every 2 s; note
+`tasklist /nh /fi` needs double slashes under MSYS):
+
+    FABLE3_WAIT_DEBUGGER_MS=0      -> alive at 150 s, ~40 MB   (3 of 3 runs)
+    FABLE3_WAIT_DEBUGGER_MS=2000   -> EXITED at t=6 s
+    FABLE3_WAIT_DEBUGGER_MS=10000  -> EXITED at t=14 s
+    FABLE3_WAIT_DEBUGGER_MS=30000  -> EXITED at t=30 s
+    default 60000                  -> flat 10,488 K, whole chain gone between
+                                      ~50 s and ~80 s (FableLauncher first)
+
+`Debug/Win32/Fable3.exe` launched directly survived with either setting, so the
+killer is the wait *together with* the `FableLauncher -> F3Secu -> Fable3` chain:
+during a long idle at the top of `WinMain` the chain gives up and takes the game
+with it. The crash-hunt loop never saw this because cdb is attached from the first
+frame, `IsDebuggerPresent()` is true, and `WaitForDebuggerOrTimeout` returns at
+once.
+
+**Fix.** `WaitForDebuggerOrTimeout` in main.cpp defaults to 10000 ms instead of
+60000 ms; `run_and_debug.bat` sets `if not defined FABLE3_WAIT_DEBUGGER_MS set
+FABLE3_WAIT_DEBUGGER_MS=60000` before `call run_debug.bat`, so the crash-hunt loop
+keeps its long budget while a plain launch starts promptly.
+
+### What "alive" actually means
+
+The thread dumps separate the states cleanly. A long-lived run is either the
+GameThread parked in a modal `USER32!MessageBoxW` (`GameThread+0x32b`, reached via
+`MessageBoxTimeoutW -> SoftModalMessageBox`) -- the SMS shared-memory blob is
+missing when `Fable3.exe` is launched without `F3Secu`, and the shipping original
+sits in exactly that box -- or the whole engine frozen behind the mounter join as in
+section A. The healthy state is the main thread in `RunGame -> PumpWorker ->
+NtUserWaitMessage` with the GameThread alive.
+
+`RunGame` ends its pump loop when the GameThread finishes, and the original binary
+has the identical structure, so once the front end completes the process closes in
+the reconstruction exactly as it does in the original. The remaining gap that makes
+the front end finish with nothing to show is still `CreateFileSystemWrapper` /
+`sub_18AB850` being a stub (no root path), documented above under crash #11.
+
+**Verification.** BUILD OK, then `FABLE3_WAIT_DEBUGGER_MS=10000` through the chain
+and a direct launch: the direct launch parks in the modal box on the GameThread
+(cdb_session51.log -- 8 threads, main thread in `RunGame+0x112`, GameThread in
+`USER32!MessageBoxW`, no mounter spinning), and the chain case no longer freezes.

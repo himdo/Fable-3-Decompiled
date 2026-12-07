@@ -734,12 +734,13 @@ static int KoreFindFirstFreeAlloc(int obj)
 // kilobytes), and a blank line.  [NOT byte-identical] placement-dependent
 // (the relative call to KoreFindFirstFreeAlloc) and refs the six format
 // strings at their original high VAs (0x01AE2DA0..0x01AE2E48).  mod is
-// the 1032-byte module block; *mod is the VM.  The vm == 0 guard keeps
-// the stub-world (zeroed module block) a no-op where the original would
-// fault.
+// the module block; *mod is the VM every field below is read through
+// (the original is `v2 = *a1`, then `*(_DWORD*)(*a1 + 204)` and friends).
+// The vm == 0 guard keeps the stub-world (zeroed module block) a no-op
+// where the original would fault.
 static void KoreDumpVMStats(int mod)
 {
-    int *vm = (int *)mod;
+    int *vm = (int *)*(int *)mod;
     if (vm == 0)
         return;
     int registrySize = KoreFindFirstFreeAlloc(vm[0xCC / 4]);
@@ -5450,7 +5451,10 @@ static int KoreHeapInitGrow(int obj, int size)
                     int pct = 100 * used / used;  // 100, exactly as the original div
                     if (pct > threshold)
                     {
-                        int *table = (int *)h[1];
+                        // The API table lives *behind* the +0x04 word
+                        // (original: `**(_DWORD **)(v5 + 4)`), so h[1] must be
+                        // dereferenced first -- as case 1 already does.
+                        int *table = *(int **)h[1];
                         ((KoreLowMemoryPrintFn)(table + 173))(used, h[1],
                             lowMemoryWarning, used, used, pct);
                     }
@@ -5464,7 +5468,13 @@ static int KoreHeapInitGrow(int obj, int size)
                 _controlfp(_RC_CHOP, _MCW_RC);       // round toward zero
                 h[29] = (int)(__int64)(scaled * scale);   // only the low dword kept
                 _controlfp(cw, 0xFFFF);
-                *(char *)((int *)h[1] + 0x2B0) = 1;       // the API-table flag
+                // Original: `*(_BYTE *)(*(_DWORD *)v16 + 688) = 1;` -- the API
+                // table behind h[1], then a *byte* offset of 0x2B0.  Writing
+                // `(int *)h[1] + 0x2B0` scaled the offset by 4 (0xAC0) and
+                // skipped the indirection, so the flag write landed 2752 bytes
+                // past a 0x2B0-offset field and ran off the block
+                // (AV c0000005 writing 0x033ffa10, GameThread).
+                *(char *)((char *)(*(int *)h[1]) + 0x2B0) = 1;   // the API-table flag
             }
             break;
         default:
@@ -5477,7 +5487,7 @@ static int KoreHeapInitGrow(int obj, int size)
     unsigned __int64 now   = __rdtsc();
     unsigned __int64 delta = now - start;
     h[0] = 0;
-    int *table = (int *)h[1];
+    int *table = *(int **)h[1];      // the API table behind the +0x04 word
     unsigned __int64 sum = (unsigned __int64)(unsigned int)table[170] + (unsigned int)delta;
     table[170] = (int)sum;
     table[171] = (int)((sum >> 32) + (unsigned int)(delta >> 32));
@@ -9522,28 +9532,39 @@ static void CLuaManagerImplDtor(void *obj)
     if (this8[139] != 0)
         LHFree((void *)this8[139]);       // the 28-byte node (the sub_6EB2C0 no-op)
     this8[139] = 0;
-    if (this8[85] != 0)
-        LHFree((void *)this8[85]);        // the +0x214 wrapper
+    // [+0x214] the wrapper -- original: `lea ebx,[esi+214h]` ... `mov edx,[ebx]`
+    // then LHFree(edx), i.e. this[0x214] = this8[133].  (It was this8[85] =
+    // +0x154, which is the owner block of the 0x158 shared slot and is
+    // released again by the slot walk below -- a double free that the heap
+    // manager reported as c0000374.)
+    if (this8[133] != 0)
+        LHFree((void *)this8[133]);       // the +0x214 wrapper
     this8[140] = 0;                // the +0x230 size slot
 
-    // the 20 shared-slot blocks (disasm order: 0x210 .. 0x10C)
+    // the 24 owner-block slots (disasm order: 0x210 .. 0x10C) -- 20 carry a
+    // shared buffer (ReleaseSharedSlot) plus an owner block, the four
+    // marked "owner-only" carry just the owner block.
     ReleaseSharedSlot((F3SharedBuffer **)&this8[132]); OwnerBlockRelease(&this8[131]); this8[130] = 0;   // slot=0x210
     ReleaseSharedSlot((F3SharedBuffer **)&this8[129]); OwnerBlockRelease(&this8[128]); this8[127] = 0;   // slot=0x204
     ReleaseSharedSlot((F3SharedBuffer **)&this8[126]); OwnerBlockRelease(&this8[125]); this8[124] = 0;   // slot=0x1F8
+    OwnerBlockRelease(&this8[123]); this8[122] = 0;                                                          // owner-only=0x1EC
     ReleaseSharedSlot((F3SharedBuffer **)&this8[121]); OwnerBlockRelease(&this8[120]); this8[119] = 0;   // slot=0x1E4
     ReleaseSharedSlot((F3SharedBuffer **)&this8[118]); OwnerBlockRelease(&this8[117]); this8[116] = 0;   // slot=0x1D8
     ReleaseSharedSlot((F3SharedBuffer **)&this8[115]); OwnerBlockRelease(&this8[114]); this8[113] = 0;   // slot=0x1CC
     ReleaseSharedSlot((F3SharedBuffer **)&this8[112]); OwnerBlockRelease(&this8[111]); this8[110] = 0;   // slot=0x1C0
     ReleaseSharedSlot((F3SharedBuffer **)&this8[109]); OwnerBlockRelease(&this8[108]); this8[107] = 0;   // slot=0x1B4
     ReleaseSharedSlot((F3SharedBuffer **)&this8[106]); OwnerBlockRelease(&this8[105]); this8[104] = 0;   // slot=0x1A8
+    OwnerBlockRelease(&this8[103]); this8[102] = 0;                                                          // owner-only=0x19C
     ReleaseSharedSlot((F3SharedBuffer **)&this8[101]); OwnerBlockRelease(&this8[100]); this8[99]  = 0;   // slot=0x194
     ReleaseSharedSlot((F3SharedBuffer **)&this8[98]);  OwnerBlockRelease(&this8[97]);  this8[96]  = 0;   // slot=0x188
     ReleaseSharedSlot((F3SharedBuffer **)&this8[95]);  OwnerBlockRelease(&this8[94]);  this8[93]  = 0;   // slot=0x17C
     ReleaseSharedSlot((F3SharedBuffer **)&this8[92]);  OwnerBlockRelease(&this8[91]);  this8[90]  = 0;   // slot=0x170
     ReleaseSharedSlot((F3SharedBuffer **)&this8[89]);  OwnerBlockRelease(&this8[88]);  this8[87]  = 0;   // slot=0x164
     ReleaseSharedSlot((F3SharedBuffer **)&this8[86]);  OwnerBlockRelease(&this8[85]);  this8[84]  = 0;   // slot=0x158
+    OwnerBlockRelease(&this8[83]);  this8[82]  = 0;                                                          // owner-only=0x14C
     ReleaseSharedSlot((F3SharedBuffer **)&this8[81]);  OwnerBlockRelease(&this8[80]);  this8[79]  = 0;   // slot=0x144
     ReleaseSharedSlot((F3SharedBuffer **)&this8[78]);  OwnerBlockRelease(&this8[77]);  this8[76]  = 0;   // slot=0x138
+    OwnerBlockRelease(&this8[75]);  this8[74]  = 0;                                                          // owner-only=0x12C
     ReleaseSharedSlot((F3SharedBuffer **)&this8[73]);  OwnerBlockRelease(&this8[72]);  this8[71]  = 0;   // slot=0x124
     ReleaseSharedSlot((F3SharedBuffer **)&this8[70]);  OwnerBlockRelease(&this8[69]);  this8[68]  = 0;   // slot=0x118
     ReleaseSharedSlot((F3SharedBuffer **)&this8[67]);  OwnerBlockRelease(&this8[66]);  this8[65]  = 0;   // slot=0x10C
@@ -9552,8 +9573,11 @@ static void CLuaManagerImplDtor(void *obj)
     if (this8[63] != 0)
         LHFree((void *)this8[63]);      // the 28-byte node (the sub_705710 no-op)
     this8[63] = 0;
-    if (this8[58] != 0)
-        LHFree((void *)this8[58]);       // the +0xE4 wrapper
+    // [+0xE4] the wrapper -- original: `lea ebx,[esi+0E4h]` ... `mov eax,[ebx]`
+    // then LHFree(eax), i.e. this[0xE4] = this8[57].  (It was this8[58] =
+    // +0xE8, one word past the head of the cluster.)
+    if (this8[57] != 0)
+        LHFree((void *)this8[57]);       // the +0xE4 wrapper
     this8[64] = 0;                // the +0x100 size slot
 
     // +0xD8: if set, free it; zero +0xD8 / +0xDC / +0xE0
@@ -9793,7 +9817,10 @@ static int LogScriptError(int luaModule, F3SharedBuffer **pathSlot, F3SharedBuff
 
     if (CLegacyMemoryFileReleaseInnerStream(file) != 0)
     {
-        int length = CLegacyMemoryFileGetLength(file);   // sub_17FDD50
+        // sub_17FDD50 is a naked thiscall (it reads its object from ECX), so
+        // the direct cdecl call would leave ECX undefined; dispatch it through
+        // a __thiscall pointer instead.
+        int length = ((int (__thiscall *)(void *))CLegacyMemoryFileGetLength)(file);   // sub_17FDD50
         int v3     = LegacyMemoryFileGetDataWord(file);  // sub_17FDD90
         int result = Sub6281C0((size_t)(DWORD)luaModule, v3, length, pathSlot, msgSlot);
         ReleaseLegacyMemoryFile(file);                   // sub_17FDE20
@@ -10290,7 +10317,20 @@ static int           g_dword_1C86C58 = 0;   // 0x1C86C58: screen height
 //  internal -- out of scope; no-op stubs (the 11 variants differ ONLY in
 //  the upvalue-marshalling function they hand KoreRegisterBuiltinClosure).
 // ----------------------------------------------------------------
-static void   EngineLuaGlobalTable(int *obj, int luaModule) { (void)obj; (void)luaModule; }   // sub_67C390
+// sub_67C390 (0x67C390 - 0x67C3E0) -- EngineLuaGlobalTable: append "_G" to the
+// module string pool, resolve it through the builtin string op (sub_5E4E10)
+// over the module's +0x30/+0x34 pair, stamp the resulting {value, tag} qword
+// over the top value slot, and assemble the {value, ctrl} pair into OUT via
+// sub_67C090 ("GlobalTable").  [STUB] sub_5E4E10 is not reimplemented here
+// (see the family note above), so the pair stays {0, 0} -- but it MUST be
+// written: every caller passes an uninitialized local and then feeds it
+// straight back into KoreLookupBuiltinValue, which dereferences pair[0].
+static void   EngineLuaGlobalTable(int *obj, int luaModule)
+{
+    (void)luaModule;
+    obj[0] = 0;
+    obj[1] = 0;
+}
 static void   EngineLuaRegisterString(int *obj, const char *name, void *fn) { (void)obj; (void)name; (void)fn; }   // sub_618290 (upvalue sub_617AD0: one string arg)
 static void   EngineLuaRegisterPair(int *obj, const char *name, void *fn) { (void)obj; (void)name; (void)fn; }     // sub_618310 (upvalue sub_617B40: two string args)
 static void   EngineLuaRegisterBoolGet(int *obj, const char *name, void *fn) { (void)obj; (void)name; (void)fn; }  // sub_618390 (upvalue sub_617BC0: no args -> bool)
@@ -11546,10 +11586,12 @@ static int KoreSlotPush(int mod, int a2, int payload)
 // ---- sub_407A90 (0x407A90 - 0x407BB3) -- KoreSlotSet: resolve / create a
 // value-array slot for an index and set the record at the OUT slot
 // (modB[7] - 8), decrementing the cursor by 8.  cdecl.  VM-internal.
-// The type-5 path goes straight through KoreArraySet (the cell is the
-// table descriptor -- the thiscall arg of sub_5D3210); the other path
-// lazily creates a backing table through KoreEnsureBackingTable first,
-// then KoreArraySet.
+// The type-5 path goes straight through KoreArraySet; the other path lazily
+// creates a backing table through KoreEnsureBackingTable first, then
+// KoreArraySet.  NOTE: the cell is a {payload, type} *pair* -- sub_5E0630
+// hands KoreArraySet / KoreEnsureBackingTable the payload word stored IN the
+// cell (*a2), not the cell address; the cell address itself is only read for
+// the type test.
 static int KoreSlotSet(int mod, int a2, int payload)
 {
     int *vm = (int *)mod;
@@ -11558,11 +11600,11 @@ static int KoreSlotSet(int mod, int a2, int payload)
     int *cellp = (int *)cell;
     if (cellp[1] == 5)
     {
-        KoreArraySet(cell, mod, a2, cursor - 8);
+        KoreArraySet(cellp[0], mod, a2, cursor - 8);
     }
     else
     {
-        int backing = KoreEnsureBackingTable(cell, mod, 0, 0, a2);
+        int backing = KoreEnsureBackingTable(cellp[0], mod, 0, 0, a2);
         KoreArraySet(backing, mod, a2, cursor - 8);
     }
     vm[7] = cursor - 8;

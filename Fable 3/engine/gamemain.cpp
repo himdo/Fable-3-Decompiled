@@ -1902,8 +1902,17 @@ signedIn:
     {
         void *mgr = GetManager();
         void **vt = (void **)*(void ***)mgr;
-        ((void (*)(void *, int))vt[10])(mgr, (unsigned char)g_byte_1DBD01F);
+        // vt[10] is CManagerWin32_SetFlag, a __declspec(naked) thiscall that
+        // reads its argument at [esp+4] and stores through ECX ("mov AL,
+        // [ESP+4]; mov [ECX+2Ch], AL; retn 4").  It must therefore be called
+        // through a __thiscall function-pointer type: a plain C (cdecl) cast
+        // leaves ECX undefined and hands the manager pointer to [esp+4] as if
+        // it were the flag, so the byte write went to [ECX+0x2C] with a
+        // garbage ECX (AV c0000005 writing 0xbBB5e185 on the GameThread).
+        ((void (__thiscall *)(void *, int))vt[10])(mgr, (unsigned char)g_byte_1DBD01F);
 
+        // vt[8] (CManagerWin32_GetWindow) is a plain C function here (it
+        // ignores its argument), so it keeps the cdecl call form.
         HWND hwnd = (HWND)((int (*)(void *))vt[8])(GetManager());
         // Original: `push hwnd` once at 0x61D46C, then GetHeapManager
         // (sub_18FA3E0) — which takes no argument; the push is the pending
