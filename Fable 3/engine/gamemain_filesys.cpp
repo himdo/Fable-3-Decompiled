@@ -1025,27 +1025,18 @@ static BOOL WINAPI Win32FileSystemGetVolumeInfo(void *obj)
 //  builds over the CreateFileW handles: +0x08 read handle, +0x0C write
 //  handle, +0x10/+0x14 block words (0x1000 / -0x1000), +0x1C path
 //  description (ref), +0x20 file-system sub-object (ref), +0x30/+0x34
-//  file position, +0x38 wide-path pointer, +0x3C mode selector.
+//  file position, +0x38 path hash, +0x3C open-mode selector.
 //  Win32FileInit  (0x18A3960 - 0x18A39CE)  -- build the 72-byte CWin32File
 //  over the caller's LHAlloc'd block: store the CWin32File vtable (the
 //  original first stores the base CAddRelQueryImp<IFile,...> vtable, which
 //  is immediately overwritten), zero the refcount, store the handles and
-//  AddRef the two ref-counted members.  The original reads its +0x0C and
-//  +0x3C slots from its own caller's return-address stack slot (a compiler
-//  placement artifact of the single-word push at the one call site), so
-//  they end up holding that return address (0x18AB679 in the original
-//  binary): the write handle is never a real handle (Write / Seek fail) and
-//  the +0x3C mode selector is always >= 2 (Read takes the synchronous
-//  path).  Reproduced with the caller return address here.  [NOT
+//  AddRef the two ref-counted members.  The original takes the write handle
+//  (retn 0Ch: the one call site pushes h2 -> +0x0C), the normalized-path
+//  hash (GetWideStringHash -> +0x38) and the open mode (-> +0x3C) in its
+//  three stack args.  The read-only modes (1/3/4) leave +0x0C at -1 and the
+//  read-write modes (0/2/5) set it to the same handle as +0x08, so the dtor's
+//  "close only a distinct handle" check skips the second close.  [NOT
 //  byte-identical] placement-dependent (the member AddRef dispatches).
-static __declspec(naked) DWORD * Win32FileCallerReturnAddress(void)
-{
-    __asm
-    {
-        mov eax, [esp]
-        ret
-    }
-}
 
 
 //  Win32FileDtor  (0x18A38F0)  -- the CWin32File dtor body (run
@@ -1080,12 +1071,15 @@ static void WINAPI Win32FileDtor(void *obj)
 //  and the +0x1C path description through their vt[2]), then LHFree the object
 //  only when the free flag's bit 0 is set, and return the object pointer.
 //  The original is a thiscall + retn 4 hybrid (obj in ECX, one stack arg, the
-//  callee pops it); here a plain two-arg free function per the project
-//  convention (the sibling BasicFolderDeletingDtor 0x5C1890 does the same).
+//  callee pops it); here a two-arg WINAPI (stdcall) free function per the
+//  project convention, so the callee pops both stack args and balances the
+//  Win32FileRelease vt[11] dispatch (the sibling BasicFolderDeletingDtor
+//  0x5C1890 does the same).  A bare-cdecl body here would leave the two
+//  pushed args on the stack and corrupt Win32FileRelease's epilogue.
 //  [NOT byte-identical] placement-dependent (the relative E8 call to
 //  Win32FileDtor and the short jz, plus the high-VA heap-table free slot
 //  [dword_2075B24+0x10] reached through LHFree).
-static void *Win32FileDeletingDtor(void *obj, int flag)
+static void *WINAPI Win32FileDeletingDtor(void *obj, int flag)
 {
     Win32FileDtor(obj);
     if ((flag & 1) != 0)
@@ -1187,7 +1181,7 @@ static __declspec(naked) DWORD Win32FileGetSubobject(void *obj)
 
 
 //  Win32FileGetWidePathPointer  (0x18A36B0 - 0x18A36B4)  -- the CWin32File
-//  vt[10] method: return the +0x38 wide-path pointer (o[14]).  thiscall
+//  vt[10] method: return the +0x38 path-hash word (o[14]).  thiscall
 //  (obj in ECX, no stack args).  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x /
 //  high-VA refs -- the body is the original's exact instruction sequence.
 static __declspec(naked) DWORD Win32FileGetWidePathPointer(void *obj)
@@ -1212,19 +1206,36 @@ static __declspec(naked) DWORD Win32FileGetWidePathPointer(void *obj)
 //  args).  [NOT byte-identical] the ReadFile / SetFilePointer / GetLastError
 //  IAT calls are placement-dependent.
 //
-//  The async path (mode < 2) dispatches the LHVFS request-machinery vt[4]
-//  slot (sub_18A39D0 -- a remaining stub): unreachable in this build, the
-//  +0x3C mode selector is the caller return address (always >= 2 -- see
-//  Win32FileInit), so it is reproduced as a documented E_INVALIDARG here.
+//  The async path (mode < 2, 0x18A3871) dispatches the file's vt[4]
+//  (Win32FileReadRequest) with a fresh request slot, this outBuffer slot as
+//  the destination, and the constants 4 / 0 / a6, then requires the request
+//  object's vt[4] result to be 1 (releasing the request either way) and
+//  advances the position on success.
 static int WINAPI Win32FileRead(void *obj, void **outBuffer, LONG positionLow,
                                LONG positionHigh, DWORD nBytes, int a6)
 {
-    (void)a6;   // async-request mode flag; unused on the sync path
     DWORD *o = (DWORD *)obj;
     if (*outBuffer == 0)
         return (int)0x80004005;              // E_INVALIDARG
     if ((DWORD)(o[15]) < 2u)
-        return (int)0x80004005;              // E_INVALIDARG (dead: vt[4] stub)
+    {
+        void *request = 0;
+        ((void (WINAPI *)(void *, void **, void **, LONG, LONG, DWORD,
+                          int, int, int))F3_VT(obj)[4])
+            (obj, &request, outBuffer, positionLow, positionHigh,
+             nBytes, 4, 0, a6);
+        if (request == 0)
+            return (int)0x80004005;          // E_INVALIDARG
+        int done = ((int (WINAPI *)(void *))F3_VT(request)[4])(request);
+        ((void (WINAPI *)(void *))F3_VT(request)[2])(request);   // Release
+        if (done != 1)
+            return (int)0x80004005;          // E_INVALIDARG
+        unsigned int pos = (unsigned int)positionLow + nBytes;
+        DWORD carry = pos < (unsigned int)positionLow ? 1u : 0u;
+        o[12] = pos;
+        o[13] = (DWORD)positionHigh + carry;
+        return 0;
+    }
     if (positionLow != (LONG)o[12] || positionHigh != (LONG)o[13])
     {
         LONG high = positionHigh;
@@ -1258,9 +1269,14 @@ static int WINAPI Win32FileRead(void *obj, void **outBuffer, LONG positionLow,
 //  args).  [NOT byte-identical] the SetFilePointer / GetLastError /
 //  WriteFile IAT calls are placement-dependent.
 //
-//  The async path (mode < 2, the overlapped-write loop with CreateEventA) is
-//  dead in this build (+0x3C is the caller return address, always >= 2 -- see
-//  Win32FileInit) and is reproduced as a documented E_INVALIDARG here.
+//  The async path (mode < 2, 0x18A3E03) is the chunked overlapped-write
+//  loop: a CreateEventA event (the "Win32WriteEvent" strcpy is dead -- the
+//  original passes lpName 0), min(remaining, 0x400000) per WriteFile with
+//  lpNumberOfBytesWritten NULL, ERROR_IO_PENDING retried through
+//  GetOverlappedResult (ERROR_MORE_DATA loops again), the position (+0x30 /
+//  +0x34) and the buffer pointer advanced per chunk, the +0x28/+0x2C words
+//  zeroed on success, and XApiErrorReport(vt[10](obj), err) + the event
+//  close on failure.
 static int WINAPI Win32FileWrite(void *obj, void **outBuffer, LONG positionLow,
                                  LONG positionHigh, DWORD nBytes)
 {
@@ -1269,7 +1285,73 @@ static int WINAPI Win32FileWrite(void *obj, void **outBuffer, LONG positionLow,
     if (h == (HANDLE)0xFFFFFFFF)
         return (int)0x80004005;              // E_INVALIDARG
     if ((DWORD)o[15] < 2u)                    // mode
-        return (int)0x80004005;              // E_INVALIDARG (dead: async path)
+    {
+        HANDLE ev = CreateEventA(0, 0, 0, 0);
+        if (ev == (HANDLE)0xFFFFFFFF)
+        {
+            CloseHandle(ev);
+            return (int)0x80004005;          // E_INVALIDARG
+        }
+        void **buf = outBuffer;
+        DWORD remaining = nBytes;
+        DWORD posLow = (DWORD)positionLow, posHigh = (DWORD)positionHigh;
+        int failed = 0;
+        DWORD failErr = 0;
+        while (remaining != 0 && !failed)
+        {
+            OVERLAPPED ov;
+            ov.hEvent = ev;
+            ov.Offset = posLow;
+            ov.OffsetHigh = posHigh;
+            ov.Internal = 0;
+            ov.InternalHigh = 0;
+            DWORD chunk = (remaining < 0x400000u) ? remaining : 0x400000u;
+            DWORD written = chunk;
+            if (!WriteFile(h, *buf, chunk, 0, &ov))
+            {
+                DWORD err = GetLastError();
+                if (err != 0x3E5)            // not ERROR_IO_PENDING
+                {
+                    failed = 1; failErr = err;
+                }
+                else
+                {
+                    for (;;)                 // ERROR_MORE_DATA loops again
+                    {
+                        if (GetOverlappedResult(h, &ov, &written, 1))
+                            break;
+                        err = GetLastError();
+                        if (err != 0x3E4)
+                        {
+                            failed = 1; failErr = err;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (failed)
+                break;
+            remaining -= written;
+            DWORD pos = posLow + written;
+            DWORD carry = (pos < posLow) ? 1u : 0u;
+            posLow = pos;
+            posHigh = posHigh + carry;
+            *buf = (void *)((char *)(*buf) + written);
+            o[12] = posLow;                  // +0x30 (the new position low)
+            o[13] = posHigh;                 // +0x34 (the new position high)
+        }
+        if (failed)
+        {
+            int hash = ((int (WINAPI *)(void *))F3_VT(obj)[10])(obj);
+            XApiErrorReport(hash, (int)failErr);
+            CloseHandle(ev);
+            return (int)0x80004005;          // E_INVALIDARG
+        }
+        CloseHandle(ev);
+        o[10] = 0;                           // +0x28 (low)
+        o[11] = 0;                           // +0x2C (high)
+        return 0;
+    }
     if (positionLow != (LONG)o[12] || positionHigh != (LONG)o[13])
     {
         LONG high = positionHigh;
@@ -1307,12 +1389,34 @@ static int WINAPI Win32FileWrite(void *obj, void **outBuffer, LONG positionLow,
 //  in +0x30 / +0x34 and returns the out slot.
 //
 //  The mode branch (+0x3C) selects the async LHVFS request path when it is 0
-//  or 1: LHAlloc(408) + sub_189C0B0 (the async read request), then the same
-//  publish / out-slot dance.  That branch is dead in this build -- +0x3C is the
-//  ctor caller's return address (always >= 2, see Win32FileInit) -- so it is
-//  reproduced as a documented remaining stub that leaves the handle null.
+//  or 1 (0x18A3AEC): LHAlloc(408) + sub_189C0B0 (the CWin32Request ctor --
+//  a remaining stub, modelled as returning 0), then the same AddRef /
+//  publish / keep-alive dance as the synchronous tail except that the
+//  publish fallback (no request-out slot) dispatches the +0x1C member's vt[3]
+//  with request + 4 instead of being skipped.
 //  [NOT byte-identical] placement-dependent (the LHAlloc / Win32FileRead /
 //  sub_5C1380 / sub_5C1670 / SharedRefAssign calls and the indirect dispatches).
+
+//  Win32AsyncReadRequestCtor  (0x189C0B0 - 0x189C2E2)  -- the 408-byte
+//  LHVFS::CWin32Request ctor (the async read request): [remaining stub] --
+//  the original stores the CAddRelQueryImp<IRequest,IRequestOperation,...> /
+//  IRequestOperation / CWin32Request vtable pair, AddRefs the file, and
+//  primes the 4K-page request list (its callees sub_5C4E90 / sub_5C4F70 are
+//  also remaining stubs); it returns the constructed object.  Modelled here
+//  as returning 0 (so the request handle stays null) per the
+//  Win32ScatterRequestCtor precedent.
+//  The original takes the file in EDI, the raw block in ESI, and the offset /
+//  size / destination / mode / extra in the stack args.
+static void *Win32AsyncReadRequestCtor(void *file, void *rawObj,
+                                       int offsetLow, int offsetHigh,
+                                       int nBytes, void *dst, int mode,
+                                       int extra)
+{
+    (void)file; (void)rawObj; (void)offsetLow; (void)offsetHigh;
+    (void)nBytes; (void)dst; (void)mode; (void)extra;
+    return 0;   // [remaining stub]
+}
+
 static void *Win32FileReadRequest(void *obj, void **outHandle, void **dst,
                                   int offsetLow, int offsetHigh, DWORD nBytes,
                                   int mode, void **requestOut, int extra)
@@ -1333,9 +1437,35 @@ static void *Win32FileReadRequest(void *obj, void **outHandle, void **dst,
 
     if ((DWORD)o[15] == 0 || (DWORD)o[15] == 1)
     {
-        // the async LHVFS request path (sub_189C0B0) -- [remaining stub],
-        // unreachable in this build (+0x3C is the ctor return address).
-        *outHandle = 0;
+        // the async LHVFS request path: the CWin32Request ctor over a
+        // 408-byte block, then the AddRef / publish / keep-alive dance.
+        void *raw = LHAlloc(408);
+        void *areq = (raw != 0)
+            ? Win32AsyncReadRequestCtor(obj, raw, offsetLow, offsetHigh,
+                                        (int)nBytes, dst, mode, extra)
+            : 0;
+        if (areq == 0)
+        {
+            *outHandle = 0;
+            return outHandle;
+        }
+        ((void (WINAPI *)(void *))F3_VT(areq)[1])(areq);            // AddRef
+        if (requestOut != 0)
+            RequestPublishOperation(&areq, requestOut);
+        else if (o[7] != 0)
+            ((void (__thiscall *)(void *, void *))F3_VT((void *)o[7])[3])(
+                (void *)o[7], (void *)((char *)areq + 4));
+        ((void (WINAPI *)(void *))F3_VT(areq)[1])(areq);            // AddRef
+        void *keep = areq;
+        ((void (WINAPI *)(void *))F3_VT(areq)[2])(areq);            // Release
+        o[12] = endPos;                            // +0x30 (the new position low)
+        o[13] = endHigh;                           // +0x34 (the new position high)
+        *outHandle = keep;
+        if (keep != 0)
+        {
+            ((void (WINAPI *)(void *))F3_VT(keep)[1])(keep);   // AddRef
+            ((void (WINAPI *)(void *))F3_VT(keep)[2])(keep);   // Release
+        }
         return outHandle;
     }
 
@@ -1380,8 +1510,7 @@ static void *Win32FileReadRequest(void *obj, void **outHandle, void **dst,
 //  4K-page request list (its callees sub_189C0B0 / sub_5C4E90 / sub_5C4F70
 //  are also remaining stubs); it returns the constructed object.  Modelled
 //  here as returning 0 (so the request handle stays null) per the
-//  Win32FileReadRequest async-path precedent -- and the branch that calls
-//  it is dead in this build anyway (see Win32FileCreateScatterRequest).
+//  Win32FileReadRequest async-path precedent.
 //  The original passes the scatter-entry vector in EAX, the extra word in
 //  ECX, the raw block in the first stack slot, the file in the second and
 //  the mode in the third.
@@ -1398,7 +1527,7 @@ static void *Win32ScatterRequestCtor(void *rawObj, void *entries, int extra,
 //  the CAddRelQueryImp / IRequestOperation / CBasicScatterRequest vtable
 //  pair, stores the AddRef'd file, and dispatches the file's vt[4]
 //  (Win32FileReadRequest) once per scatter entry ({dst pair, offset, size}).
-//  Modelled here as returning 0 (the same dead-branch argument as above).
+//  Modelled here as returning 0 (the same remaining-stub argument as above).
 //  The original passes the file in EAX, the scatter-entry vector in ECX, the
 //  raw block in the first stack slot, the mode in the second and the extra
 //  word in the third.
@@ -1414,9 +1543,7 @@ static void *BasicScatterRequestCtor(void *file, void *entries, void *rawObj,
 //  vt[5] scatter-request creator.  thiscall + retn 0x14 (the object in ECX,
 //  five stack dwords: out handle / scatter-entry vector / mode /
 //  operation-out / extra).  Unless the mode selector (+0x3C) is exactly 4
-//  it nulls the out handle and returns -- and in this build +0x3C is the
-//  ctor caller's return address (always >= 2, see Win32FileInit), so that
-//  early out is the only live path.  On the live-in-principle mode-4 path it
+//  it nulls the out handle and returns.  On the mode-4 path it
 //  clears the operation-out slot, AddRefs the +0x20 fs sub-object, dispatches
 //  its vt[7] scatter-support query and Releases it; when the query is set it
 //  builds the 456-byte CWin32ScatterRequest (Win32ScatterRequestCtor), else
@@ -1571,22 +1698,13 @@ static void *g_Win32FileVtable[13] =
 
 
 static void *Win32FileInit(void *obj, DWORD h, DWORD h2, DWORD pathDesc,
-                           DWORD fsSub, DWORD relPath)
+                           DWORD fsSub, DWORD hash, DWORD mode)
 {
-    (void)h2;  // the original pushes the write handle, but the ctor reads its
-               // own caller's return address into +0x0C instead -- see below
     DWORD *o = (DWORD *)obj;
-    // The original's +0x0C and +0x3C slots both end up holding the ctor
-    // caller's return address (0x18AB679 in the original binary): a compiler
-    // placement artifact of the single-word push at the one call site.  The
-    // write handle is therefore never a real handle (Write / Seek fail) and
-    // the +0x3C mode selector is always >= 2 (Read takes the synchronous
-    // path).  Capture the caller return address once and store it in both.
-    DWORD ra = (DWORD)Win32FileCallerReturnAddress();
     o[0]  = (DWORD)g_Win32FileVtable;   // (base-vtable store folded in)
     o[1]  = 0;                          // refcount
     o[2]  = h;                          // +0x08 read handle
-    o[3]  = ra;                         // +0x0C (caller retaddr, NOT the handle)
+    o[3]  = h2;                         // +0x0C write handle (-1 read-only)
     o[4]  = 0x1000;                     // +0x10
     o[5]  = 0xFFFFF000;                 // +0x14
     o[6]  = 0;                          // +0x18
@@ -1598,8 +1716,8 @@ static void *Win32FileInit(void *obj, DWORD h, DWORD h2, DWORD pathDesc,
         ((void (WINAPI *)(void *))F3_VT((void *)fsSub)[1])((void *)fsSub);
     o[9]  = 0; o[10] = 0; o[11] = 0;    // +0x24..0x2F
     o[12] = 0; o[13] = 0;               // +0x30..0x37 file position
-    o[14] = relPath;                    // +0x38 wide-path pointer
-    o[15] = ra;                         // +0x3C (caller retaddr, NOT the mode)
+    o[14] = hash;                       // +0x38 (the path hash)
+    o[15] = mode;                       // +0x3C (the open-mode selector)
     ((BYTE *)obj)[0x40] = 0;            // +0x40 (LHAlloc zeroes the rest)
     return obj;
 }
@@ -1656,9 +1774,8 @@ static int WINAPI Win32FileSystemReportOpenFailure(void *obj,
 //  The original is thiscall + retn 0Ch (the wrapper in ECX, the out slot /
 //  path / mode on the stack); here a plain free function per the project
 //  convention.  [NOT byte-identical] placement-dependent (the CreateFileW
-//  / Sleep / LHAlloc IAT + E8 calls) plus the high-VA verbose globals
-//  (dword_20B5FA8 / dword_20B5FB0) and the 0x18AB679 return-address
-//  artifact the CWin32File ctor bakes in.
+//  / Sleep / LHAlloc IAT + E8 calls, the GetWideStringHash call the ctor
+//  args need, and the high-VA verbose globals dword_20B5FA8 / dword_20B5FB0).
 static void *WINAPI Win32FileSystemOpen(void *obj, void **out,
                                         const F3WString *relPath, int mode)
 {
@@ -1738,7 +1855,8 @@ static void *WINAPI Win32FileSystemOpen(void *obj, void **out,
         void *mem = LHAlloc(72);
         if (mem != 0)
         {
-            file = Win32FileInit(mem, h, h2, o[9], o[10], (DWORD)relPath);
+            file = Win32FileInit(mem, h, h2, o[9], o[10],
+                                 GetWideStringHash(&str), mode);
             if (file != 0)
                 ((void (WINAPI *)(void *))F3_VT(file)[1])(file);   // AddRef
         }
@@ -1791,10 +1909,12 @@ static long WINAPI BasicFolderAddRef(void *obj)
 //  base vtable first; the object is freed right after, so it is never
 //  re-dispatched through the new vtable (folded, as in
 //  FileManifestDeletingDtor).  The original is a thiscall + retn 4 hybrid;
-//  here a plain two-arg free function per the project convention.
+//  here a two-arg WINAPI (stdcall) free function per the project convention,
+//  so the callee pops both stack args and balances the BasicFolderRelease
+//  vt[8] dispatch.
 //  [NOT byte-identical] placement-dependent (the relative E8 calls plus the
 //  high-VA heap table dword_2075B24 via LHFree).
-static void *BasicFolderDeletingDtor(void *obj, int flag)
+static void *WINAPI BasicFolderDeletingDtor(void *obj, int flag)
 {
     F3WString *s = (F3WString *)((char *)obj + 0x0C);
     if (s->cap >= 8)

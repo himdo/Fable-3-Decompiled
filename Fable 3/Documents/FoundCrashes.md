@@ -788,3 +788,127 @@ CWD-resolved (see the "since fixed" note under crash #11).
 and a direct launch: the direct launch parks in the modal box on the GameThread
 (cdb_session51.log -- 8 threads, main thread in `RunGame+0x112`, GameThread in
 `USER32!MessageBoxW`, no mounter spinning), and the chain case no longer freezes.
+
+## Crash #13 -- Unhandled c0000008 (invalid handle) in Win32FileDtor (2026-12-08)
+- **Symptom:** `Invalid handle - code c0000008 (!!! second chance !!!)` in
+  `ntdll!ZwClose` during `InitFrontendData`, killing the process right after
+  the front end started (GameThread, `DataStreamingBnkExists` releasing the
+  streaming.bnk `CWin32File`).
+- **Stack:**
+  ```
+  ntdll!ZwClose+0xc
+  Fable3!Win32FileDtor+0x20
+  Fable3!Win32FileDeletingDtor+0xc
+  Fable3!Win32FileRelease+0x24
+  Fable3!DataStreamingBnkExists+0x12d
+  Fable3!InitFrontendData+0x13c
+  Fable3!RunFrontEnd+0x99c
+  Fable3!GameThread+0x35a
+  ```
+- **Root cause:** a misreading baked into `Win32FileInit` in the
+  reconstruction: the original ctor (0x18A3960, `retn 0Ch`) takes the write
+  handle, the normalized-path hash (`GetWideStringHash`) and the open mode
+  in its three stack args (`+0x0C` / `+0x38` / `+0x3C`). The reconstruction
+  instead claimed a "caller return-address artifact" (0x18AB679) and stored
+  the ctor caller's return address into `+0x0C` and `+0x3C`, and the relPath
+  pointer into `+0x38`. At the one call site (0x18AB675) the original pushes
+  `ebx = ebp = the CreateFileW handle` for read-write modes (0/2/5) and
+  leaves it `-1` for read-only modes (1/3/4), so `Win32FileDtor`'s
+  "close only a distinct handle" check skips the second close. With the
+  return address in `+0x0C` the dtor `CloseHandle`'d a code address ->
+  second-chance `c0000008` -> process death. The "dead branch" claims in
+  `Win32FileRead` / `Win32FileWrite` / `Win32FileReadRequest` /
+  `Win32FileCreateScatterRequest` (+0x3C "always >= 2") fell from the same
+  misreading.
+- **Fix:** `engine/gamemain_filesys.cpp` --
+  - `Win32FileInit`: new signature `(obj, h, h2, pathDesc, fsSub, hash,
+    mode)`; stores `o[3] = h2`, `o[14] = hash`, `o[15] = mode`; removed the
+    `Win32FileCallerReturnAddress` naked helper.
+  - `Win32FileSystemOpen`: passes `GetWideStringHash(&str)` (the normalized
+    string, matching the original's 0x18AB666 hash) and `mode` to the ctor.
+  - `Win32FileRead` (0x18A3871): the mode < 2 path now dispatches vt[4]
+    (Win32FileReadRequest) with the original's constants (4 / 0 / a6) and
+    requires the request's vt[4] result == 1, releasing it either way.
+  - `Win32FileWrite` (0x18A3E03): implemented the chunked overlapped-write
+    loop (CreateEventA event, 0x400000 chunks, ERROR_IO_PENDING /
+    ERROR_MORE_DATA retry via GetOverlappedResult, per-chunk position and
+    buffer advance, XApiErrorReport(vt[10](obj), err) on failure).
+  - `Win32FileReadRequest` (0x18A3AEC): the mode 0/1 branch now runs the
+    LHAlloc(408) + CWin32Request-ctor + AddRef / publish / keep-alive dance;
+    new `Win32AsyncReadRequestCtor` (sub_189C0B0) is a documented remaining
+    stub returning 0, per the Win32ScatterRequestCtor precedent.
+  - Comment cleanups (the "+0x3C is always >= 2 / dead branch" claims).
+- **Verification:** rebuild + cdb pass -- see the retry result below.
+
+## Crash #14 -- eip = 0 returning from Win32FileRelease: DeletingDtor cdecl/stdcall stack imbalance (2026-12-09)
+- **Symptom:** Access violation c0000005 with eip = 0x0 (a jump/call through
+  NULL). GameThread, inside `DataStreamingBnkExists` releasing the opened
+  streaming.bnk `CWin32File` (the same release chain as Crash #13, one level
+  up). First seen in the pass right after Crash #13's fix removed the
+  c0000008 invalid-handle stop; the process died there every pass until fixed.
+- **Stack:** `eip=0`, frame-0 return address `DataStreamingBnkExists+0x12d`
+  (the `call edx` that dispatches the file's vt[2] = Win32FileRelease), then
+  `InitFrontendData+0x13c <- RunFrontEnd+0x99c <- GameThread+0x35a`.  AV
+  registers: `eax=0, edi=<the file object>, esi=1, ecx/edx = stale`.  All the
+  calls inside `Win32FileDtor` / `Win32FileDeletingDtor` were verified valid by
+  a step-through pass (Win32DeviceRelease, CBasicRequestManagerRelease,
+  f3_heap_free all resolved); the corruption only appeared when
+  `Win32FileRelease` returned.
+- **Root cause:** `Win32FileRelease` (0x5B5740) dispatches the deleting dtor as
+  `((void (WINAPI *)(void *, int))F3_VT(obj)[11])(obj, 1)` -- two stack args,
+  callee-pops (stdcall) convention.  But `Win32FileDeletingDtor` (0x5C1550) was
+  declared **without** `WINAPI`, so MSVC compiled it cdecl with a bare `ret`:
+  after the call the two pushed args (obj, flag = 8 bytes) were left on the
+  stack.  `Win32FileRelease`'s epilogue (`pop edi; pop esi; ret 4`) then popped
+  those leftovers into edi/esi (hence the AV's `edi=<object>, esi=1`) and
+  `ret 4` jumped to `DataStreamingBnkExists`'s saved EDI (0) -> eip = 0.  The
+  original is a thiscall + `retn 4` hybrid that balances its single stack arg;
+  the two-arg free-function reconstruction must be stdcall to balance the two
+  pushed args the same way.
+- **Fix:** `engine/gamemain_filesys.cpp` -- added `WINAPI` to
+  `Win32FileDeletingDtor` (line ~1079) and to `BasicFolderDeletingDtor` (line
+  ~1912, the identical latent imbalance dispatched through
+  `BasicFolderRelease`'s `(WINAPI *)(void *, int)` vt[8] cast); updated both
+  block comments.  The compiled `ret 8` now matches the dispatch convention.
+- **Verification:** rebuild + cdb attach pass -- see the result below.
+
+## Crash #15 -- eip = 0 in NewBasicStream: the CBasicStream vftable was a fake hardcoded address (2026-12-09)
+- **Symptom:** Access violation c0000005 with eip = 0x0, reached after Crash
+  #14's fix let `InitFrontendData` advance from `DataStreamingBnkExists`
+  (+0x13c) all the way to `ResolveDirManifest+0x85 -> NewBasicStream+0x3e`.
+  GameThread.  `edx = 0` at the fault.
+- **Stack:** `eip=0`, return address `NewBasicStream+0x3e`, then
+  `ResolveDirManifest+0x85 <- InitFrontendData+0x3a0 <- RunFrontEnd+0x99c <-
+  GameThread+0x35a`.  AV registers: `eax=033ee8c0, ecx=01bf79ac, edx=0,
+  esi=033e8870, edi=034ed640`.
+- **Root cause:** `NewBasicStream` (sub_18A6660) wraps the opened file in a
+  72-byte `LHVFS::CBasicStream` built by `BuildReloadedObject`
+  (engine/gamemain_gui.cpp), which installs the stream vftable with a **raw
+  literal** `p[0] = 0x1BF79AC` -- the original binary's vftable address.  The
+  rebuilt exe's image is only `0x400000-0x8F2000`, so `0x1BF79AC` is outside
+  it and reads as zero at runtime (`ecx=01bf79ac`, `[ecx+4]=0`).  The very
+  next statement, `F3_VT(s)[1](s)` (the AddRef dispatch), therefore did
+  `call edx` with `edx = 0`.  The other vftables in the project are real
+  linker-placed arrays referenced by address; only this one (and a few siblings
+  still unreached) used a fake literal.
+- **Fix:** `engine/gamemain_gui.cpp` -- defined a real
+  `g_CBasicStreamVtable[10]` (mirroring the original 0x1BF79AC layout and the
+  `g_CBasicFolderVtable` convention): `[1]` CBasicStreamAddRef
+  (InterlockedIncrement), `[2]` CBasicStreamRelease (InterlockedDecrement),
+  `[3]` CBasicStreamRead (size-clamped; the sub_18A64F0 -> sub_18A62D0
+  payload-ring copy chain stays an inert stub), `[7]` CBasicStreamGetSize (the
+  file's vt[7] = Win32FileGetFileSize), the rest 0.  `BuildReloadedObject` now
+  stores `p[0] = (DWORD)g_CBasicStreamVtable` so the compiler emits a relocated
+  pointer.  AddRef / Release / Read / GetSize are the four slots actually
+  dispatched (NewBasicStream's AddRef; ResolveDirManifest's size / read /
+  release).
+- **Verification:** pass 15 -- the game loaded the audio / COM modules
+  (MMDevApi, clbcatq) and stayed alive in the main loop with cdb attached; no
+  access violation, cdb ran to the observation timeout (clean pass).  Pass 16
+  then confirmed the steady state directly: a breakpoint on `PumpWorker` hit on
+  the main thread with the chain `PumpWorker <- RunGame+0x10d <- WinMain+0x14d`,
+  the front-end (which ran on GameThread in the crashing passes) completing
+  cleanly -- the game now reaches and holds its message pump.  The remaining
+  fake vftable literals (CManifestFileSystem 0x1BC8268, and the vfs / net /
+  videos ones) are not dispatched on a front-end-complete run, so they stay
+  open as future-work candidates rather than crashes.

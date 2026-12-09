@@ -8775,6 +8775,63 @@ extern void *GetVfsArchiveCollection(void);   // sub_180D9B0 (defined below)
 
 extern void *VfsReloadFileEntry(void *collection, void **out, void *entry, void *path); // sub_180D220 (defined below)
 
+//  LHVFS::CBasicStream COM base + stream methods.  The original installs the
+//  CBasicStream vftable (0x1BF79AC, 10 slots) over the LHAlloc'd 72-byte block
+//  in BuildReloadedObject: [0] QueryInterface (sub_5B6210), [1] AddRef
+//  (sub_5B6170, InterlockedIncrement), [2] Release (sub_5B61B0), [3] Read
+//  (sub_18A64F0), [7] the size query (sub_18A6170 -- a tail-jmp to the wrapped
+//  file's vt[7] = Win32FileGetFileSize), the rest the IFileStream methods.
+//  NewBasicStream dispatches vt[1] (AddRef) and ResolveDirManifest dispatches
+//  vt[7] (size), vt[3] (read) and vt[2] (release); the previous fake hardcoded
+//  vftable address left slot [1] null and crashed the AddRef (call edx with
+//  edx = 0).  vt[3]'s deep block-copy chain (sub_18A64F0 -> sub_18A62D0 -> the
+//  payload-ring copy) stays an inert stub per the existing convention, so the
+//  read clamps against the file size and advances the position without copying.
+//  The vftable is a real array (like g_CBasicFolderVtable) so the compiler
+//  emits a relocated pointer instead of the original's raw 0x1BF79AC literal.
+static long WINAPI CBasicStreamAddRef(void *obj)
+{
+    return InterlockedIncrement((volatile long *)((char *)obj + 4));
+}
+
+static long WINAPI CBasicStreamRelease(void *obj)
+{
+    return InterlockedDecrement((volatile long *)((char *)obj + 4));
+}
+
+static int WINAPI CBasicStreamGetSize(void *stream)
+{
+    void *entry = (void *)((DWORD *)stream)[2];   // +0x08 the wrapped file
+    return (int)((int (WINAPI *)(void *))F3_VT(entry)[7])(entry);   // the file's vt[7]
+}
+
+static int WINAPI CBasicStreamRead(void *stream, void **desc, unsigned int chunk)
+{
+    DWORD *o = (DWORD *)stream;
+    void *entry = (void *)o[2];                   // +0x08 the wrapped file
+    DWORD position = o[4];                        // +0x10 the position low
+    DWORD size = (DWORD)((int (WINAPI *)(void *))F3_VT(entry)[7])(entry);
+    if ((position + chunk) > size)
+        return 0x80004005;                        // E_INVALIDARG past EOF
+    //  [sub_18A62D0 payload refill + the payload-ring copy -- inert stubs]
+    o[4] = position + chunk;                      // advance the position
+    return 0;
+}
+
+static void *g_CBasicStreamVtable[10] =
+{
+    0,                                  // [0] sub_5B6210 (QueryInterface)
+    (void *)CBasicStreamAddRef,         // [1] sub_5B6170
+    (void *)CBasicStreamRelease,        // [2] sub_5B61B0
+    (void *)CBasicStreamRead,           // [3] sub_18A64F0
+    0,                                  // [4] sub_18A6370
+    0,                                  // [5] sub_18A6180
+    0,                                  // [6] sub_18A6160
+    (void *)CBasicStreamGetSize,        // [7] sub_18A6170
+    0,                                  // [8] sub_18A6260
+    0                                   // [9] sub_5B6420
+};
+
 //  BuildReloadedObject  (sub_18A65B0, 0x18A65B0 - 0x18A66AE)  -- the 72-byte
 //  reloaded-object build over the LHAlloc'd buffer: the two vftable installs
 //  (the CAddRelQueryImp<...IFileStream...> install, overwritten by the
@@ -8796,7 +8853,7 @@ char *BuildReloadedObject(char *buffer, void *entry, unsigned int bitscanValue,
     DWORD *p = (DWORD *)buffer;
     p[0]  = 0x1AF5B9C;         // &LHCOMUtils::CAddRelQueryImp<LHVFS::IFileStream, CNULLCompose, CNULLCompose, CNULLCompose>::vftable
     p[1]  = 0;
-    p[0]  = 0x1BF79AC;         // &LHVFS::CBasicStream::vftable (overwrites the first install)
+    p[0]  = (DWORD)g_CBasicStreamVtable;   // &LHVFS::CBasicStream::vftable (overwrites the first install)
     p[2]  = (DWORD)entry;      // +0x08 = the entry
     if (entry != 0)
         ((void (WINAPI *)(void *))F3_VT(entry)[1])(entry);   // the entry's vt[1] (stdcall)
