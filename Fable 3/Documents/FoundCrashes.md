@@ -912,3 +912,118 @@ and a direct launch: the direct launch parks in the modal box on the GameThread
   fake vftable literals (CManifestFileSystem 0x1BC8268, and the vfs / net /
   videos ones) are not dispatched on a front-end-complete run, so they stay
   open as future-work candidates rather than crashes.
+
+## Crash #16 -- c0000005 in F3AudioNotifStateChanged: the IMMNotificationClient sub-struct was never initialised (2026-12-09)
+- **Symptom:** Access violation c0000005 (first chance) on an MMDevApi worker
+  thread (not GameThread), after the game had already reached its main loop --
+  which is why the idle 600 s passes before this one missed it.  The crash fires
+  when the audio system raises a device-state-changed notification.
+- **Stack:** `Fable3!F3AudioNotifStateChanged+0x54` (`mov eax,[esi]` with
+  `esi = 0x3`) <- `MMDevApi!Ordinal15` <- ... <- the audio notification thread.
+  AV registers: `esi=00000003, ebx=02000000`.
+- **Root cause:** `F3AudioNotifStateChanged` (the IMMNotificationClient
+  "StateChanged" callback, engine/gamemain_vfs.cpp) walks the client's wide-slot
+  array: `start = [self+0x14]`, `end = [self+0x18]`, and dereferences `[start]`
+  when `start != end`.  The client object `g_off_1D6A768` was declared as a
+  single `void *` (the vtable only), so the sub-struct at `self+8` -- the
+  notification pointer (`self+8`) and the array triple `self+0x14` / `self+0x18`
+  / `self+0x1C` (start / end / spare) -- was never initialised and held stale
+  garbage (`start = 3`, `end = 0x02000000`).  `start != end`, so the walk
+  dereferenced `[3]`.  The original's object at 0x1D6A768 starts **all zero**
+  past the vtable (verified by dumping the shipped binary): `start == end == 0`
+  is the empty-array state, which takes the ADDED path and `ResizeWideArray`
+  allocates.
+- **Fix:** `engine/gamemain_vfs.cpp` + `engine/gamemain_internal.h` -- turned
+  `g_off_1D6A768` into a 10-word array (`void *g_off_1D6A768[10]`) initialised
+  `{ F3AudioNotifVtable, 0,0,0,0,0,0,0,0,0 }`, so the refcount (self+4), the
+  sub-struct notification pointer (self+8), the array triple (self+0x14/0x18/
+  0x1C) and the DefaultFlow matched-element word (self+0x20) all start zeroed,
+  matching the original.  `RegisterEndpointNotificationCallback` is still handed
+  `&g_off_1D6A768` (the object address; pointer-to-array converts to `void *`).
+  `F3AudioNotifDefaultFlow` walks the same sub-struct, so it is fixed too.
+- **Verification:** passes 18 / 19 (run_and_debug.bat) ran the full 600 s with
+  the game alive and no recurrence of the StateChanged crash.  Pass 20 confirmed
+  the steady state directly: a `PumpWorker` breakpoint hit on the main thread
+  with `PumpWorker <- RunGame+0x10d <- WinMain+0x14d` and the worker threads
+  idle in `NtWaitForWorkViaWorkerFactory`; the continue-past `g` then ran to the
+  600 s observation timeout with no further stop.  (The register block that
+  ends the pass 18 / 19 logs is an idle worker thread shown at the timeout kill,
+  not a crash.)
+
+## Clean pass log -- pass 53 (2026-12-09)
+
+No new crash; recorded because it is the longest observation window run so far
+and post-#16 worker-thread faults only showed up on long idle passes.
+
+- **Run:** `run_and_debug.bat cdb_cmds53.txt cdb_session53.log` -- full rebuild
+  (`BUILD OK`), `Fable3.exe` pid 4248, x86 `cdb` attached while the game was
+  parked in `WaitForDebuggerOrTimeout` (`[Fable3] Debugger attached;
+  continuing.`), `FABLE3_WAIT_DEBUGGER_MS=60000`.
+- **Result:** 1200 s of `g` with a single first-chance attach `int 3` and
+  nothing else -- no `c0000005`, no `c0000008`, no `c0000374` heap error, no
+  `===== STOPPED =====` block. cdb was still attached when the task timeout
+  took it down, so the target never broke once.
+- **Open (unchanged, not crashes):** the unreached fake-vftable literals noted
+  under crash #15 (CManifestFileSystem `0x1BC8268`, plus the vfs / net / videos
+  ones) stay as future-work candidates.
+
+## Crash #17 -- CNetPacketCallbackDtor writes through an uninitialised DNameNode node pointer (0x21) (2026-12-09)
+- **Symptom:** `0xC0000005: Access violation writing location 0x00000021`,
+  unhandled, reported by the user's debugger at
+  `CNetManagerDtorBody`'s `CNetPacketCallbackDtor((char *)obj + 0x3C);` line.
+  Only on the **teardown** path -- `DisposeNetManager` -> the CNetManager's
+  vtable[0] deleting dtor -> `CNetManagerDtorBody` -- which is why the 1200 s
+  (pass 53) and 900 s (pass 54) cdb observation windows never reproduced it:
+  the process had not reached the release.
+- **Stack:** the faulting write is inside `CNetPacketCallbackDtor`
+  (sub_1898510), `mov dword ptr [eax],0` with `eax` = the `+0x40` node pointer:
+  ```
+  Fable3!CNetPacketCallbackDtor      <- mov [eax],0, eax = 0x21
+   <- Fable3!CNetManagerDtorBody     <- the +0x3C CNetPacketCallback teardown
+   <- Fable3!CNetManagerDtor         <- vtable[0] deleting dtor (obj, 1)
+   <- Fable3!DisposeNetManager       <- the net-manager SEH handler
+  ```
+- **Root cause:** `CNetManagerCtor` (engine/netinit.cpp, original `0x6A6C10`)
+  never initialised the `DNameNode` **node** word. The original builds the
+  `+0x3C` pair with a real base ctor and then clears the node:
+  ```asm
+  6a6c46  lea  edi,[esi+3Ch]
+  6a6c51  call ??0DNameNode@@IAE@XZ_65   ; sub_18984B0: [this]=CBaseObject vftable, [this+4]=0
+  6a6c56  mov  [edi+8],ebx               ; +0x40 = 0   <-- the node pointer
+  6a6c59  mov  dword ptr [edi],??_7CNetPacketCallback@NPacketCallback@@6B@
+  ```
+  The reconstruction instead used a `memset` that stops one word short:
+  ```c
+  memset(&dw[1], 0, 14 * sizeof(DWORD));   // obj+0x04 .. obj+0x3B only
+  dw[0x3C / 4] = g_CNetPacketCallbackVtable;
+  dw[0x44 / 4] = 0;  dw[0x48 / 4] = 0;  dw[0x4C / 4] = 0;   // +0x40 skipped
+  ```
+  `InitNetworking` gets the block from `LHAlloc(80)`, which does not zero, so
+  `+0x40` kept the previous allocation's leftover (`0x21` in the user's run) and
+  `CNetPacketCallbackDtor` dereferenced it.
+- **Fix:** `Fable 3/engine/netinit.cpp`, `CNetManagerCtor` -- added
+  `dw[0x40 / 4] = 0;` (with a comment recording the original's
+  `mov [edi+8],ebx`), so the pair is `{CNetPacketCallback vftable, 0}` exactly
+  as the original leaves it. The other three `CNetPacketCallback`-embedding
+  ctors were audited and are already correct: `CNetLuaEventManagerCtor` clears
+  `+0x2C`, `CNetSaveGameCtor` clears `+0x2C4`, `PauseDebugInstanceCtor` clears
+  `+0x8C`, and the `gamemain_gui.cpp` `+0x16C` block clears `+0x170`.
+- **Verification:** pass 58 (run_and_debug.bat cdb_cmds58.txt cdb_session58.log,
+  BUILD OK). `bu Fable3!SetNetManager` + `gu` -- the constructed `CNetManager`
+  (in `EDI`, also reachable as `[SEHblock+8]`) now reads
+  ```
+  03738080  004f7544 00000000 00000000 00000000     <- +0x00 vtable, +0x04..
+  03738090  00000000 00000000 00000000 00000000
+  037380a0  00000000 00000000 00000000 00000000
+  037380b0  00000000 00000000 00000000 0094700c     <- +0x3C packet-callback vtable
+  037380c0  00000000 00000000 00000000 00000000
+  dd $t1+3c L4 -> 0094700c  00000000  00000000  00000000
+                        ^+0x40 = 0 (was 0x21)
+  ```
+  Pass 55 (the first post-fix build) also ran a clean 600 s with cdb attached
+  and no access violation.
+- **Note for future cdb scripts:** `SetNetManager`'s first stack slot is *not*
+  the object -- the `CNetManager` travels in `EDI` and is published as
+  `[SEHblock+8]` by `SetNetManager`'s return value. `poi(esp+4)` at that
+  breakpoint yields a stack address from `InitNetworking`'s frame, which is what
+  made the first two dump passes (56 / 57) look wrong.

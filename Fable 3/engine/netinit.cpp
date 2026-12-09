@@ -180,6 +180,14 @@ static int CNetLiveSystemNotifyInit(void *obj)
 //  CNetManager in place (placeholder vtables in this build)
 //
 //  void *CNetManagerCtor(void *obj)
+//
+//  The original's +0x3C block is built by a real DNameNode base ctor
+//  (sub_18984B0: `mov [ecx], CBaseObject vftable; mov [ecx+4], 0`) and *then*
+//  has +0x3C overwritten with the CNetPacketCallback vtable, so the pair ends
+//  up {CNetPacketCallback vftable, 0}.  +0x40 must be cleared explicitly: the
+//  caller LHAlloc(80)s the block without zeroing it, and CNetPacketCallbackDtor
+//  dereferences the +0x40 node pointer (`mov [eax], 0`), so an uninitialised
+//  +0x40 faults there at teardown (crash #17).
 // ============================================================
 static void *CNetManagerCtor(void *obj)
 {
@@ -188,6 +196,7 @@ static void *CNetManagerCtor(void *obj)
     dw[0] = (DWORD)g_CNetManagerVtable;                    // +0x00 vtable
     memset(&dw[1], 0, 14 * sizeof(DWORD));                 // +0x04 .. +0x38
     dw[0x3C / 4] = (DWORD)g_CNetPacketCallbackVtable;      // +0x3C CNetPacketCallback (DNameNode base)
+    dw[0x40 / 4] = 0;                                      // +0x40 DNameNode node pointer (the original's `mov [edi+8], ebx`)
     dw[0x44 / 4] = 0;                                      // +0x44
     dw[0x48 / 4] = 0;                                      // +0x48
     dw[0x4C / 4] = 0;                                      // +0x4C

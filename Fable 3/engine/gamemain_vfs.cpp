@@ -719,7 +719,16 @@ static const void *F3AudioNotifVtable[] = {
     (const void *)F3AudioNotifPropertyChanged
 };
 
-extern void *g_off_1D6A768 = (void *)F3AudioNotifVtable;   // 0x1D6A768: the IMMNotificationClient (vtable = first field)
+//  0x1D6A768: the IMMNotificationClient.  [0] = the vtable; the remaining
+//  words -- the refcount at self+4, the sub-struct notification pointer at
+//  self+8, the wide-slot array start/end/spare at self+0x14/0x18/0x1C and the
+//  DefaultFlow matched-element word at self+0x20 -- start zeroed, matching
+//  the original's empty-array state.  A vtable-only object left that sub-struct
+//  as stale garbage, so F3AudioNotifStateChanged's slot walk dereferenced a
+//  garbage start pointer (crash #16).  RegisterEndpointNotificationCallback is
+//  handed &g_off_1D6A768 (the object address).
+extern void *g_off_1D6A768[10] = {
+    (void *)F3AudioNotifVtable, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
 // The global 80-byte VFS descriptor (0x1D6A720), default-initialised exactly
 // like VfsDescDefaultCtor, plus d[18] = 0x01B6F408 and d[19] = 0.

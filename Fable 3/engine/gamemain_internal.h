@@ -616,7 +616,13 @@ extern DWORD g_dword_1DDC7F4;
 
 struct F3AudioPropKey;
 
-extern void *g_off_1D6A768;
+//  The IMMNotificationClient object (10 words = 0x28 bytes).  [0] is the
+//  vtable; [1] (self+4) the refcount; the sub-struct at self+8 holds the
+//  notification-object pointer (self+8), two unused words, and the wide-slot
+//  array triple self+0x14/+0x18/+0x1C (start/end/spare); self+0x20 is the
+//  DefaultFlow matched-element word.  Zero past the vtable (the original's
+//  empty-array state -- see the definition in gamemain_vfs.cpp).
+extern void *g_off_1D6A768[10];
 
 extern DWORD g_dword_1D6A720[20];
 
