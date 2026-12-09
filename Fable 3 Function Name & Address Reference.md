@@ -70,13 +70,13 @@ stub. The two binaries are listed separately:
 
 
 
-- **Fable3.exe** — Section A (named): 1076, Section B (unnamed): 11 — total 1087
+- **Fable3.exe** — Section A (named): 1102, Section B (unnamed): 11 — total 1113
 
 - **FableLauncher.exe** — Section A (named): 1, Section B (unnamed): 96 — total 97
 
-- **Grand total**: 1184 documented functions
+- **Grand total**: 1210 documented functions
 
-- With a full address range: 1100
+- With a full address range: 1126
 
 - `start only` (no end address): 57
 
@@ -135,6 +135,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `KoreGetArgSlot` | `sub_4072D0` | `0x4072D0` (start only) | `Fable 3/engine/luavm.cpp:12038` |
 
 | `KoreGetArgStringBytes` | `sub_407370` | `0x407370` (start only) | `Fable 3/engine/luavm.cpp:11990` |
+| `KoreRegisterBuiltinName2` | `sub_407760` | `0x407760 – 0x4077D8` | `Fable 3/engine/luavm.cpp:518` |
+
 
 | `KoreSlotPush` | `sub_407970` | `0x407970 – 0x4079FB` | `Fable 3/engine/luavm.cpp:11452`<br>`Fable 3/engine/luavm.cpp:11480` |
 
@@ -179,6 +181,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `SpeechBankWideAssign` | `sub_435B20` | `0x435B20 – 0x435C0D` | `Fable 3/engine/gamemain.cpp:10698` |
 
 | `SpeechBankWideResize` | `sub_436730` | `0x436730 – 0x4367F6` | `Fable 3/engine/gamemain.cpp:10671` |
+
+| `SubNodeVectorReserve` | `sub_448670` | `0x448670 – 0x4486BF` | `Fable 3/engine/subnode.cpp:644` |
 
 | `SetFadeRate` | `SetFadeRate` (already IDA-named) | `0x469ED0 – 0x469EED` | `Fable 3/engine/gamemain.cpp:18570` |
 
@@ -274,25 +278,39 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `F3ObjectListSizeAdd` | not stated — likely `sub_5A4A80` | `0x5A4A80` (start only) | `Fable 3/engine/worker.cpp:4986` |
 
-| `InitNameMapTree` | `sub_5AA8F0` | `0x5AA8F0 – 0x5AA923` | `Fable 3/engine/namemap.cpp:573`<br>`Fable 3/engine/namemap.h:38` |
+| `InitNameMapTree` | `sub_5AA8F0` | `0x5AA8F0 – 0x5AA923` | `Fable 3/engine/namemap.cpp:598`<br>`Fable 3/engine/namemap.h:61` |
 
-| `InitNameMapSentinel` | not stated — likely `sub_5AABE0` | `0x5AABE0 – 0x5AAC3C` | `Fable 3/engine/namemap.cpp:534` |
+| `InitNameMapSentinel` | not stated — likely `sub_5AABE0` | `0x5AABE0 – 0x5AAC3C` | `Fable 3/engine/namemap.cpp:561` |
 
-| `NameMapEraseRange` | `sub_5AB5F0` | `0x5AB5F0 – 0x5AB6BF` | `Fable 3/engine/namemap.cpp:447`<br>`Fable 3/engine/namemap.h:19` |
+| `NameMapEraseRange` | `sub_5AB5F0` | `0x5AB5F0 – 0x5AB6BF` | `Fable 3/engine/namemap.cpp:475`<br>`Fable 3/engine/namemap.h:34` |
 
-| `NameMapRightmost` | `sub_5ABA20` | `0x5ABA20 – 0x5ABA3C` | `Fable 3/engine/namemap.cpp:69` |
+| `NameMapRightmost` | `sub_5ABA20` | `0x5ABA20 – 0x5ABA3C` | `Fable 3/engine/namemap.cpp:84` |
 
-| `NameMapLeftmost` | `sub_5ABA40` | `0x5ABA40 – 0x5ABA5B` | `Fable 3/engine/namemap.cpp:50` |
+| `NameMapLeftmost` | `sub_5ABA40` | `0x5ABA40 – 0x5ABA5B` | `Fable 3/engine/namemap.cpp:65` |
+
+| `NameMapInsertHinted` | `sub_5AA950` | `0x5AA950 – 0x5AAB12` | `Fable 3/engine/namemap.cpp:987`<br>`Fable 3/engine/namemap.h:94` |
+
+| `NameMapInsertNode` | `sub_5AB750` | `0x5AB750 – 0x5AB9D8` | `Fable 3/engine/namemap.cpp:677` |
+
+| `NameMapInsertKeyValue` | `sub_5AB4F0` | `0x5AB4F0 – 0x5AB5E3` | `Fable 3/engine/namemap.cpp:867` |
+
+| `NameMapNodeConstruct` | `sub_5ACBB0` | `0x5ACBB0 – 0x5ACC01` | `Fable 3/engine/namemap.cpp:630` |
+
+| `NameMapLinkAtNode` | not stated — the `0x5AAA36` / `0x5AAAB4` tails of `sub_5AA950` | `0x5AAA36 – 0x5AAAE9` | `Fable 3/engine/namemap.cpp:949` |
+
+| `NameMapIterPrev` | `sub_5AC7C0` | `0x5AC7C0 – 0x5AC848` | `Fable 3/engine/namemap.cpp:776` |
+
+| `NameMapIterEqual` | `sub_5AAD40` | `0x5AAD40 – 0x5AAD68` | `Fable 3/engine/namemap.cpp:836` |
 
 | `NameMapEraseNode` | `sub_5AC210` | `0x5AC210 – 0x5AC58F` | `Fable 3/engine/namemap.cpp:228` |
 
-| `NameMapFreeSubtree` | `sub_5AC5C0` | `0x5AC5C0 – 0x5AC627` | `Fable 3/engine/namemap.cpp:203` |
+| `NameMapFreeSubtree` | `sub_5AC5C0` | `0x5AC5C0 – 0x5AC627` | `Fable 3/engine/namemap.cpp:218`<br>`Fable 3/engine/namemap.h:71` |
 
 | `NameMapRotateLeft` | `sub_5AC630` | `0x5AC630 – 0x5AC67E` | `Fable 3/engine/namemap.cpp:88` |
 
 | `NameMapRotateRight` | `sub_5AC680` | `0x5AC680 – 0x5AC6D1` | `Fable 3/engine/namemap.cpp:122` |
 
-| `NameMapIterNext` | `sub_5AC850` | `0x5AC850 – 0x5AC8B3` | `Fable 3/engine/namemap.cpp:156` |
+| `NameMapIterNext` | `sub_5AC850` | `0x5AC850 – 0x5AC8B3` | `Fable 3/engine/namemap.cpp:174`<br>`Fable 3/engine/namemap.h:46` |
 
 | `NameMapAllocBlock` | not stated — likely `sub_5AD050` | `0x5AD050 – 0x5AD0CF` | `Fable 3/engine/namemap.cpp:515` |
 
@@ -303,14 +321,42 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `Win32FileSystemDeletingDtor` | `Win32FileSystemDeletingDtor` (renamed from `sub_5AF660`) | `0x5AF660` (start only) | `Fable 3/engine/gamemain.cpp:6366` |
 
 | `ReleaseRecordRange` | `sub_5B17B0` | `0x5B17B0 – 0x5B17F5` | `Fable 3/engine/gamemain.cpp:21362` |
+| `SharedRefAssign_0` | `sub_5B56A0` | `0x05B56A0 – 0x05B56CB` | `Fable 3/engine/gamemain_filesys.cpp:159` |
+
 
 | `Win32FileAddRef` | `Win32FileAddRef` (renamed from `sub_5B5700`) | `0x5B5700` (start only) | `Fable 3/engine/gamemain.cpp:6032` |
 
 | `Win32FileRelease` | `Win32FileRelease` (renamed from `sub_5B5740`) | `0x5B5740` (start only) | `Fable 3/engine/gamemain.cpp:6038` |
 
 | `Win32FileQueryInterface` | `Win32FileQueryInterface` (renamed from `sub_5B57A0`) | `0x5B57A0 – 0x5B580C` | `Fable 3/engine/gamemain.cpp:6698` |
+| `RequestAddRef` | `sub_5BE5F0` | `0x05BE5F0 – 0x05BE62E` | `Fable 3/engine/gamemain_filesys.cpp:212` |
 
-| `Win32FileDeletingDtor` | `Win32FileDeletingDtor` (renamed from `sub_5C1550`) | `0x5C1550` (start only) | `Fable 3/engine/gamemain.cpp:6024` |
+| `RequestRelease` | `sub_5BE630` | `0x05BE630 – 0x05BE687` | `Fable 3/engine/gamemain_filesys.cpp:218` |
+
+| `RequestQueryInterface` | `sub_5BE690` | `0x05BE690 – 0x05BE723` | `Fable 3/engine/IDA only (no C++ counterpart yet)` |
+
+| `Win32CompletedRequestCtor` | `sub_5C1380` | `0x05C1380 – 0x05C13C4` | `Fable 3/engine/gamemain_filesys.cpp:568` |
+
+| `Win32CompletedRequestGetSize` | `sub_5C1420` | `0x05C1420 – 0x05C1424` | `Fable 3/engine/gamemain_filesys.cpp:404` |
+
+| `Win32CompletedRequestDeletingDtor` | `sub_5C1520` | `0x05C1520 – 0x05C154B` | `Fable 3/engine/gamemain_filesys.cpp:434` |
+
+| `RequestPublishOperation` | `sub_5C1670` | `0x05C1670 – 0x05C1695` | `Fable 3/engine/gamemain_filesys.cpp:235` |
+
+| `RequestPublishOperationDup` | `sub_5C16A0` | `0x05C16A0 – 0x05C16C5` | `Fable 3/engine/IDA only (a byte-identical duplicate)` |
+
+| `CompositeRequestDeletingDtor` | `sub_5C1B00` | `0x05C1B00 – 0x05C1B51` | `Fable 3/engine/gamemain_filesys.cpp:451` |
+
+| `VectorReserveFiveSlots` | `sub_5C1C00` | `0x05C1C00 – 0x05C1CA7` | `Fable 3/engine/gamemain_filesys.cpp:302` |
+
+| `VectorPushBackElement` | `sub_5C1D30` | `0x05C1D30 – 0x05C1DA9` | `Fable 3/engine/gamemain_filesys.cpp:328` |
+
+| `VectorDestroyElements` | `sub_5C2850` | `0x05C2850 – 0x05C287D` | `Fable 3/engine/gamemain_filesys.cpp:279` |
+
+| `VectorCopyElements` | `sub_5C2C50` | `0x05C2C50 – 0x05C2C96` | `Fable 3/engine/gamemain_filesys.cpp:259` |
+
+
+| `Win32FileDeletingDtor` | `Win32FileDeletingDtor` (renamed from `sub_5C1550`) | `0x05C1550 – 0x05C1573` | `Fable 3/engine/gamemain_filesys.cpp:1075` |
 
 | `WinMain` | not stated — likely `sub_5CF170` | `0x5CF170 – 0x5CF2E1` | `Fable 3/main.cpp:93` |
 
@@ -743,6 +789,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `RunGameLoop` | not stated — likely `sub_619D70` | `0x619D70 – 0x619DD3` | `Fable 3/engine/gamemain.cpp:5312` |
 
 | `MultiplayerPauseOnVMState` | `sub_619DE0` | `0x619DE0 – 0x619FF1` | `Fable 3/engine/gamemain.cpp:19073` |
+| `CGameEngineGetSerialiseTypesOwner` | `sub_61A2A0` | `0x61A2A0 – 0x61A2A7` | `Fable 3/engine/luavm.cpp:11067` |
+
 
 | `GetDefaultResolution` | not stated — likely `sub_61A000` | `0x61A000 – 0x61A100` | `Fable 3/engine/gamemain.cpp:425`<br>`Fable 3/engine/gamemain.cpp:453` |
 
@@ -794,11 +842,13 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `ReleaseVideoFile` | not stated — likely `sub_61E230` | `0x61E230 – 0x61E241` | `Fable 3/engine/gamemain.cpp:7447` |
 
-| `SubNodeRightmost` | not stated — likely `sub_61E850` | `0x61E850 – 0x61E86C` | `Fable 3/engine/subnode.cpp:72` |
+| `SubNodeIterEqual` | `sub_61E720` | `0x61E720 – 0x61E749` | `Fable 3/engine/subnode.cpp:911` |
 
-| `SubNodeLeftmost` | not stated — likely `sub_61E870` | `0x61E870 – 0x61E88B` | `Fable 3/engine/subnode.cpp:48` |
+| `SubNodeRightmost` | not stated — likely `sub_61E850` | `0x61E850 – 0x61E86C` | `Fable 3/engine/subnode.cpp:85` |
 
-| `SubNodeRotateRight` | not stated — likely `sub_61E8B0` | `0x61E8B0 – 0x61E902` | `Fable 3/engine/subnode.cpp:177` |
+| `SubNodeLeftmost` | not stated — likely `sub_61E870` | `0x61E870 – 0x61E88B` | `Fable 3/engine/subnode.cpp:62` |
+
+| `SubNodeRotateRight` | not stated — likely `sub_61E8B0` | `0x61E8B0 – 0x61E902` | `Fable 3/engine/subnode.cpp:190` |
 
 | `BankTreeRightmost` | not stated — likely `sub_61E930` | `0x61E930 – 0x61E94B` | `Fable 3/engine/banktree.cpp:67` |
 
@@ -806,7 +856,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `BankTreeRotateRight` | not stated — likely `sub_61E990` | `0x61E990 – 0x61E9DF` | `Fable 3/engine/banktree.cpp:129` |
 
-| `SubNodeIterNext` | not stated — likely `sub_61EBC0` | `0x61EBC0 – 0x61EC23` | `Fable 3/engine/subnode.cpp:95` |
+| `SubNodeIterNext` | not stated — likely `sub_61EBC0` | `0x61EBC0 – 0x61EC23` | `Fable 3/engine/subnode.cpp:113` |
 
 | `BankTreeIterNext` | not stated — likely `sub_61EC30` | `0x61EC30 – 0x61EC92` | `Fable 3/engine/banktree.cpp:167` |
 
@@ -818,7 +868,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `PauseDebugThunkRelease` | `sub_61FF10` | `0x61FF10 – 0x61FF4B` | `Fable 3/engine/gamemain.cpp:18841` |
 
-| `SubNodeRotateLeft` | not stated — likely `sub_6208C0` | `0x6208C0 – 0x62090E` | `Fable 3/engine/subnode.cpp:138` |
+| `SubNodeRotateLeft` | not stated — likely `sub_6208C0` | `0x6208C0 – 0x62090E` | `Fable 3/engine/subnode.cpp:151` |
 
 | `BankTreeRotateLeft` | not stated — likely `sub_620910` | `0x620910 – 0x62095B` | `Fable 3/engine/banktree.cpp:90` |
 
@@ -883,6 +933,10 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `DestroyLuaModule` | not stated — likely `sub_6281B0` | `0x6281B0 – 0x6281B5` | `Fable 3/engine/luavm.cpp:590` |
 
 | `Sub6281C0` | `sub_6281C0` | `0x6281C0 – 0x6282E7` | `Fable 3/engine/luavm.cpp:9760` |
+| `PlatformGetPlatform` | `sub_6282F0` | `0x6282F0 – 0x6282F5` | `Fable 3/engine/luavm.cpp:11685` |
+| `EngineLuaSelectSerialiseType` | `sub_628820` | `0x628820 – 0x62883E` | `Fable 3/engine/luavm.cpp:11126` |
+| `PlatformFormatMemoryStats` | `sub_628850` | `0x628850 – 0x628CE1` | `Fable 3/engine/luavm.cpp:11707` |
+
 
 | `KoreLuaAlloc` | `sub_628DB0` | `0x628DB0 – 0x628E49` | `Fable 3/engine/luavm.cpp:526` |
 
@@ -892,7 +946,9 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `LogScriptError` | `sub_629660` | `0x629660 – 0x629732` | `Fable 3/engine/luavm.cpp:9721` |
 
-| `CLuaManagerImplRegisterPlatform` | `sub_629910` | `0x629910 – 0x629ACD` | `Fable 3/engine/luavm.cpp:9793` |
+| `PlatformGetMemoryStats` | `sub_629860` | `0x629860 – 0x62990D` | `Fable 3/engine/luavm.cpp:11727` |
+
+| `CLuaManagerImplRegisterPlatform` | `sub_629910` | `0x629910 – 0x629ACD` | `Fable 3/engine/luavm.cpp:11824` |
 
 | `CLuaManagerImplRegisterGarbageCollector` | `sub_629AD0` | `0x629AD0 – 0x629B65` | `Fable 3/engine/luavm.cpp:9797` |
 
@@ -900,7 +956,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `KoreSlotToInt` | `sub_62AFF0` | `0x62AFF0 – 0x62AFF3` | `Fable 3/engine/luavm.cpp:12168` |
 
-| `CLuaManagerImplRegisterVector2` | `sub_62CD50` | `0x62CD50 – 0x62D471` | `Fable 3/engine/luavm.cpp:9789` |
+| `CLuaManagerImplRegisterVector2` | `sub_62CD50` | `0x62CD50 – 0x62D471` | `Fable 3/engine/luavm.cpp:11507` |
 
 | `EngineLuaDebugTable` | `sub_633E70` | `0x633E70 – 0x633EE8` | `Fable 3/engine/luavm.cpp:12408` |
 
@@ -943,6 +999,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `VMPauseCoreStep` | `sub_674660` | `0x674660 – 0x674764` | `Fable 3/engine/gamemain.cpp:19305` |
 
 | `KoreBuiltinValueNewBlock` | `sub_67B9E0` | `0x67B9E0 – 0x67BA19` | `Fable 3/engine/luavm.cpp:11719` |
+| `EngineLuaRegisterPersistFunctions` | `sub_67BF50` | `0x67BF50 – 0x67C073` | `Fable 3/engine/luavm.cpp:11151` |
+
 
 | `KoreBuiltinValueCtrlBlock` | `sub_67C090` | `0x67C090 – 0x67C104` | `Fable 3/engine/luavm.cpp:11768` |
 
@@ -1065,6 +1123,10 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `CEntityScriptHandleManagerCtor` | `sub_6E9620` | `0x6E9620 – 0x6E96DF` | `Fable 3/engine/luavm.cpp:11565` |
 
 | `CLuaManagerImplRegisterEntityMeta` | `sub_6E9A10` | `0x6E9A10 – 0x6E9DA5` | `Fable 3/engine/luavm.cpp:9808` |
+| `EngineLuaSerialiseTypePush` | `sub_6EF3E0` | `0x6EF3E0 – 0x6F022E` | `Fable 3/engine/luavm.cpp:11084` |
+
+| `SerialiseTypesOwnerTableRef` | `sub_6F0230` | `0x6F0230 – 0x6F0238` | `Fable 3/engine/luavm.cpp:11117` |
+
 
 | `CLuaManagerImplInitialisePermanents` | `sub_6F0BF0` | `0x6F0BF0 – 0x6F0D12` | `Fable 3/engine/luavm.cpp:9761` |
 
@@ -1072,9 +1134,9 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `CLuaManagerImplCtor` | `sub_6F7F60` | `0x6F7F60 – 0x6F844A` | `Fable 3/engine/luavm.cpp:9107` |
 
-| `CLuaManagerImplRegisterWorld` | `sub_6F87C0` | `0x6F87C0 – 0x6F9682` | `Fable 3/engine/luavm.cpp:9776` |
+| `CLuaManagerImplRegisterWorld` | `sub_6F87C0` | `0x6F87C0 – 0x6F9682` | `Fable 3/engine/luavm.cpp:10645` |
 
-| `CLuaManagerImplInitialiseSerialise` | `sub_6F9690` | `0x6F9690 – 0x6F978B` | `Fable 3/engine/luavm.cpp:9909` |
+| `CLuaManagerImplInitialiseSerialise` | `sub_6F9690` | `0x6F9690 – 0x6F978B` | `Fable 3/engine/luavm.cpp:10979` |
 
 | `CLuaManagerImplRunSerialiseScript` | `sub_6F9790` | `0x6F9790 – 0x6F9875` | `Fable 3/engine/luavm.cpp:10032` |
 
@@ -1174,11 +1236,21 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `ReloadBankContainerEntry` | not stated — likely `sub_721F60` | `0x721F60 – 0x72202A` | `Fable 3/engine/gamemain.cpp:8558` |
 
-| `InitSubNodeTree` | `sub_7281F0` | `0x7281F0 – 0x728264` | `Fable 3/engine/subnode.cpp:559`<br>`Fable 3/engine/subnode.h:35` |
+| `SubNodeIterPrev` | `sub_7224F0` | `0x7224F0 – 0x722579` | `Fable 3/engine/subnode.cpp:854` |
+
+| `InitSubNodeTree` | `sub_7281F0` | `0x7281F0 – 0x728264` | `Fable 3/engine/subnode.cpp:580`<br>`Fable 3/engine/subnode.h:86` |
 
 | `CreateBankStringElement` | not stated — likely `sub_72BF00` | `0x72BF00 – 0x72BF64` | `Fable 3/engine/gamemain.cpp:7940` |
 
 | `InitBankStringCollection` | not stated — likely `sub_72C220` | `0x72C220 – 0x72C2FE` | `Fable 3/engine/gamemain.cpp:7967` |
+
+| `SubNodeVectorCopy` | `sub_72A780` | `0x72A780 – 0x72A7FD` | `Fable 3/engine/subnode.cpp:682` |
+
+| `SubNodeInsertNode` | `sub_72C940` | `0x72C940 – 0x72CB9F` | `Fable 3/engine/subnode.cpp:742` |
+
+| `SubNodeInsertKeyValue` | `sub_72D190` | `0x72D190 – 0x72D268` | `Fable 3/engine/subnode.cpp:942` |
+
+| `SubNodeInsertHinted` | `sub_72D520` | `0x72D520 – 0x72D6B5` | `Fable 3/engine/subnode.cpp:1053`<br>`Fable 3/engine/subnode.h:72` |
 
 | `CGameVersionReset` | not stated — likely `sub_72DC80` | `0x72DC80 – 0x72DD06` | `Fable 3/engine/gameengine.cpp:13` |
 
@@ -1286,7 +1358,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `CLuaManagerImplRegisterMessageEvents` | `sub_9FA4E0` | `0x9FA4E0 – 0x9FA675` | `Fable 3/engine/luavm.cpp:9825` |
 
-| `CLuaManagerImplRegisterWorldMap` | `sub_A13350` | `0xA13350 – 0xA1361D` | `Fable 3/engine/luavm.cpp:9904` |
+| `CLuaManagerImplRegisterWorldMap` | `sub_A13350` | `0xA13350 – 0xA1361D` | `Fable 3/engine/luavm.cpp:11130` |
 
 | `PauseDebugA1A530` | not stated — likely `sub_A1A530` | `0xA1A530` (start only) | `Fable 3/engine/gamemain.cpp:17939` |
 
@@ -1322,7 +1394,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `CLuaManagerImplRegisterCreature` | `sub_D519C0` | `0xD519C0 – 0xD51ADF` | `Fable 3/engine/luavm.cpp:9858` |
 
-| `CLuaManagerImplRegisterGdb` | `sub_E60EB0` | `0xE60EB0 – 0xE60FA8` | `Fable 3/engine/luavm.cpp:9784` |
+| `CLuaManagerImplRegisterGdb` | `sub_E60EB0` | `0xE60EB0 – 0xE60FA8` | `Fable 3/engine/luavm.cpp:10975` |
 
 | `CLuaManagerImplRegisterRecord` | `sub_E60FB0` | `0xE60FB0 – 0xE611D4` | `Fable 3/engine/luavm.cpp:9834` |
 
@@ -1752,7 +1824,23 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `FileSubsysReleaseRange` | `sub_18030E0` | `0x18030E0 – 0x18030F1` | `Fable 3/engine/gamemain.cpp:21173` |
 
-| `FileSubsysVecGrow` | `sub_1803F80` | `0x1803F80 – 0x180402F` | `Fable 3/engine/gamemain.cpp:22240` |
+| `FileSubsysVecGrow` | `sub_1803F80` | `0x1803F80 – 0x180402F` | `Fable 3/engine/gamemain_filesys.cpp:5761` |
+
+| `FileSubsysVecAlloc` | `sub_18020E0` | `0x18020E0 – 0x180214E` | `Fable 3/engine/gamemain_filesys.cpp:5540` |
+
+| `FileSubsysVecCopyRange` | `sub_1802C20` | `0x1802C20 – 0x1802C5E` | `Fable 3/engine/gamemain_filesys.cpp:5550` |
+
+| `FileSubsysVecAssignRange` | `sub_1802860` | `0x1802860 – 0x180289E` | `Fable 3/engine/gamemain_filesys.cpp:5571` |
+
+| `FileSubsysVecFill` | `sub_1803150` | `0x1803150 – 0x1803186` | `Fable 3/engine/gamemain_filesys.cpp:5591` |
+
+| `FileSubsysVecMoveRangeBack` | `sub_1802D80` | `0x1802D80 – 0x1802DCA` | `Fable 3/engine/gamemain_filesys.cpp:5614` |
+
+| `FileSubsysVecTooLong` | `sub_1803250` | `0x1803250 – 0x18032D9` | `Fable 3/engine/gamemain_filesys.cpp:5640` |
+
+| `FileSubsysVecCopyRangeRet` | `sub_1803940` | `0x1803940 – 0x180396C` | modelled inline inside `FileSubsysVecInsert` |
+
+| `FileSubsysVecInsert` | `sub_18039B0` | `0x18039B0 – 0x1803BD9` | `Fable 3/engine/gamemain_filesys.cpp:5669` |
 
 | `FileSubsysAppendDirNode` | `sub_18041D0` | `0x18041D0 – 0x1804244` | `Fable 3/engine/gamemain.cpp:22252` |
 
@@ -1855,6 +1943,12 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `CNetPacketCallbackDtor` | not stated — likely `sub_1898510` | `0x1898510 – 0x1898553` | `Fable 3/engine/netinit.cpp:551`<br>`Fable 3/engine/netinit.h:95` |
 
 | `HeapStressTest` | not stated — likely `sub_18986E0` | `0x18986E0 – 0x189888C` | `Fable 3/engine/gamethread.cpp:1842` |
+| `CompositeRequestGetByteTotal` | `sub_18A1F10` | `0x18A1F10 – 0x18A1F14` | `Fable 3/engine/gamemain_filesys.cpp:370` |
+
+| `CompositeRequestCtor` | `sub_18A2610` | `0x18A2610 – 0x18A2679` | `Fable 3/engine/gamemain_filesys.cpp:493` |
+
+| `CompositeRequestAppendRequest` | `sub_18A26C0` | `0x18A26C0 – 0x18A2788` | `Fable 3/engine/gamemain_filesys.cpp:529` |
+
 
 | `Win32FileGetWidePathPointer` | `Win32FileGetWidePathPointer` (renamed from `sub_18A36B0`) | `0x18A36B0 – 0x18A36B4` | `Fable 3/engine/gamemain.cpp:6579` |
 
@@ -1869,6 +1963,14 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `Win32FileDtor` | `Win32FileDtor` (renamed from `sub_18A38F0`) | `0x18A38F0` (start only) | `Fable 3/engine/gamemain.cpp:6001` |
 
 | `Win32FileInit` | `Win32FileInit` (renamed from `sub_18A3960`) | `0x18A3960 – 0x18A39CE` | `Fable 3/engine/gamemain.cpp:5980` |
+| `Win32FileReadRequest` | `Win32FileReadRequest` (renamed from `sub_18A39D0`) | `0x18A39D0 – 0x18A3B9F` | `Fable 3/engine/gamemain_filesys.cpp:1297` |
+
+| `Win32FileCreateScatterRequest` | `Win32FileCreateScatterRequest` (renamed from `sub_18A3BA0`) | `0x18A3BA0 – 0x18A3D22` | `Fable 3/engine/gamemain_filesys.cpp:1416` |
+
+| `Win32ScatterRequestCtor` | `Win32ScatterRequestCtor` (renamed from `sub_189C2F0`; [remaining stub] in code) | `0x189C2F0 – 0x189C638` | `Fable 3/engine/gamemain_filesys.cpp:1370` |
+
+| `BasicScatterRequestCtor` | `BasicScatterRequestCtor` (renamed from `sub_18A18F0`; [remaining stub] in code) | `0x18A18F0 – 0x18A1A6D` | `Fable 3/engine/gamemain_filesys.cpp:1387` |
+
 
 | `Win32FileWrite` | `Win32FileWrite` (renamed from `sub_18A3D30`) | `0x18A3D30 – 0x18A3FA2` | `Fable 3/engine/gamemain.cpp:6648` |
 
@@ -1890,13 +1992,31 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `CreateEmptyMemoryFile` | `sub_18A9330` | `0x18A9330 – 0x18A9366` | `Fable 3/engine/gamemain.cpp:5813` |
 
-| `MemoryFileReadFromSource` | `sub_18A9440` | `0x18A9440 – 0x18A96E7` | `Fable 3/engine/gamemain.cpp:5827` |
+| `MemoryFileReadFromSource` | `sub_18A9440` | `0x18A9440 – 0x18A96E7` | `Fable 3/engine/gamemain_filesys.cpp:742` |
 
-| `OpenMemoryFile` | `sub_18A9770` | `0x18A9770 – 0x18A97BB` | `Fable 3/engine/gamemain.cpp:5833` |
+| `OpenMemoryFile` | `sub_18A9770` | `0x18A9770 – 0x18A97BB` | `Fable 3/engine/gamemain_filesys.cpp:870` |
 
-| `VirtualFileSystemCtor` | not stated — likely `sub_18A98F0` | `0x18A98F0 – 0x18A9961` | `Fable 3/engine/gamemain.cpp:11925` |
+| `VirtualFileSystemCtor` | not stated — likely `sub_18A98F0` | `0x18A98F0 – 0x18A9961` | `Fable 3/engine/gamemain_vfs.cpp:819` |
 
-| `CreateStreamingManager84` | `sub_18A9970` | `0x18A9970 – 0x18A99A0` | `Fable 3/engine/gamemain.cpp:22168` |
+| `CreateStreamingManager84` | `sub_18A9970` | `0x18A9970 – 0x18A99A0` | `Fable 3/engine/gamemain_filesys.cpp:5495` |
+| `VirtualFileSystemAddArchive` | `sub_18AA190` | `0x18AA190 – 0x18AA2CB` | `Fable 3/engine/gamemain_vfs.cpp:1338` |
+| `VirtualFileSystemReindexArchives` | `sub_18A9C60` | `0x18A9C60 – 0x18AA180` | `Fable 3/engine/gamemain_vfs.cpp:1251` |
+| `VfsArchiveEntryInit` | `sub_18A9B10` | `0x18A9B10 – 0x18A9B4E` | `Fable 3/engine/gamemain_vfs.cpp:872` |
+| `VfsArchiveEntryReset` | `sub_5B2360` | `0x5B2360 – 0x5B239F` | `Fable 3/engine/gamemain_vfs.cpp:851` |
+| `VfsArchiveEntryFind` | `sub_5B3DE0` | `0x5B3DE0 – 0x5B3E0B` | `Fable 3/engine/gamemain_vfs.cpp:1228` |
+| `VfsArchiveEntryAppend` | `sub_5B25F0` | `0x5B25F0 – 0x5B2680` | `Fable 3/engine/gamemain_vfs.cpp:1196` |
+| `VfsArchiveEntryCopy` | `sub_5B3C20` | `0x5B3C20 – 0x5B3C5C` | `Fable 3/engine/gamemain_vfs.cpp:891` |
+| `VfsArchiveEntryCopyRange` | `sub_5B4680` | `0x5B4680 – 0x5B46DD` | `Fable 3/engine/gamemain_vfs.cpp:911` |
+| `VfsArchiveVectorFillN` | `sub_5B2D20` | `0x5B2D20 – 0x5B2D48` | `Fable 3/engine/gamemain_vfs.cpp:939` |
+| `VfsArchiveVectorCopyRange` | `sub_5B5510` | `0x5B5510 – 0x5B5575` | `Fable 3/engine/gamemain_vfs.cpp:951` |
+| `VfsArchiveVectorDestroyRange` | `sub_5B4620` | `0x5B4620 – 0x5B4676` | `Fable 3/engine/gamemain_vfs.cpp:970` |
+| `VfsArchiveVectorMoveFill` | `sub_5B4810` | `0x5B4810 – 0x5B485E` | `Fable 3/engine/gamemain_vfs.cpp:994` |
+| `VfsArchiveVectorShiftUp` | `sub_5B5310` | `0x5B5310 – 0x5B5367` | `Fable 3/engine/gamemain_vfs.cpp:1026` |
+| `VfsArchiveVectorIteratorAt` | `sub_5B3B40` | `0x5B3B40 – 0x5B3B8E` | `Fable 3/engine/gamemain_vfs.cpp:1054` |
+| `VfsArchiveVectorInsertAt` | `sub_5B2BF0` | `0x5B2BF0 – 0x5B2C90` | `Fable 3/engine/gamemain_vfs.cpp:1168` |
+| `VfsArchiveVectorInsert` | `sub_5B3480` | `0x5B3480 – 0x5B36FD` | `Fable 3/engine/gamemain_vfs.cpp:1078` |
+| `VfsArchiveVectorAlloc` | `sub_5B4180` | `0x5B4180 – 0x5B41EC` | `Fable 3/engine/gamemain_vfs.cpp:838` |
+| `VfsThrowVectorTooLong` | `sub_5B3700` | `0x5B3700 – 0x5B3789` | `Fable 3/engine/gamemain_vfs.cpp:827` |
 
 | `Win32FileSystemGetVolumeInfo` | not stated — likely `sub_18AAB60` | `0x18AAB60 – 0x18AAC2E` | `Fable 3/engine/gamemain.cpp:5944` |
 
@@ -1908,7 +2028,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `Win32FileSystemOpen` | not stated — likely `sub_18AB470` | `0x18AB470 – 0x18AB768` | `Fable 3/engine/gamemain.cpp:6162` |
 
-| `CreateFileSystemWrapper` | `sub_18ABA60` | `0x18ABA60 – 0x18ABB45` | `Fable 3/engine/gamemain.cpp:6430` |
+| `CreateFileSystemWrapper` | `sub_18ABA60` | `0x18ABA60 – 0x18ABB45` | `Fable 3/engine/gamemain_filesys.cpp:1920` |
 
 | `Win32FileSystemClearOutSlot` | `Win32FileSystemClearOutSlot` (renamed from `sub_18AAB50`) | `0x18AAB50 – 0x18AAB5D` | `Fable 3/engine/gamemain.cpp:7013` |
 
