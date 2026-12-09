@@ -10,6 +10,13 @@
 
 // F3_VT(OBJ): read OBJ vtable (the first word) as a void ** so its slots
 // can be indexed. (OBJ is a class instance pointer.)
+//
+// The single-argument AddRef/Release slots (vt[1] / vt[2]) are stdcall
+// `retn 4` in the original (the callee pops its own stack argument), so
+// call them through a `void (WINAPI *)(void *)` cast -- a plain
+// `void (*)(void *)` cast makes the caller `add esp,4` as well and the
+// stack drifts +4 per call, which smashes any esp-relative local read
+// afterwards (the InitFrontendData exeDir-slot bug).
 #define F3_VT(OBJ) ((void **)(*(void **)(OBJ)))
 
 typedef int (__cdecl *F3XmlReportHandler)(char *message);
@@ -319,6 +326,12 @@ extern void InitFloatOptionMap(F3OptionMap *obj, void *a2, void *a3);
 
 extern F3SharedBuffer **EngRefSharedSlot(F3SharedBuffer **dst, F3SharedBuffer **src);
 
+// 0x1DC269C -- the live 96-byte game-impl pointer (dword_1DC269C), published
+// by GameImplCtor (sub_712120, gamemain.cpp) and cleared by GameImplTeardown
+// (sub_711DD0).  Read cross-TU by the canvas-pair acquire (CanvasPairAcquire,
+// sub_7116E0, gamemain_gui.cpp), so it is a single engine-wide global.
+extern int *g_dword_1DC269C;
+
 extern void DestroyOptionMaps(void *obj);
 
 extern const char *GetSlotString(F3SharedBuffer **slot);
@@ -419,6 +432,28 @@ extern F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffe
 
 extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src, unsigned int offset, unsigned int count);
 
+// VirtualFileSystemAddArchive (sub_18AA190, engine/gamemain_vfs.cpp) --
+// LHVFS::CVirtualFileSystem's vtable slot 10 (offset 0x28), the archive
+// registration: append the archive handle under `name` (flags) to the
+// object's +0x20 archive vector and rebuild the name index when
+// `reindex` is set.  Returns 0x80004005 when the archive is null, is the
+// object itself, when the object's +0x51 guard byte is set, or when the
+// archive is already registered; 0 after appending it.  The original is a
+// thiscall + `retn 10h`; declared object-first per the project convention.
+extern long VirtualFileSystemAddArchive(void *self, void *archive,
+                                        F3WString *name, int flags,
+                                        int reindex);
+
+//  BuildReloadedObject (sub_18A65B0, defined in engine/gamemain_gui.cpp) --
+//  the 72-byte reloaded-object / LHVFS::CBasicStream build over the
+//  caller's LHAlloc'd buffer (the +0x10 / +0x14 words are the original's
+//  a3 / a4 arguments; the reload chain's call site passes 0 / 0 by default).
+//  Used by the reload chain there and by NewBasicStream (sub_18A6660) in
+//  engine/gamemain_filesys.cpp.
+extern char *BuildReloadedObject(char *buffer, void *entry,
+                                 unsigned int bitscanValue,
+                                 int a3 = 0, int a4 = 0);
+
 extern F3SharedBuffer *g_dword_1DDC7F0;
 
 extern CRITICAL_SECTION *MgrCs(void);
@@ -442,6 +477,54 @@ extern inline int F3CallVtableRet(void *obj, int slot);
 extern const char g_ShapeSpawnDefaultStr[1];
 
 extern F3SharedBuffer **DetachToLowerSharedSlot(F3SharedBuffer **src, F3SharedBuffer **out);
+
+extern F3SharedBuffer **DetachToUpperSharedSlot(F3SharedBuffer **src, F3SharedBuffer **out);
+
+// ============================================================
+//  PauseDebugStatusRecord -- the 72-byte stack record the pause-debug
+//  sound family builds (sub_14600B0 -> sub_145FDA0 defaults, sub_14600D0
+//  name-slot fill + uppercase FNV-32 hash, sub_145FE80 kind stamp) and that
+//  SoundPlayerDispatch (sub_18FA0F0) hands to the NSound::CSoundPlayer at
+//  CGui+0xC8.  The record chain + the dispatch are implemented in
+//  engine/gamemain_manager.cpp; PauseDebugPlaySound (sub_6AD7C0, in
+//  engine/gamemain_gui.cpp) builds one per call.
+// ============================================================
+struct PauseDebugStatusRecord
+{
+    unsigned int      flags;          // +0x00 (|3 from Fill, |8 from SetKind)
+    F3SharedBuffer *  nameSlot;       // +0x04 (the copied name slot)
+    unsigned int      nameHashUpper;  // +0x08 (FNV-32 of the uppercased name)
+    unsigned int      field0C;        // +0x0C (0)
+    unsigned int      field10;        // +0x10 (0)
+    float             field14;        // +0x14 (0.0f)
+    unsigned int      field18;        // +0x18 (0)
+    unsigned int      field1C;        // +0x1C (0)
+    unsigned int      kind;           // +0x20 (1 default; 3 from the sound family)
+    float             field24;        // +0x24 (0.0f)
+    float             field28;        // +0x28 (1.0f -- dword_1AE4618)
+    unsigned int      field2C;        // +0x2C (0)
+    float             field30;        // +0x30 (1.0f -- dword_1AE4618)
+    float             field34;        // +0x34 (1.0f -- dword_1AE4618)
+    unsigned int      field38;        // +0x38 (0)
+    unsigned int      field3C;        // +0x3C (0)
+    unsigned char     field40;        // +0x40 (0)
+    unsigned char     field41;        // +0x41 (0)
+    unsigned char     field42;        // +0x42 (pad -- never written)
+    unsigned char     field43;        // +0x43 (pad -- never written)
+    unsigned int      field44;        // +0x44 (0)
+};
+
+extern void PauseDebugRecordInit(PauseDebugStatusRecord *rec);
+
+extern void PauseDebugRecordFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot);
+
+extern void PauseDebugRecordSetKind(PauseDebugStatusRecord *rec, int kind);
+
+extern void PauseDebugRecordRelease(PauseDebugStatusRecord *rec);
+
+extern int SoundPlayerDispatch(void *player, int *buffer,
+                               const PauseDebugStatusRecord *rec,
+                               unsigned int hash, int queueFlag);
 
 extern F3SharedBuffer **SubstringSharedSlot(F3SharedBuffer **blockLoc, F3SharedBuffer **out, int start, int end);
 
@@ -485,6 +568,7 @@ extern void *InitBankContainer(void *obj, int unused, int capacity);
 
 extern DWORD BankStringInsertWorker(void *coll, void **a2, DWORD a3, DWORD Source, DWORD a5);
 extern void *CreateBankStringElement(void *obj);
+extern int *BankEntryFindOrInsert(int *obj, int *a2);
 
 extern void *RegisterManagerPlayer(void *mgr, const float *vec);
 
@@ -493,6 +577,12 @@ extern int RebuildGuiObject(void *obj);
 extern void *FileSubsysMountCollection(void *fs, void **out, unsigned char (__cdecl *callback)(int, int), int data);
 
 extern int RegisterBankContainer(int impl);
+
+// BankStringForId (sub_7D40C0, 0x7D40C0) - the engine-level bank-string build:
+// boxes the name id into a seed word, resolves the engine's +0xA0
+// bank-container slot and forwards to the sub_720310 bank-string lookup; fills
+// the out shared slot and returns it.  Defined in engine/gamemain_gui.cpp.
+extern F3SharedBuffer **BankStringForId(F3SharedBuffer **out, int id);
 
 extern unsigned char AnimsBankMount(int entry, int out);
 
@@ -693,6 +783,20 @@ extern int PauseDebugSer519LowerSearch(DWORD *obj, int *a2, unsigned short *a3);
 extern int PauseDebugSer519UpperSearch(DWORD *obj, int *a2, unsigned short *a3);
 
 extern DWORD PauseDebugSharedNodeRelease(DWORD *obj);
+
+//  The shared-object node ref/finalize helpers and the DNameNode base ctor
+//  (defined in gamemain_net.cpp): the add/release helper (the 2-word
+//  {vftable, node} shared-object slot writer), the node finalizer, the
+//  DNameNode 8-byte base ctor, and the net-manager held gate thunk.
+//  Declared here so the interaction-menu close chain (InteractionMenuClose,
+//  sub_D71DD0) in gamemain_gui.cpp can call them.
+extern DWORD PauseDebugSharedNodeRef(DWORD *obj, DWORD a2);
+
+extern DWORD PauseDebugSharedNodeFinalize(DWORD *obj);
+
+extern void PauseDebugDNameNodeCtor(DWORD *obj);
+
+extern int NetManagerHeld(void);
 
 //  The pause-debug thunk helpers the CGuiFrameUpdate VM-state block runs
 //  (defined in gamemain_net.cpp): the thunk-record writer (sub_61FEC0), the

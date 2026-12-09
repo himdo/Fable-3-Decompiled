@@ -131,8 +131,10 @@ static void *g_CGameModePauseVtable[16] = { 0 };   // CGameModePause::`vftable'
 // PauseDebugDNameNodeCtor (0x1898300 - 0x189830F) -- DNameNode::DNameNode
 // the 8-byte base ctor: store the base CBaseTrackingPointer vftable, zero the
 // node word.  [NOT byte-identical] placement-dependent (references the base
-// vftable at a high VA).
-static void PauseDebugDNameNodeCtor(DWORD *obj)
+// vftable at a high VA).  Non-static: the interaction-menu close chain
+// (InteractionMenuClose, sub_D71DD0) in gamemain_gui.cpp calls it through the
+// gamemain_internal.h extern.
+void PauseDebugDNameNodeCtor(DWORD *obj)
 {
     obj[0] = (DWORD)g_BaseTrackingPointerVtable;
     obj[1] = 0;
@@ -143,7 +145,7 @@ static void PauseDebugDNameNodeCtor(DWORD *obj)
 // store the base CBaseTrackingPointer vftable, decrement the node's refcount
 // (freeing the block when it hits zero and the stored value is null), zero
 // the node word, and return the old node.
-static DWORD PauseDebugSharedNodeFinalize(DWORD *obj)
+DWORD PauseDebugSharedNodeFinalize(DWORD *obj)   // non-static: gamemain_gui.cpp extern
 {
     DWORD result = obj[1];
     obj[0] = (DWORD)g_BaseTrackingPointerVtable;
@@ -186,7 +188,10 @@ DWORD PauseDebugSharedNodeRelease(DWORD *obj)
 // (InterlockedIncrement) or the old node value.
 //
 // this = the DNameNode object (2 words), a2 = the handler (the callback).
-static DWORD PauseDebugSharedNodeRef(DWORD *obj, DWORD a2)
+// Non-static: the interaction-menu close chain (InteractionMenuClose,
+// sub_D71DD0) in gamemain_gui.cpp calls it through the gamemain_internal.h
+// extern.
+DWORD PauseDebugSharedNodeRef(DWORD *obj, DWORD a2)
 {
     DWORD result = obj[1];
     if (result != 0)
@@ -1509,7 +1514,7 @@ static int NetHeldGate(int obj)
 // sub_6A87A0 (0x6A87A0 - 0x6A87B3) -- the net-manager held gate thunk:
 // GetNetManager() -> NetManagerSlot10 -> sub_683770 (the held gate).
 // [NOT byte-identical] placement-dependent (relative E8 calls throughout).
-static int NetManagerHeld(void)
+int NetManagerHeld(void)   // non-static: gamemain_gui.cpp extern
 {
     void *nm = GetNetManager();
     if (nm == 0)
@@ -1905,7 +1910,7 @@ static int NetOtherPlayerUIPause(int obj, int a2)
 // sub_6AEE30 (0x6AEE30 - 0x6AF266) -- the multi-player pause wait handler
 // (thiscall + retn 8): the 1078-byte "other player looking at UI / paused"
 // handler.  [STUB] ~30 unimplemented VM-internal callees (sub_7D4660 /
-// sub_6AE490 / sub_BBD6E0 / sub_673E80 / sub_659200 / sub_6A8760 /
+// sub_6AE490 / sub_673E80 / sub_659200 / sub_6A8760 /
 // sub_674450 / sub_6AE420 / sub_BBD360 / sub_6AC780 / sub_BBE8D0 /
 // sub_BBD860 / sub_BB0FA0 / sub_BB2000 ...) -- the arguments are accepted
 // and ignored.  Returns 0 (the original returns the handler's result, which

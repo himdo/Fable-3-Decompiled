@@ -3,9 +3,12 @@
 // Re-implements the SubNode tree family's single-node erase (sub_625860)
 // and the range erase built on top of it (sub_626770), plus the rotation,
 // leftmost/rightmost, in-order iterator-advance, and subtree-free helpers
-// they call.  Every function carries its original IDA address range and a
-// `[NOT byte-identical]` note (each has E8 relative calls and/or high-VA
-// references, so a naked-asm byte match is not possible).
+// they call, and the family's insert cluster (SubNodeInsertHinted /
+// SubNodeInsertKeyValue / SubNodeInsertNode / SubNodeIterPrev /
+// SubNodeIterEqual plus the payload-vector copy helpers SubNodeVectorCopy /
+// SubNodeVectorReserve).  Every function carries its original IDA address
+// range and a `[NOT byte-identical]` note (each has E8 relative calls
+// and/or high-VA references, so a naked-asm byte match is not possible).
 //
 // SubNode node layout (12-byte RB header + payload + color/flag):
 //   +0x00  left   (void*)   (also the reverse in-order list link)
@@ -27,6 +30,7 @@
 //                    right = rightmost, flag byte +0x29 set)
 //   +0x1C  count    (node count, unsigned)
 
+#include <new>
 #include <stdexcept>
 
 #include "subnode.h"
@@ -598,4 +602,534 @@ void *InitSubNodeTree(void *obj)
         sent[2] = (DWORD)sent;
     }
     return obj;
+}
+
+// ============================================================
+//  The SubNode insert family (sub_72C940 / sub_72D190 / sub_72D520 /
+//  sub_7224F0 / sub_61E720 / sub_72A780 / sub_448670) -- the third
+//  compilation of the MSVC _Rb_tree insert / iterate primitives, the twins
+//  of the engine/namemap.cpp name-map cluster (NameMapInsertNode /
+//  NameMapInsertKeyValue / NameMapInsertHinted / NameMapIterPrev /
+//  NameMapIterEqual) and the gamemain_gui.cpp cursor-tree cluster
+//  (CursorTreeInsertNode / CursorTreeInsertKeyValue /
+//  CursorTreeInsertHinted / CursorTreeIterPrev / CursorTreeIterEqual)
+//  over the 44-byte SubNode node.  The SubNode value is the {key dword,
+//  payload vector block} pair -- the payload block is {+0x00 the
+//  self-referencing 4-byte block, +0x0C the array start, +0x10 the array
+//  end}, copied into the node's own +0x10..+0x27 payload vector by
+//  SubNodeVectorCopy.  Every function carries its original IDA address and
+//  a `[NOT byte-identical]` note (the E8 relative calls + the
+//  __security_cookie prologue rule out a naked-asm match).
+// ============================================================
+
+// ============================================================
+//  SubNodeVectorReserve  (sub_448670, 0x448670 - 0x4486BF)  -- the
+//  payload-vector reserve
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  AudioBankVecAlloc-style LHAlloc + the length_error throw).
+//
+//  int SubNodeVectorReserve(void *v, unsigned int n)
+//  -- thiscall + `retn 4` in the original (the vector block in ECX, the
+//  count on the stack), declared object-first.
+//
+//  Zeroes the block's +0x0C / +0x10 / +0x14 slots (start / end / capacity
+//  end); a zero count reserves nothing and returns 0.  Otherwise a count
+//  over 0x3FFFFFFF throws std::length_error("vector<T> too long") (the
+//  original's sub_448710) and the 4*n-byte allocation goes through the
+//  AudioBankVecAlloc (0x4330B0) overflow check (std::bad_alloc when
+//  0xFFFFFFFF / n < 4); the fresh buffer lands in all three slots
+//  (start = end = the buffer, capacity end = buffer + 4*n) and 1 is
+//  returned.
+// ============================================================
+static int SubNodeVectorReserve(char *v, unsigned int n)
+{
+    *(DWORD *)(v + 0x0C) = 0;
+    *(DWORD *)(v + 0x10) = 0;
+    *(DWORD *)(v + 0x14) = 0;
+    if (n == 0)
+        return 0;
+    if (n > 0x3FFFFFFFu)
+        throw std::length_error("vector<T> too long");
+    if (0xFFFFFFFFu / n < 4u)
+        throw std::bad_alloc();                    // the original throws stdext::bad_alloc
+    void *p = LHAlloc(4u * n);
+    *(DWORD *)(v + 0x0C) = (DWORD)p;
+    *(DWORD *)(v + 0x10) = (DWORD)p;
+    *(DWORD *)(v + 0x14) = (DWORD)((char *)p + 4u * n);
+    return 1;
+}
+
+// ============================================================
+//  SubNodeVectorCopy  (sub_72A780, 0x72A780 - 0x72A7FD)  -- the
+//  payload-vector block copy
+//  [NOT byte-identical] placement-dependent (the E8 calls to LHAlloc /
+//  SubNodeVectorReserve / _memmove_s + the __invalid_parameter_noinfo
+//  guards).
+//
+//  void *SubNodeVectorCopy(void *dest, void *src)
+//  -- thiscall + `retn 4` in the original (the destination vector block
+//  in ECX, the source block on the stack), declared object-first.
+//
+//  Links a fresh self-referencing 4-byte block into the destination's
+//  +0x00 slot (the block's +0x00 word points back at the destination),
+//  then -- when the source's [+0x0C, +0x10) span holds a non-zero number
+//  of 4-byte elements -- reserves that many slots in the destination
+//  (SubNodeVectorReserve; the source span is validated twice against
+//  itself, the original's duplicated __invalid_parameter_noinfo guards)
+//  and memmove_s-copies the source array into it, writing the new end
+//  into the destination's +0x10 slot.  Returns the destination.
+// ============================================================
+static void *SubNodeVectorCopy(void *dest, void *src)
+{
+    char *d = (char *)dest;
+    char *s = (char *)src;
+
+    void *block = LHAlloc(4);
+    if (block != 0)
+        *(void **)block = d;                       // the block points back at the destination
+    *(void **)d = block;
+
+    unsigned int n = (*(DWORD *)(s + 0x10) - *(DWORD *)(s + 0x0C)) >> 2;
+    if (SubNodeVectorReserve(d, n))
+    {
+        if (*(DWORD *)(s + 0x0C) > *(DWORD *)(s + 0x10))
+            F3InvalidParam();                      // the source start / end guards
+        if (*(DWORD *)(s + 0x0C) > *(DWORD *)(s + 0x10))
+            F3InvalidParam();                      // (the original repeats the guard)
+        char *dst = *(char **)(d + 0x0C);
+        char *end = dst + 4 * (int)n;
+        if (n != 0)
+            memmove_s(dst, 4u * n, *(char **)(s + 0x0C), 4u * n);
+        *(DWORD *)(d + 0x10) = (DWORD)end;
+    }
+    return d;
+}
+
+// ============================================================
+//  SubNodeInsertNode  (sub_72C940, 0x72C940 - 0x72CB9F)  -- the SubNode
+//  tree node insert + red-black rebalance
+//  [NOT byte-identical] placement-dependent (the E8 calls to LHAlloc /
+//  SubNodeVectorCopy / SubNodeRotateLeft / SubNodeRotateRight + the
+//  __security_cookie prologue; the original also inlines the right-side
+//  grandparent rotation while calling the rotate helper for the left
+//  side, and builds the length_error through the CRT source-string
+//  builder + the global STL report handler and std::_Throw).
+//
+//  void *SubNodeInsertNode(void *obj, void *out, int leftHint,
+//                          void *parent, void *value)
+//  -- thiscall + `retn 0x10` in the original (the tree object in ECX,
+//  four stack args), declared object-first per the project convention.
+//
+//  The NameMapInsertNode (0x5AB750) twin over the SubNode node.  Refuses
+//  the insert with std::length_error("map/set<T> too long") when the
+//  count reaches 0x9249248 (this instantiation's own bound -- the
+//  name-map / cursor twins use 0x7FFFFFE).  Otherwise: allocate the
+//  44-byte node through LHAlloc, fill it red with the sentinel as both
+//  the left and right child and `parent` as its parent, copy the {key,
+//  payload vector} value (the payload block into the node's own +0x10
+//  vector via SubNodeVectorCopy), bump the count, then link it -- as the
+//  root / leftmost / rightmost when `parent` is the sentinel, else as
+//  `parent`'s left child when `leftHint` is nonzero or right child
+//  otherwise (keeping the sentinel's leftmost / rightmost words in
+//  sync).  Then the MSVC insert fixup: while the current node's parent
+//  is red, an all-red uncle case recolors (this instantiation's variant
+//  recolors the parent black too -- the name-map / cursor twins leave it
+//  red) and climbs to the grandparent, otherwise the near nephew is
+//  rotated into line and the grandparent rotated, and finally the root
+//  (the sentinel's parent) is recolored black.  Writes the {head, node}
+//  iterator into `out` and returns it.
+// ============================================================
+static void *SubNodeInsertNode(void *obj, void *out, int leftHint,
+                               void *parent, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    char *par  = (char *)parent;
+
+    if (*(DWORD *)(m + 0x1C) >= 0x9249248u)
+        throw std::length_error("map/set<T> too long");
+
+    char *node = (char *)LHAlloc(44);
+    if (node != 0)
+    {
+        *(void **)node          = sent;                       // left
+        *(void **)(node + 4)    = par;                        // parent
+        *(void **)(node + 8)    = sent;                       // right
+        *(DWORD *)(node + 0xC)  = *(DWORD *)value;            // key
+        SubNodeVectorCopy(node + 0x10, (char *)value + 4);    // the payload vector
+        *(BYTE *)(node + 0x28)  = 0;                          // red
+        *(BYTE *)(node + 0x29)  = 0;                          // a real node
+    }
+
+    *(DWORD *)(m + 0x1C) = *(DWORD *)(m + 0x1C) + 1;    // ++count
+
+    if (par == sent)
+    {
+        *(void **)(sent + 4) = node;                    // the new root
+        *(void **)sent      = node;                     // the new leftmost
+        *(void **)(sent + 8) = node;                    // the new rightmost
+    }
+    else if (leftHint != 0)
+    {
+        *(void **)par = node;                           // parent->left
+        if (par == *(void **)sent)
+            *(void **)sent = node;                      // the new leftmost
+    }
+    else
+    {
+        *(void **)(par + 8) = node;                     // parent->right
+        if (par == *(void **)(sent + 8))
+            *(void **)(sent + 8) = node;                // the new rightmost
+    }
+
+    // The MSVC red-black insert fixup.
+    char *X = node;
+    while (*(BYTE *)(*(char **)(X + 4) + 0x28) == 0)    // the parent is red
+    {
+        char *p  = *(char **)(X + 4);                   // the parent
+        char *gp = *(char **)(p + 4);                   // the grandparent
+        int isLeft = (*(void **)gp == p) ? 1 : 0;
+        char *uncle = isLeft ? *(char **)(gp + 8) : *(char **)gp;
+
+        if (*(BYTE *)(uncle + 0x28) == 0)               // the uncle is red
+        {
+            *(BYTE *)(p     + 0x28) = 1;                // the parent black
+            *(BYTE *)(uncle + 0x28) = 1;                // the uncle black
+            *(BYTE *)(gp    + 0x28) = 0;                // the grandparent red
+            X = gp;                                     // climb and repeat
+            continue;
+        }
+        if (isLeft)
+        {
+            if (X == *(void **)(p + 8))                 // an inner nephew
+            {
+                X = p;
+                SubNodeRotateLeft(obj, X);
+            }
+            p  = *(char **)(X + 4);
+            gp = *(char **)(p + 4);
+            *(BYTE *)(p  + 0x28) = 1;                   // the parent black
+            *(BYTE *)(gp + 0x28) = 0;                   // the grandparent red
+            SubNodeRotateRight(obj, gp);
+        }
+        else
+        {
+            if (X == *(void **)p)                       // an inner nephew
+            {
+                X = p;
+                SubNodeRotateRight(obj, X);
+            }
+            p  = *(char **)(X + 4);
+            gp = *(char **)(p + 4);
+            *(BYTE *)(p  + 0x28) = 1;
+            *(BYTE *)(gp + 0x28) = 0;
+            SubNodeRotateLeft(obj, gp);
+        }
+    }
+    *(BYTE *)(*(char **)(*(char **)(m + 0x18) + 4) + 0x28) = 1;   // the root is black
+
+    *(void **)((char *)out + 4) = node;
+    *(void **)(out) = *(void **)m;
+    return out;
+}
+
+// ============================================================
+//  SubNodeIterPrev  (sub_7224F0, 0x7224F0 - 0x722579)  -- the MSVC debug
+//  _Rb_tree in-order predecessor for a `{tag, node}` iterator
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo).
+//
+//  void SubNodeIterPrev(void *iter)  -- thiscall + retn in the original
+//  (the iterator pair in ECX).
+//
+//  The NameMapIterPrev (0x5AC7C0) / CursorTreeIterPrev (0x724290) twin
+//  over the SubNode node (the sentinel flag at +0x29): the rightmost node
+//  of the node's left subtree when that subtree exists, otherwise the
+//  ancestor chain top for which the node sits in a left subtree (climbing
+//  while the current node is its parent's left child); decrementing the
+//  sentinel (the end iterator) yields the tree's rightmost node.
+//  F3InvalidParam fires on a null tag, on a sentinel result of the
+//  sentinel-decrement path, and on a sentinel in the climb result.
+// ============================================================
+static void SubNodeIterPrev(void *iter)
+{
+    char *it = (char *)iter;
+    if (*(void **)it == 0)
+        F3InvalidParam();
+    char *node = *(char **)(it + 4);
+
+    if (*(BYTE *)(node + 0x29) != 0)              // the sentinel: --end()
+    {
+        node = *(char **)(node + 8);              // the rightmost
+        *(void **)(it + 4) = node;
+        if (*(BYTE *)(node + 0x29) != 0)
+            F3InvalidParam();
+        return;
+    }
+
+    char *left = *(char **)node;
+    if (*(BYTE *)(left + 0x29) != 0)              // no left subtree: climb
+    {
+        char *anc = *(char **)(node + 4);
+        for (; *(BYTE *)(anc + 0x29) == 0; anc = *(char **)(anc + 4))
+        {
+            if (*(char **)(it + 4) != *(char **)anc)   // not the left child
+                break;
+            *(void **)(it + 4) = anc;
+        }
+        if (*(BYTE *)(*(char **)(it + 4) + 0x29) != 0)
+            F3InvalidParam();
+        *(void **)(it + 4) = anc;
+        return;
+    }
+
+    // A real left subtree: the rightmost node of it.
+    char *cur = left;
+    for (;;)
+    {
+        char *right = *(char **)(cur + 8);
+        if (*(BYTE *)(right + 0x29) != 0)             // the rightmost
+            break;
+        cur = right;
+    }
+    *(void **)(it + 4) = cur;
+}
+
+// ============================================================
+//  SubNodeIterEqual  (sub_61E720, 0x61E720 - 0x61E749)  -- the SubNode
+//  iterator comparison
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo).
+//
+//  int SubNodeIterEqual(void *a, void *b)  -- thiscall + `retn 4` in the
+//  original (iterator `a` in ECX, iterator `b` on the stack).
+//
+//  The NameMapIterEqual (0x5AAD40) / CursorTreeIterEqual (0x7223C0)
+//  twin: both tags must be non-null and equal (F3InvalidParam otherwise);
+//  the result is whether the two node words match.
+// ============================================================
+static int SubNodeIterEqual(void *a, void *b)
+{
+    if (*(void **)a == 0 || *(void **)a != *(void **)b)
+        F3InvalidParam();
+    return *(void **)((char *)a + 4) == *(void **)((char *)b + 4) ? 1 : 0;
+}
+
+// ============================================================
+//  SubNodeInsertKeyValue  (sub_72D190, 0x72D190 - 0x72D268)  -- the
+//  SubNode tree full find-or-insert (the MSVC debug lower-bound descent)
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  SubNodeInsertNode / SubNodeIterPrev + the __security_cookie prologue).
+//
+//  void *SubNodeInsertKeyValue(void *obj, void *out, void *value)
+//  -- thiscall + `retn 8` in the original (the tree object in ECX, the
+//  out pair and the value on the stack), declared object-first.
+//
+//  The NameMapInsertKeyValue (0x5AB4F0) twin.  `out` is the 12-byte
+//  {iterator, inserted} pair.  Descends from the root while the current
+//  node is real, tracking the last real node (the insert parent) and the
+//  side the key belongs on (left while key < node->key); an empty tree
+//  leaves the sentinel as the parent.  When the key sorts left of the
+//  parent and the parent is the tree's leftmost, the new node is linked
+//  as the parent's left child; otherwise the iterator steps back to the
+//  parent's predecessor (SubNodeIterPrev) and, when that predecessor's
+//  key is already >= the key, the insert is refused (inserted = 0, the
+//  iterator on the predecessor).  A key sorting right of the parent is
+//  refused when the parent's key is already >= the key, else linked as
+//  the parent's right child.  Every accepted insert goes through
+//  SubNodeInsertNode (inserted = 1).
+// ============================================================
+static void *SubNodeInsertKeyValue(void *obj, void *out, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    DWORD *op  = (DWORD *)out;
+    void *head = *(void **)m;
+    unsigned int key = *(unsigned int *)value;
+
+    char *hint = *(char **)(sent + 4);                  // the root
+    int leftHint = 1;
+    if (*(BYTE *)(hint + 0x29) == 0)                    // a non-empty tree
+    {
+        char *cur = hint;
+        for (;;)
+        {
+            hint = cur;
+            leftHint = (key < *(unsigned int *)(cur + 0x0C)) ? 1 : 0;
+            cur = *(char **)(leftHint ? cur : cur + 8);
+            if (*(BYTE *)(cur + 0x29) != 0)             // the sentinel: done
+                break;
+        }
+    }
+
+    if (leftHint)                                       // key < hint->key
+    {
+        void *it[2];
+        it[0] = head;
+        it[1] = hint;
+        if (head == 0)
+            F3InvalidParam();
+        if (hint == *(char **)sent)                     // the parent is the leftmost
+        {
+            void *pair[2];
+            void *r = SubNodeInsertNode(obj, pair, 1, hint, value);
+            op[0] = *(DWORD *)r;
+            op[4] = *(DWORD *)((char *)r + 4);
+            op[8] = 1;
+            return out;
+        }
+        SubNodeIterPrev(it);                            // step back to the predecessor
+        if (*(unsigned int *)((char *)it[1] + 0x0C) >= key)
+        {
+            op[0] = (DWORD)head;
+            op[4] = (DWORD)it[1];
+            op[8] = 0;
+            return out;
+        }
+        {
+            void *pair[2];
+            void *r = SubNodeInsertNode(obj, pair, leftHint, hint, value);
+            op[0] = *(DWORD *)r;
+            op[4] = *(DWORD *)((char *)r + 4);
+            op[8] = 1;
+            return out;
+        }
+    }
+
+    if (*(unsigned int *)(hint + 0x0C) >= key)          // the parent already covers the key
+    {
+        op[0] = (DWORD)head;
+        op[4] = (DWORD)hint;
+        op[8] = 0;
+        return out;
+    }
+    {
+        void *pair[2];
+        void *r = SubNodeInsertNode(obj, pair, 0, hint, value);
+        op[0] = *(DWORD *)r;
+        op[4] = *(DWORD *)((char *)r + 4);
+        op[8] = 1;
+        return out;
+    }
+}
+
+// ============================================================
+//  SubNodeInsertHinted  (sub_72D520, 0x72D520 - 0x72D6B5)  -- the SubNode
+//  hinted find-or-insert (the target of this task)
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  SubNodeInsertNode / SubNodeInsertKeyValue / SubNodeIterPrev /
+//  SubNodeIterNext / SubNodeIterEqual + the __security_cookie prologue).
+//
+//  void *SubNodeInsertHinted(void *obj, void *out, void *tag,
+//                            void *node, void *value)
+//  -- thiscall + `retn 0x10` in the original (the tree object in ECX,
+//  four stack args), declared object-first.  Inserts the {key, payload
+//  vector} `value` into the SubNode tree at the position hinted by the
+//  `{tag, node}` iterator and writes the resulting `{head, node}`
+//  iterator into `out` (returning it).
+//
+//  The NameMapInsertHinted (0x5AA950) / CursorTreeInsertHinted (0x72AD70)
+//  twin over the SubNode node, with this instantiation's own link-at-the-
+//  successor variant: after the forward step the *hint node's* right child
+//  decides the link (a real right child links the new node as the hint's
+//  right child, the sentinel links it as the successor's left child) --
+//  the cursor twin checks the *successor's* right child instead.
+//
+//  Fast paths that link the new node directly (all through
+//  SubNodeInsertNode): an empty tree (the count at +0x1C is 0) links it
+//  as the root; a leftmost hint whose key is smaller links it as the new
+//  leftmost; an end hint whose key is larger than the tree's rightmost
+//  links it as the new rightmost.  An interior hint steps its iterator
+//  back (SubNodeIterPrev) when its key is larger -- linking at the
+//  predecessor (or at the hint's left) -- and forward (SubNodeIterNext +
+//  SubNodeIterEqual) when its key is smaller.  Everything else (an equal
+//  key, a covered key, or the end / successor conditions) falls through
+//  to the full find-or-insert SubNodeInsertKeyValue (the lower-bound
+//  descent), whose pair result is copied into `out` with the inserted
+//  flag dropped.  Every branch after the empty-tree fast path validates
+//  the iterator tag against the tree head first (F3InvalidParam on a null
+//  / foreign tag; the original validates twice more on the interior path).
+// ============================================================
+void *SubNodeInsertHinted(void *obj, void *out, void *tag,
+                          void *node, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    DWORD *op  = (DWORD *)out;
+    char *np   = (char *)node;
+    void *head = *(void **)m;
+    unsigned int key = *(unsigned int *)value;
+
+    if (*(DWORD *)(m + 0x1C) == 0)                      // an empty tree
+        return SubNodeInsertNode(obj, out, 1, sent, value);
+
+    if (tag == 0 || tag != head)
+        F3InvalidParam();
+
+    if (np == *(char **)sent)                           // the hint is the leftmost
+    {
+        if (key >= *(unsigned int *)(np + 0x0C))
+            goto full;                                  // the lower-bound path
+        return SubNodeInsertNode(obj, out, 1, np, value);
+    }
+
+    if (tag == 0 || tag != head)                        // the re-validation
+        F3InvalidParam();
+
+    if (np == sent)                                     // the hint is the end
+    {
+        char *rightmost = *(char **)(sent + 8);
+        if (*(unsigned int *)(rightmost + 0x0C) >= key)
+            goto full;
+        return SubNodeInsertNode(obj, out, 0, rightmost, value);
+    }
+
+    {
+        unsigned int nodeKey = *(unsigned int *)(np + 0x0C);
+        if (nodeKey > key)
+        {
+            void *it[2];
+            char *pred;
+            it[0] = tag;
+            it[1] = np;
+            SubNodeIterPrev(it);                        // step back
+            pred = (char *)it[1];
+            if (*(unsigned int *)(pred + 0x0C) >= key)  // the predecessor covers the key
+                goto full;
+            if (*(BYTE *)(*(char **)(pred + 8) + 0x29) == 0)   // pred->right is real
+                return SubNodeInsertNode(obj, out, 0, pred, value);
+            return SubNodeInsertNode(obj, out, 1, np, value);
+        }
+        if (nodeKey < key)
+        {
+            void *it[2];
+            void *endIt[2];
+            char *succ;
+            it[0]    = tag;
+            it[1]    = np;
+            endIt[0] = head;
+            endIt[1] = sent;
+            SubNodeIterNext(it);                        // step forward
+            succ = (char *)it[1];
+            if (SubNodeIterEqual(it, endIt) == 0 &&     // not the end and
+                key >= *(unsigned int *)(succ + 0x0C))  // the successor covers the key
+                goto full;
+            //  The link-at-a-node step (this instantiation's variant --
+            //  the hint node's right child decides, see the header
+            //  comment).
+            if (*(BYTE *)(*(char **)(np + 8) + 0x29) == 0)   // np->right is real
+                return SubNodeInsertNode(obj, out, 0, np, value);
+            return SubNodeInsertNode(obj, out, 1, succ, value);
+        }
+        // nodeKey == key: the lower-bound path.
+    }
+
+full:
+    {
+        void *pair[2];
+        void *r = SubNodeInsertKeyValue(obj, pair, value);
+        op[0] = *(DWORD *)r;
+        op[4] = *(DWORD *)((char *)r + 4);
+        return out;
+    }
 }

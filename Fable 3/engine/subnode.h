@@ -6,11 +6,15 @@
 //  sentinel-flag bytes, a 32-byte tree object with a heap-allocated
 //  head node, a 44-byte heap sentinel node and a count).  This
 //  module re-implements the family's range erase
-//  (SubNodeEraseRange, the 0x626770 range erase) and the
-//  single-node erase + rotation / iterator / free-subtree helpers
-//  it depends on.  The range erase, the iterator advance, the
-//  free-subtree and the tree-object init are public; the other helpers
-//  are static inside subnode.cpp.
+//  (SubNodeEraseRange, the 0x626770 range erase), the single-node
+//  erase + rotation / iterator / free-subtree helpers it depends on,
+//  and the family's insert cluster (SubNodeInsertHinted, the 0x72D520
+//  hinted find-or-insert, with its SubNodeInsertKeyValue /
+//  SubNodeInsertNode / SubNodeIterPrev / SubNodeIterEqual /
+//  SubNodeVectorCopy / SubNodeVectorReserve helpers).  The range
+//  erase, the iterator advance, the free-subtree, the tree-object
+//  init and the hinted insert are public; the other helpers are
+//  static inside subnode.cpp.
 // ============================================================
 #ifndef F3_SUBNODE_H
 #define F3_SUBNODE_H
@@ -51,6 +55,22 @@ void SubNodeIterNext(void *iter);
 // free the +0x10 object and the node itself, then advance to the left child
 // (+0x00) and repeat -- stopping (without freeing) at the sentinel.
 void SubNodeFreeSubtree(void *obj, void *node);
+
+// sub_72D520 (0x72D520 - 0x72D6B5) -- the SubNode tree hinted find-or-insert
+// (the +0x74 SubNode collection's counterpart to NameMapInsertHinted
+// 0x5AA950 / CursorTreeInsertHinted 0x72AD70).  thiscall + `retn 0x10`
+// (the tree object in ECX, four stack args), declared object-first.
+// Inserts the {key, payload vector} `value` into the SubNode tree at
+// the position hinted by the `{tag, node}` iterator and writes the
+// resulting `{head, node}` iterator into `out` (returning it).  The
+// empty-tree / leftmost / end / interior-hint fast paths link the new
+// node through the static SubNodeInsertNode; everything else falls
+// through to the static SubNodeInsertKeyValue lower-bound descent,
+// whose pair result is copied into `out` with the inserted flag
+// dropped.  Exported so the SyncSubNodeMemberReplay +0x74 member replay
+// (sub_72D9C0, engine/gamemain_gui.cpp) can run its insert step.
+void *SubNodeInsertHinted(void *obj, void *out, void *tag,
+                          void *node, void *value);
 
 // sub_7281F0 (0x7281F0 - 0x728264) -- the SubNode tree object init (the
 // +0x74 SubNode collection's counterpart to SubNodeEraseRange).  thiscall

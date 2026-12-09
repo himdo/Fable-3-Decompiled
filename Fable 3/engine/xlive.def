@@ -19,3 +19,6 @@ EXPORTS
     XLiveOnResetDevice@4 @5007
     XContentCreateEnumerator@16 @5360
     XEnumerate@20 @5256
+    XUserReadGamerpictureByKey@24 @5273
+    XUserReadProfileSettings@28 @5331
+    XUserReadProfileSettingsByXuid@36 @5339

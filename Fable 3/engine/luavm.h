@@ -47,6 +47,18 @@ void WorkerWaitAndFlush(void);
 // dispatch.  Returns the thread id / dispatch result.
 int WorkerCommit(void);
 
+// void WorkerChannelPostRelease(int index, int channel)   (sub_19D0C00,
+// 0x19D0C00 - 0x19D0C64)
+// -- post the worker command 4 ("release table entry N") onto the worker
+// command channel at dword_20B6BB8[channel]: the ring-buffer word sequence
+// { opcode 4, command word, index } plus the +0x38/+0x3C cursor stamps.  The
+// channel executor's opcode-4 case then runs the same step as
+// WorkerWaitAndFlush / WorkerCommit's a2 <= 0 path -- dispatching
+// vtable[0](g_unk_20B685C[index], 1).  index == -1 is the "already released"
+// sentinel and posts nothing.  Called by engine/gamemain_gui.cpp's
+// CGuiMaybeReleaseStep on its a2 > 0 path.
+void WorkerChannelPostRelease(int index, int channel);
+
 // int g_unk_20B685C;  (0x20B685C) -- the two region cells -- the table base pointer
 // (shared with gamemain_gui.cpp's +0xE4 container-walk release step).
 // int g_unk_20B6860;  (0x20B6860) -- the table end pointer

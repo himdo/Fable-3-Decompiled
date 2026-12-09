@@ -114,7 +114,7 @@ static void   KorePushClosureValue(int mod, int fn, int count, unsigned short ta
 static void   KoreBuiltinInitStack(int mod);                                       // sub_629100
 static void   KoreRegisterBuiltinClosure(int mod, int fn, int v);                  // sub_5FD310
 static void   KoreRegisterBuiltinName(int mod, int key, const char *name);         // sub_4076D0
-static void   KoreRegisterBuiltinName2(int mod, const char *name);                 // sub_407760
+static int    KoreRegisterBuiltinName2(int mod, const char *name);                 // sub_407760
 static int    KoreBuiltinStringOp(int mod, int a, int b, int c, int d);            // sub_5E4EE0
 static int    KoreRegistryLookup(int obj, int out, int key, int hash);       // sub_60C5E0
 static int    KoreBuiltinA(void);                                                  // sub_629200
@@ -505,7 +505,40 @@ static unsigned int KoreRegisterBuiltins(int mod)
 static void  KoreBuiltinInitStack(int mod) { (void)mod; }                            // sub_629100
 static void  KoreRegisterBuiltinClosure(int mod, int fn, int v) { (void)mod; (void)fn; (void)v; } // sub_5FD310
 static void  KoreRegisterBuiltinName(int mod, int key, const char *name) { (void)mod; (void)key; (void)name; } // sub_4076D0
-static void  KoreRegisterBuiltinName2(int mod, const char *name) { (void)mod; (void)name; } // sub_407760
+// sub_407760 (0x407760 - 0x4077D8) -- KoreRegisterBuiltinName2: intern a
+// builtin name over the module's own +0x30 / +0x34 pair and push the resulting
+// string cell.  The pair (module[0x30], module[0x34]) feeds the builtin string
+// op (sub_5E4EE0) together with the freshly interned cell, and the op's result
+// overwrites that cell in place -- the cell keeps the pushed position, so the
+// net effect on the value stack is ONE pushed cell (the cursor is +8 on
+// return, which is what every caller's cursor accounting depends on).  cdecl,
+// two stack arguments (the module, the name -- a null name stamps {0, 0} and
+// advances the cursor 8 without interning).  [NOT byte-identical]
+// placement-dependent.
+static int KoreRegisterBuiltinName2(int mod, const char *name)
+{
+    int *vm = (int *)mod;
+    int pairValue = vm[12];                                    // the module's +0x30 word
+    int pairTag   = vm[13];                                    // the module's +0x34 word
+
+    if (name != NULL)
+        (void)KoreAppendString(mod, name, (int)strlen(name));  // sub_407070
+    else
+    {
+        int *cell = (int *)vm[7];
+        cell[1] = 0;
+        vm[7] = (int)((char *)cell + 8);
+    }
+
+    int *cell = ((int *)vm[7]) - 2;                            // the cell the push just made
+    int a4 = cell[0];
+    int a5 = cell[1];
+    int result = KoreBuiltinStringOp(mod, pairValue, pairTag, a4, a5);   // sub_5E4EE0
+    cell[0] = result;
+    cell[1] = a4;                                              // the original's leftover edx
+    vm[7] = (int)((char *)cell + 8);
+    return result;
+}
 // ---- sub_5E4EE0 (KoreBuiltinStringOp): the builtin string op is implemented
 //      below, right after KoreLookupStringRegistry (the helper it calls). ----
 static int   KoreBuiltinA(void) { return 0; }                                          // sub_629200
@@ -6608,30 +6641,31 @@ static int KoreGlobalGetValue(int table, int out, int hint, int key)
     return out;
 }
 
-// ---- sub_5E4360 family: generic indexed get (resolves the key, looks up the
-// __index metatable operator, and reads it).
+// Forward decl: KoreGettableResolve is defined below (the stub).
+static __int64 KoreGettableResolve(int vmcore, int value, int type, int key, int code, int nameValue, int nameType, int depth);
+
+// ---- sub_5E4360 (0x5E4360 - 0x5E43BD): the indexed get -- intern the
+// container's OWN first word (value + 0x00) and delegate to the recursive
+// __index resolver.  A null first word or a zero interned type word returns
+// the nil pair.  The original is cdecl 6 args (vmcore, value, type, key,
+// code, depth); the in-tree interpreter call sites (the 0x0A / 0x0B opcode
+// miss paths) carry an extra key-type word at position 5, so the reimplementation
+// keeps the 7-param signature with `keyType` dead (the original has no such
+// argument -- its three call sites all push six words).  [NOT byte-identical]
+// placement-dependent (the relative E8 calls into KoreLookupInternedString /
+// KoreGettableResolve) and refs the two high-VA nil pair globals.
 static __int64 KoreIndexOp(int vmcore, int value, int type, int key, int keyType, int code, int flags)
 {
-    (void)type; (void)keyType; (void)code; (void)flags;
-    int out[2] = {0, 0};
-    int obj = value;
-    if (obj && (type == 7 || type == 5 || type == 12)) {
-        if (keyType == 3) {
-            KoreGlobalGetByFloat(value, (int)out, key);
-        } else {
-            int name = key;
-            if (name) {
-                int meta = *(int *)(name + 4);
-                if (meta) {
-                    int sub[2] = {0, 0};
-                    KoreLookupStringTable(vmcore, (int)sub, *(int *)(meta + 4), 0);
-                    out[0] = sub[0]; out[1] = sub[1];
-                }
-            }
-        }
-        return ((unsigned __int64)(unsigned int)out[1] << 32) | (unsigned int)out[0];
-    }
-    return ((unsigned __int64)(unsigned int)g_dword_1DBCFE4 << 32) | (unsigned int)g_dword_1DBCFE0;
+    (void)type; (void)keyType;
+    int v = value ? *(int *)value : 0;
+    unsigned __int64 nil = ((unsigned __int64)(unsigned int)g_dword_1DBCFE4 << 32) | (unsigned int)g_dword_1DBCFE0;
+    unsigned __int64 r;
+    if (v == 0)
+        return nil;
+    r = KoreLookupInternedString(vmcore, v, 1);
+    if ((int)(r >> 32) == 0)
+        return nil;
+    return KoreGettableResolve(vmcore, value, type, key, code, (int)r, (int)(r >> 32), flags);
 }
 
 // ---- sub_5E30C0 (0x5E30C0 - 0x5E3290): the recursive __index / gettable
@@ -6695,6 +6729,63 @@ static __int64 KoreGettableByName(int vmcore, int value, int type, int key, int 
     if (nameType == 0)
         KoreTablePanic(vmcore, "error in gettable_event");
     return KoreGettableResolve(vmcore, value, type, key, code, nameValue, nameType, depth);
+}
+
+// ---- sub_5E43C0 (0x5E43C0 - 0x5E441E): the struct gettable resolver -- the
+// type-12 fallback of the gettable event (KoreGettableEvent below), also
+// called directly from KoreRunCode (0x5EA1CF) and sub_611E00 (0x611EA4).
+// Interns the struct instance's OWN name field (value + 0x08) and delegates
+// to the recursive __index resolver (KoreGettableResolve).  A null name field
+// or a zero interned type word returns the nil pair -- no panic, unlike
+// KoreGettableByName.  cdecl, 6 args (vmcore, value, type, key, code, depth),
+// returns the resolver's {value, type} qword.  [NOT byte-identical]
+// placement-dependent (the relative E8 calls into KoreLookupInternedString /
+// KoreGettableResolve) and refs the two high-VA nil pair globals.
+static __int64 KoreStructGettable(int vmcore, int value, int type, int key, int code, int depth)
+{
+    int name = *(int *)(value + 8);
+    unsigned __int64 nil = ((unsigned __int64)(unsigned int)g_dword_1DBCFE4 << 32) | (unsigned int)g_dword_1DBCFE0;
+    unsigned __int64 r;
+    if (name == 0)
+        return nil;
+    r = KoreLookupInternedString(vmcore, name, 1);
+    if ((int)(r >> 32) == 0)
+        return nil;
+    return KoreGettableResolve(vmcore, value, type, key, code, (int)r, (int)(r >> 32), depth);
+}
+
+// ---- sub_5E4E10 (0x5E4E10 - 0x5E4EDC): the gettable event -- the type-tag
+// dispatch of the VM's value get over a container, keyed by a POINTER to the
+// {value, type} cell.  Tag 5 reads the key from the container through
+// KoreGlobalGetValue and falls back to the indexed get (KoreIndexOp) on a
+// miss; tag 12 reads the struct field (KoreStructFieldGet) and falls back to
+// the struct-name resolver (KoreStructGettable); any other tag delegates to
+// the gettable name resolver (KoreGettableByName).  The 4-arg cell-pointer
+// sibling of KoreBuiltinStringOp (sub_5E4EE0 -- the split-value 5-arg form);
+// same tag 5 / 12 / generic dispatch shape.  cdecl, 4 args (vmcore,
+// container, tag, key cell); returns the {value, type} qword.  21 call sites
+// (EngineLuaGlobalTable, the Permanents pair assemblers, SetupUpdateZones,
+// KoreRunCode, ...).  [NOT byte-identical] placement-dependent (the relative
+// E8 calls).
+static __int64 KoreGettableEvent(int vmcore, int container, int tag, int key)
+{
+    if (tag == 5)
+    {
+        int out[2] = { 0, 0 };
+        (void)KoreGlobalGetValue(container, (int)out, vmcore, key);
+        if (out[1] != 0)
+            return ((unsigned __int64)(unsigned int)out[1] << 32) | (unsigned int)out[0];
+        return KoreIndexOp(vmcore, container, 5, key, 0, 0, 32);
+    }
+    if (tag == 12)
+    {
+        int out[2] = { 0, 0 };
+        (void)KoreStructFieldGet(container, (int)out, vmcore, key);
+        if (out[1] != 0)
+            return ((unsigned __int64)(unsigned int)out[1] << 32) | (unsigned int)out[0];
+        return KoreStructGettable(vmcore, container, 12, key, 0, 32);
+    }
+    return KoreGettableByName(vmcore, container, tag, key, 0, 32);
 }
 
 // ---- sub_610B50 (0x610B50 - 0x610B9E): get a global by integer index from a
@@ -9831,14 +9922,158 @@ static int LogScriptError(int luaModule, F3SharedBuffer **pathSlot, F3SharedBuff
     return 0;
 }
 
+// ---- the CLuaManagerImplInitialisePermanents callees -----------------------
+// Forward decl: EngineLuaGlobalTable (sub_67C390) is defined further down this
+// file, next to the RegisterEngineLuaFunctions family (the same pattern as the
+// HandleMapEmptyInit forward decl above).
+static int *EngineLuaGlobalTable(int *obj, int luaModule);
+
+// The 12-byte "callable reference" the global-function lookup writes into the
+// caller's out slot (the original's three adjacent stack structs at
+// var_24 / var_10 / var_C of sub_700140's callers): { the callable object,
+// its 12-byte refcounted control block, the name's shared slot }.
+typedef struct
+{
+    void           *obj;    // +0x00 the callable object (block[1](block[2]) + LHFree)
+    volatile LONG  *ctrl;   // +0x04 the refcounted control block (InterlockedDecrement)
+    F3SharedBuffer *slot;   // +0x08 the name's shared slot (ReleaseSharedSlot)
+} F3LuaFuncRef;
+
+// The refcounted-pair release the original inlines three times in
+// CLuaManagerImplInitialisePermanents (0x6F0C6E / 0x6F0CA0 / 0x6F0CC9): when
+// the pair's control word is live, InterlockedDecrement it and -- on zero --
+// dispatch the value block's release callback (block+4) with its context
+// (block+8) and LHFree the block.  (NOTE: the sibling release in
+// RegisterEngineLuaFunctions drives the SAME shape off local[1] alone -- see
+// 0x617169; the two pairs are laid out differently in the original.)
+static void LuaRefPairRelease(int *pair)
+{
+    volatile LONG *ref = (volatile LONG *)(size_t)pair[1];
+    if (ref != 0 && InterlockedDecrement(ref) == 0)
+    {
+        DWORD *block = (DWORD *)(size_t)pair[0];
+        ((void (*)(DWORD))(size_t)block[1])((size_t)block[2]);
+        LHFree((void *)(size_t)block);
+    }
+}
+
+// sub_700140 (0x700140 - 0x700297) -- KoreLookupGlobalFunction: resolve a
+// named global on a module's GlobalTable {value, ctrl} pair and build the
+// 12-byte callable reference (F3LuaFuncRef) into the caller's out slot.
+// __thiscall (the pair in ECX) + `retn 0Ch`; the three stack args are
+// (out, name, key) -- `name` is interned onto the module value stack and
+// `key` becomes the shared slot carried along with the reference.
+// The original: bail to the failure path when the pair's value word is null;
+// otherwise fetch the {value, tag} pair over the VM core's +0xCC cell
+// (KoreGlobalGetByIntPair, sub_5DF650) at the value-stack cursor, push the
+// cursor by 8, intern `name` (KoreAppendString, sub_407070) -- or, with a null
+// name, zero the cell and push by 16 -- run the builtin string op
+// (KoreBuiltinStringOp, sub_5E4EE0) over the fetched pair plus the new cell,
+// roll the cursor back 8 and re-stamp the {result, tag} cell over it.  The
+// lookup succeeds only when the new cell is at or above the value-stack base
+// (VM core +0x20) and carries tag 9 or 10; on success the key becomes a shared
+// slot (SetSharedSlot, size -1), the callable block is built over the VM core
+// (sub_6FF650: LHAlloc(12) -> sub_9F6B90 for the object + the 12-byte
+// {1, sub_64A350, object} control block + RefSharedSlot of the name slot), the
+// control block's refcount is bumped (InterlockedIncrement), the slot is
+// copied into out+8 (RefSharedSlot) and the temporary block is released
+// (sub_6FF7A0).  The failure path (and the null-pair path) zeroes out+0 /
+// out+4 and initialises out+8 (InitSharedSlot).
+// [documented no-op stub] -- the callable builder (sub_6FF650 / sub_6FF7A0 /
+// sub_9F6B90) and the two-value form of the builtin string op are VM-internal
+// and out of scope here, so the out is always {0, 0, initialised slot} --
+// which is also what the null-pair path produces whenever the caller's
+// GlobalTable pair (EngineLuaGlobalTable, sub_67C390) fails to {0, 0}.
+static void *KoreLookupGlobalFunction(void *pair, F3LuaFuncRef *out,
+                                      const char *name, const void *key)
+{
+    (void)pair; (void)name; (void)key;
+    out->obj  = 0;
+    out->ctrl = 0;
+    InitSharedSlot(&out->slot);
+    return out;
+}
+
+// sub_6FD290 (0x6FD290 - 0x6FD322) -- KoreInvokeGlobalFunction: install / run
+// a callable reference built by KoreLookupGlobalFunction.  __thiscall (the
+// F3LuaFuncRef in ECX, no stack args).  The original: when ref->obj is set,
+// take the VM core out of the object (*obj), register the builtin closure
+// (KoreRegisterBuiltinClosure, sub_5FD310 with sub_628D00), push the value-stack
+// cursor by 8 after fetching the {value, tag} pair over the core's +0xCC cell
+// (KoreGlobalGetByIntPair) using the reference's shared slot as the key, then
+// KoreHashTableInsert(core, 0, 0, -2); a non-zero result builds a throwaway
+// shared slot (sub_628CF0 + SetSharedSlot, size -1) and releases it
+// (ReleaseSharedSlot), and the cursor is rolled back 8 either way.  Returns the
+// object pointer (0 when the reference is empty).
+// [documented no-op stub] -- sub_628D00 / sub_628CF0 and the hash-table insert
+// are VM-internal and out of scope, so the install records nothing and the
+// reference's object word stays 0 (KoreLookupGlobalFunction never builds one in
+// this build).
+static int KoreInvokeGlobalFunction(F3LuaFuncRef *ref)
+{
+    (void)ref;
+    return 0;
+}
+
 // sub_6F0BF0 (0x6F0BF0 - 0x6F0D12) -- CLuaManagerImplInitialisePermanents:
-// initialise the "Permanents" save/load tables for the serialise run:
-// sub_67C390(luaModule) over the impl's +0, then look up the
-// "InitialisePermanentsSaveTable" / "InitialisePermanentsLoadTable" entries
-// (sub_700140) and, when present, run them (sub_6FD290), releasing the looked-
-// up slots + the SEH-block references (InterlockedDecrement + LHFree).  thiscall
-// (the impl in ECX).  VM-internal -- out of scope.  Stub.
-static void CLuaManagerImplInitialisePermanents(void *impl) { (void)impl; }
+// initialise the "Permanents" save/load tables for the serialise run.
+// thiscall (the 708-byte CLuaManager impl in ECX); sole caller
+// CLuaManagerImplRunSerialiseScript (0x6F9842).
+//
+//  void CLuaManagerImplInitialisePermanents(void *impl)
+//
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// EngineLuaGlobalTable / KoreLookupGlobalFunction / KoreInvokeGlobalFunction /
+// ReleaseSharedSlot / InterlockedDecrement / LHFree), it reads the high-VA
+// "InitialisePermanentsSaveTable" / "InitialisePermanentsLoadTable" .rdata
+// strings (0x01AF3064 / 0x01AF3044) and the `___security_cookie` global, and
+// the original's __security_check_cookie prologue is not reproduced.
+//
+// The original's stack frame (0x24 bytes + esi) holds three adjacent objects:
+//   var_24 / var_20 / var_1C (S+00 / 04 / 08) -- the SAVE lookup's F3LuaFuncRef
+//   var_18 / var_14           (S+0C / 10)     -- the GlobalTable {value, ctrl} pair
+//   var_10 / var_C  / var_8   (S+14 / 18 / 1C) -- the LOAD lookup's F3LuaFuncRef
+// and releases them in this order: the load pair inside the save branch
+// (ReleaseSharedSlot of the slot, then the ctrl-pair release), then the save
+// pair unconditionally, then the GlobalTable pair last -- with the save pair's
+// two leading words re-zeroed (0x6F0CCD / 0x6F0CD5) just before that last
+// release.  Each of the three releases is the same inlined
+// InterlockedDecrement -> (dispatch + LHFree) idiom, factored here into
+// LuaRefPairRelease.
+static void CLuaManagerImplInitialisePermanents(void *impl)
+{
+    int         globalTable[2];                        // var_18 / var_14: the {value, ctrl} pair
+    F3LuaFuncRef save;                                 // var_24 / var_20 / var_1C
+    F3LuaFuncRef load;                                 // var_10 / var_C  / var_8
+
+    EngineLuaGlobalTable(globalTable, *(int *)impl);   // sub_67C390 over impl+0
+
+    KoreLookupGlobalFunction(globalTable, &save,       // sub_700140
+                             "InitialisePermanentsSaveTable",
+                             "InitialisePermanentsSaveTable");
+
+    if (save.obj != 0)
+    {
+        KoreInvokeGlobalFunction(&save);               // sub_6FD290
+
+        KoreLookupGlobalFunction(globalTable, &load,   // sub_700140
+                                 "InitialisePermanentsLoadTable",
+                                 "InitialisePermanentsLoadTable");
+        if (load.obj != 0)
+            KoreInvokeGlobalFunction(&load);           // sub_6FD290
+
+        ReleaseSharedSlot(&load.slot);                 // sub_1A01320
+        LuaRefPairRelease((int *)&load.obj);           // the load ctrl-pair release
+    }
+
+    ReleaseSharedSlot(&save.slot);                     // sub_1A01320
+    LuaRefPairRelease((int *)&save.obj);               // the save ctrl-pair release
+
+    save.obj  = 0;                                     // 0x6F0CCD / 0x6F0CD5
+    save.ctrl = 0;
+
+    LuaRefPairRelease(globalTable);                    // the GlobalTable pair release
+}
 
 // ---- The 30 per-component serialise initialisers (sub_6F9690's callees) ----
 // Each is a VM-internal Lua-builtin registration routine (the per-table /
@@ -9846,26 +10081,1843 @@ static void CLuaManagerImplInitialisePermanents(void *impl) { (void)impl; }
 // full bodies are out of scope for this build, so each is a documented no-op
 // stub.  The original's IDA addresses are kept in the comments.
 
-// sub_6F87C0 (0x6F87C0 - 0x6F9682) -- CLuaManagerImplRegisterWorld: the world/entity registration pass:
-// registers the per-entity create/rebind builtins + the IsReloadingAI /
-// GetDrawBehaviourNames / GetDrawCombatGroupDebug / AddConsoleKeyShortcut /
-// GetWorldMapInstance / StartMGSProfiler / StopMGSProfiler closures.  thiscall
-// (the impl in ECX) + one stack arg (the impl's +0 word).  VM-internal -- out
-// of scope.  Stub: returns 0.
-static int CLuaManagerImplRegisterWorld(void *impl, int size) { (void)impl; (void)size; return 0; }
+// Forward declarations for the helpers CLuaManagerImplRegisterWorld uses that
+// are defined further down this file.
+static void *KoreValueArraySlot(void *table, int size);                      // sub_5DC450 (0x5DC450 - 0x5DC49E)
+static void EngineLuaStoreGlobalName(DWORD *pair, DWORD *Size, const char *Source);  // sub_67C540 (0x67C540 - 0x67C6DC)
+static void EngineLuaRegisterIntGet(int *obj, const char *name, void *fn);           // sub_618590 (0x618590 - 0x61860C)
+static void ReleaseLookupCtrl(DWORD ctrl);     // the pair epilogue; the original inlines it at every release site
+static DWORD *EngineLuaEnsureTable(DWORD *thisPair, DWORD *out, const char *name);   // sub_67C2B0 (0x67C2B0 - 0x67C381)
+static DWORD *EngineLuaDebugTable(DWORD *out, int luaModule);                           // sub_633E70 (0x633E70 - 0x633EE8)
 
-// sub_E60EB0 (0xE60EB0 - 0xE60FA8) -- CLuaManagerImplRegisterGdb: the "GDB" table: GetRecord /
-// RecordExists / RecordExistsInGlobalDatabase / GetHashFromString.
-// Stub: returns 0.
-static int CLuaManagerImplRegisterGdb(int size) { (void)size; return 0; }
+static F3SharedBuffer *g_slot_1DCA570 = 0;   // 0x1DCA570: "CameraManager" -- the sub_856C20() name slot (the static initializer sub_1A63F80 fills it)
 
-// sub_62CD50 (0x62CD50 - 0x62D471) -- CLuaManagerImplRegisterVector2: the CI32Vector2Metatable: GetX / GetY /
-// __tostring / __viz / __gc.  Stub: returns 0.
-static int CLuaManagerImplRegisterVector2(int size) { (void)size; return 0; }
+// ----------------------------------------------------------------
+//  The 110 world/entity Lua builtin bodies (the closure target
+//  pointers) + the "GetWorldFrame" int-get target
+// ----------------------------------------------------------------
+//  Every registration below stores {impl, target} into a fresh value-array
+//  slot; the closure machinery calls target(impl, ...) through it.  The
+//  bodies are the individual world/entity builtins (the entity create /
+//  reload / draw / quest / camera / limbo / text / gameflow families), out
+//  of scope for this pass, so each is a documented no-op stub keeping its
+//  IDA address and Lua name.  The four flag readers and the three
+//  argument-popping thunks are byte-identical naked asm (see their
+//  comments); the three `jmp` thunks (to sub_A108C0 / sub_673C70 /
+//  CGuiMaybeCoreValue) stay documented no-op stubs.
+// CreateEntityAt (0x6F6760 - 0x6F68CC) -- the "CreateEntityAt" world builtin (out of scope): no-op stub.
+static int CreateEntityAt(void *impl) { (void)impl; return 0; }
 
-// sub_629910 (0x629910 - 0x629ACD) -- CLuaManagerImplRegisterPlatform: the "Platform" table: GetPlatform /
-// GetMemoryStats.  Stub: returns 0.
-static int CLuaManagerImplRegisterPlatform(int size) { (void)size; return 0; }
+// CreateEntityAtPosition (0x6F6B40 - 0x6F6C15) -- the "CreateEntityAtPosition" world builtin (out of scope): no-op stub.
+static int CreateEntityAtPosition(void *impl) { (void)impl; return 0; }
+
+// CreateEntityAtEntitysPosition (0x6F68D0 - 0x6F69B5) -- the "CreateEntityAtEntitysPosition" world builtin (out of scope): no-op stub.
+static int CreateEntityAtEntitysPosition(void *impl) { (void)impl; return 0; }
+
+// CreateEntityAtPositionWithFacingVector (0x6F69C0 - 0x6F6B3A) -- the "CreateEntityAtPositionWithFacingVector" world builtin (out of scope): no-op stub.
+static int CreateEntityAtPositionWithFacingVector(void *impl) { (void)impl; return 0; }
+
+// CreateDogAt (0x6EEDA0 - 0x6EEDC7) -- the "CreateDogAt" world builtin (out of scope): no-op stub.
+static int CreateDogAt(void *impl) { (void)impl; return 0; }
+
+// ReloadAI (0x6F57C0 - 0x6F5D2D) -- the "ReloadAI" world builtin (out of scope): no-op stub.
+static int ReloadAI(void *impl) { (void)impl; return 0; }
+
+// IsReloadingAI (0x6EEB10 - 0x6EEB17) -- the "IsReloadingAI" builtin: reads the impl flag at +0x263 (`mov al, [ecx+0x263]; retn`, 7 bytes).  Byte-identical.
+static int __declspec(naked) IsReloadingAI(void *impl)
+{
+    (void)impl;   // reads ECX (the impl thiscall object)
+    __asm
+    {
+        mov al, [ecx+0x263]
+        retn
+    }
+}
+
+// ReloadQuestScripts (0x6F3840 - 0x6F3845) -- the "ReloadQuestScripts" world builtin (out of scope): no-op stub.
+static int ReloadQuestScripts(void *impl) { (void)impl; return 0; }
+
+// ReloadCameras (0x6F2AC0 - 0x6F2BAE) -- the "ReloadCameras" world builtin (out of scope): no-op stub.
+static int ReloadCameras(void *impl) { (void)impl; return 0; }
+
+// DrawTextBuiltin (0x6F5390 - 0x6F5582) -- the "DrawText" world builtin (the bare DrawText name is the windows.h DrawText -> DrawTextA macro, which would overload the Win32 declaration, so the stub takes the Builtin suffix) (out of scope): no-op stub.
+static int DrawTextBuiltin(void *impl) { (void)impl; return 0; }
+
+// DrawLine (0x6F1D30 - 0x6F1FD6) -- the "DrawLine" world builtin (out of scope): no-op stub.
+static int DrawLine(void *impl) { (void)impl; return 0; }
+
+// DrawCircle (0x6F6C20 - 0x6F6DDB) -- the "DrawCircle" world builtin (out of scope): no-op stub.
+static int DrawCircle(void *impl) { (void)impl; return 0; }
+
+// RemoveCircle (0x6F4B80 - 0x6F4C6D) -- the "RemoveCircle" world builtin (out of scope): no-op stub.
+static int RemoveCircle(void *impl) { (void)impl; return 0; }
+
+// RemoveAllCircles (0x6F4DF0 - 0x6F4E25) -- the "RemoveAllCircles" world builtin (out of scope): no-op stub.
+static int RemoveAllCircles(void *impl) { (void)impl; return 0; }
+
+// Draw3DText (0x6F1FE0 - 0x6F2304) -- the "Draw3DText" world builtin (out of scope): no-op stub.
+static int Draw3DText(void *impl) { (void)impl; return 0; }
+
+// Error (0x6F05C0 - 0x6F0682) -- the "Error" world builtin (out of scope): no-op stub.
+static int Error(void *impl) { (void)impl; return 0; }
+
+// SetDrawBehaviourNames (0x6EEF10 - 0x6EEF1D) -- the "SetDrawBehaviourNames" world builtin (out of scope): no-op stub.
+static int SetDrawBehaviourNames(void *impl) { (void)impl; return 0; }
+
+// SetDrawCombatGroupDebug (0x6EEF20 - 0x6EEF2D) -- the "SetDrawCombatGroupDebug" world builtin (out of scope): no-op stub.
+static int SetDrawCombatGroupDebug(void *impl) { (void)impl; return 0; }
+
+// GetDrawBehaviourNames (0x6EEF90 - 0x6EEF97) -- the "GetDrawBehaviourNames" builtin: reads the impl flag at +0x25C (`mov al, [ecx+0x25C]; retn`, 7 bytes).  Byte-identical.
+static int __declspec(naked) GetDrawBehaviourNames(void *impl)
+{
+    (void)impl;   // reads ECX (the impl thiscall object)
+    __asm
+    {
+        mov al, [ecx+0x25C]
+        retn
+    }
+}
+
+// GetDrawCombatGroupDebug (0x6EEFA0 - 0x6EEFA7) -- the "GetDrawCombatGroupDebug" builtin: reads the impl flag at +0x25D (`mov al, [ecx+0x25D]; retn`, 7 bytes).  Byte-identical.
+static int __declspec(naked) GetDrawCombatGroupDebug(void *impl)
+{
+    (void)impl;   // reads ECX (the impl thiscall object)
+    __asm
+    {
+        mov al, [ecx+0x25D]
+        retn
+    }
+}
+
+// AddLuaDebugKeyFunc (0x6F7520 - 0x6F7673) -- the "AddLuaDebugKeyFunc" world builtin (out of scope): no-op stub.
+static int AddLuaDebugKeyFunc(void *impl) { (void)impl; return 0; }
+
+// QuitCurrentGameComponent (0x6EF3A0 - 0x6EF3D4) -- the "QuitCurrentGameComponent" world builtin (out of scope): no-op stub.
+static int QuitCurrentGameComponent(void *impl) { (void)impl; return 0; }
+
+// SetUpdateGeneralScripts (0x6EEF30 - 0x6EEF3D) -- the "SetUpdateGeneralScripts" world builtin (out of scope): no-op stub.
+static int SetUpdateGeneralScripts(void *impl) { (void)impl; return 0; }
+
+// SetUpdateAIScripts (0x6EEF40 - 0x6EEF4D) -- the "SetUpdateAIScripts" world builtin (out of scope): no-op stub.
+static int SetUpdateAIScripts(void *impl) { (void)impl; return 0; }
+
+// SetUpdateQuestScripts (0x6EEF50 - 0x6EEF5D) -- the "SetUpdateQuestScripts" world builtin (out of scope): no-op stub.
+static int SetUpdateQuestScripts(void *impl) { (void)impl; return 0; }
+
+// GetWorldMapInstance (0x6EEF60 - 0x6EEF65) -- 5-byte thunk (0x6EEF60 - 0x6EEF65): `jmp sub_A108C0`; sub_A108C0 is not implemented anywhere in the project, so this stays a documented no-op stub.
+static int GetWorldMapInstance(void *impl) { (void)impl; return 0; }
+
+// CreateEntityFromIDAt (0x6EF700 - 0x6EF7D0) -- the "CreateEntityFromIDAt" world builtin (out of scope): no-op stub.
+static int CreateEntityFromIDAt(void *impl) { (void)impl; return 0; }
+
+// CreateEntityFromIDAtPosition (0x6EED10 - 0x6EED9A) -- the "CreateEntityFromIDAtPosition" world builtin (out of scope): no-op stub.
+static int CreateEntityFromIDAtPosition(void *impl) { (void)impl; return 0; }
+
+// GetRandomNumber (0x6EEFD0 - 0x6EF00F) -- the "GetRandomNumber" world builtin (out of scope): no-op stub.
+static int GetRandomNumber(void *impl) { (void)impl; return 0; }
+
+// GetRandomFloat (0x6EF010 - 0x6EF05B) -- the "GetRandomFloat" world builtin (out of scope): no-op stub.
+static int GetRandomFloat(void *impl) { (void)impl; return 0; }
+
+// AddAIScriptFile (0x6F5000 - 0x6F50DE) -- the "AddAIScriptFile" world builtin (out of scope): no-op stub.
+static int AddAIScriptFile(void *impl) { (void)impl; return 0; }
+
+// AddQuestScriptFile (0x6F52B0 - 0x6F538E) -- the "AddQuestScriptFile" world builtin (out of scope): no-op stub.
+static int AddQuestScriptFile(void *impl) { (void)impl; return 0; }
+
+// AddCameraScriptFile (0x6F50E0 - 0x6F51BE) -- the "AddCameraScriptFile" world builtin (out of scope): no-op stub.
+static int AddCameraScriptFile(void *impl) { (void)impl; return 0; }
+
+// SetQuestUpdateFunction (0x6F0410 - 0x6F0492) -- the "SetQuestUpdateFunction" world builtin (out of scope): no-op stub.
+static int SetQuestUpdateFunction(void *impl) { (void)impl; return 0; }
+
+// SetQuestConnectedToServerFunction (0x6F0530 - 0x6F05B2) -- the "SetQuestConnectedToServerFunction" world builtin (out of scope): no-op stub.
+static int SetQuestConnectedToServerFunction(void *impl) { (void)impl; return 0; }
+
+// SetQuestOnLevelUnloadFunction (0x6F04A0 - 0x6F0522) -- the "SetQuestOnLevelUnloadFunction" world builtin (out of scope): no-op stub.
+static int SetQuestOnLevelUnloadFunction(void *impl) { (void)impl; return 0; }
+
+// SetGeneralScriptManager (0x6F19F0 - 0x6F1AC1) -- the "SetGeneralScriptManager" world builtin (out of scope): no-op stub.
+static int SetGeneralScriptManager(void *impl) { (void)impl; return 0; }
+
+// RunScript (0x6F4A50 - 0x6F4B7B) -- the "RunScript" world builtin (out of scope): no-op stub.
+static int RunScript(void *impl) { (void)impl; return 0; }
+
+// GetNearestHero (0x6EF810 - 0x6EF93A) -- the "GetNearestHero" world builtin (out of scope): no-op stub.
+static int GetNearestHero(void *impl) { (void)impl; return 0; }
+
+// GetNearestHeroAndSqDistance (0x6EF940 - 0x6EFA96) -- the "GetNearestHeroAndSqDistance" world builtin (out of scope): no-op stub.
+static int GetNearestHeroAndSqDistance(void *impl) { (void)impl; return 0; }
+
+// SetAIManager (0x6F1B70 - 0x6F1D2D) -- the "SetAIManager" world builtin (out of scope): no-op stub.
+static int SetAIManager(void *impl) { (void)impl; return 0; }
+
+// J_CGuiMaybeCoreValue (0x6EF060 - 0x6EF065) -- 5-byte thunk (0x6EF060 - 0x6EF065): `jmp CGuiMaybeCoreValue` -- the "GetCurrentWorldFrame" target; CGuiMaybeCoreValue is static in engine/gamemain_gui.cpp (0x659320) so luavm.cpp cannot reach it, and the project has no absolute `jmp XXXh` precedent in any __asm block, so this stays a documented no-op stub.
+static int J_CGuiMaybeCoreValue(void *impl) { (void)impl; return 0; }
+
+// IsPlayer (0x6EF100 - 0x6EF122) -- the "IsPlayer" world builtin (out of scope): no-op stub.
+static int IsPlayer(void *impl) { (void)impl; return 0; }
+
+// IsHeroGameOwner (0x6EEE70 - 0x6EEE92) -- the "IsHeroGameOwner" world builtin (out of scope): no-op stub.
+static int IsHeroGameOwner(void *impl) { (void)impl; return 0; }
+
+// IsDog (0x6F4E30 - 0x6F4E52) -- the "IsDog" world builtin (out of scope): no-op stub.
+static int IsDog(void *impl) { (void)impl; return 0; }
+
+// GetLocalHero (0x6EEDF0 - 0x6EEE0A) -- the "GetLocalHero" world builtin (out of scope): no-op stub.
+static int GetLocalHero(void *impl) { (void)impl; return 0; }
+
+// GetRemoteHero (0x6EEE10 - 0x6EEE2A) -- the "GetRemoteHero" world builtin (out of scope): no-op stub.
+static int GetRemoteHero(void *impl) { (void)impl; return 0; }
+
+// GetGameOwningHero (0x6EEE30 - 0x6EEE4A) -- the "GetGameOwningHero" world builtin (out of scope): no-op stub.
+static int GetGameOwningHero(void *impl) { (void)impl; return 0; }
+
+// GetGameOwningHeroFromGameWorld (0x6EEE50 - 0x6EEE63) -- the "GetGameOwningHeroFromGameWorld" world builtin (out of scope): no-op stub.
+static int GetGameOwningHeroFromGameWorld(void *impl) { (void)impl; return 0; }
+
+// GetDog (0x6EF7D0 - 0x6EF804) -- the "GetDog" world builtin (out of scope): no-op stub.
+static int GetDog(void *impl) { (void)impl; return 0; }
+
+// GetLocalHeroDog (0x6EEEA0 - 0x6EEEBA) -- the "GetLocalHeroDog" world builtin (out of scope): no-op stub.
+static int GetLocalHeroDog(void *impl) { (void)impl; return 0; }
+
+// GetRemoteHeroDog (0x6EEEC0 - 0x6EEEDA) -- the "GetRemoteHeroDog" world builtin (out of scope): no-op stub.
+static int GetRemoteHeroDog(void *impl) { (void)impl; return 0; }
+
+// GetBreadcrumbEntity (0x6F51C0 - 0x6F52AC) -- the "GetBreadcrumbEntity" world builtin (out of scope): no-op stub.
+static int GetBreadcrumbEntity(void *impl) { (void)impl; return 0; }
+
+// GetEntityWithEditorID (0x6EEEE0 - 0x6EEF0B) -- the "GetEntityWithEditorID" world builtin (out of scope): no-op stub.
+static int GetEntityWithEditorID(void *impl) { (void)impl; return 0; }
+
+// GetLandscapeHeightAt (0x6EF070 - 0x6EF092) -- the "GetLandscapeHeightAt" world builtin (out of scope): no-op stub.
+static int GetLandscapeHeightAt(void *impl) { (void)impl; return 0; }
+
+// GetWaterDepthAt (0x6EF0A0 - 0x6EF0C2) -- the "GetWaterDepthAt" world builtin (out of scope): no-op stub.
+static int GetWaterDepthAt(void *impl) { (void)impl; return 0; }
+
+// SetCombatRegister (0x6F2350 - 0x6F25F4) -- the "SetCombatRegister" world builtin (out of scope): no-op stub.
+static int SetCombatRegister(void *impl) { (void)impl; return 0; }
+
+// SetXPBonusTable (0x6F2600 - 0x6F276C) -- the "SetXPBonusTable" world builtin (out of scope): no-op stub.
+static int SetXPBonusTable(void *impl) { (void)impl; return 0; }
+
+// FNVHash (0x6EEBC0 - 0x6EEBEB) -- the "FNVHash" world builtin (out of scope): no-op stub.
+static int FNVHash(void *impl) { (void)impl; return 0; }
+
+// IsLoadedFromSaveGame (0x6EEB20 - 0x6EEB27) -- the "IsLoadedFromSaveGame" builtin: reads the impl flag at +0x262 (`mov al, [ecx+0x262]; retn`, 7 bytes).  Byte-identical.
+static int __declspec(naked) IsLoadedFromSaveGame(void *impl)
+{
+    (void)impl;   // reads ECX (the impl thiscall object)
+    __asm
+    {
+        mov al, [ecx+0x262]
+        retn
+    }
+}
+
+// IsMultiplayerGame (0x6EF690 - 0x6EF6D6) -- the "IsMultiplayerGame" world builtin (out of scope): no-op stub.
+static int IsMultiplayerGame(void *impl) { (void)impl; return 0; }
+
+// IsDemoModeActive (0x6EEC30 - 0x6EEC42) -- the "IsDemoModeActive" world builtin (out of scope): no-op stub.
+static int IsDemoModeActive(void *impl) { (void)impl; return 0; }
+
+// IsDistanceBetweenThingsUnder (0x6F0690 - 0x6F071D) -- the "IsDistanceBetweenThingsUnder" world builtin (out of scope): no-op stub.
+static int IsDistanceBetweenThingsUnder(void *impl) { (void)impl; return 0; }
+
+// IsDistanceBetweenThingsOver (0x6F0720 - 0x6F07AF) -- the "IsDistanceBetweenThingsOver" world builtin (out of scope): no-op stub.
+static int IsDistanceBetweenThingsOver(void *impl) { (void)impl; return 0; }
+
+// IsDistanceBetweenThingAndPositionUnder (0x6F07B0 - 0x6F081E) -- the "IsDistanceBetweenThingAndPositionUnder" world builtin (out of scope): no-op stub.
+static int IsDistanceBetweenThingAndPositionUnder(void *impl) { (void)impl; return 0; }
+
+// IsDistanceBetweenThingAndPositionUnder2D (0x6EFC20 - 0x6EFCBC) -- the "IsDistanceBetweenThingAndPositionUnder2D" world builtin (out of scope): no-op stub.
+static int IsDistanceBetweenThingAndPositionUnder2D(void *impl) { (void)impl; return 0; }
+
+// IsDistanceBetweenThingAndPositionOver (0x6F0820 - 0x6F0890) -- the "IsDistanceBetweenThingAndPositionOver" world builtin (out of scope): no-op stub.
+static int IsDistanceBetweenThingAndPositionOver(void *impl) { (void)impl; return 0; }
+
+// GetSquaredDistanceBetweenEntities (0x6F0890 - 0x6F0903) -- the "GetSquaredDistanceBetweenEntities" world builtin (out of scope): no-op stub.
+static int GetSquaredDistanceBetweenEntities(void *impl) { (void)impl; return 0; }
+
+// GetDistanceBetweenEntities (0x6F0910 - 0x6F0985) -- the "GetDistanceBetweenEntities" world builtin (out of scope): no-op stub.
+static int GetDistanceBetweenEntities(void *impl) { (void)impl; return 0; }
+
+// GetDistanceBetweenEntities2D (0x6EFCC0 - 0x6EFD30) -- the "GetDistanceBetweenEntities2D" world builtin (out of scope): no-op stub.
+static int GetDistanceBetweenEntities2D(void *impl) { (void)impl; return 0; }
+
+// GetSquaredDistanceBetweenEntityAndPosition (0x6F0990 - 0x6F09E5) -- the "GetSquaredDistanceBetweenEntityAndPosition" world builtin (out of scope): no-op stub.
+static int GetSquaredDistanceBetweenEntityAndPosition(void *impl) { (void)impl; return 0; }
+
+// GetDistanceBetweenEntityAndPosition (0x6F09F0 - 0x6F0A47) -- the "GetDistanceBetweenEntityAndPosition" world builtin (out of scope): no-op stub.
+static int GetDistanceBetweenEntityAndPosition(void *impl) { (void)impl; return 0; }
+
+// GetDistanceBetweenEntityAndPosition2D (0x6EFD30 - 0x6EFDAE) -- the "GetDistanceBetweenEntityAndPosition2D" world builtin (out of scope): no-op stub.
+static int GetDistanceBetweenEntityAndPosition2D(void *impl) { (void)impl; return 0; }
+
+// GetSquaredDistanceBetweenPositions (0x6F0A50 - 0x6F0A82) -- the "GetSquaredDistanceBetweenPositions" world builtin (out of scope): no-op stub.
+static int GetSquaredDistanceBetweenPositions(void *impl) { (void)impl; return 0; }
+
+// GetDistanceBetweenPositions (0x6F0A90 - 0x6F0AC4) -- the "GetDistanceBetweenPositions" world builtin (out of scope): no-op stub.
+static int GetDistanceBetweenPositions(void *impl) { (void)impl; return 0; }
+
+// GetDistanceBetweenPositions2D (0x6EFDB0 - 0x6EFE01) -- the "GetDistanceBetweenPositions2D" world builtin (out of scope): no-op stub.
+static int GetDistanceBetweenPositions2D(void *impl) { (void)impl; return 0; }
+
+// IsEntityWithinDistanceOfLODCentre (0x6EFE10 - 0x6EFE6C) -- the "IsEntityWithinDistanceOfLODCentre" world builtin (out of scope): no-op stub.
+static int IsEntityWithinDistanceOfLODCentre(void *impl) { (void)impl; return 0; }
+
+// GetSquaredDistanceBetweenEntityAndLODCentre (0x6EFE70 - 0x6EFEB4) -- the "GetSquaredDistanceBetweenEntityAndLODCentre" world builtin (out of scope): no-op stub.
+static int GetSquaredDistanceBetweenEntityAndLODCentre(void *impl) { (void)impl; return 0; }
+
+// GetSquaredDistanceBetweenPositionAndLODCentre (0x6EF140 - 0x6EF15B) -- the "GetSquaredDistanceBetweenPositionAndLODCentre" world builtin (out of scope): no-op stub.
+static int GetSquaredDistanceBetweenPositionAndLODCentre(void *impl) { (void)impl; return 0; }
+
+// IsItSafeToTeleportToPos (0x6F5590 - 0x6F57A9) -- the "IsItSafeToTeleportToPos" world builtin (out of scope): no-op stub.
+static int IsItSafeToTeleportToPos(void *impl) { (void)impl; return 0; }
+
+// IsLineOfSightBetweenPositions (0x6EF160 - 0x6EF187) -- the "IsLineOfSightBetweenPositions" world builtin (out of scope): no-op stub.
+static int IsLineOfSightBetweenPositions(void *impl) { (void)impl; return 0; }
+
+// IsThingAlmostFacingThing (0x6F2770 - 0x6F27C9) -- the "IsThingAlmostFacingThing" world builtin (out of scope): no-op stub.
+static int IsThingAlmostFacingThing(void *impl) { (void)impl; return 0; }
+
+// IsThingAlmostFacingPosition (0x6F0AD0 - 0x6F0B54) -- the "IsThingAlmostFacingPosition" world builtin (out of scope): no-op stub.
+static int IsThingAlmostFacingPosition(void *impl) { (void)impl; return 0; }
+
+// IsThingAlmostFacingDirection (0x6EFEC0 - 0x6EFF60) -- the "IsThingAlmostFacingDirection" world builtin (out of scope): no-op stub.
+static int IsThingAlmostFacingDirection(void *impl) { (void)impl; return 0; }
+
+// Lerp (0x6EF190 - 0x6EF2B2) -- the "Lerp" world builtin (out of scope): no-op stub.
+static int Lerp(void *impl) { (void)impl; return 0; }
+
+// IsEntityHandle (0x6EF330 - 0x6EF370) -- the "IsEntityHandle" world builtin (out of scope): no-op stub.
+static int IsEntityHandle(void *impl) { (void)impl; return 0; }
+
+// LoadFileAsString (0x6F28F0 - 0x6F29CF) -- the "LoadFileAsString" world builtin (out of scope): no-op stub.
+static int LoadFileAsString(void *impl) { (void)impl; return 0; }
+
+// ReloadGDB (0x6EF2C0 - 0x6EF2E5) -- the "ReloadGDB" world builtin (out of scope): no-op stub.
+static int ReloadGDB(void *impl) { (void)impl; return 0; }
+
+// StartPVPGame (0x6EF2F0 - 0x6EF313) -- the "StartPVPGame" world builtin (out of scope): no-op stub.
+static int StartPVPGame(void *impl) { (void)impl; return 0; }
+
+// LeavePVPGame (0x6EF320 - 0x6EF328) -- the "LeavePVPGame" world builtin (out of scope): no-op stub.
+static int LeavePVPGame(void *impl) { (void)impl; return 0; }
+
+// GetTickRate (0x6EEBA0 - 0x6EEBA5) -- 5-byte thunk (0x6EEBA0 - 0x6EEBA5): `jmp sub_673C70` (the game-time-scale getter, referenced only from gamemain_gui.cpp comments); the project has no absolute `jmp XXXh` precedent in any __asm block, so this stays a documented no-op stub.
+static int GetTickRate(void *impl) { (void)impl; return 0; }
+
+// GetBehaviourGroups (0x6F0D20 - 0x6F143C) -- the "GetBehaviourGroups" world builtin (out of scope): no-op stub.
+static int GetBehaviourGroups(void *impl) { (void)impl; return 0; }
+
+// SetupUpdateZones (0x6F8450 - 0x6F87B9) -- the "SetupUpdateZones" world builtin (out of scope): no-op stub.
+static int SetupUpdateZones(void *impl) { (void)impl; return 0; }
+
+// IsEntityToCallFunction (0x6F4C90 - 0x6F4DEA) -- the "IsEntityToCallFunction" world builtin (out of scope): no-op stub.
+static int IsEntityToCallFunction(void *impl) { (void)impl; return 0; }
+
+// ActivateCamera (0x6EECE0 - 0x6EED02) -- the "ActivateCamera" world builtin (out of scope): no-op stub.
+static int ActivateCamera(void *impl) { (void)impl; return 0; }
+
+// GetCurrentCamera (0x6F03E0 - 0x6F0406) -- the "GetCurrentCamera" world builtin (out of scope): no-op stub.
+static int GetCurrentCamera(void *impl) { (void)impl; return 0; }
+
+// LogAIBehaviourEvent (0x6EEB60 - 0x6EEB7C) -- the "LogAIBehaviourEvent" world builtin (out of scope): no-op stub.
+static int LogAIBehaviourEvent(void *impl) { (void)impl; return 0; }
+
+// LogEvent (0x6EEB80 - 0x6EEB9C) -- the "LogEvent" world builtin (out of scope): no-op stub.
+static int LogEvent(void *impl) { (void)impl; return 0; }
+
+// PutEntityInLimbo (0x6F4E60 - 0x6F4FF1) -- the "PutEntityInLimbo" world builtin (out of scope): no-op stub.
+static int PutEntityInLimbo(void *impl) { (void)impl; return 0; }
+
+// CreateEntityFromLimbo (0x6F6360 - 0x6F65C5) -- the "CreateEntityFromLimbo" world builtin (out of scope): no-op stub.
+static int CreateEntityFromLimbo(void *impl) { (void)impl; return 0; }
+
+// IsEntityUnloaded (0x6F65D0 - 0x6F6753) -- the "IsEntityUnloaded" world builtin (out of scope): no-op stub.
+static int IsEntityUnloaded(void *impl) { (void)impl; return 0; }
+
+// IsTagValid (0x6EEC80 - 0x6EECA9) -- the "IsTagValid" world builtin (out of scope): no-op stub.
+static int IsTagValid(void *impl) { (void)impl; return 0; }
+
+// IsTagValidGroup (0x6EECB0 - 0x6EECD9) -- the "IsTagValidGroup" world builtin (out of scope): no-op stub.
+static int IsTagValidGroup(void *impl) { (void)impl; return 0; }
+
+// GetNumberOfLinesInTextGroup (0x6F5DB0 - 0x6F5E65) -- the "GetNumberOfLinesInTextGroup" world builtin (out of scope): no-op stub.
+static int GetNumberOfLinesInTextGroup(void *impl) { (void)impl; return 0; }
+
+// FormatTextTagHash (0x6EF5A0 - 0x6EF687) -- the "FormatTextTagHash" world builtin (out of scope): no-op stub.
+static int FormatTextTagHash(void *impl) { (void)impl; return 0; }
+
+// IsToStartGameflowBuiltin (0x6EEBF0 - 0x6EEC22) -- the "IsToStartGameflow" world builtin (sub_615D60 already owns the IsToStartGameflow name -- the engine-Lua bool-get registered by RegisterEngineLuaFunctions) (out of scope): no-op stub.
+static int IsToStartGameflowBuiltin(void *impl) { (void)impl; return 0; }
+
+// SetStartupGameflowPosition (0x6F0240 - 0x6F0349) -- the "SetStartupGameflowPosition" world builtin (out of scope): no-op stub.
+static int SetStartupGameflowPosition(void *impl) { (void)impl; return 0; }
+
+// WorldNoop_6EEDD0 (0x6EEDD0 - 0x6EEDD3) -- argument-popping thunk (nullsub_24, the "StartMGSProfiler" target: pops 0x10, `retn 10h` + int3, 3 bytes).  Byte-identical.
+static int __declspec(naked) WorldNoop_6EEDD0(void *impl)
+{
+    (void)impl;
+    __asm
+    {
+        retn 0x10
+    }
+}
+
+// WorldNoop_6EEDE0 (0x6EEDE0 - 0x6EEDE3) -- argument-popping thunk (nullsub_25, the "StopMGSProfiler" target: pops 4, `retn 4` + int3, 3 bytes).  Byte-identical.
+static int __declspec(naked) WorldNoop_6EEDE0(void *impl)
+{
+    (void)impl;
+    __asm
+    {
+        retn 0x4
+    }
+}
+
+// WorldNoop_6EEFB0 (0x6EEFB0 - 0x6EEFB3) -- argument-popping thunk (nullsub_26, the "AddConsoleKeyShortcut" target: pops 8, `retn 8` + int3, 3 bytes).  Byte-identical.
+static int __declspec(naked) WorldNoop_6EEFB0(void *impl)
+{
+    (void)impl;
+    __asm
+    {
+        retn 0x8
+    }
+}
+
+// CGuiMaybeCoreValue (0x659320 - 0x659339) -- the "GetWorldFrame" int-get target (the real CGuiMaybeCoreValue is static in engine/gamemain_gui.cpp; the original 0x6F92EA pushes 0x659320 into EngineLuaRegisterIntGet).  Out of scope here: no-op stub.
+static int CGuiMaybeCoreValue(void *impl) { (void)impl; return 0; }
+
+// ----------------------------------------------------------------
+//  The 47 upvalue marshalling functions
+// ----------------------------------------------------------------
+//  Each registration's closure embeds one upvalue function (the maker's
+//  KoreRegisterBuiltinClosure argument): the argument marshaller the
+//  builtin's closure calls before its target.  All 47 open identically --
+//  read the top VM stack cell (*(*(*vm+32)-8)): tag 7 (table) -> its +0x10/
+//  +0x14 data pair, tag 2 (string) -> its +0x00/+0x04 data pair, otherwise
+//  the global nil pair (g_dword_1DBCFE0 / g_dword_1DBCFE4) -- and 18 of
+//  them convert through a per-family converter (sub_6FC3F0 / sub_6FCAE0 /
+//  sub_702600 / sub_702730 / ...);  the rest marshal extra arguments
+//  (KoreGetNumberArg / KoreGetArgStringBytes / KoreGetArgSlot /
+//  KoreFormatValue + SetSharedSlot / ReleaseSharedSlot) and push either a
+//  {result, tag 1} pair or a tag-3 float, advancing the cursor at vm+28
+//  by 8.  VM-internal -- out of scope; each is a documented no-op stub
+//  keeping its IDA address.  (KoreRegisterBuiltinClosure is a no-op stub
+//  in this build, so the upvalue pointer is discarded and the stubs lose
+//  no observable behaviour.)
+// DrawTextUpvalue (0x6FBEE0 - 0x6FBF1F) -- shared by the sub_7002E0 family (maker sub_6FE6F0: DrawText / DrawLine / DrawCircle / RemoveCircle / RemoveAllCircles / Draw3DText / AddLuaDebugKeyFunc / SetQuestUpdateFunction / SetQuestConnectedToServerFunction / SetQuestOnLevelUnloadFunction / SetGeneralScriptManager / SetAIManager / Lerp / GetBehaviourGroups / SetupUpdateZones) and the sub_700350 family (maker sub_6FE770: GetNearestHero / GetNearestHeroAndSqDistance / IsEntityHandle / ActivateCamera / FormatTextTagHash).  No-op stub.
+static int DrawTextUpvalue(void *vm) { (void)vm; return 0; }
+
+// CreateEntityAtUpvalue (0x701080 - 0x7010DC) -- the sub_705890 family (maker sub_7035D0: CreateEntityAt / CreateEntityAtPosition).  No-op stub.
+static int CreateEntityAtUpvalue(void *vm) { (void)vm; return 0; }
+
+// CreateEntityAtEntitysPositionUpvalue (0x7010E0 - 0x70113C) -- the sub_705900 family (maker sub_703650: CreateEntityAtEntitysPosition).  No-op stub.
+static int CreateEntityAtEntitysPositionUpvalue(void *vm) { (void)vm; return 0; }
+
+// CreateEntityAtPositionWithFacingVectorUpvalue (0x701140 - 0x70119C) -- the sub_705970 family (maker sub_7036D0: CreateEntityAtPositionWithFacingVector).  No-op stub.
+static int CreateEntityAtPositionWithFacingVectorUpvalue(void *vm) { (void)vm; return 0; }
+
+// CreateDogAtUpvalue (0x7011A0 - 0x70122B) -- the sub_7059E0 family (maker sub_703750: CreateDogAt).  No-op stub.
+static int CreateDogAtUpvalue(void *vm) { (void)vm; return 0; }
+
+// ReloadAIUpvalue (0x701230 - 0x701272) -- the sub_705A50 family (maker sub_7037D0: ReloadAI / ReloadQuestScripts / ReloadCameras / QuitCurrentGameComponent / ReloadGDB / StartPVPGame / LeavePVPGame / SetStartupGameflowPosition).  No-op stub.
+static int ReloadAIUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsMultiplayerGameUpvalue (0x701280 - 0x7012C7) -- the sub_705AC0 family (maker sub_703850: IsMultiplayerGame / IsToStartGameflow) + the inline IsReloadingAI / IsLoadedFromSaveGame blocks (maker sub_703850).  No-op stub.
+static int IsMultiplayerGameUpvalue(void *vm) { (void)vm; return 0; }
+
+// ErrorUpvalue (0x7012D0 - 0x701338) -- the sub_705B30 family (maker sub_7038D0: Error / AddAIScriptFile / AddQuestScriptFile / AddCameraScriptFile) + the inline StopMGSProfiler block (maker sub_7038D0).  No-op stub.
+static int ErrorUpvalue(void *vm) { (void)vm; return 0; }
+
+// SetDrawBehaviourNamesUpvalue (0x701340 - 0x7013AF) -- the sub_705BA0 family (maker sub_703950: SetDrawBehaviourNames / SetDrawCombatGroupDebug / SetUpdateGeneralScripts / SetUpdateAIScripts / SetUpdateQuestScripts).  No-op stub.
+static int SetDrawBehaviourNamesUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetDrawBehaviourNamesUpvalue (0x7013B0 - 0x7013F7) -- the inline GetDrawBehaviourNames / GetDrawCombatGroupDebug blocks (maker sub_7039D0).  No-op stub.
+static int GetDrawBehaviourNamesUpvalue(void *vm) { (void)vm; return 0; }
+
+// AddConsoleKeyShortcutUpvalue (0x701400 - 0x70148A) -- the inline AddConsoleKeyShortcut block (maker sub_703A50).  No-op stub.
+static int AddConsoleKeyShortcutUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetWorldMapInstanceUpvalue (0x701490 - 0x7014CE) -- the sub_705CF0 family (maker sub_703AD0: GetWorldMapInstance).  No-op stub.
+static int GetWorldMapInstanceUpvalue(void *vm) { (void)vm; return 0; }
+
+// StartMGSProfilerUpvalue (0x7014D0 - 0x70152C) -- the inline StartMGSProfiler block (maker sub_703B50).  No-op stub.
+static int StartMGSProfilerUpvalue(void *vm) { (void)vm; return 0; }
+
+// CreateEntityFromIDAtUpvalue (0x701530 - 0x70158C) -- the sub_705DD0 family (maker sub_703BD0: CreateEntityFromIDAt / CreateEntityFromIDAtPosition).  No-op stub.
+static int CreateEntityFromIDAtUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetRandomNumberUpvalue (0x701590 - 0x701609) -- the sub_705E40 family (maker sub_703C50: GetRandomNumber).  No-op stub.
+static int GetRandomNumberUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetRandomFloatUpvalue (0x701610 - 0x70168A) -- the sub_705EB0 family (maker sub_703CD0: GetRandomFloat).  No-op stub.
+static int GetRandomFloatUpvalue(void *vm) { (void)vm; return 0; }
+
+// RunScriptUpvalue (0x701690 - 0x7016F8) -- the sub_705F20 family (maker sub_703D50: RunScript).  No-op stub.
+static int RunScriptUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetCurrentWorldFrameUpvalue (0x701700 - 0x70174E) -- the sub_705F90 family (maker sub_703DD0: GetCurrentWorldFrame).  No-op stub.
+static int GetCurrentWorldFrameUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsPlayerUpvalue (0x701750 - 0x7017C4) -- the sub_706000 family (maker sub_703E50: IsPlayer / IsHeroGameOwner / IsDog).  No-op stub.
+static int IsPlayerUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetLocalHeroUpvalue (0x7017D0 - 0x701810) -- the sub_706070 family (maker sub_703ED0: GetLocalHero / GetRemoteHero / GetGameOwningHero / GetGameOwningHeroFromGameWorld / GetLocalHeroDog / GetRemoteHeroDog / GetBreadcrumbEntity).  No-op stub.
+static int GetLocalHeroUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetDogUpvalue (0x701810 - 0x70187D) -- the sub_7060E0 family (maker sub_703F50: GetDog).  No-op stub.
+static int GetDogUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetEntityWithEditorIDUpvalue (0x701880 - 0x7018F9) -- the sub_706150 family (maker sub_703FD0: GetEntityWithEditorID).  No-op stub.
+static int GetEntityWithEditorIDUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetLandscapeHeightAtUpvalue (0x701900 - 0x70197B) -- the sub_7061C0 family (maker sub_704050: GetLandscapeHeightAt / GetWaterDepthAt).  No-op stub.
+static int GetLandscapeHeightAtUpvalue(void *vm) { (void)vm; return 0; }
+
+// FNVHashUpvalue (0x701980 - 0x7019DC) -- the sub_706230 family (maker sub_7040D0: FNVHash).  No-op stub.
+static int FNVHashUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsDemoModeActiveUpvalue (0x7019E0 - 0x701A49) -- the inline IsDemoModeActive block (maker sub_704150).  No-op stub.
+static int IsDemoModeActiveUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsDistanceBetweenThingsUnderUpvalue (0x701A50 - 0x701AAC) -- the sub_706310 family (maker sub_7041D0: IsDistanceBetweenThingsUnder / IsDistanceBetweenThingsOver / IsThingAlmostFacingThing).  No-op stub.
+static int IsDistanceBetweenThingsUnderUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsDistanceBetweenThingAndPositionUnderUpvalue (0x701AB0 - 0x701B0C) -- the sub_706380 family (maker sub_704250: IsDistanceBetweenThingAndPositionUnder / IsDistanceBetweenThingAndPositionUnder2D / IsDistanceBetweenThingAndPositionOver / IsThingAlmostFacingPosition / IsThingAlmostFacingDirection).  No-op stub.
+static int IsDistanceBetweenThingAndPositionUnderUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetSquaredDistanceBetweenEntitiesUpvalue (0x701B10 - 0x701B6C) -- the sub_7063F0 family (maker sub_7042D0: GetSquaredDistanceBetweenEntities / GetDistanceBetweenEntities / GetDistanceBetweenEntities2D).  No-op stub.
+static int GetSquaredDistanceBetweenEntitiesUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetSquaredDistanceBetweenEntityAndPositionUpvalue (0x701B70 - 0x701BCC) -- the sub_706460 family (maker sub_704350: GetSquaredDistanceBetweenEntityAndPosition / GetDistanceBetweenEntityAndPosition / GetDistanceBetweenEntityAndPosition2D).  No-op stub.
+static int GetSquaredDistanceBetweenEntityAndPositionUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetSquaredDistanceBetweenPositionsUpvalue (0x701BD0 - 0x701C2C) -- the inline GetSquaredDistanceBetweenPositions / GetDistanceBetweenPositions / GetDistanceBetweenPositions2D blocks (maker sub_7043D0).  No-op stub.
+static int GetSquaredDistanceBetweenPositionsUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsEntityWithinDistanceOfLODCentreUpvalue (0x701C30 - 0x701CC0) -- the sub_706540 family (maker sub_704450: IsEntityWithinDistanceOfLODCentre).  No-op stub.
+static int IsEntityWithinDistanceOfLODCentreUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetSquaredDistanceBetweenEntityAndLODCentreUpvalue (0x701CC0 - 0x701D3B) -- the sub_7065B0 family (maker sub_7044D0: GetSquaredDistanceBetweenEntityAndLODCentre).  No-op stub.
+static int GetSquaredDistanceBetweenEntityAndLODCentreUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetSquaredDistanceBetweenPositionAndLODCentreUpvalue (0x701D40 - 0x701DBB) -- the sub_706620 family (maker sub_704550: GetSquaredDistanceBetweenPositionAndLODCentre).  No-op stub.
+static int GetSquaredDistanceBetweenPositionAndLODCentreUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsItSafeToTeleportToPosUpvalue (0x701DC0 - 0x701E1C) -- the sub_706690 family (maker sub_7045D0: IsItSafeToTeleportToPos).  No-op stub.
+static int IsItSafeToTeleportToPosUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsLineOfSightBetweenPositionsUpvalue (0x701E20 - 0x701E7C) -- the sub_706700 family (maker sub_704650: IsLineOfSightBetweenPositions).  No-op stub.
+static int IsLineOfSightBetweenPositionsUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetTickRateUpvalue (0x701E80 - 0x701ED0) -- the sub_706770 family (maker sub_7046D0: GetTickRate).  No-op stub.
+static int GetTickRateUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsEntityToCallFunctionUpvalue (0x701ED0 - 0x701F57) -- the sub_7067E0 family (maker sub_704750: IsEntityToCallFunction).  No-op stub.
+static int IsEntityToCallFunctionUpvalue(void *vm) { (void)vm; return 0; }
+
+// LogEventUpvalue (0x701F60 - 0x701FE4) -- the sub_706850 family (maker sub_7047D0: LogEvent).  No-op stub.
+static int LogEventUpvalue(void *vm) { (void)vm; return 0; }
+
+// PutEntityInLimboUpvalue (0x701FF0 - 0x702070) -- the sub_7068C0 family (maker sub_704850: PutEntityInLimbo).  No-op stub.
+static int PutEntityInLimboUpvalue(void *vm) { (void)vm; return 0; }
+
+// CreateEntityFromLimboUpvalue (0x702070 - 0x7020CC) -- the sub_706930 family (maker sub_7048D0: CreateEntityFromLimbo).  No-op stub.
+static int CreateEntityFromLimboUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsEntityUnloadedUpvalue (0x7020D0 - 0x702143) -- the sub_7069A0 family (maker sub_704950: IsEntityUnloaded).  No-op stub.
+static int IsEntityUnloadedUpvalue(void *vm) { (void)vm; return 0; }
+
+// IsTagValidUpvalue (0x702150 - 0x7021D4) -- the sub_706A10 family (maker sub_7049D0: IsTagValid / IsTagValidGroup).  No-op stub.
+static int IsTagValidUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetNumberOfLinesInTextGroupUpvalue (0x7021E0 - 0x702267) -- the sub_706A80 family (maker sub_704A50: GetNumberOfLinesInTextGroup).  No-op stub.
+static int GetNumberOfLinesInTextGroupUpvalue(void *vm) { (void)vm; return 0; }
+
+// SetCombatRegisterUpvalue (0x706EA0 - 0x706EFC) -- the sub_708DF0 family (maker sub_7077D0: SetCombatRegister / SetXPBonusTable).  No-op stub.
+static int SetCombatRegisterUpvalue(void *vm) { (void)vm; return 0; }
+
+// LoadFileAsStringUpvalue (0x706F00 - 0x706F5C) -- the sub_708E60 family (maker sub_707850: LoadFileAsString).  No-op stub.
+static int LoadFileAsStringUpvalue(void *vm) { (void)vm; return 0; }
+
+// GetCurrentCameraUpvalue (0x706F60 - 0x706FBC) -- the sub_708ED0 family (maker sub_7078D0: GetCurrentCamera).  No-op stub.
+static int GetCurrentCameraUpvalue(void *vm) { (void)vm; return 0; }
+
+// LogAIBehaviourEventUpvalue (0x706FC0 - 0x70701C) -- the sub_708F40 family (maker sub_707950: LogAIBehaviourEvent).  No-op stub.
+static int LogAIBehaviourEventUpvalue(void *vm) { (void)vm; return 0; }
+
+// ----------------------------------------------------------------
+//  RegisterWorldBuiltin -- the one shared registration body
+// ----------------------------------------------------------------
+//  The original registers the 99 helper-reached builtins through 43
+//  distinct 98-byte registration helpers (sub_7002E0 / sub_700350 /
+//  sub_705890 ... sub_706A80 / sub_708DF0 / sub_708E60 / sub_708ED0 /
+//  sub_708F40) and the 11 inline closure blocks through 7 distinct
+//  116-byte closure makers (sub_703850 / sub_7038D0 / sub_7039D0 /
+//  sub_703A50 / sub_703B50 / sub_704150 / sub_7043D0);  every helper is
+//  a byte-shape clone differing only in which maker it calls, and every
+//  maker differs only in which upvalue function it embeds.  Following
+//  the in-repo EngineLuaRegisterNamedClosure precedent (the five 124-byte
+//  RegisterEngineTest helpers collapsed into one shared body), the whole
+//  family collapses into this one function -- each call site supplies its
+//  own upvalue function pointer, and the original's per-site helper /
+//  maker addresses are kept in the call-site comments below.
+//
+//  The body (verified against sub_705890 / sub_7035D0 and the inline
+//  blocks): value = pair[0] (the {value, ctrl} context pair; bail when
+//  null) -- the value-stack buffer object; cursor = buffer[+0x1C]; fetch
+//  the builtin's value cell over the module's +0xCC global pair
+//  (KoreGlobalGetByIntPair, sub_5DF650) into the cursor and advance the
+//  cursor by 8; take the 8-byte value-array slot (KoreValueArraySlot,
+//  sub_5DC450) and store {impl, fn} -- the object the closure's thiscall
+//  receives plus the builtin target; install the builtin closure with the
+//  upvalue (KoreRegisterBuiltinClosure, sub_5FD310, 1 upvalue); store the
+//  name (EngineLuaStoreGlobalName, sub_67C540) and the builtin name
+//  (KoreRegisterBuiltinName, sub_4076D0, -2); roll the cursor back;
+//  return pair[0] (every caller discards it).
+//
+// [NOT byte-identical] -- the collapsed reconstruction of the 43 helper +
+// 7 maker clones; the original's makers compile the {impl, fn} stores
+// through memcpy_s, and the helper rolls the cursor back with
+// `add dword ptr [esi+1Ch], -8` instead of writing the saved value.
+static int RegisterWorldBuiltin(int *pair, const char *name, int impl, int fn, int upvalue)
+{
+    int value = pair[0];
+    if (value != 0)
+    {
+        int *table = *(int **)value;          // the value-stack buffer object
+        int  cursor = *(int *)(table + 0x1C);
+        KoreGlobalGetByIntPair((int)table, (int)*(int **)table + 204,
+                               pair[1], (int *)cursor);                    // sub_5DF650
+        *(int *)(table + 0x1C) = cursor + 8;
+        int *slot = (int *)KoreValueArraySlot(table, 8);                   // sub_5DC450
+        slot[0] = impl;
+        slot[1] = fn;
+        KoreRegisterBuiltinClosure((int)table, upvalue, 1);                // sub_5FD310
+        EngineLuaStoreGlobalName((DWORD *)pair, (DWORD *)table, name);     // sub_67C540
+        KoreRegisterBuiltinName((int)table, -2, name);                     // sub_4076D0
+        *(int *)(table + 0x1C) = cursor;                                   // roll back
+    }
+    return value;
+}
+
+//  CLuaManagerImplRegisterWorld  (0x6F87C0 - 0x6F9682)  -- the world/entity
+//  registration pass of the serialise run.  Builds the "Debug" table pair
+//  (EngineLuaDebugTable, sub_633E70), registers the 29 Debug-table builtins
+//  over it, then the module's global pair (EngineLuaGlobalTable, sub_67C390
+//  -- called mid-function at 0x6F8C27) and the 64 module-global builtins
+//  over it, then the 7 subtables "Timing" / "AIManagerCFunctions" /
+//  "CameraManager" (the g_slot_1DCA570 name) / "Logging" / "ScriptFunction" /
+//  "Text" / "QuestTracker" (EngineLuaEnsureTable, sub_67C2B0) with their 17
+//  builtin registrations + the "GetWorldFrame" int-get on the Timing table
+//  (EngineLuaRegisterIntGet, sub_618590), and finally releases the nine
+//  {value, ctrl} pairs.  The 110 builtin registrations are 99 registration
+//  helper calls + 11 inline closure blocks -- all collapsed into
+//  RegisterWorldBuiltin above (see its family comment).  thiscall (the impl
+//  in ECX) + one stack arg (the impl's +0 word = the Lua module); sole
+//  caller CLuaManagerImplInitialiseSerialise (0x6F9696).
+//
+//  int CLuaManagerImplRegisterWorld(void *impl, int luaModule)
+//
+// [NOT byte-identical] placement-dependent (the ~118 relative calls), it refs
+// the high-VA .rdata name strings, and the original's ___security_cookie /
+// __security_check_cookie prologue is not reproduced.  The original keeps the
+// nine pairs as adjacent stack locals (var_4C .. var_C) and releases them in
+// the order QuestTracker / Text / ScriptFunction / Logging / CameraManager /
+// AIManagerCFunctions / Timing / _G / Debug, the compiler having merged each
+// pair's zeroing into the NEXT block's prologue (not reproduced -- each
+// release is followed by its own zeroing); the Debug pair is never zeroed and
+// its ctrl supplies the return value.
+static int CLuaManagerImplRegisterWorld(void *impl, int luaModule)
+{
+    // the two table pairs (the original's var_44 / var_4C stack locals)
+    int debugPair[2];
+    int globalPair[2];
+    // the subtable pairs (the original's var_C .. var_14 stack locals)
+    int timingPair[2];
+    int aiManagerPair[2];
+    int cameraManagerPair[2];
+    int loggingPair[2];
+    int scriptFunctionPair[2];
+    int textPair[2];
+    int questTrackerPair[2];
+
+    // ---- the Debug-table builtins (0x6F87EE - 0x6F8C15) ----
+    EngineLuaDebugTable((DWORD *)debugPair, luaModule);            // sub_633E70 (0x6F87E6)
+
+    RegisterWorldBuiltin(debugPair, "CreateEntityAt", (int)impl, (int)CreateEntityAt, (int)CreateEntityAtUpvalue);   // sub_705890 (0x6F87FD)
+    RegisterWorldBuiltin(debugPair, "CreateEntityAtPosition", (int)impl, (int)CreateEntityAtPosition, (int)CreateEntityAtUpvalue);   // sub_705890 (0x6F8811)
+    RegisterWorldBuiltin(debugPair, "CreateEntityAtEntitysPosition", (int)impl, (int)CreateEntityAtEntitysPosition, (int)CreateEntityAtEntitysPositionUpvalue);   // sub_705900 (0x6F8825)
+    RegisterWorldBuiltin(debugPair, "CreateEntityAtPositionWithFacingVector", (int)impl, (int)CreateEntityAtPositionWithFacingVector, (int)CreateEntityAtPositionWithFacingVectorUpvalue);   // sub_705970 (0x6F8839)
+    RegisterWorldBuiltin(debugPair, "CreateDogAt", (int)impl, (int)CreateDogAt, (int)CreateDogAtUpvalue);   // sub_7059E0 (0x6F884D)
+    RegisterWorldBuiltin(debugPair, "ReloadAI", (int)impl, (int)ReloadAI, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F8861)
+    RegisterWorldBuiltin(debugPair, "IsReloadingAI", (int)impl, (int)IsReloadingAI, (int)IsMultiplayerGameUpvalue);   // inline block (maker sub_703850, 0x6F88A5)
+    RegisterWorldBuiltin(debugPair, "ReloadQuestScripts", (int)impl, (int)ReloadQuestScripts, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F88E0)
+    RegisterWorldBuiltin(debugPair, "ReloadCameras", (int)impl, (int)ReloadCameras, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F88F4)
+    RegisterWorldBuiltin(debugPair, "DrawText", (int)impl, (int)DrawTextBuiltin, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8908)
+    RegisterWorldBuiltin(debugPair, "DrawLine", (int)impl, (int)DrawLine, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F891C)
+    RegisterWorldBuiltin(debugPair, "DrawCircle", (int)impl, (int)DrawCircle, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8930)
+    RegisterWorldBuiltin(debugPair, "RemoveCircle", (int)impl, (int)RemoveCircle, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8944)
+    RegisterWorldBuiltin(debugPair, "RemoveAllCircles", (int)impl, (int)RemoveAllCircles, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8958)
+    RegisterWorldBuiltin(debugPair, "Draw3DText", (int)impl, (int)Draw3DText, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F896C)
+    RegisterWorldBuiltin(debugPair, "Error", (int)impl, (int)Error, (int)ErrorUpvalue);   // sub_705B30 (0x6F8980)
+    RegisterWorldBuiltin(debugPair, "SetDrawBehaviourNames", (int)impl, (int)SetDrawBehaviourNames, (int)SetDrawBehaviourNamesUpvalue);   // sub_705BA0 (0x6F8994)
+    RegisterWorldBuiltin(debugPair, "SetDrawCombatGroupDebug", (int)impl, (int)SetDrawCombatGroupDebug, (int)SetDrawBehaviourNamesUpvalue);   // sub_705BA0 (0x6F89A8)
+    RegisterWorldBuiltin(debugPair, "GetDrawBehaviourNames", (int)impl, (int)GetDrawBehaviourNames, (int)GetDrawBehaviourNamesUpvalue);   // inline block (maker sub_7039D0, 0x6F89E9)
+    RegisterWorldBuiltin(debugPair, "GetDrawCombatGroupDebug", (int)impl, (int)GetDrawCombatGroupDebug, (int)GetDrawBehaviourNamesUpvalue);   // inline block (maker sub_7039D0, 0x6F8A4B)
+    RegisterWorldBuiltin(debugPair, "AddLuaDebugKeyFunc", (int)impl, (int)AddLuaDebugKeyFunc, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8A86)
+    RegisterWorldBuiltin(debugPair, "QuitCurrentGameComponent", (int)impl, (int)QuitCurrentGameComponent, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F8A9A)
+    RegisterWorldBuiltin(debugPair, "AddConsoleKeyShortcut", (int)impl, (int)WorldNoop_6EEFB0, (int)AddConsoleKeyShortcutUpvalue);   // inline block (maker sub_703A50, 0x6F8AD7)
+    RegisterWorldBuiltin(debugPair, "SetUpdateGeneralScripts", (int)impl, (int)SetUpdateGeneralScripts, (int)SetDrawBehaviourNamesUpvalue);   // sub_705BA0 (0x6F8B12)
+    RegisterWorldBuiltin(debugPair, "SetUpdateAIScripts", (int)impl, (int)SetUpdateAIScripts, (int)SetDrawBehaviourNamesUpvalue);   // sub_705BA0 (0x6F8B26)
+    RegisterWorldBuiltin(debugPair, "SetUpdateQuestScripts", (int)impl, (int)SetUpdateQuestScripts, (int)SetDrawBehaviourNamesUpvalue);   // sub_705BA0 (0x6F8B3A)
+    RegisterWorldBuiltin(debugPair, "GetWorldMapInstance", (int)impl, (int)GetWorldMapInstance, (int)GetWorldMapInstanceUpvalue);   // sub_705CF0 (0x6F8B4E)
+    RegisterWorldBuiltin(debugPair, "StartMGSProfiler", (int)impl, (int)WorldNoop_6EEDD0, (int)StartMGSProfilerUpvalue);   // inline block (maker sub_703B50, 0x6F8B8F)
+    RegisterWorldBuiltin(debugPair, "StopMGSProfiler", (int)impl, (int)WorldNoop_6EEDE0, (int)ErrorUpvalue);   // inline block (maker sub_7038D0, 0x6F8BF1)
+    // ---- the module-global builtins (0x6F8C27 - 0x6F92BE) ----
+    EngineLuaGlobalTable(globalPair, luaModule);                   // sub_67C390 (0x6F8C27)
+
+    RegisterWorldBuiltin(globalPair, "CreateEntityFromIDAt", (int)impl, (int)CreateEntityFromIDAt, (int)CreateEntityFromIDAtUpvalue);   // sub_705DD0 (0x6F8C3E)
+    RegisterWorldBuiltin(globalPair, "CreateEntityFromIDAtPosition", (int)impl, (int)CreateEntityFromIDAtPosition, (int)CreateEntityFromIDAtUpvalue);   // sub_705DD0 (0x6F8C52)
+    RegisterWorldBuiltin(globalPair, "GetRandomNumber", (int)impl, (int)GetRandomNumber, (int)GetRandomNumberUpvalue);   // sub_705E40 (0x6F8C66)
+    RegisterWorldBuiltin(globalPair, "GetRandomFloat", (int)impl, (int)GetRandomFloat, (int)GetRandomFloatUpvalue);   // sub_705EB0 (0x6F8C7A)
+    RegisterWorldBuiltin(globalPair, "AddAIScriptFile", (int)impl, (int)AddAIScriptFile, (int)ErrorUpvalue);   // sub_705B30 (0x6F8C8E)
+    RegisterWorldBuiltin(globalPair, "AddQuestScriptFile", (int)impl, (int)AddQuestScriptFile, (int)ErrorUpvalue);   // sub_705B30 (0x6F8CA2)
+    RegisterWorldBuiltin(globalPair, "AddCameraScriptFile", (int)impl, (int)AddCameraScriptFile, (int)ErrorUpvalue);   // sub_705B30 (0x6F8CB6)
+    RegisterWorldBuiltin(globalPair, "SetQuestUpdateFunction", (int)impl, (int)SetQuestUpdateFunction, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8CCA)
+    RegisterWorldBuiltin(globalPair, "SetQuestConnectedToServerFunction", (int)impl, (int)SetQuestConnectedToServerFunction, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8CDE)
+    RegisterWorldBuiltin(globalPair, "SetQuestOnLevelUnloadFunction", (int)impl, (int)SetQuestOnLevelUnloadFunction, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8CF2)
+    RegisterWorldBuiltin(globalPair, "SetGeneralScriptManager", (int)impl, (int)SetGeneralScriptManager, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8D06)
+    RegisterWorldBuiltin(globalPair, "RunScript", (int)impl, (int)RunScript, (int)RunScriptUpvalue);   // sub_705F20 (0x6F8D1A)
+    RegisterWorldBuiltin(globalPair, "GetNearestHero", (int)impl, (int)GetNearestHero, (int)DrawTextUpvalue);   // sub_700350 (0x6F8D2E)
+    RegisterWorldBuiltin(globalPair, "GetNearestHeroAndSqDistance", (int)impl, (int)GetNearestHeroAndSqDistance, (int)DrawTextUpvalue);   // sub_700350 (0x6F8D42)
+    RegisterWorldBuiltin(globalPair, "SetAIManager", (int)impl, (int)SetAIManager, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F8D56)
+    RegisterWorldBuiltin(globalPair, "GetCurrentWorldFrame", (int)impl, (int)J_CGuiMaybeCoreValue, (int)GetCurrentWorldFrameUpvalue);   // sub_705F90 (0x6F8D6A)
+    RegisterWorldBuiltin(globalPair, "IsPlayer", (int)impl, (int)IsPlayer, (int)IsPlayerUpvalue);   // sub_706000 (0x6F8D7E)
+    RegisterWorldBuiltin(globalPair, "IsHeroGameOwner", (int)impl, (int)IsHeroGameOwner, (int)IsPlayerUpvalue);   // sub_706000 (0x6F8D92)
+    RegisterWorldBuiltin(globalPair, "IsDog", (int)impl, (int)IsDog, (int)IsPlayerUpvalue);   // sub_706000 (0x6F8DA6)
+    RegisterWorldBuiltin(globalPair, "GetLocalHero", (int)impl, (int)GetLocalHero, (int)GetLocalHeroUpvalue);   // sub_706070 (0x6F8DBA)
+    RegisterWorldBuiltin(globalPair, "GetRemoteHero", (int)impl, (int)GetRemoteHero, (int)GetLocalHeroUpvalue);   // sub_706070 (0x6F8DCE)
+    RegisterWorldBuiltin(globalPair, "GetGameOwningHero", (int)impl, (int)GetGameOwningHero, (int)GetLocalHeroUpvalue);   // sub_706070 (0x6F8DE2)
+    RegisterWorldBuiltin(globalPair, "GetGameOwningHeroFromGameWorld", (int)impl, (int)GetGameOwningHeroFromGameWorld, (int)GetLocalHeroUpvalue);   // sub_706070 (0x6F8DF6)
+    RegisterWorldBuiltin(globalPair, "GetDog", (int)impl, (int)GetDog, (int)GetDogUpvalue);   // sub_7060E0 (0x6F8E0A)
+    RegisterWorldBuiltin(globalPair, "GetLocalHeroDog", (int)impl, (int)GetLocalHeroDog, (int)GetLocalHeroUpvalue);   // sub_706070 (0x6F8E1E)
+    RegisterWorldBuiltin(globalPair, "GetRemoteHeroDog", (int)impl, (int)GetRemoteHeroDog, (int)GetLocalHeroUpvalue);   // sub_706070 (0x6F8E32)
+    RegisterWorldBuiltin(globalPair, "GetBreadcrumbEntity", (int)impl, (int)GetBreadcrumbEntity, (int)GetLocalHeroUpvalue);   // sub_706070 (0x6F8E46)
+    RegisterWorldBuiltin(globalPair, "GetEntityWithEditorID", (int)impl, (int)GetEntityWithEditorID, (int)GetEntityWithEditorIDUpvalue);   // sub_706150 (0x6F8E5A)
+    RegisterWorldBuiltin(globalPair, "GetLandscapeHeightAt", (int)impl, (int)GetLandscapeHeightAt, (int)GetLandscapeHeightAtUpvalue);   // sub_7061C0 (0x6F8E6E)
+    RegisterWorldBuiltin(globalPair, "GetWaterDepthAt", (int)impl, (int)GetWaterDepthAt, (int)GetLandscapeHeightAtUpvalue);   // sub_7061C0 (0x6F8E82)
+    RegisterWorldBuiltin(globalPair, "SetCombatRegister", (int)impl, (int)SetCombatRegister, (int)SetCombatRegisterUpvalue);   // sub_708DF0 (0x6F8E96)
+    RegisterWorldBuiltin(globalPair, "SetXPBonusTable", (int)impl, (int)SetXPBonusTable, (int)SetCombatRegisterUpvalue);   // sub_708DF0 (0x6F8EAA)
+    RegisterWorldBuiltin(globalPair, "FNVHash", (int)impl, (int)FNVHash, (int)FNVHashUpvalue);   // sub_706230 (0x6F8EBE)
+    RegisterWorldBuiltin(globalPair, "IsLoadedFromSaveGame", (int)impl, (int)IsLoadedFromSaveGame, (int)IsMultiplayerGameUpvalue);   // inline block (maker sub_703850, 0x6F8EFB)
+    RegisterWorldBuiltin(globalPair, "IsMultiplayerGame", (int)impl, (int)IsMultiplayerGame, (int)IsMultiplayerGameUpvalue);   // sub_705AC0 (0x6F8F36)
+    RegisterWorldBuiltin(globalPair, "IsDemoModeActive", (int)impl, (int)IsDemoModeActive, (int)IsDemoModeActiveUpvalue);   // inline block (maker sub_704150, 0x6F8F73)
+    RegisterWorldBuiltin(globalPair, "IsDistanceBetweenThingsUnder", (int)impl, (int)IsDistanceBetweenThingsUnder, (int)IsDistanceBetweenThingsUnderUpvalue);   // sub_706310 (0x6F8FAE)
+    RegisterWorldBuiltin(globalPair, "IsDistanceBetweenThingsOver", (int)impl, (int)IsDistanceBetweenThingsOver, (int)IsDistanceBetweenThingsUnderUpvalue);   // sub_706310 (0x6F8FC2)
+    RegisterWorldBuiltin(globalPair, "IsDistanceBetweenThingAndPositionUnder", (int)impl, (int)IsDistanceBetweenThingAndPositionUnder, (int)IsDistanceBetweenThingAndPositionUnderUpvalue);   // sub_706380 (0x6F8FD6)
+    RegisterWorldBuiltin(globalPair, "IsDistanceBetweenThingAndPositionUnder2D", (int)impl, (int)IsDistanceBetweenThingAndPositionUnder2D, (int)IsDistanceBetweenThingAndPositionUnderUpvalue);   // sub_706380 (0x6F8FEA)
+    RegisterWorldBuiltin(globalPair, "IsDistanceBetweenThingAndPositionOver", (int)impl, (int)IsDistanceBetweenThingAndPositionOver, (int)IsDistanceBetweenThingAndPositionUnderUpvalue);   // sub_706380 (0x6F8FFE)
+    RegisterWorldBuiltin(globalPair, "GetSquaredDistanceBetweenEntities", (int)impl, (int)GetSquaredDistanceBetweenEntities, (int)GetSquaredDistanceBetweenEntitiesUpvalue);   // sub_7063F0 (0x6F9012)
+    RegisterWorldBuiltin(globalPair, "GetDistanceBetweenEntities", (int)impl, (int)GetDistanceBetweenEntities, (int)GetSquaredDistanceBetweenEntitiesUpvalue);   // sub_7063F0 (0x6F9026)
+    RegisterWorldBuiltin(globalPair, "GetDistanceBetweenEntities2D", (int)impl, (int)GetDistanceBetweenEntities2D, (int)GetSquaredDistanceBetweenEntitiesUpvalue);   // sub_7063F0 (0x6F903A)
+    RegisterWorldBuiltin(globalPair, "GetSquaredDistanceBetweenEntityAndPosition", (int)impl, (int)GetSquaredDistanceBetweenEntityAndPosition, (int)GetSquaredDistanceBetweenEntityAndPositionUpvalue);   // sub_706460 (0x6F904E)
+    RegisterWorldBuiltin(globalPair, "GetDistanceBetweenEntityAndPosition", (int)impl, (int)GetDistanceBetweenEntityAndPosition, (int)GetSquaredDistanceBetweenEntityAndPositionUpvalue);   // sub_706460 (0x6F9062)
+    RegisterWorldBuiltin(globalPair, "GetDistanceBetweenEntityAndPosition2D", (int)impl, (int)GetDistanceBetweenEntityAndPosition2D, (int)GetSquaredDistanceBetweenEntityAndPositionUpvalue);   // sub_706460 (0x6F9076)
+    RegisterWorldBuiltin(globalPair, "GetSquaredDistanceBetweenPositions", (int)impl, (int)GetSquaredDistanceBetweenPositions, (int)GetSquaredDistanceBetweenPositionsUpvalue);   // inline block (maker sub_7043D0, 0x6F90B7)
+    RegisterWorldBuiltin(globalPair, "GetDistanceBetweenPositions", (int)impl, (int)GetDistanceBetweenPositions, (int)GetSquaredDistanceBetweenPositionsUpvalue);   // inline block (maker sub_7043D0, 0x6F911D)
+    RegisterWorldBuiltin(globalPair, "GetDistanceBetweenPositions2D", (int)impl, (int)GetDistanceBetweenPositions2D, (int)GetSquaredDistanceBetweenPositionsUpvalue);   // inline block (maker sub_7043D0, 0x6F917F)
+    RegisterWorldBuiltin(globalPair, "IsEntityWithinDistanceOfLODCentre", (int)impl, (int)IsEntityWithinDistanceOfLODCentre, (int)IsEntityWithinDistanceOfLODCentreUpvalue);   // sub_706540 (0x6F91BA)
+    RegisterWorldBuiltin(globalPair, "GetSquaredDistanceBetweenEntityAndLODCentre", (int)impl, (int)GetSquaredDistanceBetweenEntityAndLODCentre, (int)GetSquaredDistanceBetweenEntityAndLODCentreUpvalue);   // sub_7065B0 (0x6F91CE)
+    RegisterWorldBuiltin(globalPair, "GetSquaredDistanceBetweenPositionAndLODCentre", (int)impl, (int)GetSquaredDistanceBetweenPositionAndLODCentre, (int)GetSquaredDistanceBetweenPositionAndLODCentreUpvalue);   // sub_706620 (0x6F91E2)
+    RegisterWorldBuiltin(globalPair, "IsItSafeToTeleportToPos", (int)impl, (int)IsItSafeToTeleportToPos, (int)IsItSafeToTeleportToPosUpvalue);   // sub_706690 (0x6F91F6)
+    RegisterWorldBuiltin(globalPair, "IsLineOfSightBetweenPositions", (int)impl, (int)IsLineOfSightBetweenPositions, (int)IsLineOfSightBetweenPositionsUpvalue);   // sub_706700 (0x6F920A)
+    RegisterWorldBuiltin(globalPair, "IsThingAlmostFacingThing", (int)impl, (int)IsThingAlmostFacingThing, (int)IsDistanceBetweenThingsUnderUpvalue);   // sub_706310 (0x6F921E)
+    RegisterWorldBuiltin(globalPair, "IsThingAlmostFacingPosition", (int)impl, (int)IsThingAlmostFacingPosition, (int)IsDistanceBetweenThingAndPositionUnderUpvalue);   // sub_706380 (0x6F9232)
+    RegisterWorldBuiltin(globalPair, "IsThingAlmostFacingDirection", (int)impl, (int)IsThingAlmostFacingDirection, (int)IsDistanceBetweenThingAndPositionUnderUpvalue);   // sub_706380 (0x6F9246)
+    RegisterWorldBuiltin(globalPair, "Lerp", (int)impl, (int)Lerp, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F925A)
+    RegisterWorldBuiltin(globalPair, "IsEntityHandle", (int)impl, (int)IsEntityHandle, (int)DrawTextUpvalue);   // sub_700350 (0x6F926E)
+    RegisterWorldBuiltin(globalPair, "LoadFileAsString", (int)impl, (int)LoadFileAsString, (int)LoadFileAsStringUpvalue);   // sub_708E60 (0x6F9282)
+    RegisterWorldBuiltin(globalPair, "ReloadGDB", (int)impl, (int)ReloadGDB, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F9296)
+    RegisterWorldBuiltin(globalPair, "StartPVPGame", (int)impl, (int)StartPVPGame, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F92AA)
+    RegisterWorldBuiltin(globalPair, "LeavePVPGame", (int)impl, (int)LeavePVPGame, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F92BE)
+    // ---- the subtables (0x6F92C3 - 0x6F94B2) ----
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&timingPair, "Timing");   // sub_67C2B0 (0x6F92D1)
+    RegisterWorldBuiltin(timingPair, "GetTickRate", (int)impl, (int)GetTickRate, (int)GetTickRateUpvalue);   // sub_706770 (0x6F92E5)
+    EngineLuaRegisterIntGet(timingPair, "GetWorldFrame", (void *)CGuiMaybeCoreValue);   // sub_618590 (0x6F92F8 -- pushes 0x659320, not the j_CGuiMaybeCoreValue thunk)
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&aiManagerPair, "AIManagerCFunctions");   // sub_67C2B0 (0x6F930B)
+    RegisterWorldBuiltin(aiManagerPair, "GetBehaviourGroups", (int)impl, (int)GetBehaviourGroups, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F931F)
+    RegisterWorldBuiltin(aiManagerPair, "SetupUpdateZones", (int)impl, (int)SetupUpdateZones, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F9333)
+    RegisterWorldBuiltin(aiManagerPair, "IsEntityToCallFunction", (int)impl, (int)IsEntityToCallFunction, (int)IsEntityToCallFunctionUpvalue);   // sub_7067E0 (0x6F9347)
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&cameraManagerPair, GetSlotString(&g_slot_1DCA570));   // sub_67C2B0 (0x6F935E -- the name via the sub_856C20 / g_slot_1DCA570 slot)
+    RegisterWorldBuiltin(cameraManagerPair, "ActivateCamera", (int)impl, (int)ActivateCamera, (int)DrawTextUpvalue);   // sub_700350 (0x6F9376)
+    RegisterWorldBuiltin(cameraManagerPair, "GetCurrentCamera", (int)impl, (int)GetCurrentCamera, (int)GetCurrentCameraUpvalue);   // sub_708ED0 (0x6F938A)
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&loggingPair, "Logging");   // sub_67C2B0 (0x6F939D)
+    RegisterWorldBuiltin(loggingPair, "LogAIBehaviourEvent", (int)impl, (int)LogAIBehaviourEvent, (int)LogAIBehaviourEventUpvalue);   // sub_708F40 (0x6F93B1)
+    RegisterWorldBuiltin(loggingPair, "LogEvent", (int)impl, (int)LogEvent, (int)LogEventUpvalue);   // sub_706850 (0x6F93C5)
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&scriptFunctionPair, "ScriptFunction");   // sub_67C2B0 (0x6F93D8)
+    RegisterWorldBuiltin(scriptFunctionPair, "PutEntityInLimbo", (int)impl, (int)PutEntityInLimbo, (int)PutEntityInLimboUpvalue);   // sub_7068C0 (0x6F93EC)
+    RegisterWorldBuiltin(scriptFunctionPair, "CreateEntityFromLimbo", (int)impl, (int)CreateEntityFromLimbo, (int)CreateEntityFromLimboUpvalue);   // sub_706930 (0x6F9400)
+    RegisterWorldBuiltin(scriptFunctionPair, "IsEntityUnloaded", (int)impl, (int)IsEntityUnloaded, (int)IsEntityUnloadedUpvalue);   // sub_7069A0 (0x6F9414)
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&textPair, "Text");   // sub_67C2B0 (0x6F9427)
+    RegisterWorldBuiltin(textPair, "IsTagValid", (int)impl, (int)IsTagValid, (int)IsTagValidUpvalue);   // sub_706A10 (0x6F943B)
+    RegisterWorldBuiltin(textPair, "IsTagValidGroup", (int)impl, (int)IsTagValidGroup, (int)IsTagValidUpvalue);   // sub_706A10 (0x6F944F)
+    RegisterWorldBuiltin(textPair, "GetNumberOfLinesInTextGroup", (int)impl, (int)GetNumberOfLinesInTextGroup, (int)GetNumberOfLinesInTextGroupUpvalue);   // sub_706A80 (0x6F9463)
+    RegisterWorldBuiltin(textPair, "FormatTextTagHash", (int)impl, (int)FormatTextTagHash, (int)DrawTextUpvalue);   // sub_700350 (0x6F9477)
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&questTrackerPair, "QuestTracker");   // sub_67C2B0 (0x6F948A)
+    RegisterWorldBuiltin(questTrackerPair, "IsToStartGameflow", (int)impl, (int)IsToStartGameflowBuiltin, (int)IsMultiplayerGameUpvalue);   // sub_705AC0 (0x6F949E)
+    RegisterWorldBuiltin(questTrackerPair, "SetStartupGameflowPosition", (int)impl, (int)SetStartupGameflowPosition, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F94B2)
+
+    // ---- the epilogue: release the nine pairs (0x6F94B7 - 0x6F967F) ----
+    // (each release is the ctrl block's own InterlockedDecrement / dispatch /
+    // LHFree -- ReleaseLookupCtrl; the original merged each pair's zeroing
+    // into the NEXT block's prologue, which is not reproduced)
+    ReleaseLookupCtrl(questTrackerPair[1]);
+    questTrackerPair[0] = 0;
+    questTrackerPair[1] = 0;
+
+    ReleaseLookupCtrl(textPair[1]);
+    textPair[0] = 0;
+    textPair[1] = 0;
+
+    ReleaseLookupCtrl(scriptFunctionPair[1]);
+    scriptFunctionPair[0] = 0;
+    scriptFunctionPair[1] = 0;
+
+    ReleaseLookupCtrl(loggingPair[1]);
+    loggingPair[0] = 0;
+    loggingPair[1] = 0;
+
+    ReleaseLookupCtrl(cameraManagerPair[1]);
+    cameraManagerPair[0] = 0;
+    cameraManagerPair[1] = 0;
+
+    ReleaseLookupCtrl(aiManagerPair[1]);
+    aiManagerPair[0] = 0;
+    aiManagerPair[1] = 0;
+
+    ReleaseLookupCtrl(timingPair[1]);
+    timingPair[0] = 0;
+    timingPair[1] = 0;
+
+    ReleaseLookupCtrl(globalPair[1]);
+    globalPair[0] = 0;
+    globalPair[1] = 0;
+
+    // the Debug pair: never zeroed -- its ctrl release result is the return
+    // value (the original's final InterlockedDecrement / LHFree eax; the
+    // caller discards it, and LHFree is void in this build).
+    {
+        int result = debugPair[1];
+        if (result != 0)
+        {
+            result = InterlockedDecrement((volatile LONG *)debugPair[1]);
+            if (result == 0)
+            {
+                DWORD *b = (DWORD *)debugPair[1];
+                ((void (*)(DWORD))b[1])(b[2]);
+                LHFree(b);
+            }
+        }
+        return result;
+    }
+}
+
+// ---- the CLuaManagerImplRegisterGdb pieces --------------------------------
+//  The four "GDB"-table builtin targets and the two upvalue marshallers they
+//  are registered with.  As with the 110 world/entity builtins above, the
+//  registration machinery is real and the bodies are documented no-op stubs
+//  (each keeps its IDA address and Lua name), except GdbGetHashFromString
+//  whose body is small and self-contained and is implemented.
+
+// EngineLuaFnUpvalue (0x67B940 - 0x67B96F) -- the upvalue marshaller
+// sub_67C6E0 hands KoreRegisterBuiltinClosure for GetRecord /
+// RecordExists / RecordExistsInGlobalDatabase: resolve the upvalue's value
+// cell over the closure context (the cell at *(ctx+0x20) - 8), read its
+// {tag, data} pair (data+0x10 / data+0xC) and -- for tag 7 dispatch
+// data's vt[1] (+4), for tag 2 vt[0], else the null pointer -- run the
+// resolved function pointer.  No-op stub (the VM value-cell chain is out
+// of scope here).
+static int EngineLuaFnUpvalue(void *ctx) { (void)ctx; return 0; }
+
+// EngineLuaHashFnUpvalue (0xE61A60 - 0xE61AB0) -- the same shape for
+// GetHashFromString, except the resolved pointer (the value cell's
+// data word, or MEMORY[0] for an unknown tag) is run through
+// sub_E61210(fn, ctx, 1) -- the value-marshalling thunk, [remaining stub].
+// No-op stub.
+static int EngineLuaHashFnUpvalue(void *ctx) { (void)ctx; return 0; }
+
+// GdbGetRecord (0xE60730 - 0xE6087A) -- the "GetRecord" GDB builtin: over
+// the closure's argument cell, format the record name (KoreFormatValue /
+// sub_85F340), look it up through the sub_85F370 / sub_85F310 / sub_85F410
+// record-chain and push the result (sub_6E7C90).  Out of scope (the record
+// chain helpers are VM-internal): no-op stub.
+static int GdbGetRecord(void *ctx) { (void)ctx; return 0; }
+
+// GdbRecordExists (0xE5FC40 - 0xE5FD98) -- the "RecordExists" GDB builtin:
+// the tag-2 path tests the record ID through sub_1A197C0, the tag-4 path
+// formats the name and tests it through the SpeechBankPrefixTest /
+// sub_1A196B0 chain, pushing the boolean.  Out of scope: no-op stub.
+static int GdbRecordExists(void *ctx) { (void)ctx; return 0; }
+
+// GdbRecordExistsInGlobalDatabase (0xE5FDA0 - 0xE5FE4E) -- the
+// "RecordExistsInGlobalDatabase" GDB builtin: the tag-2 path tests the
+// record ID through sub_1A19700 (the global-database variant), else pushes
+// 0.  Out of scope: no-op stub.
+static int GdbRecordExistsInGlobalDatabase(void *ctx) { (void)ctx; return 0; }
+
+// GdbGetHashFromString (0xE5FE50 - 0xE5FE7F) -- the "GetHashFromString"
+// GDB builtin: the FNV-1a 32-bit hash (the 0x811C9DC5 offset basis, the
+// 16777619 prime -- h = c ^ (prime * h) per byte) over the shared slot's
+// string, written to *out; returns out (the original's eax).
+static int GdbGetHashFromString(int *out, F3SharedBuffer **slot)
+{
+    unsigned int hash = 0x811C9DC5u;
+    const char  *s    = GetSlotString(slot);
+    for (; *s != 0; ++s)
+        hash = (unsigned char)*s ^ (16777619u * hash);
+    *out = (int)hash;
+    return (int)(size_t)out;
+}
+
+// ----------------------------------------------------------------
+//  RegisterFnBuiltin -- the shared registration body
+// ----------------------------------------------------------------
+//  The original registers the GDB builtins through two 124-byte helpers:
+//  sub_67C6E0 (0x67C6E0 - 0x67C75C -- the shared table-pair registration
+//  helper, used by ~140 call sites across the sibling register passes) for
+//  GetRecord / RecordExists / RecordExistsInGlobalDatabase with the
+//  EngineLuaFnUpvalue maker, and sub_E62660 (0xE62660 - 0xE626DC -- the
+//  hash variant, used only here) for GetHashFromString with the
+//  EngineLuaHashFnUpvalue maker.  The two bodies are byte-shape clones
+//  differing only in which maker they embed, so -- following the
+//  RegisterWorldBuiltin precedent above -- they collapse into this one
+//  function; each call site supplies its own maker pointer.
+//
+//  The body (verified against sub_67C6E0 / sub_E62660): value = pair[0]
+//  (the {value, ctrl} context pair; bail when null) -- the value-stack
+//  buffer object; cursor = buffer[+0x1C]; fetch the builtin's value cell
+//  over the module's +0xCC global pair (KoreGlobalGetByIntPair, sub_5DF650)
+//  into the cursor and advance the cursor by 8; take the 4-byte value-array
+//  slot (KoreValueArraySlot, sub_5DC450) and store the builtin target fn
+//  (the single-word slot -- the difference from the 8-byte {impl, fn}
+//  RegisterWorldBuiltin slot); install the builtin closure with the upvalue
+//  (KoreRegisterBuiltinClosure, sub_5FD310, 1 upvalue); store the name
+//  (EngineLuaStoreGlobalName, sub_67C540) and the builtin name
+//  (KoreRegisterBuiltinName, sub_4076D0, -2); roll the cursor back; return
+//  pair[0] (every caller discards it).
+//
+// [NOT byte-identical] -- the collapsed reconstruction of the two clones;
+// the original's helper stores the target through memcpy_s and rolls the
+// cursor back with `sub [esi+1Ch], 8`.
+static int RegisterFnBuiltin(int *pair, const char *name, int fn, int maker)
+{
+    int value = pair[0];
+    if (value != 0)
+    {
+        int *table = *(int **)value;          // the value-stack buffer object
+        int  cursor = *(int *)(table + 0x1C);
+        KoreGlobalGetByIntPair((int)table, (int)*(int **)table + 204,
+                               pair[1], (int *)cursor);                    // sub_5DF650
+        *(int *)(table + 0x1C) = cursor + 8;
+        int *slot = (int *)KoreValueArraySlot(table, 4);                   // sub_5DC450
+        slot[0] = fn;
+        KoreRegisterBuiltinClosure((int)table, maker, 1);                  // sub_5FD310
+        EngineLuaStoreGlobalName((DWORD *)pair, (DWORD *)table, name);     // sub_67C540
+        KoreRegisterBuiltinName((int)table, -2, name);                     // sub_4076D0
+        *(int *)(table + 0x1C) = cursor;                                   // roll back
+    }
+    return value;
+}
+
+//  CLuaManagerImplRegisterGdb  (0xE60EB0 - 0xE60FA8)  -- the "GDB" table
+//  registration pass of the serialise run.  Builds the module's global pair
+//  (EngineLuaGlobalTable, sub_67C390), ensures the "GDB" subtable pair over
+//  it (EngineLuaEnsureTable, sub_67C2B0) and registers its four builtins
+//  (RegisterFnBuiltin: "GetRecord" / "RecordExists" /
+//  "RecordExistsInGlobalDatabase" over the EngineLuaFnUpvalue maker and
+//  "GetHashFromString" over the EngineLuaHashFnUpvalue maker), then
+//  releases the two pairs.  cdecl, one stack argument (the impl's +0 word =
+//  the Lua module); sole caller CLuaManagerImplInitialiseSerialise
+//  (0x6F969E).
+//
+//  int CLuaManagerImplRegisterGdb(int luaModule)
+//
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// EngineLuaGlobalTable / EngineLuaEnsureTable / RegisterFnBuiltin /
+// ReleaseLookupCtrl / InterlockedDecrement / LHFree), it refs the high-VA
+// .rdata name strings ("GDB" / "GetRecord" / "RecordExists" /
+// "RecordExistsInGlobalDatabase" / "GetHashFromString") and the builtin
+// target / maker addresses, and the original's ___security_cookie /
+// __security_check_cookie prologue is not reproduced.
+//
+// The original keeps the two pairs as adjacent stack locals (the GDB pair at
+// var_14 / var_10, the global pair at var_C / var_8) and releases them in
+// the order GDB / global: each release is the ctrl word's InterlockedDecrement
+// and -- at zero -- the value block's release callback (block+4) dispatched
+// with its context (block+8) and the block LHFree'd (ReleaseLookupCtrl);
+// the GDB pair is zeroed after its release and the global pair's ctrl
+// supplies the return value (the caller discards it).
+static int CLuaManagerImplRegisterGdb(int luaModule)
+{
+    int gdbPair[2];      // var_14 / var_10: the "GDB" subtable {value, ctrl} pair
+    int globalPair[2];   // var_C  / var_8:  the module-global {value, ctrl} pair
+
+    EngineLuaGlobalTable(globalPair, luaModule);                                // sub_67C390 (0xE60EC9)
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)gdbPair, "GDB");         // sub_67C2B0 (0xE60EDF)
+
+    RegisterFnBuiltin(gdbPair, "GetRecord", (int)GdbGetRecord, (int)EngineLuaFnUpvalue);                      // sub_67C6E0 (0xE60EF2)
+    RegisterFnBuiltin(gdbPair, "RecordExists", (int)GdbRecordExists, (int)EngineLuaFnUpvalue);                // sub_67C6E0 (0xE60F05)
+    RegisterFnBuiltin(gdbPair, "RecordExistsInGlobalDatabase", (int)GdbRecordExistsInGlobalDatabase, (int)EngineLuaFnUpvalue);  // sub_67C6E0 (0xE60F18)
+    RegisterFnBuiltin(gdbPair, "GetHashFromString", (int)GdbGetHashFromString, (int)EngineLuaHashFnUpvalue);  // sub_E62660 (0xE60F2B)
+
+    // ---- the epilogue: release the two pairs (0xE60F30 - 0xE60F95) ----
+    ReleaseLookupCtrl((DWORD)gdbPair[1]);       // the GDB pair (block = the ctrl word)
+    gdbPair[0] = 0;
+    gdbPair[1] = 0;
+
+    // the global pair: never zeroed -- its ctrl release result is the return
+    // value (the original's final InterlockedDecrement / LHFree eax; the
+    // caller discards it, and LHFree is void in this build).
+    {
+        int result = globalPair[1];
+        if (result != 0)
+        {
+            result = InterlockedDecrement((volatile LONG *)globalPair[1]);
+            if (result == 0)
+            {
+                DWORD *b = (DWORD *)globalPair[1];
+                ((void (*)(DWORD))b[1])(b[2]);
+                LHFree(b);
+            }
+        }
+        return result;
+    }
+}
+
+// ----------------------------------------------------------------
+//  CLuaManagerImplRegisterVector2 -- the CTypes metatable family
+// ----------------------------------------------------------------
+//  Forward declarations for the pieces defined further down this file.
+static int    KorePushEmptyTable(int mod, int a2, int a3);                        // sub_5DEC20 (0x5DEC20 - 0x5DEC4D)
+static int    KoreLookupSlotByIndex(int mod, int a2);                             // sub_5E18A0 (0x5E18A0 - 0x5E18F3)
+static void   KoreBuiltinValueCtrlBlock(DWORD *buffer, const char *name, DWORD *temp, DWORD newCellBase, DWORD tag);   // sub_67C090 (0x67C090 - 0x67C104)
+
+// ----------------------------------------------------------------
+//  The CTypes type-table chain (sub_628820 / sub_61A2A0 / sub_6F0230 /
+//  sub_6EF3E0) -- how a register pass selects one of the engine's five
+//  serialised C types (CI32Vector2 / CVector3 / CVector4 / C2DBoxI /
+//  COrientation) and pushes its metatable onto the module value stack.
+// ----------------------------------------------------------------
+
+// GetGameEngine is declared in engine/gameengine.h, which this translation
+// unit does not include; the compatible prototype keeps the type chain local.
+void *GetGameEngine(void);
+
+// CGameEngineGetSerialiseTypesOwner (0x61A2A0 - 0x61A2A7) -- the game engine's
+// +0xC0 word (the object that owns the serialise type tables).  thiscall, one
+// argument (the engine); 7 bytes in the original (`mov eax,[ecx+0C0h]; retn`).
+static void *CGameEngineGetSerialiseTypesOwner(void *obj)
+{
+    return ((void **)obj)[48];
+}
+
+// EngineLuaSerialiseTypePush (0x6EF3E0 - 0x6EF4F1) -- select serialise type
+// `kind` out of the type table and push its metatable cell.  thiscall (the
+// type-table object in ECX) + two stack arguments (the kind, the module).
+// Kinds above 0x13 push an empty {0, tag 0} cell (the cursor steps 8 with the
+// tag word zeroed).  Otherwise the table slot at +0x274 + 4*kind is read; a
+// -2 sentinel means "not built yet": an empty table is pushed (KorePushEmptyTable,
+// sub_5DEC20), the pushed cell is duplicated down one cell, it is named
+// "__index" (KoreRegisterBuiltinName, sub_4076D0, -2), the slot is resolved
+// (KoreLookupSlotByIndex, sub_5E18A0, 0xFFFFD8F0) and cached back into the
+// table.  Finally the module global pair (the module's +0xCC cell) is fetched
+// through the slot (KoreGlobalGetByIntPair, sub_5DF650) over the cursor and
+// the cursor advances 8.
+static int EngineLuaSerialiseTypePush(int *types, int kind, int luaModule)
+{
+    int *buffer = (int *)luaModule;
+    if (kind > 0x13)
+    {
+        int *cursor = (int *)buffer[7];
+        cursor[1] = 0;
+        buffer[7] = (int)((char *)cursor + 8);
+        return (int)cursor;
+    }
+
+    int slot = types[157 + kind];
+    if (slot == -2)
+    {
+        KorePushEmptyTable(luaModule, 0, 0);                          // sub_5DEC20
+        int *cursor = (int *)buffer[7];
+        cursor[0] = cursor[-2];                                       // duplicate the pushed cell
+        cursor[1] = cursor[-1];
+        buffer[7] = (int)((char *)cursor + 8);
+        KoreRegisterBuiltinName(luaModule, -2, "__index");            // sub_4076D0
+        slot = KoreLookupSlotByIndex(luaModule, 0xFFFFD8F0);          // sub_5E18A0
+        types[157 + kind] = slot;
+    }
+
+    int *cursor = (int *)buffer[7];
+    KoreGlobalGetByIntPair(luaModule, buffer[0] + 204, slot, cursor);
+    buffer[7] = (int)((char *)cursor + 8);
+    return (int)cursor;
+}
+
+// SerialiseTypesOwnerTableRef (0x6F0230 - 0x6F0238) -- the tail thunk the type
+// chain goes through: ECX = the +0xC0 owner object, so the type table is
+// owner[+4] (`mov ecx,[ecx+4]; jmp sub_6EF3E0`, 8 bytes in the original).
+static int SerialiseTypesOwnerTableRef(void *owner, int kind, int luaModule)
+{
+    return EngineLuaSerialiseTypePush((int *)*(int **)owner, kind, luaModule);
+}
+
+// EngineLuaSelectSerialiseType (0x628820 - 0x62883E) -- the register-pass
+// entry point: fetch the engine, take its +0xC0 serialise-types owner and run
+// the sub_6F0230 thunk over the requested kind.  cdecl, two stack arguments
+// (the kind, the module); 93 callers across the register passes.
+static int EngineLuaSelectSerialiseType(int kind, int luaModule)
+{
+    void *owner = CGameEngineGetSerialiseTypesOwner(GetGameEngine());
+    return SerialiseTypesOwnerTableRef(owner, kind, luaModule);
+}
+
+// ----------------------------------------------------------------
+//  EngineLuaRegisterPersistFunctions (sub_67BF50)
+// ----------------------------------------------------------------
+//  The per-type "__persist" registration: name the module's
+//  "CTypesSerialiseFunctions" builtin (KoreRegisterBuiltinName2, sub_407760),
+//  and -- when the pushed cell is live (>= the value-stack base and tagged 5
+//  or 12) -- intern the "<Type>Persist" name over the new cell, run the
+//  builtin string op over the {name, tag} pair, stamp the resulting string
+//  cell, shift the two top cells down, push the type's own metatable cell over
+//  the metatable pair's context (KoreGlobalGetByIntPair, sub_5DF650, over the
+//  module's +0xCC cell), swap the two top cells and name the top one
+//  "__persist" (KoreRegisterBuiltinName, sub_4076D0, -2).  On the fail path
+//  the cursor is simply rolled back 8.  cdecl, three stack arguments (the
+//  module, the metatable {value, ctrl} pair, the persist name); 19 callers
+//  (one per type in each of the register passes).
+//
+//  The cell shuffles are transcribed instruction for instruction (the
+//  original reads every word before writing any of them), so the ordering
+//  below is load-bearing.
+static int EngineLuaRegisterPersistFunctions(int luaModule, int *metatablePair, const char *persistName)
+{
+    int *buffer = (int *)luaModule;
+    KoreRegisterBuiltinName2(luaModule, "CTypesSerialiseFunctions");             // sub_407760
+
+    int  cursor = buffer[7];
+    int *cell   = (int *)((char *)cursor - 8);
+    if ((unsigned int)((char *)cursor - 8) < (unsigned int)buffer[8]
+        || (cell[1] != 5 && cell[1] != 12))
+    {
+        buffer[7] = cursor - 8;                                                  // the fail path: roll back 8
+        return cursor - 8;
+    }
+
+    int  value = cell[0];
+    int  tag   = cell[1];
+
+    // the "<Type>Persist" name cell (the cursor already sits above it)
+    int *nameCell = (int *)cursor;
+    if (persistName != NULL)
+        (void)KoreAppendString(luaModule, persistName, (int)strlen(persistName)); // sub_407070
+    else
+    {
+        nameCell[1] = 0;
+        buffer[7] = cursor + 8;
+    }
+
+    // the builtin string op over the {name, tag} pair, then the result cell
+    int a4 = nameCell[0];
+    int a5 = nameCell[1];
+    int string = KoreBuiltinStringOp(luaModule, value, tag, a4, a5);             // sub_5E4EE0
+    buffer[7] = cursor;
+    nameCell[0] = string;
+    nameCell[1] = a4;                                                            // the original's leftover edx
+    buffer[7] = cursor + 8;
+
+    // the two-cell down-shift (p[-4..-3] <- p[-2..-1], p[-2..-1] <- p[0..1])
+    // and the cursor step back
+    int *p = (int *)buffer[7];
+    int w0 = p[-2];
+    int w1 = p[-1];
+    p[-4] = w0;
+    p[-3] = w1;
+    int w2 = p[0];
+    int w3 = p[1];
+    p[-2] = w2;
+    p[-1] = w3;
+    buffer[7] = (int)((char *)p - 8);
+
+    // the type's own metatable cell over the pair's context
+    if (metatablePair[0] != 0)
+    {
+        int *out = (int *)buffer[7];
+        (void)KoreGlobalGetByIntPair(luaModule, buffer[0] + 204, ((int *)metatablePair[0])[1], out);
+        buffer[7] = (int)((char *)out + 8);
+    }
+
+    // the final two-cell swap, then the "__persist" name
+    int *q = (int *)buffer[7];
+    int x0 = q[-4];
+    int x1 = q[-3];
+    int x2 = q[-2];
+    int x3 = q[-1];
+    q[-2] = x0;
+    q[-1] = x1;
+    q[-4] = x2;
+    q[-3] = x3;
+    buffer[7] = (int)q;
+    KoreRegisterBuiltinName(luaModule, -2, "__persist");                         // sub_4076D0
+    return (int)q;
+}
+
+// ----------------------------------------------------------------
+//  The 28 metatable thunks (the closure upvalue makers)
+// ----------------------------------------------------------------
+//  Every registration above goes through one of the 28 124-byte registration
+//  helpers (sub_62F580 / sub_62F600 / ... / sub_62EE50) plus the shared
+//  sub_67C6E0 (RegisterFnBuiltin, already collapsed above).  All 29 bodies are
+//  byte-shape clones -- `this` is the metatable {value, ctrl} pair, the
+//  cursor is fetched over the buffer object's +0xCC global pair, the 4-byte
+//  value-array slot takes the builtin target, the closure is installed with
+//  the maker, and the name is stored twice -- differing only in WHICH maker
+//  they push, so -- following the RegisterWorldBuiltin / RegisterFnBuiltin
+//  precedent -- they all collapse into RegisterFnBuiltin with the maker as an
+//  argument.
+//
+//  Each maker resolves the metatable object's vtable slot (slot +4 for the
+//  tag-7 wrapper, slot +0 for the tag-2 object, null otherwise), pulls `self`
+//  through sub_62D700 and runs the method; the result is pushed back as a
+//  value cell.  The VM value-cell chain is out of scope for this pass, so
+//  each is a documented no-op stub keeping its IDA address.
+
+// ---- the thunks that resolve vt[+4] / vt[+0] and push a numeric cell ----
+// CI32Vector2GetThunk (0x62E4A0 - 0x62E4F8) -- the CI32Vector2 "GetX" / "GetY" thunk: the resolved method's
+// integer result is pushed as an 8-byte {value, tag 3} float cell; returns 1.  No-op stub.
+static int CI32Vector2GetThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3GetThunk (0x62E500 - 0x62E55A) -- the CVector3 zero-arg getter thunk ("GetX" / "GetY" / "GetZ" / "GetLength" / ...):
+// the resolved method's float result is pushed as a {value, tag 3} cell; returns 1.  No-op stub.
+static int Vector3GetThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3NormaliseThunk (0x62E5E0 - 0x62E63A) -- the CVector3 "Normalise" / "NormaliseXY" thunk (the same
+// {value, tag 3} float-cell push shape as Vector3GetThunk).  No-op stub.
+static int Vector3NormaliseThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3IsNonZeroThunk (0x62E640 - 0x62E691) -- the CVector3 "IsNonZero" thunk: the resolved method's byte
+// result is pushed as a 2-word {value, tag 1} cell; returns 1.  No-op stub.
+static int Vector3IsNonZeroThunk(void *buffer) { (void)buffer; return 0; }
+// Vector4GetThunk (0x62E6A0 - 0x62E6FA) -- the CVector4 zero-arg getter thunk ("GetX" / "GetY" / "GetZ" / "GetW"):
+// the {value, tag 3} float-cell push.  No-op stub.
+static int Vector4GetThunk(void *buffer) { (void)buffer; return 0; }
+// Box2DGetThunk (0x62E780 - 0x62E7DA) -- the C2DBoxI "GetTLX" / "GetTLY" / "GetBRX" / "GetBRY" thunk: the
+// {value, tag 3} float-cell push.  No-op stub.
+static int Box2DGetThunk(void *buffer) { (void)buffer; return 0; }
+
+// ---- the thunks that resolve vt[+16] / vt[+0] and hand off to a marshaller ----
+// CI32Vector2ToStringThunk (0x62FC00 - 0x62FC41) -- the CI32Vector2 "__tostring" thunk: the resolved
+// method's result goes through sub_62E980 (the value-marshalling thunk).  No-op stub.
+static int CI32Vector2ToStringThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3ToStringThunk (0x62FC50 - 0x62FC91) -- the CVector3 "__tostring" thunk (the sub_62E980 hand-off).  No-op stub.
+static int Vector3ToStringThunk(void *buffer) { (void)buffer; return 0; }
+// Vector4ToStringThunk (0x62FCA0 - 0x62FCE1) -- the CVector4 "__tostring" thunk (the sub_62E980 hand-off).  No-op stub.
+static int Vector4ToStringThunk(void *buffer) { (void)buffer; return 0; }
+// Box2DToStringThunk (0x62FCF0 - 0x62FD31) -- the C2DBoxI "__tostring" thunk (the sub_62E980 hand-off).  No-op stub.
+static int Box2DToStringThunk(void *buffer) { (void)buffer; return 0; }
+// OrientationToStringThunk (0x62FD40 - 0x62FD81) -- the COrientation "__tostring" thunk (the sub_62E980 hand-off).  No-op stub.
+static int OrientationToStringThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3AddSubThunk (0x62F0D0 - 0x62F111) -- the CVector3 "__add" / "__sub" / "GetCross" thunk: the
+// resolved method runs through sub_62DE60 with the extra argument 2.  No-op stub.
+static int Vector3AddSubThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3MulDivThunk (0x62F120 - 0x62F161) -- the CVector3 "__mul" / "__div" thunk (sub_62DEE0, extra arg 2).  No-op stub.
+static int Vector3MulDivThunk(void *buffer) { (void)buffer; return 0; }
+// Vector4AddSubThunk (0x62F3C0 - 0x62F401) -- the CVector4 "__add" / "__sub" thunk (sub_62E070, extra arg 2).  No-op stub.
+static int Vector4AddSubThunk(void *buffer) { (void)buffer; return 0; }
+// Vector4MulDivThunk (0x62F410 - 0x62F451) -- the CVector4 "__mul" / "__div" thunk (sub_62E0F0, extra arg 2).  No-op stub.
+static int Vector4MulDivThunk(void *buffer) { (void)buffer; return 0; }
+// OrientationGetThunk (0x62F4E0 - 0x62F521) -- the COrientation "GetForward" / "GetUp" / "GetRight" thunk
+// (sub_62E1B0, no extra argument).  No-op stub.
+static int OrientationGetThunk(void *buffer) { (void)buffer; return 0; }
+
+// ---- the "__viz" thunks: run the resolved method with the buffer as the
+// second argument (the null-vtable path calls MEMORY[0]) ----
+// CI32Vector2VizThunk (0x62DB00 - 0x62DB5E) -- the CI32Vector2 "__viz" thunk.  No-op stub.
+static int CI32Vector2VizThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3VizThunk (0x62DB60 - 0x62DBBE) -- the CVector3 "__viz" thunk.  No-op stub.
+static int Vector3VizThunk(void *buffer) { (void)buffer; return 0; }
+// Vector4VizThunk (0x62DBC0 - 0x62DC1E) -- the CVector4 "__viz" thunk.  No-op stub.
+static int Vector4VizThunk(void *buffer) { (void)buffer; return 0; }
+// Box2DVizThunk (0x62DC20 - 0x62DC7E) -- the C2DBoxI "__viz" thunk.  No-op stub.
+static int Box2DVizThunk(void *buffer) { (void)buffer; return 0; }
+// OrientationVizThunk (0x62DC80 - 0x62DCDE) -- the COrientation "__viz" thunk.  No-op stub.
+static int OrientationVizThunk(void *buffer) { (void)buffer; return 0; }
+
+// ---- the arithmetic / comparison thunks (the two-argument metatables) ----
+// Vector3SetThunk (0x62E560 - 0x62E5D8) -- the CVector3 "SetX" / "SetY" / "SetZ" thunk: the resolved
+// setter runs with the next stack cell's float argument (0.0 when the stack is
+// exhausted); returns 0.  No-op stub.
+static int Vector3SetThunk(void *buffer) { (void)buffer; return 0; }
+// Vector4SetThunk (0x62E700 - 0x62E778) -- the CVector4 "SetX" / "SetY" / "SetZ" / "SetW" thunk (the
+// same next-cell float-argument shape).  No-op stub.
+static int Vector4SetThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3EqThunk (0x62F170 - 0x62F1EF) -- the CVector3 "__eq" thunk: the resolved comparison runs with
+// the next stack cell's resolved slot, and its result is pushed as a {value,
+// tag 1} cell; returns 1.  No-op stub.
+static int Vector3EqThunk(void *buffer) { (void)buffer; return 0; }
+// Vector4EqThunk (0x62F460 - 0x62F4DF) -- the CVector4 "__eq" thunk (the same {value, tag 1} push).  No-op stub.
+static int Vector4EqThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3DotThunk (0x62F1F0 - 0x62F272) -- the CVector3 "GetDot" / "GetAngleTo" thunk: the resolved
+// method runs with the next stack cell's resolved slot and the result is pushed
+// as a {value, tag 3} float cell; returns 1.  No-op stub.
+static int Vector3DotThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3RotateThunk (0x62F280 - 0x62F314) -- the CVector3 "RotateAroundDirectionByAngle" thunk: the
+// resolved method runs with KoreGetNumberArg(buffer, 3) and the next cell's
+// resolved slot; returns 0.  No-op stub.
+static int Vector3RotateThunk(void *buffer) { (void)buffer; return 0; }
+// Vector3RotateTowardsThunk (0x62F320 - 0x62F3B2) -- the CVector3 "RotateTowardsXY" thunk (the
+// KoreGetNumberArg + next-cell shape, pushing a {value, tag 3} float cell);
+// returns 1.  No-op stub.
+static int Vector3RotateTowardsThunk(void *buffer) { (void)buffer; return 0; }
+
+// ----------------------------------------------------------------
+//  The 66 CTypes builtin bodies (the closure target pointers)
+// ----------------------------------------------------------------
+//  Every member / constructor / finaliser body below is a VM-internal
+//  vector / box / orientation method whose dependencies (the float math
+//  helpers, the record chain, the string builders) are out of scope for this
+//  pass, so each is a documented no-op stub keeping its IDA address and Lua
+//  name.
+
+// ---- CI32Vector2 ----
+// CI32Vector2GetX (0x62AEB0 - 0x62AEB3) -- the "GetX" member (a bare `retn`-shaped 4-byte accessor).  No-op stub.
+static int CI32Vector2GetX(void *buffer) { (void)buffer; return 0; }
+// CI32Vector2GetY (0x62AEC0 - 0x62AEC4) -- the "GetY" member.  No-op stub.
+static int CI32Vector2GetY(void *buffer) { (void)buffer; return 0; }
+// CI32Vector2ToString (0x62AEF0 - 0x62AF1B) -- the "__tostring" member.  No-op stub.
+static int CI32Vector2ToString(void *buffer) { (void)buffer; return 0; }
+// CI32Vector2Viz (0x62BBB0 - 0x62BCB3) -- the "__viz" member (the debug visualiser).  No-op stub.
+static int CI32Vector2Viz(void *buffer) { (void)buffer; return 0; }
+// CI32Vector2GC (0x62D9C0 - 0x62D9FE) -- the "__gc" finaliser.  No-op stub.
+static int CI32Vector2GC(void *buffer) { (void)buffer; return 0; }
+// CI32Vector2Constructor (0x62B7C0 - 0x62B835) -- the "CI32Vector2" module-global constructor.  No-op stub.
+static int CI32Vector2Constructor(void *buffer) { (void)buffer; return 0; }
+
+// ---- CVector3 ----
+// Vector3GetX (0x62B350 - 0x62B380) -- the "GetX" member.  No-op stub.
+static int Vector3GetX(void *buffer) { (void)buffer; return 0; }
+// Vector3GetY (0x62B380 - 0x62B3B4) -- the "GetY" member.  No-op stub.
+static int Vector3GetY(void *buffer) { (void)buffer; return 0; }
+// Vector3GetZ (0x62B3C0 - 0x62B3F4) -- the "GetZ" member.  No-op stub.
+static int Vector3GetZ(void *buffer) { (void)buffer; return 0; }
+// Vector3SetX (0x62BCC0 - 0x62BCF5) -- the "SetX" member.  No-op stub.
+static int Vector3SetX(void *buffer) { (void)buffer; return 0; }
+// Vector3SetY (0x62BD00 - 0x62BD2B) -- the "SetY" member.  No-op stub.
+static int Vector3SetY(void *buffer) { (void)buffer; return 0; }
+// Vector3SetZ (0x62BD30 - 0x62BD5B) -- the "SetZ" member.  No-op stub.
+static int Vector3SetZ(void *buffer) { (void)buffer; return 0; }
+// Vector3Add (0x62BD60 - 0x62BD7E) -- the "__add" operator.  No-op stub.
+static int Vector3Add(void *buffer) { (void)buffer; return 0; }
+// Vector3Sub (0x62BD80 - 0x62BD9E) -- the "__sub" operator.  No-op stub.
+static int Vector3Sub(void *buffer) { (void)buffer; return 0; }
+// Vector3Mul (0x62BDA0 - 0x62BDC1) -- the "__mul" operator.  No-op stub.
+static int Vector3Mul(void *buffer) { (void)buffer; return 0; }
+// Vector3Div (0x62BDD0 - 0x62BDF9) -- the "__div" operator.  No-op stub.
+static int Vector3Div(void *buffer) { (void)buffer; return 0; }
+// Vector3Eq (0x62C620 - 0x62C66A) -- the "__eq" operator.  No-op stub.
+static int Vector3Eq(void *buffer) { (void)buffer; return 0; }
+// Vector3ToString (0x62B400 - 0x62B476) -- the "__tostring" member.  No-op stub.
+static int Vector3ToString(void *buffer) { (void)buffer; return 0; }
+// Vector3GetLength (0x62C670 - 0x62C67D) -- the "GetLength" member.  No-op stub.
+static int Vector3GetLength(void *buffer) { (void)buffer; return 0; }
+// Vector3GetLengthXY (0x62BE60 - 0x62BEA3) -- the "GetLengthXY" member.  No-op stub.
+static int Vector3GetLengthXY(void *buffer) { (void)buffer; return 0; }
+// Vector3GetSquaredLength (0x62C680 - 0x62C68B) -- the "GetSquaredLength" member.  No-op stub.
+static int Vector3GetSquaredLength(void *buffer) { (void)buffer; return 0; }
+// Vector3GetSquaredLengthXY (0x62BEB0 - 0x62BEF1) -- the "GetSquaredLengthXY" member.  No-op stub.
+static int Vector3GetSquaredLengthXY(void *buffer) { (void)buffer; return 0; }
+// Vector3Normalise (0x62C690 - 0x62C6A4) -- the "Normalise" member.  No-op stub.
+static int Vector3Normalise(void *buffer) { (void)buffer; return 0; }
+// Vector3NormaliseXY (0x62BF00 - 0x62BF3A) -- the "NormaliseXY" member.  No-op stub.
+static int Vector3NormaliseXY(void *buffer) { (void)buffer; return 0; }
+// Vector3IsNonZero (0x62C6B0 - 0x62C6D3) -- the "IsNonZero" member.  No-op stub.
+static int Vector3IsNonZero(void *buffer) { (void)buffer; return 0; }
+// Vector3GetDot (0x62BE00 - 0x62BE11) -- the "GetDot" member.  No-op stub.
+static int Vector3GetDot(void *buffer) { (void)buffer; return 0; }
+// Vector3GetCross (0x62BE20 - 0x62BE5D) -- the "GetCross" member.  No-op stub.
+static int Vector3GetCross(void *buffer) { (void)buffer; return 0; }
+// Vector3GetAngleXY (0x62BF40 - 0x62BFC6) -- the "GetAngleXY" member.  No-op stub.
+static int Vector3GetAngleXY(void *buffer) { (void)buffer; return 0; }
+// Vector3GetAngleTo (0x62C7A0 - 0x62C7F2) -- the "GetAngleTo" member.  No-op stub.
+static int Vector3GetAngleTo(void *buffer) { (void)buffer; return 0; }
+// Vector3RotateAroundDirectionByAngle (0x62C6E0 - 0x62C794) -- the "RotateAroundDirectionByAngle" member.  No-op stub.
+static int Vector3RotateAroundDirectionByAngle(void *buffer) { (void)buffer; return 0; }
+// Vector3RotateTowardsXY (0x62AF60 - 0x62AF79) -- the "RotateTowardsXY" member.  No-op stub.
+static int Vector3RotateTowardsXY(void *buffer) { (void)buffer; return 0; }
+// Vector3Viz (0x62BFD0 - 0x62C125) -- the "__viz" member.  No-op stub.
+static int Vector3Viz(void *buffer) { (void)buffer; return 0; }
+// Vector3GC (0x62DA00 - 0x62DA3E) -- the "__gc" finaliser.  No-op stub.
+static int Vector3GC(void *buffer) { (void)buffer; return 0; }
+// Vector3Constructor (0x62B840 - 0x62B94D) -- the "CVector3" module-global constructor.  No-op stub.
+static int Vector3Constructor(void *buffer) { (void)buffer; return 0; }
+
+// ---- CVector4 ----
+// Vector4GetX (0x62B4C0 - 0x62B4F0) -- the "GetX" member.  No-op stub.
+static int Vector4GetX(void *buffer) { (void)buffer; return 0; }
+// Vector4GetY (0x62B4F0 - 0x62B524) -- the "GetY" member.  No-op stub.
+static int Vector4GetY(void *buffer) { (void)buffer; return 0; }
+// Vector4GetZ (0x62B530 - 0x62B564) -- the "GetZ" member.  No-op stub.
+static int Vector4GetZ(void *buffer) { (void)buffer; return 0; }
+// Vector4GetW (0x62B570 - 0x62B5A4) -- the "GetW" member.  No-op stub.
+static int Vector4GetW(void *buffer) { (void)buffer; return 0; }
+// Vector4SetX (0x62C130 - 0x62C165) -- the "SetX" member.  No-op stub.
+static int Vector4SetX(void *buffer) { (void)buffer; return 0; }
+// Vector4SetY (0x62C170 - 0x62C19B) -- the "SetY" member.  No-op stub.
+static int Vector4SetY(void *buffer) { (void)buffer; return 0; }
+// Vector4SetZ (0x62C1A0 - 0x62C1CB) -- the "SetZ" member.  No-op stub.
+static int Vector4SetZ(void *buffer) { (void)buffer; return 0; }
+// Vector4SetW (0x62C1D0 - 0x62C1FB) -- the "SetW" member.  No-op stub.
+static int Vector4SetW(void *buffer) { (void)buffer; return 0; }
+// Vector4Add (0x62C200 - 0x62C21E) -- the "__add" operator.  No-op stub.
+static int Vector4Add(void *buffer) { (void)buffer; return 0; }
+// Vector4Sub (0x62C220 - 0x62C23E) -- the "__sub" operator.  No-op stub.
+static int Vector4Sub(void *buffer) { (void)buffer; return 0; }
+// Vector4Mul (0x62C240 - 0x62C261) -- the "__mul" operator.  No-op stub.
+static int Vector4Mul(void *buffer) { (void)buffer; return 0; }
+// Vector4Div (0x62C270 - 0x62C299) -- the "__div" operator.  No-op stub.
+static int Vector4Div(void *buffer) { (void)buffer; return 0; }
+// Vector4Eq (0x62C2A0 - 0x62C314) -- the "__eq" operator.  No-op stub.
+static int Vector4Eq(void *buffer) { (void)buffer; return 0; }
+// Vector4ToString (0x62B5B0 - 0x62B637) -- the "__tostring" member.  No-op stub.
+static int Vector4ToString(void *buffer) { (void)buffer; return 0; }
+// Vector4Viz (0x62C320 - 0x62C4A9) -- the "__viz" member.  No-op stub.
+static int Vector4Viz(void *buffer) { (void)buffer; return 0; }
+// Vector4GC (0x62DA40 - 0x62DA7E) -- the "__gc" finaliser.  No-op stub.
+static int Vector4GC(void *buffer) { (void)buffer; return 0; }
+// Vector4Constructor (0x62B950 - 0x62BA6C) -- the "CVector4" module-global constructor.  No-op stub.
+static int Vector4Constructor(void *buffer) { (void)buffer; return 0; }
+
+// ---- C2DBoxI ----
+// Box2DGetTLX (0x62B010 - 0x62B013) -- the "GetTLX" member (a bare `retn`-shaped 4-byte accessor).  No-op stub.
+static int Box2DGetTLX(void *buffer) { (void)buffer; return 0; }
+// Box2DGetTLY (0x62B020 - 0x62B024) -- the "GetTLY" member.  No-op stub.
+static int Box2DGetTLY(void *buffer) { (void)buffer; return 0; }
+// Box2DGetBRX (0x62B030 - 0x62B034) -- the "GetBRX" member.  No-op stub.
+static int Box2DGetBRX(void *buffer) { (void)buffer; return 0; }
+// Box2DGetBRY (0x62B040 - 0x62B044) -- the "GetBRY" member.  No-op stub.
+static int Box2DGetBRY(void *buffer) { (void)buffer; return 0; }
+// Box2DToString (0x62B070 - 0x62B0A3) -- the "__tostring" member.  No-op stub.
+static int Box2DToString(void *buffer) { (void)buffer; return 0; }
+// Box2DViz (0x62C4B0 - 0x62C611) -- the "__viz" member.  No-op stub.
+static int Box2DViz(void *buffer) { (void)buffer; return 0; }
+// Box2DGC (0x62DA80 - 0x62DABE) -- the "__gc" finaliser.  No-op stub.
+static int Box2DGC(void *buffer) { (void)buffer; return 0; }
+// Box2DConstructor (0x62BA70 - 0x62BBAB) -- the "C2DBoxI" module-global constructor.  No-op stub.
+static int Box2DConstructor(void *buffer) { (void)buffer; return 0; }
+
+// ---- COrientation ----
+// OrientationGetForward (0x62C800 - 0x62C847) -- the "GetForward" member.  No-op stub.
+static int OrientationGetForward(void *buffer) { (void)buffer; return 0; }
+// OrientationGetUp (0x62C850 - 0x62C897) -- the "GetUp" member.  No-op stub.
+static int OrientationGetUp(void *buffer) { (void)buffer; return 0; }
+// OrientationGetRight (0x62C8A0 - 0x62C8E3) -- the "GetRight" member.  No-op stub.
+static int OrientationGetRight(void *buffer) { (void)buffer; return 0; }
+// OrientationToString (0x62C8F0 - 0x62CA0A) -- the "__tostring" member.  No-op stub.
+static int OrientationToString(void *buffer) { (void)buffer; return 0; }
+// OrientationViz (0x62CBD0 - 0x62CD49) -- the "__viz" member.  No-op stub.
+static int OrientationViz(void *buffer) { (void)buffer; return 0; }
+// OrientationGC (0x62DAC0 - 0x62DAFE) -- the "__gc" finaliser.  No-op stub.
+static int OrientationGC(void *buffer) { (void)buffer; return 0; }
+// OrientationConstructor (0x62B100 - 0x62B2C7) -- the "COrientation" module-global constructor.  No-op stub.
+static int OrientationConstructor(void *buffer) { (void)buffer; return 0; }
+
+// ----------------------------------------------------------------
+//  CLuaManagerImplRegisterVector2  (0x62CD50 - 0x62D471)  -- the five
+//  CTypes metatable registration passes of the serialise run
+//  (CI32Vector2 / CVector3 / CVector4 / C2DBoxI / COrientation).  Each
+//  group is: select the type's table (EngineLuaSelectSerialiseType,
+//  sub_628820), build the "<Type>Metatable" {value, ctrl} pair
+//  (KoreBuiltinValueCtrlBlock, sub_67C090), register the metatable's
+//  members (RegisterFnBuiltin -- the 29 byte-shape-clone registration
+//  helpers collapse into it, the maker as an argument), build the
+//  "<Type>Persist" pair (EngineLuaRegisterPersistFunctions, sub_67BF50),
+//  and register the "<Type>" module-global constructor.  The module
+//  global pair (EngineLuaGlobalTable, sub_67C390) is built once -- over the
+//  CI32Vector2 group -- and shared by the four later constructors.  The
+//  epilogue releases the six pairs in the order COrientation / C2DBoxI /
+//  CVector4 / CVector3 / global / CI32Vector2, the last pair's ctrl
+//  supplying the return value (the caller discards it).  cdecl, one stack
+//  argument (the Lua module); sole caller CLuaManagerImplInitialiseSerialise
+//  (0x6F96A6).
+//
+//  int CLuaManagerImplRegisterVector2(int luaModule)
+//
+// [NOT byte-identical] placement-dependent (the ~100 relative calls), it
+// refs the high-VA .rdata name strings and the 94 builtin / maker target
+// addresses, and the original's ___security_cookie / __security_check_cookie
+// prologue (`and esp, -8; sub esp, 38h`) is not reproduced.  The original
+// keeps the six pairs as adjacent stack locals (var_C .. var_8) and merges
+// each pair's zeroing into the NEXT release block's prologue (not reproduced
+// -- each release is followed by its own zeroing).
+static int CLuaManagerImplRegisterVector2(int luaModule)
+{
+    int vector2Metatable[2];        // var_C  / var_8  -- the CI32Vector2Metatable pair
+    int vector3Metatable[2];        // var_34 / var_30 -- the CVector3Metatable pair
+    int vector4Metatable[2];        // var_2C / var_28 -- the CVector4Metatable pair
+    int box2DMetatable[2];          // var_24 / var_20 -- the C2DBoxIMetatable pair
+    int orientationMetatable[2];    // var_1C / var_18 -- the COrientationMetatable pair
+    int globalPair[2];              // var_14 / var_10 -- the module-global pair
+
+    // ---- CI32Vector2 (0x62CD69 - 0x62CE13) ----
+    EngineLuaSelectSerialiseType(0, luaModule);                                        // sub_628820 (0x62CD6D)
+    vector2Metatable[0] = 0;
+    vector2Metatable[1] = 0;
+    KoreBuiltinValueCtrlBlock((DWORD *)luaModule, "CI32Vector2Metatable",              // sub_67C090 (0x62CD7F)
+                              (DWORD *)vector2Metatable,
+                              (DWORD)(((int *)luaModule)[7] - 8),
+                              (DWORD)((int *)((int *)luaModule)[7])[-1]);
+    RegisterFnBuiltin(vector2Metatable, "GetX",       (int)CI32Vector2GetX,       (int)CI32Vector2GetThunk);      // sub_62F580 (0x62CD92)
+    RegisterFnBuiltin(vector2Metatable, "GetY",       (int)CI32Vector2GetY,       (int)CI32Vector2GetThunk);      // sub_62F580 (0x62CDA5)
+    RegisterFnBuiltin(vector2Metatable, "__tostring", (int)CI32Vector2ToString,   (int)CI32Vector2ToStringThunk); // sub_6303D0 (0x62CDB8)
+    RegisterFnBuiltin(vector2Metatable, "__viz",      (int)CI32Vector2Viz,        (int)CI32Vector2VizThunk);      // sub_62EC50 (0x62CDCB)
+    RegisterFnBuiltin(vector2Metatable, "__gc",       (int)CI32Vector2GC,         (int)EngineLuaFnUpvalue);       // sub_67C6E0 (0x62CDDE)
+    EngineLuaRegisterPersistFunctions(luaModule, vector2Metatable, "CI32Vector2Persist");                        // sub_67BF50 (0x62CDEE)
+    EngineLuaGlobalTable(globalPair, luaModule);                                        // sub_67C390 (0x62CDF9)
+    RegisterFnBuiltin(globalPair, "CI32Vector2", (int)CI32Vector2Constructor, (int)EngineLuaFnUpvalue);          // sub_67C6E0 (0x62CE0F)
+
+    // ---- CVector3 (0x62CE14 - 0x62D054) ----
+    EngineLuaSelectSerialiseType(1, luaModule);                                        // sub_628820 (0x62CE17)
+    vector3Metatable[0] = 0;
+    vector3Metatable[1] = 0;
+    KoreBuiltinValueCtrlBlock((DWORD *)luaModule, "CVector3Metatable",                 // sub_67C090 (0x62CE29)
+                              (DWORD *)vector3Metatable,
+                              (DWORD)(((int *)luaModule)[7] - 8),
+                              (DWORD)((int *)((int *)luaModule)[7])[-1]);
+    RegisterFnBuiltin(vector3Metatable, "GetX",       (int)Vector3GetX,       (int)Vector3GetThunk);      // sub_62F600 (0x62CE3C)
+    RegisterFnBuiltin(vector3Metatable, "GetY",       (int)Vector3GetY,       (int)Vector3GetThunk);      // sub_62F600 (0x62CE4F)
+    RegisterFnBuiltin(vector3Metatable, "GetZ",       (int)Vector3GetZ,       (int)Vector3GetThunk);      // sub_62F600 (0x62CE62)
+    RegisterFnBuiltin(vector3Metatable, "SetX",       (int)Vector3SetX,       (int)Vector3SetThunk);      // sub_62F680 (0x62CE75)
+    RegisterFnBuiltin(vector3Metatable, "SetY",       (int)Vector3SetY,       (int)Vector3SetThunk);      // sub_62F680 (0x62CE88)
+    RegisterFnBuiltin(vector3Metatable, "SetZ",       (int)Vector3SetZ,       (int)Vector3SetThunk);      // sub_62F680 (0x62CE9B)
+    RegisterFnBuiltin(vector3Metatable, "__add",      (int)Vector3Add,        (int)Vector3AddSubThunk);   // sub_62FD90 (0x62CEAE)
+    RegisterFnBuiltin(vector3Metatable, "__sub",      (int)Vector3Sub,        (int)Vector3AddSubThunk);   // sub_62FD90 (0x62CEC1)
+    RegisterFnBuiltin(vector3Metatable, "__mul",      (int)Vector3Mul,        (int)Vector3MulDivThunk);   // sub_62FE10 (0x62CED4)
+    RegisterFnBuiltin(vector3Metatable, "__div",      (int)Vector3Div,        (int)Vector3MulDivThunk);   // sub_62FE10 (0x62CEE7)
+    RegisterFnBuiltin(vector3Metatable, "__eq",       (int)Vector3Eq,         (int)Vector3EqThunk);       // sub_62FE90 (0x62CEFA)
+    RegisterFnBuiltin(vector3Metatable, "__tostring", (int)Vector3ToString,   (int)Vector3ToStringThunk); // sub_630450 (0x62CF0D)
+    RegisterFnBuiltin(vector3Metatable, "GetLength",  (int)Vector3GetLength,  (int)Vector3GetThunk);      // sub_62F600 (0x62CF20)
+    RegisterFnBuiltin(vector3Metatable, "GetLengthXY",(int)Vector3GetLengthXY,(int)Vector3GetThunk);      // sub_62F600 (0x62CF33)
+    RegisterFnBuiltin(vector3Metatable, "GetSquaredLength", (int)Vector3GetSquaredLength, (int)Vector3GetThunk);   // sub_62F600 (0x62CF46)
+    RegisterFnBuiltin(vector3Metatable, "GetSquaredLengthXY", (int)Vector3GetSquaredLengthXY, (int)Vector3GetThunk);   // sub_62F600 (0x62CF59)
+    RegisterFnBuiltin(vector3Metatable, "Normalise",  (int)Vector3Normalise,  (int)Vector3NormaliseThunk);   // sub_62F700 (0x62CF6C)
+    RegisterFnBuiltin(vector3Metatable, "NormaliseXY",(int)Vector3NormaliseXY,(int)Vector3NormaliseThunk);   // sub_62F700 (0x62CF7F)
+    RegisterFnBuiltin(vector3Metatable, "IsNonZero",  (int)Vector3IsNonZero,  (int)Vector3IsNonZeroThunk);   // sub_62F780 (0x62CF92)
+    RegisterFnBuiltin(vector3Metatable, "GetDot",     (int)Vector3GetDot,     (int)Vector3DotThunk);      // sub_62FF10 (0x62CFA5)
+    RegisterFnBuiltin(vector3Metatable, "GetCross",   (int)Vector3GetCross,   (int)Vector3AddSubThunk);   // sub_62FD90 (0x62CFB8)
+    RegisterFnBuiltin(vector3Metatable, "GetAngleXY", (int)Vector3GetAngleXY, (int)Vector3GetThunk);      // sub_62F600 (0x62CFCB)
+    RegisterFnBuiltin(vector3Metatable, "GetAngleTo", (int)Vector3GetAngleTo, (int)Vector3DotThunk);      // sub_62FF10 (0x62CFDE)
+    RegisterFnBuiltin(vector3Metatable, "RotateAroundDirectionByAngle", (int)Vector3RotateAroundDirectionByAngle, (int)Vector3RotateThunk);   // sub_62FF90 (0x62CFF1)
+    RegisterFnBuiltin(vector3Metatable, "RotateTowardsXY", (int)Vector3RotateTowardsXY, (int)Vector3RotateTowardsThunk);   // sub_630010 (0x62D004)
+    RegisterFnBuiltin(vector3Metatable, "__viz",      (int)Vector3Viz,        (int)Vector3VizThunk);      // sub_62ECD0 (0x62D017)
+    RegisterFnBuiltin(vector3Metatable, "__gc",       (int)Vector3GC,         (int)EngineLuaFnUpvalue);   // sub_67C6E0 (0x62D02A)
+    EngineLuaRegisterPersistFunctions(luaModule, vector3Metatable, "CVector3Persist");                    // sub_67BF50 (0x62D03A)
+    RegisterFnBuiltin(globalPair, "CVector3", (int)Vector3Constructor, (int)EngineLuaFnUpvalue);          // sub_67C6E0 (0x62D050)
+
+    // ---- CVector4 (0x62D055 - 0x62D1C4) ----
+    EngineLuaSelectSerialiseType(2, luaModule);                                        // sub_628820 (0x62D058)
+    vector4Metatable[0] = 0;
+    vector4Metatable[1] = 0;
+    KoreBuiltinValueCtrlBlock((DWORD *)luaModule, "CVector4Metatable",                 // sub_67C090 (0x62D06A)
+                              (DWORD *)vector4Metatable,
+                              (DWORD)(((int *)luaModule)[7] - 8),
+                              (DWORD)((int *)((int *)luaModule)[7])[-1]);
+    RegisterFnBuiltin(vector4Metatable, "GetX", (int)Vector4GetX, (int)Vector4GetThunk);   // sub_62F800 (0x62D07D)
+    RegisterFnBuiltin(vector4Metatable, "GetY", (int)Vector4GetY, (int)Vector4GetThunk);   // sub_62F800 (0x62D090)
+    RegisterFnBuiltin(vector4Metatable, "GetZ", (int)Vector4GetZ, (int)Vector4GetThunk);   // sub_62F800 (0x62D0A3)
+    RegisterFnBuiltin(vector4Metatable, "GetW", (int)Vector4GetW, (int)Vector4GetThunk);   // sub_62F800 (0x62D0B6)
+    RegisterFnBuiltin(vector4Metatable, "SetX", (int)Vector4SetX, (int)Vector4SetThunk);   // sub_62F880 (0x62D0C9)
+    RegisterFnBuiltin(vector4Metatable, "SetY", (int)Vector4SetY, (int)Vector4SetThunk);   // sub_62F880 (0x62D0DC)
+    RegisterFnBuiltin(vector4Metatable, "SetZ", (int)Vector4SetZ, (int)Vector4SetThunk);   // sub_62F880 (0x62D0EB)
+    RegisterFnBuiltin(vector4Metatable, "SetW", (int)Vector4SetW, (int)Vector4SetThunk);   // sub_62F880 (0x62D0FE)
+    RegisterFnBuiltin(vector4Metatable, "__add", (int)Vector4Add, (int)Vector4AddSubThunk);   // sub_630090 (0x62D115)
+    RegisterFnBuiltin(vector4Metatable, "__sub", (int)Vector4Sub, (int)Vector4AddSubThunk);   // sub_630090 (0x62D128)
+    RegisterFnBuiltin(vector4Metatable, "__mul", (int)Vector4Mul, (int)Vector4MulDivThunk);   // sub_630110 (0x62D13B)
+    RegisterFnBuiltin(vector4Metatable, "__div", (int)Vector4Div, (int)Vector4MulDivThunk);   // sub_630110 (0x62D14E)
+    RegisterFnBuiltin(vector4Metatable, "__eq",  (int)Vector4Eq,  (int)Vector4EqThunk);       // sub_630190 (0x62D161)
+    RegisterFnBuiltin(vector4Metatable, "__tostring", (int)Vector4ToString, (int)Vector4ToStringThunk);   // sub_6304D0 (0x62D174)
+    RegisterFnBuiltin(vector4Metatable, "__viz", (int)Vector4Viz, (int)Vector4VizThunk);      // sub_62ED50 (0x62D187)
+    RegisterFnBuiltin(vector4Metatable, "__gc",  (int)Vector4GC,  (int)EngineLuaFnUpvalue);   // sub_67C6E0 (0x62D19A)
+    EngineLuaRegisterPersistFunctions(luaModule, vector4Metatable, "CVector4Persist");        // sub_67BF50 (0x62D1AA)
+    RegisterFnBuiltin(globalPair, "CVector4", (int)Vector4Constructor, (int)EngineLuaFnUpvalue);   // sub_67C6E0 (0x62D1C0)
+
+    // ---- C2DBoxI (0x62D1C5 - 0x62D289) ----
+    EngineLuaSelectSerialiseType(3, luaModule);                                        // sub_628820 (0x62D1C8)
+    box2DMetatable[0] = 0;
+    box2DMetatable[1] = 0;
+    KoreBuiltinValueCtrlBlock((DWORD *)luaModule, "C2DBoxIMetatable",                  // sub_67C090 (0x62D1DA)
+                              (DWORD *)box2DMetatable,
+                              (DWORD)(((int *)luaModule)[7] - 8),
+                              (DWORD)((int *)((int *)luaModule)[7])[-1]);
+    RegisterFnBuiltin(box2DMetatable, "GetTLX", (int)Box2DGetTLX, (int)Box2DGetThunk);      // sub_62F900 (0x62D1ED)
+    RegisterFnBuiltin(box2DMetatable, "GetTLY", (int)Box2DGetTLY, (int)Box2DGetThunk);      // sub_62F900 (0x62D200)
+    RegisterFnBuiltin(box2DMetatable, "GetBRX", (int)Box2DGetBRX, (int)Box2DGetThunk);      // sub_62F900 (0x62D213)
+    RegisterFnBuiltin(box2DMetatable, "GetBRY", (int)Box2DGetBRY, (int)Box2DGetThunk);      // sub_62F900 (0x62D226)
+    RegisterFnBuiltin(box2DMetatable, "__tostring", (int)Box2DToString, (int)Box2DToStringThunk);   // sub_630550 (0x62D239)
+    RegisterFnBuiltin(box2DMetatable, "__viz", (int)Box2DViz, (int)Box2DVizThunk);          // sub_62EDD0 (0x62D24C)
+    RegisterFnBuiltin(box2DMetatable, "__gc", (int)Box2DGC, (int)EngineLuaFnUpvalue);       // sub_67C6E0 (0x62D25F)
+    EngineLuaRegisterPersistFunctions(luaModule, box2DMetatable, "C2DBoxIPersist");         // sub_67BF50 (0x62D26F)
+    RegisterFnBuiltin(globalPair, "C2DBoxI", (int)Box2DConstructor, (int)EngineLuaFnUpvalue);   // sub_67C6E0 (0x62D285)
+
+    // ---- COrientation (0x62D28A - 0x62D33B) ----
+    EngineLuaSelectSerialiseType(4, luaModule);                                        // sub_628820 (0x62D28D)
+    orientationMetatable[0] = 0;
+    orientationMetatable[1] = 0;
+    KoreBuiltinValueCtrlBlock((DWORD *)luaModule, "COrientationMetatable",             // sub_67C090 (0x62D29F)
+                              (DWORD *)orientationMetatable,
+                              (DWORD)(((int *)luaModule)[7] - 8),
+                              (DWORD)((int *)((int *)luaModule)[7])[-1]);
+    RegisterFnBuiltin(orientationMetatable, "GetForward", (int)OrientationGetForward, (int)OrientationGetThunk);   // sub_630210 (0x62D2B2)
+    RegisterFnBuiltin(orientationMetatable, "GetUp", (int)OrientationGetUp, (int)OrientationGetThunk);   // sub_630210 (0x62D2C5)
+    RegisterFnBuiltin(orientationMetatable, "GetRight", (int)OrientationGetRight, (int)OrientationGetThunk);   // sub_630210 (0x62D2D8)
+    RegisterFnBuiltin(orientationMetatable, "__tostring", (int)OrientationToString, (int)OrientationToStringThunk);   // sub_6305D0 (0x62D2EB)
+    RegisterFnBuiltin(orientationMetatable, "__viz", (int)OrientationViz, (int)OrientationVizThunk);   // sub_62EE50 (0x62D2FE)
+    RegisterFnBuiltin(orientationMetatable, "__gc", (int)OrientationGC, (int)EngineLuaFnUpvalue);   // sub_67C6E0 (0x62D311)
+    EngineLuaRegisterPersistFunctions(luaModule, orientationMetatable, "COrientationPersist");   // sub_67BF50 (0x62D321)
+    RegisterFnBuiltin(globalPair, "COrientation", (int)OrientationConstructor, (int)EngineLuaFnUpvalue);   // sub_67C6E0 (0x62D337)
+
+    // ---- the epilogue: release the six pairs (0x62D33C - 0x62D45D) ----
+    // (each release is the ctrl block's own InterlockedDecrement / dispatch /
+    // LHFree -- the original merged each pair's zeroing into the NEXT block's
+    // prologue, which is not reproduced)
+    ReleaseLookupCtrl(orientationMetatable[1]);
+    orientationMetatable[0] = 0;
+    orientationMetatable[1] = 0;
+
+    ReleaseLookupCtrl(box2DMetatable[1]);
+    box2DMetatable[0] = 0;
+    box2DMetatable[1] = 0;
+
+    ReleaseLookupCtrl(vector4Metatable[1]);
+    vector4Metatable[0] = 0;
+    vector4Metatable[1] = 0;
+
+    ReleaseLookupCtrl(vector3Metatable[1]);
+    vector3Metatable[0] = 0;
+    vector3Metatable[1] = 0;
+
+    ReleaseLookupCtrl(globalPair[1]);
+    globalPair[0] = 0;
+    globalPair[1] = 0;
+
+    // the CI32Vector2 pair: never zeroed -- its ctrl release result is the
+    // return value (the original's final InterlockedDecrement / LHFree eax;
+    // the caller discards it, and LHFree is void in this build).
+    {
+        int result = vector2Metatable[1];
+        if (result != 0)
+        {
+            result = InterlockedDecrement((volatile LONG *)vector2Metatable[1]);
+            if (result == 0)
+            {
+                DWORD *b = (DWORD *)vector2Metatable[1];
+                ((void (*)(DWORD))b[1])(b[2]);
+                LHFree(b);
+            }
+        }
+        return result;
+    }
+}
+// ----------------------------------------------------------------
+//  CLuaManagerImplRegisterPlatform -- the "Platform" enum table
+// ----------------------------------------------------------------
+
+// PlatformGetPlatform (0x6282F0 - 0x6282F5) -- the "GetPlatform" Lua builtin
+// target: the engine's platform enum constant (2 = Win32 -- the same value
+// the "Platform.Win32" cell carries below).  cdecl, no stack-arg cleanup.
+// Byte-identical: __declspec(naked) inline asm of the original's exact 6
+// bytes (mov eax,2 / retn) -- no calls, no jumps, no data refs, so the bytes
+// match at any placement.
+static int __declspec(naked) PlatformGetPlatform(void *impl)
+{
+    (void)impl;
+    __asm
+    {
+        mov eax, 2
+        retn
+    }
+}
+
+// PlatformFormatMemoryStats (0x628850 - 0x628CE1) -- the Lua memory-stats
+// formatter the "GetMemoryStats" builtin reads through: build the
+// "Num user data / Num functions / Num tables / Num threads / Num protos /
+// Num strings / Total stack depth" report (each counter formatted with "%d"
+// through SharedSlotFormat and folded into the report with
+// SharedSlotConcatLiteral / MakeSettingsFilePath / SharedSlotConcat /
+// SharedSlotAppendSlot) from the 12-word stats block in ECX, into the out
+// shared slot on the stack.  thiscall + `retn 4` (the stats block in ECX, the
+// out slot on the stack); returns the out slot.
+// [documented no-op stub] -- the 1169-byte formatter and its shared-slot
+// string chain are VM-internal and out of scope here, so the out slot is only
+// initialised (null) and the caller therefore takes its empty-string path.
+static F3SharedBuffer **PlatformFormatMemoryStats(const int *stats, F3SharedBuffer **out)
+{
+    (void)stats;
+    InitSharedSlot(out);
+    return out;
+}
+
+// PlatformGetMemoryStats (0x629860 - 0x62990D) -- the "GetMemoryStats" Lua
+// builtin target: stage a zeroed 12-word stats block plus an out shared slot
+// on the frame, run the memory-stats formatter over it
+// (PlatformFormatMemoryStats, sub_628850), then push the report onto the VM
+// value stack: the slot's F3SharedBuffer->data string when there is one
+// (KoreAppendString, sub_407070, over strlen(data)), else a nil cell stamped
+// at the value-stack cursor (cursor+4 = 0, cursor += 8); release the slot and
+// return 1.  cdecl (the value-stack buffer in arg_0).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// PlatformFormatMemoryStats / KoreAppendString / ReleaseSharedSlot and the
+// strlen inlined null-scan) and it refs the high-VA empty-string global
+// (0x01BD4474), while the original's ___security_cookie /
+// __security_check_cookie prologue is not reproduced.
+static int PlatformGetMemoryStats(int *buffer)
+{
+    F3SharedBuffer *slot;                  // the out shared slot (var_38)
+    int             stats[12];             // the 12-word stats block (var_34 .. var_8)
+    F3SharedBuffer *block;
+    const char     *text;
+    int             i;
+
+    for (i = 0; i < 12; ++i)
+        stats[i] = 0;                                       // memset(&v5[1], 0, 48)
+
+    PlatformFormatMemoryStats(stats, &slot);                // sub_628850 (0x6298AF)
+
+    block = slot;                                          // the formatter's out slot
+    text = (block != 0) ? block->data : 0;                 // Str1 (0x01BD4474) when null
+    if (text != 0)
+    {
+        KoreAppendString((int)(size_t)buffer, text, (int)strlen(text));   // sub_407070 (0x6298D1)
+    }
+    else
+    {
+        int *cursor = (int *)(size_t)buffer[7];            // the value-stack cursor
+        cursor[1] = 0;                                     // the nil tag word
+        buffer[7] = (int)((size_t)cursor + 8);             // push the nil cell
+    }
+
+    ReleaseSharedSlot(&slot);                              // sub_1A01320 (0x6298DE)
+    return 1;
+}
+
+// RegisterPlatformConstant -- the shared body of the three inline "Platform"
+// enum blocks (0x629951 / 0x62999E / 0x6299ED): value = pair[0] (the
+// {value, ctrl} context pair; bail when null); buffer = *value (the
+// value-stack buffer object), key = value[1]; fetch the table cell over the
+// buffer's +0xCC module cell (KoreGlobalGetByIntPair, sub_5DF650) into the
+// cursor; stamp the constant as a float value cell at cursor+8 (the value at
+// +8, the tag 3 = float at +0xC); advance the cursor past both cells
+// (cursor + 0x10); register the builtin name (KoreRegisterBuiltinName,
+// sub_4076D0, key -2); roll the cursor back 8 -- i.e. leave it on the new
+// constant cell.  Following the RegisterWorldBuiltin / RegisterFnBuiltin
+// precedent the three byte-shape clones collapse into this one function, each
+// call site supplying its own constant and name.
+// [NOT byte-identical] -- the collapsed reconstruction of the three inline
+// blocks; the original stamps the floats through `movss` from the high-VA
+// .rdata literals (dword_1AE4618 = 1.0f / dword_1AE4624 = 2.0f) and 0.0f
+// through `xorps xmm0, xmm0`.
+static void RegisterPlatformConstant(int *pair, const char *name, float value)
+{
+    int *context = (int *)(size_t)pair[0];
+    if (context != 0)
+    {
+        int *buffer = *(int **)context;               // the value-stack buffer object
+        int  key    = context[1];                     // the table cell's key
+        int  cursor = *(int *)(buffer + 0x1C);        // the value-stack cursor
+
+        KoreGlobalGetByIntPair((int)(size_t)buffer, (int)(*(int **)buffer) + 204, key,
+                               (int *)(size_t)cursor);                       // sub_5DF650
+
+        char *cell = (char *)(size_t)(cursor + 8);
+        *(float *)(size_t)cell = value;               // movss [edi+8]
+        *(int *)(size_t)(cell + 4) = 3;               // the float value tag
+        *(int *)(buffer + 0x1C) = cursor + 0x10;      // past the new cell
+        KoreRegisterBuiltinName((int)(size_t)buffer, -2, name);              // sub_4076D0
+        *(int *)(buffer + 0x1C) = cursor + 8;         // roll the cursor back 8
+    }
+}
+
+//  CLuaManagerImplRegisterPlatform  (0x629910 - 0x629ACD)  -- the "Platform"
+//  registration pass of the serialise run.  Builds the module's global pair
+//  (EngineLuaGlobalTable, sub_67C390), ensures the "Platform" subtable pair
+//  over it (EngineLuaEnsureTable, sub_67C2B0), stamps the three platform enum
+//  constants onto that table ("Unknown" = 0.0 / "Xbox360" = 1.0 / "Win32" =
+//  2.0 -- RegisterPlatformConstant above), then registers the two module
+//  globals "GetPlatform" (EngineLuaRegisterIntGet, sub_618590 over
+//  PlatformGetPlatform sub_6282F0) and "GetMemoryStats" (the shared
+//  RegisterFnBuiltin body over sub_67C6E0 + the EngineLuaFnUpvalue maker,
+//  target PlatformGetMemoryStats sub_629860), and finally releases the two
+//  pairs.  cdecl, one stack argument (the impl's +0 word = the Lua module);
+//  sole caller CLuaManagerImplInitialiseSerialise (0x6F96AE).
+//
+//  int CLuaManagerImplRegisterPlatform(int luaModule)
+//
+// [NOT byte-identical] placement-dependent (the relative E8 calls into
+// EngineLuaGlobalTable / EngineLuaEnsureTable / RegisterPlatformConstant /
+// EngineLuaRegisterIntGet / RegisterFnBuiltin / ReleaseLookupCtrl /
+// InterlockedDecrement / LHFree), it refs the high-VA .rdata name strings
+// ("Platform" / "Unknown" / "Xbox360" / "Win32" / "GetPlatform" /
+// "GetMemoryStats") and the builtin target addresses, and the original's
+// ___security_cookie / __security_check_cookie prologue is not reproduced.
+//
+// The original keeps the two pairs as adjacent stack locals (the "Platform"
+// pair at var_14 / var_10, the global pair at var_C / var_8) and releases them
+// in the order Platform / global: each release is the ctrl word's
+// InterlockedDecrement and -- at zero -- the value block's release callback
+// (block+4) dispatched with its context (block+8) and the block LHFree'd
+// (ReleaseLookupCtrl); the "Platform" pair is zeroed after its release and the
+// global pair's ctrl supplies the return value (the caller discards it).
+static int CLuaManagerImplRegisterPlatform(int luaModule)
+{
+    int platformPair[2];   // var_14 / var_10: the "Platform" subtable {value, ctrl} pair
+    int globalPair[2];     // var_C  / var_8:  the module-global {value, ctrl} pair
+
+    EngineLuaGlobalTable(globalPair, luaModule);                                      // sub_67C390 (0x62992A)
+    EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)platformPair, "Platform");     // sub_67C2B0 (0x629940)
+
+    // ---- the three platform enum constants on the "Platform" table ----
+    RegisterPlatformConstant(platformPair, "Unknown", 0.0f);      // inline block (0x629951)
+    RegisterPlatformConstant(platformPair, "Xbox360", 1.0f);      // inline block (0x62999E)
+    RegisterPlatformConstant(platformPair, "Win32",   2.0f);      // inline block (0x6299ED)
+
+    // ---- the two module globals (0x629A34 - 0x629A55) ----
+    EngineLuaRegisterIntGet(globalPair, "GetPlatform", (void *)PlatformGetPlatform);       // sub_618590 (0x629A42)
+    RegisterFnBuiltin(globalPair, "GetMemoryStats", (int)PlatformGetMemoryStats, (int)EngineLuaFnUpvalue);   // sub_67C6E0 (0x629A55)
+
+    // ---- the epilogue: release the two pairs (0x629A5A - 0x629AC4) ----
+    ReleaseLookupCtrl((DWORD)platformPair[1]);    // the "Platform" pair
+    platformPair[0] = 0;
+    platformPair[1] = 0;
+
+    // the global pair: never zeroed -- its ctrl release result is the return
+    // value (the original's final InterlockedDecrement / LHFree eax; the
+    // caller discards it, and LHFree is void in this build).
+    {
+        int result = globalPair[1];
+        if (result != 0)
+        {
+            result = InterlockedDecrement((volatile LONG *)globalPair[1]);
+            if (result == 0)
+            {
+                DWORD *b = (DWORD *)globalPair[1];
+                ((void (*)(DWORD))b[1])(b[2]);
+                LHFree(b);
+            }
+        }
+        return result;
+    }
+}
 
 // sub_629AD0 (0x629AD0 - 0x629B65) -- CLuaManagerImplRegisterGarbageCollector: the garbage-collector setters:
 // SetGarbageCollectorStepSize / SetToUseGarbageCollectorStepSize /
@@ -9989,8 +12041,11 @@ static int CLuaManagerImplRegisterWorldMap(int size) { (void)size; return 0; }
 // (the *impl word each callee takes); returns the last one's eax.
 // thiscall (the impl in ECX).
 // [NOT byte-identical] placement-dependent (the ~30 relative calls into the
-// VM-internal registration helpers) and it reads the impl's +0 slot.  The 30
-// callees are documented no-op stubs below (each keeps its IDA address).
+// VM-internal registration helpers) and it reads the impl's +0 slot.  The
+// callees that are still no-op stubs are documented below (each keeps its IDA
+// address); CLuaManagerImplRegisterWorld sub_6F87C0, ...RegisterGdb sub_E60EB0,
+// ...RegisterVector2 sub_62CD50 and ...RegisterPlatform sub_629910 are
+// implemented.
 //
 //  int CLuaManagerImplInitialiseSerialise(void *impl)
 static int CLuaManagerImplInitialiseSerialise(void *impl)
@@ -10317,19 +12372,35 @@ static int           g_dword_1C86C58 = 0;   // 0x1C86C58: screen height
 //  internal -- out of scope; no-op stubs (the 11 variants differ ONLY in
 //  the upvalue-marshalling function they hand KoreRegisterBuiltinClosure).
 // ----------------------------------------------------------------
-// sub_67C390 (0x67C390 - 0x67C3E0) -- EngineLuaGlobalTable: append "_G" to the
-// module string pool, resolve it through the builtin string op (sub_5E4E10)
-// over the module's +0x30/+0x34 pair, stamp the resulting {value, tag} qword
-// over the top value slot, and assemble the {value, ctrl} pair into OUT via
-// sub_67C090 ("GlobalTable").  [STUB] sub_5E4E10 is not reimplemented here
-// (see the family note above), so the pair stays {0, 0} -- but it MUST be
-// written: every caller passes an uninitialized local and then feeds it
-// straight back into KoreLookupBuiltinValue, which dereferences pair[0].
-static void   EngineLuaGlobalTable(int *obj, int luaModule)
+// sub_67C390 (0x67C390 - 0x67C3D8) -- EngineLuaGlobalTable: append "_G" to
+// the module string pool (KoreAppendString, sub_407070 -- it stamps the
+// {entry, 4} intern cell over the new top value slot), resolve it through the
+// gettable event (KoreGettableEvent, sub_5E4E10) over the module's +0x30/+0x34
+// container pair, stamp the resulting {value, tag} qword back over the same
+// value slot, and assemble the {value, ctrl} pair into OUT via
+// KoreBuiltinValueCtrlBlock (sub_67C090, the "GlobalTable" name -- which
+// zeroes OUT at entry, so the pair is {0, 0} on the fail path).  Returns OUT.
+// cdecl, two stack args; 7 in-tree call sites.  [NOT byte-identical]
+// placement-dependent (the relative E8 calls into KoreAppendString /
+// KoreGettableEvent / KoreBuiltinValueCtrlBlock); the original's
+// thiscall + `retn 8` form of sub_67C090 reads buffer[0x1C]-8 and the cell's
+// tag word itself, while the reimplementation passes them as parameters.
+static int *EngineLuaGlobalTable(int *obj, int luaModule)
 {
-    (void)luaModule;
-    obj[0] = 0;
-    obj[1] = 0;
+    int     *buf  = (int *)luaModule;
+    int      cursor;
+    int     *cell;
+    __int64  q;
+
+    (void)KoreAppendString(luaModule, "_G", 2);                       // sub_407070
+    cursor = buf[7];                                                  // buffer[0x1C] -- the new top after the intern
+    cell = (int *)(cursor - 8);
+    q = KoreGettableEvent(luaModule, buf[12], buf[13], cursor - 8);   // sub_5E4E10
+    cell[0] = (int)q;
+    cell[1] = (int)(q >> 32);
+    (void)KoreBuiltinValueCtrlBlock((DWORD *)luaModule, "GlobalTable", (DWORD *)obj,   // sub_67C090
+                                    (DWORD)(cursor - 8), (DWORD)cell[1]);
+    return obj;
 }
 static void   EngineLuaRegisterString(int *obj, const char *name, void *fn) { (void)obj; (void)name; (void)fn; }   // sub_618290 (upvalue sub_617AD0: one string arg)
 static void   EngineLuaRegisterPair(int *obj, const char *name, void *fn) { (void)obj; (void)name; (void)fn; }     // sub_618310 (upvalue sub_617B40: two string args)
@@ -11854,13 +13925,16 @@ static void KoreBuiltinValueWriteCtrlBlock(DWORD *temp, DWORD *newBlock)
 }
 
 // sub_67C090 (0x67C090 - 0x67C104) -- KoreBuiltinValueCtrlBlock: the
-// {value, ctrl} pair assembler.  On the fast path the caller's new cell (the
-// builtin string op's result) must be >= the value-stack base and carry tag 5
-// or 12: the new block is then stamped and the temp is written through
-// KoreBuiltinValueWriteCtrlBlock.  Otherwise the buffer cursor is rolled back
-// 8 and the temp stays {0, 0}.
+// {value, ctrl} pair assembler.  The original zeroes the temp pair at entry
+// (0x67C09D), so every caller may hand it an uninitialised local.  On the
+// fast path the caller's new cell (the builtin string op's result) must be >=
+// the value-stack base and carry tag 5 or 12: the new block is then stamped
+// and the temp is written through KoreBuiltinValueWriteCtrlBlock.  Otherwise
+// the buffer cursor is rolled back 8 and the temp stays {0, 0}.
 static void KoreBuiltinValueCtrlBlock(DWORD *buffer, const char *name, DWORD *temp, DWORD newCellBase, DWORD tag)
 {
+    temp[0] = 0;
+    temp[1] = 0;
     if ((unsigned int)newCellBase >= (unsigned int)buffer[8] && (tag == 5 || tag == 12))
     {
         DWORD *block = KoreBuiltinValueNewBlock(buffer, name);   // LHAlloc(16) + the init
@@ -11982,9 +14056,9 @@ static void KoreReleaseLookupPair(DWORD *pair)
 }
 
 // Forward declarations -- the Save/Load table siblings (sub_67C3E0 / sub_67C490),
-// the {value, ctrl} pair assemblers EngineLuaStoreGlobalName drives.  [documented
-// no-op stubs -- the builtin string op (sub_5E4E10) they depend on is not
-// reimplemented here; the pair always stays {0, 0}]
+// the {value, ctrl} pair assemblers EngineLuaStoreGlobalName drives.  Both are
+// implemented over the shared body below (the gettable event, KoreGettableEvent,
+// sub_5E4E10, is reimplemented).
 static void EngineLuaPermanentsSaveTable(DWORD *pair, DWORD *Size);
 static void EngineLuaPermanentsLoadTable(DWORD *pair, DWORD *Size);
 
@@ -12021,11 +14095,12 @@ static void EngineLuaStoreGlobalName(DWORD *pair, DWORD *Size, const char *Sourc
         // the Save sibling (sub_67C3E0): the {value, ctrl} pair assembler for
         // the name save.
         //
-        // [documented no-op stub] -- the builtin string op (sub_5E4E10) it
-        // depends on is not reimplemented here, so the pair always fails
-        // ({0, 0}) and the name-merge / hash / pair-fetch / cell write below
-        // is never reached in this build.  See the comment block above for
-        // the original's data flow.
+        // The Save sibling is implemented (the shared EngineLuaPermanentsTablePair
+        // body below): with the configured name slot unset (g_dword_1DBE284 == 0)
+        // it interns the empty-string fallback and runs the gettable event over
+        // it.  The name-merge / hash / pair-fetch / cell write below is still
+        // never reached in this build unless that lookup goes live.  See the
+        // comment block above for the original's data flow.
         DWORD savePair[2] = { 0, 0 };
         EngineLuaPermanentsSaveTable(savePair, Size);
 
@@ -12045,27 +14120,70 @@ static void EngineLuaStoreGlobalName(DWORD *pair, DWORD *Size, const char *Sourc
     return;
 }
 
-// sub_67C3E0 (0x67C3E0 - 0x67C467) -- EngineLuaPermanentsSaveTable: the
-// "PermanentsSaveTable" table pair assembler (the sibling of sub_67C490 --
-// the two differ only in the fallback string and the release callback).
-// cdecl, two stack args (the pair, the Size/table).  VM-internal.
-// [documented no-op stub -- the builtin string op (sub_5E4E10) it depends on
-// is not reimplemented here, so the pair always stays {0, 0}]
+// ---- the Permanents pair assemblers (sub_67C3E0 / sub_67C490): the two
+// byte-shape clones differ only in the configured name slot (g_dword_1DBE284 /
+// g_dword_1DBE288) and the ctrl-block name, so they collapse into one shared
+// body (the EngineLuaRegisterWorldBuiltin precedent).
+static char **g_dword_1DBE284 = 0;   // 0x1DBE284: the configured PermanentsSaveTable name (char **)
+static char **g_dword_1DBE288 = 0;   // 0x1DBE288: the configured PermanentsLoadTable name (char **)
+
+// The shared Permanents pair-assembly body.  Name source: when the configured
+// slot is set and its char* is the EMPTY string, push the nil cell (the
+// original zeroes only the tag word) and advance the cursor 8; otherwise
+// (slot unset, or a non-empty name) intern the name -- the empty string at
+// 0x1BD44D7 ("Str1") when the slot is unset -- via KoreAppendString.  Then
+// resolve the cell through the gettable event (KoreGettableEvent) over the
+// buffer's +0x30/+0x34 container pair, stamp the {value, tag} qword back over
+// the cell, and assemble the {value, ctrl} pair via KoreBuiltinValueCtrlBlock.
+// The sibling's original duplicates the ctrl block's own base/tag check inline
+// (the fail path rolls the cursor back 8 and zeroes the pair); the single
+// KoreBuiltinValueCtrlBlock call is the equivalent.  cdecl; VM-internal.
+static void EngineLuaPermanentsTablePair(DWORD *pair, DWORD *size, char **nameSlot, const char *blockName)
+{
+    int    *buf = (int *)size;
+    int    *cell;
+    int     cursor;
+    __int64 q;
+
+    if (nameSlot != NULL && (*nameSlot)[0] == 0)
+    {
+        cursor = buf[7];
+        buf[7] = cursor + 8;
+        ((int *)cursor)[1] = 0;                   // the nil cell -- only the tag word is zeroed
+    }
+    else
+    {
+        const char *name = (nameSlot != NULL) ? *nameSlot : "";   // "" = Str1 (0x1BD44D7)
+        (void)KoreAppendString((int)(size_t)size, name, (int)strlen(name));
+    }
+
+    cursor = buf[7];
+    cell = (int *)(cursor - 8);
+    q = KoreGettableEvent((int)(size_t)size, buf[12], buf[13], cursor - 8);
+    cell[0] = (int)q;
+    cell[1] = (int)(q >> 32);
+
+    (void)KoreBuiltinValueCtrlBlock(size, blockName, pair,
+                                    (DWORD)(buf[7] - 8), (DWORD)((int *)buf[7])[-1]);
+}
+
+// sub_67C3E0 (0x67C3E0 - 0x67C48B) -- EngineLuaPermanentsSaveTable: the
+// "PermanentsSaveTable" table pair assembler (the sibling of sub_67C490).
+// cdecl, two stack args (the pair, the Size/buffer).  VM-internal.
+// [NOT byte-identical] placement-dependent (the relative E8 calls) -- see the
+// shared body above.
 static void EngineLuaPermanentsSaveTable(DWORD *pair, DWORD *Size)
-{ (void)pair; (void)Size;
-    pair[0] = 0;
-    pair[1] = 0;
+{
+    EngineLuaPermanentsTablePair(pair, Size, g_dword_1DBE284, "PermanentsSaveTable");
 }
 
 // sub_67C490 (0x67C490 - 0x67C517) -- EngineLuaPermanentsLoadTable: the
 // "PermanentsLoadTable" table pair assembler (the sibling of sub_67C3E0).
-// cdecl, two stack args (the pair, the Size/table).  VM-internal.
-// [documented no-op stub -- the builtin string op (sub_5E4E10) it depends on
-// is not reimplemented here, so the pair always stays {0, 0}]
+// cdecl, two stack args (the pair, the Size/buffer).  VM-internal.
+// [NOT byte-identical] placement-dependent -- see the shared body above.
 static void EngineLuaPermanentsLoadTable(DWORD *pair, DWORD *Size)
-{ (void)pair; (void)Size;
-    pair[0] = 0;
-    pair[1] = 0;
+{
+    EngineLuaPermanentsTablePair(pair, Size, g_dword_1DBE288, "PermanentsLoadTable");
 }
 // sub_408200 (0x408200) -- pull the Nth Lua number argument off a VM stack.
 // Implemented above as KoreGetNumberArg (the earlier 0.0f stub replaced).
@@ -12241,12 +14359,264 @@ static DWORD *KorePushString(DWORD *obj, const char *s)
     *obj = (DWORD)hash;
     return obj;
 }
+// ============================================================
+//  The worker command channel machinery (the dword_20B6BB8 ring buffers)
+// ============================================================
+//
+//  A worker command channel is the object the 4 dword_20B6BB8 slots point at:
+//  a single-producer / single-consumer ring buffer that carries the VM's
+//  worker commands (the opcode 2..26 family emitted by the sub_19D06xx /
+//  sub_19D0Cxx / sub_19D0Exx / sub_19D10xx emitters) across to the executor
+//  sub_19D63F0 (the 25-case switch at 0x19D655D).  The field offsets used
+//  below:
+//
+//    +0x04  the ring base pointer
+//    +0x08  the ring capacity (bytes)
+//    +0x14  the progress callback (called every +0x18 seconds of engine time)
+//    +0x18  the progress callback interval (float, seconds)
+//    +0x30  the producer write cursor (offset into the ring)
+//    +0x34  the published read cursor (offset into the ring)
+//    +0x38  the per-command record cursor (set by the emitters)
+//    +0x3C  the per-command "command word" pointer (set by the emitters)
+//    +0x44  the commit limit (the ring high-water the consumer must clear)
+//    +0x4C  the consumer-side record cursor
+//    +0x50  the consumer's mark cursor
+//    +0x54  the consumer-side commit limit
+//    +0x58  the embedded CRITICAL_SECTION guarding the cursor publish
+//    +0x70  (112) the owning thread id (the WorkerWaitAndFlush / WorkerCommit walk)
+//    +0x88  the 64-bit QPC counter of the allocator's wrap wait
+//    +0x90  the 64-bit QPC counter of the cursor publish
+//    +0x98  the "spinning / waiting" flag byte
+
+//  WorkerChannelSync  (sub_19BFD20, 0x19BFD20 - 0x19BFDCA, 171 B)  -- the
+//  worker command channel's cursor publish (usercall: the channel object in
+//  ESI, no stack arguments).
+//
+//  void WorkerChannelSync(int channel)
+//
+//  Takes a QPC timestamp, enters the channel's embedded +0x58 critical
+//  section, takes a second timestamp and accumulates the span into the +0x90
+//  64-bit counter, then publishes the producer side to the consumer:
+//  ch[+0x4C] = ch[+0x38] (the record cursor), ch[+0x34] = ch[+0x50] (the read
+//  cursor from the consumer's mark) and ch[+0x54] = ch[+0x44] (the commit
+//  limit).  When the consumer's +0x50 mark has fallen behind the producer's
+//  +0x30 write cursor -- or runs past the +0x44 commit limit -- the +0x44 limit
+//  is snapped to the +0x08 ring capacity; and when the +0x38 record cursor
+//  equals the just-published +0x54 value the +0x4C cursor is reset to 0.
+//  The publish is the only place the allocator's spin waits make progress.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  QueryPerformanceCounter / Enter+LeaveCriticalSection plus the
+//  __security_cookie check) and the +0x58 embedded critical section.
+//  IDA: sub_19BFD20 -> WorkerChannelSync.
+static void WorkerChannelSync(int channel)
+{
+    char  *ch = (char *)channel;
+    LARGE_INTEGER t0;
+    LARGE_INTEGER t1;
+
+    t0.QuadPart = 0;
+    QueryPerformanceCounter(&t0);
+    EnterCriticalSection((CRITICAL_SECTION *)(ch + 0x58));
+
+    t1.QuadPart = 0;
+    QueryPerformanceCounter(&t1);
+    *(LONGLONG *)(ch + 0x90) += t1.QuadPart - t0.QuadPart;   // the +144/+148 span
+
+    int recordCursor = *(int *)(ch + 0x38);      // +56: the producer record cursor
+    int commitLimit  = *(int *)(ch + 0x44);      // +68: the producer commit limit
+    int consumeMark  = *(int *)(ch + 0x50);      // +80: the consumer's mark cursor
+    int behind       = (consumeMark < *(int *)(ch + 0x30));   // vs the +48 write cursor
+
+    *(int *)(ch + 0x4C) = recordCursor;          // +76
+    *(int *)(ch + 0x34) = consumeMark;           // +52: the published read cursor
+    *(int *)(ch + 0x54) = commitLimit;           // +84
+
+    if (behind || consumeMark > commitLimit)
+        *(int *)(ch + 0x44) = *(int *)(ch + 0x08);   // snap the limit to the capacity
+
+    if (recordCursor == *(int *)(ch + 0x54))
+        *(int *)(ch + 0x4C) = 0;
+
+    LeaveCriticalSection((CRITICAL_SECTION *)(ch + 0x58));
+}
+
+//  WorkerChannelAlloc  (sub_19C0020, 0x19C0020 - 0x19C01DC, 447 B)  -- the
+//  worker command channel's ring-buffer slot allocator (userpurge: the channel
+//  object in EAX, the alignment in ECX, the size on the stack; `retn 4`).
+//
+//  void *WorkerChannelAlloc(int channel, int alignment, int size)
+//
+//  Reserves `size` bytes, aligned up to `alignment`, out of the channel's +0x04
+//  ring (the +0x08 capacity), advancing the +0x30 write cursor and returning
+//  the reserved pointer.  Every emitter in the sub_19D06xx..sub_19D11xx family
+//  builds its command word-by-word through this (the 4-byte opcode / argument
+//  slots, the 16-byte vector slot, the sub_19C0350 string slot).
+//
+//  Two spin waits keep the producer from running past the consumer:
+//    - when the reservation would not fit in the ring the ring is wrapped: the
+//      +0x68 commit limit takes the current write cursor and the +0x30 write
+//      cursor resets to 0 -- but only after spinning until the consumer has
+//      drained the ring (the +0x30 write cursor catches up with the +0x34 read
+//      cursor); the QPC span of that wait goes into the +0x88 64-bit counter;
+//    - when the reservation would straddle the +0x34 read cursor it spins until
+//      the read cursor has moved clear, then adds the raw QPC value into the
+//      +0x88 counter.
+//  Both spins raise the +0x98 waiting flag around Sleep(0) +
+//  WorkerChannelSync and call the +0x14 progress callback every +0x18 seconds
+//  of engine time (the loading-screen tick).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  WorkerChannelSync / GetEngineTime / QueryPerformanceCounter / Sleep
+//  callees) and the x87 fld/fsub/fcomip sequence for the callback interval.
+//  IDA: sub_19C0020 -> WorkerChannelAlloc.
+static void *WorkerChannelAlloc(int channel, int alignment, int size)
+{
+    char *ch    = (char *)channel;
+    int   used  = *(int *)(ch + 0x30);        // +48: the producer write cursor
+    int   pad   = 0;
+    int   total = size;
+    int   mis   = used & (alignment - 1);
+
+    if (mis > 0)
+    {
+        pad   = alignment - mis;
+        total = pad + size;
+    }
+
+    if (used + total >= *(int *)(ch + 0x08))          // +8: the ring capacity
+    {
+        pad = 0;
+        if (used < *(int *)(ch + 0x44))               // +68: the commit limit
+        {
+            // Wrap the ring: spin until the consumer has drained it.
+            LARGE_INTEGER t0;
+            LARGE_INTEGER t1;
+            t0.QuadPart = 0;
+            QueryPerformanceCounter(&t0);
+            WorkerChannelSync(channel);
+            double last = GetEngineTime();
+            while (used < *(int *)(ch + 0x34))        // the +52 read cursor
+            {
+                *(ch + 0x98) = 1;                     // +152: the waiting flag
+                Sleep(0);
+                WorkerChannelSync(channel);
+                double now = GetEngineTime();
+                void (*cb)(void) = *(void (**)(void))(ch + 0x14);
+                if (cb != 0 && now - last > (double)*(float *)(ch + 0x18))
+                {
+                    cb();
+                    last = now;
+                }
+                *(ch + 0x98) = 0;
+            }
+            t1.QuadPart = 0;
+            QueryPerformanceCounter(&t1);
+            *(LONGLONG *)(ch + 0x88) += t1.QuadPart - t0.QuadPart;
+
+            total = size;
+            *(int *)(ch + 0x44) = *(int *)(ch + 0x30);   // the limit takes the cursor
+            used  = 0;
+            *(int *)(ch + 0x30) = 0;
+        }
+    }
+
+    // The straddle wait: do not write over the consumer's read cursor.
+    {
+        int read = *(int *)(ch + 0x34);              // +52
+        if (read >= used && used + total > read)
+        {
+            LARGE_INTEGER t;
+            WorkerChannelSync(channel);
+            double last = GetEngineTime();
+            while (*(int *)(ch + 0x34) >= used && used + total > *(int *)(ch + 0x34))
+            {
+                *(ch + 0x98) = 1;                    // +152: the waiting flag
+                Sleep(0);
+                WorkerChannelSync(channel);
+                double now = GetEngineTime();
+                void (*cb)(void) = *(void (**)(void))(ch + 0x14);
+                if (cb != 0 && now - last > (double)*(float *)(ch + 0x18))
+                {
+                    cb();
+                    last = now;
+                }
+                *(ch + 0x98) = 0;
+            }
+            t.QuadPart = 0;
+            QueryPerformanceCounter(&t);
+            *(LONGLONG *)(ch + 0x88) += t.QuadPart;
+        }
+    }
+
+    used = *(int *)(ch + 0x30);
+    {
+        void *result = (void *)(*(int *)(ch + 0x04) + used + pad);   // +4: the ring base
+        *(int *)(ch + 0x30) = used + total;
+        return result;
+    }
+}
+
 // 0x20B6BB8 - the 4-slot worker-slot table (each slot is the pointer to a
-// worker object; all -1/0 in this build -- the original's BSS-poison contents;
-// the original is all-0xFF, reproduced here as 0 handles so the walk degrades
-// to "no match").  Only the first 4 entries are walked (the original loop
-// exits at index 4).
+// worker command channel object; all -1/0 in this build -- the original's
+// BSS-poison contents; the original is all-0xFF, reproduced here as 0 handles
+// so the walk degrades to "no match").  Only the first 4 entries are walked
+// (the original loop exits at index 4).
 static DWORD g_dword_20B6BB8[4] = { 0, 0, 0, 0 };    // 0x20B6BB8
+
+//  WorkerChannelPostRelease  (sub_19D0C00, 0x19D0C00 - 0x19D0C64, 100 B)  --
+//  post the worker command 4 ("release table entry N") onto worker command
+//  channel N (usercall: the entry index in EDI, the channel index on the
+//  stack).  Only caller: CGuiMaybeReleaseStep's a2 > 0 path (sub_19E2430).
+//
+//  void WorkerChannelPostRelease(int index, int channel)
+//
+//  index == -1 is the "already released" sentinel (the same -1 the CGUI
+//  deferred-release queue uses) and posts nothing.  Otherwise the command is
+//  written word-by-word into the channel's ring buffer:
+//    - ch[+0x38] (the record cursor) is stamped with the current write cursor;
+//    - the first ring word is the opcode 4;
+//    - ch[+0x3C] (the command word pointer) is the second ring word;
+//    - the third ring word is the entry index;
+//    - the command word (+0x3C) is stamped with the final write cursor and
+//      ch[+0x38] is stamped again.
+//  The channel executor's opcode-4 case (0x19D67DC) then runs exactly the same
+//  step as CGuiMaybeReleaseStep's a2 <= 0 path: bail on -1 / out of range, else
+//  dispatch vtable[0](dword_20B685C[index], 1) -- the deferred release of the
+//  +0xE4 container-walk table entry.  It is the same emitter shape as the whole
+//  sub_19D0620..sub_19D1150 family (opcode 5/6/7/9/10/11/13/14/15/16/19/21/23
+//  plus the 25/26 material-parameter paths), differing only in the opcode
+//  constant and the argument words.
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  WorkerChannelAlloc) and the absolute dword_20B6BB8 base at 0x20B6BB8; and
+//  the channel handle is null-guarded -- this build never creates the channels
+//  (g_dword_20B6BB8 is all zero, the original's BSS poison), so the original's
+//  unconditional ch[+0x38] store would fault here.  The guard makes the post a
+//  documented no-op on an un-created channel.
+//  IDA: sub_19D0C00 -> WorkerChannelPostRelease.
+void WorkerChannelPostRelease(int index, int channel)
+{
+    if (index == -1)
+        return;
+
+    char *ch = (char *)g_dword_20B6BB8[channel];
+    if (ch == 0)
+        return;                                    // no channel created in this build
+
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);     // stamp the record cursor
+
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 4;                               // the command opcode
+
+    int **commandWord = (int **)(ch + 0x3C);
+    *commandWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+
+    int *arg = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (arg != 0)
+        *arg = index;                              // the table entry index
+
+    **commandWord = *(int *)(ch + 0x30);           // stamp the command word
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);     // stamp the record cursor again
+}
 // 0x1E2E7B8 - the per-slot captured pending flag (byte; written from
 // slot[0x48] by the wait/flush step -- each slot captures its own flag).
 static BYTE  g_byte_1E2E7B8[4] = { 0, 0, 0, 0 };     // 0x1E2E7B8
@@ -12268,9 +14638,10 @@ static CRITICAL_SECTION g_cs_20B68B0;
 static int g_cs_20B68B0Init = 0;
 
 // sub_19C0660  (0x19C0660 - 0x19C06B2)  -- the slot-flag flush (thiscall: the
-// slot object in ECX).  [remaining stub] the deep allocator chain
-// (sub_19C0020 / sub_19BFD20) is not implemented in this build, so this is a
-// documented no-op.  See the standalone note in IDA.
+// slot object in ECX).  [remaining stub] the ring-buffer machinery it builds on
+// (WorkerChannelAlloc / WorkerChannelSync) is implemented above, but this flush
+// step's own body is not, so it stays a documented no-op.  See the standalone
+// note in IDA.
 static int sub_19C0660(int slot)
 {
     (void)slot;
@@ -12291,11 +14662,15 @@ static int sub_19D1570(int a1)
     (void)a1;
     return 0;
 }
-// sub_19C0400  (0x19C0400 - 0x19C0512)  -- the worker-slot dispatch (thiscall:
-// the slot object in ECX, the per-slot double on the stack).  [remaining stub]
-// the deep allocator / time chain (sub_19BFD20 / sub_19C0020 / GetEngineTime /
-// Sleep) is not implemented in this build, so this is a documented no-op and
-// the commit (WorkerCommit) degrades to clearing the flag.
+// sub_19C0400  (0x19C0400 - 0x19C0512)  -- the worker-slot dispatch: the
+// opcode-1 ("commit") emitter over the channel ring -- the drain wait, the
+// +0x88..+0x94 counter reset, the +0x48 pending-flag set, the record-cursor
+// stamp, the 4-byte opcode / command-word / 8-byte double allocation and the
+// closing cursor stamps (thiscall: the slot object in ECX, the per-slot double
+// on the stack).  [remaining stub] its own body is not implemented -- the ring
+// machinery it needs (WorkerChannelAlloc / WorkerChannelSync) is above -- so it
+// stays a documented no-op and the commit (WorkerCommit) degrades to clearing
+// the flag.
 static int sub_19C0400(int obj, double a2)
 {
     (void)obj; (void)a2;
@@ -12427,10 +14802,11 @@ int WorkerCommit(void)
 }
 // sub_19D1070 (0x19D1070 - 0x19D1103) -- the a5>0 path's material-FLOAT update
 // (usercall: arg1 in esi, (a2..a5) on the stack): v5 = dword_20B6BB8[a5];
-// v5[14] = v5[12]; the 0x19C0020 allocator chain (the fresh slot + the value /
-// refcount stores); the esi / ebx (a2 / a3) dispatches; and the float-into-
-// slot write.  [remaining stub] the deep chain (sub_19C0020 / sub_19C0350 /
-// dword_20B6BB8) is not implemented in this build.
+// v5[14] = v5[12]; the WorkerChannelAlloc ring chain (the fresh opcode-25 slot
+// + the value / refcount stores); the esi / ebx (a2 / a3) dispatches; and the
+// float-into-slot write.  [remaining stub] the emitter body is not implemented
+// -- the ring allocator (WorkerChannelAlloc) and the channel table are, but the
+// sub_19C0350 string-argument helper is not.
 static int sub_19D1070(int a1, int a2, int a3, float a4, int a5)
 { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 // sub_19E23D0 (0x19E23D0 - 0x19E2427) -- the VM material-parameter-FLOAT update op
@@ -12454,10 +14830,11 @@ static int KoreMaterialUpdateFloat(int a1, int a2, int a3, float a4, int a5)
 }
 // sub_19D0FC0 (0x19D0FC0 - 0x19D1063) -- the a5>0 path's material-VEC4 update
 // (usercall: esi = a1, (a2..a5) on the stack): v5 = dword_20B6BB8[a5];
-// v5[14] = v5[12]; the 0x19C0020 allocator chain (the fresh slot + the value /
-// refcount stores); the esi / ebx (a1 / a3) dispatches; and the 16-byte
-// vector-4 write.  [remaining stub] the deep chain (sub_19C0020 / sub_19C0350
-// / dword_20B6BB8) is not implemented in this build.
+// v5[14] = v5[12]; the WorkerChannelAlloc ring chain (the fresh opcode-26 slot
+// + the value / refcount stores); the esi / ebx (a1 / a3) dispatches; and the
+// 16-byte vector-4 write.  [remaining stub] the emitter body is not implemented
+// -- the ring allocator (WorkerChannelAlloc) and the channel table are, but the
+// sub_19C0350 string-argument helper is not.
 static int sub_19D0FC0(int a1, int a2, int a3, int a4, int a5)
 { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 // sub_19D1C00 (0x19D1C00 - 0x19D1CA9) -- the a5<=0 path's material-VEC4 store
@@ -12472,8 +14849,9 @@ static int sub_19D1C00(int a1, int a2, int a3)
 // a5 > 0: esi = a2, the stack args (a1, a3, a4, a5) -- the sub_19D0FC0
 // material-VEC4 path.  a5 <= 0: WorkerWaitAndFlush() (the wait/flush step),
 // sub_19D1C00(a1, a2, a3) (the store path), then WorkerCommit() (the commit).
-// [remaining stub] the deep chain (sub_19C0020 / sub_19C0350 / sub_19C1690 /
-// sub_1980490 / dword_20B6BB8 / byte_1E2E7B8) is not implemented in this build.
+// [remaining stub] the deep chain (sub_19C0350 / sub_19C1690 / sub_1980490 /
+// byte_1E2E7B8) is not implemented in this build (the ring allocator /
+// WorkerChannelAlloc and the dword_20B6BB8 channel table are).
 // [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
 // chain).
 static int KoreMaterialUpdateVec4(int a1, int a2, int a3, int a4, int a5)
@@ -12771,8 +15149,8 @@ static const double g_unk_1E2E7C0 = 0.0;                                // 0x1E2
 // vtable slot 4 (offset 0x10) thiscall dispatch on the buffer (this = the
 // buffer), the dword_20B6A30 / unk_20B6A2C arithmetic over the buffer's
 // 5-dword per-index window, the sub_1A38600 refresh when the window is
-// empty, the sub_19C0020 slot allocator (four calls) and the dword_20B6BB8
-// record store + the vtable slot 3 (offset 0x0C) dispatch with
+// empty, the WorkerChannelAlloc slot allocator (four calls) and the
+// dword_20B6BB8 record store + the vtable slot 3 (offset 0x0C) dispatch with
 // (this = the buffer, the 0x0038-byte sub-object).  usercall ABI (the
 // caller's third arg in EDI, the buffer + the second arg on the stack);
 // 111 callers; VM-internal.  Prototype: int (int a1@<edi>, int a2, int a3).

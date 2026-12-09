@@ -610,6 +610,11 @@ Two things conspire:
    a documented **remaining stub** -- it builds a 48-byte wrapper with the vtable and
    refcount only, so the wrapper's root-path `F3WString` at +0x8 keeps cap 0 / len 0
    and `Win32FileSystemOpen` prefixes an empty root.
+   *(Since fixed: the function now carries its real body -- `Win32FileSystemCtor`
+   0x18AB850 over the CWD-resolved `Win32FileSystemBuildRootPath` 0x5AF470 root
+   path, the `GetWin32DeviceSlot` 0x18C4270 device at +0x28 and the
+   `GetRequestManagerSlot` 0x18A4670 COM base at +0x24, plus the real 32-byte
+   `CFileManifest`. Only cause 2 below still stands.)*
 2. Neither `particle_bank.bnk` nor the two logo `.bik` files exist anywhere in the
    tree, so even a correct root would not find them.
 
@@ -775,7 +780,9 @@ NtUserWaitMessage` with the GameThread alive.
 has the identical structure, so once the front end completes the process closes in
 the reconstruction exactly as it does in the original. The remaining gap that makes
 the front end finish with nothing to show is still `CreateFileSystemWrapper` /
-`sub_18AB850` being a stub (no root path), documented above under crash #11.
+`sub_18AB850` being a stub (no root path), documented above under crash #11 --
+now closed: both carry their real bodies, so the wrapper's root path is
+CWD-resolved (see the "since fixed" note under crash #11).
 
 **Verification.** BUILD OK, then `FABLE3_WAIT_DEBUGGER_MS=10000` through the chain
 and a direct launch: the direct launch parks in the modal box on the GameThread

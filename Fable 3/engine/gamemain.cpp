@@ -987,8 +987,11 @@ static void *CFullScreenMoviePlayerCtor(void *obj)
 }
 
 //  0x1DC269C -- the live 96-byte game-impl pointer (dword_1DC269C).  Written by
-//  GameImplCtor (sub_712120); cleared by GameImplTeardown (sub_711DD0).
-static int *g_dword_1DC269C = 0;   // 0x1DC269C: the live 96-byte game-impl
+//  GameImplCtor (sub_712120); cleared by GameImplTeardown (sub_711DD0).  Read
+//  cross-TU by the canvas-pair acquire (CanvasPairAcquire, sub_7116E0, in
+//  gamemain_gui.cpp), so it is a single engine-wide global (declared extern
+//  in gamemain_internal.h).
+int *g_dword_1DC269C = 0;   // 0x1DC269C: the live 96-byte game-impl
 
 
 //  JmpLHFree2  (0x712AE0 - 0x712AE5)  -- the 5-byte tail-jump thunk `jmp LHFree`

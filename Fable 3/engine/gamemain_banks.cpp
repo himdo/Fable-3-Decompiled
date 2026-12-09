@@ -2078,10 +2078,13 @@ static void TruncateSharedBlockTo(unsigned int newLen, F3SharedBuffer *blk)
 //  ANSI shared-slot "private copy + upcase": RefSharedSlot into out,
 //  DetachSharedSlot (a private copy), then toupper (0x80) the payload in
 //  place.  Returns the out slot.  Used by NormalizeSpeechPath to build the
-//  uppercase hash suffixes.  [NOT byte-identical] placement-dependent
-//  (relative calls to RefSharedSlot / DetachSharedSlot / toupper).
-static F3SharedBuffer **DetachToUpperSharedSlot(F3SharedBuffer **src,
-                                                F3SharedBuffer **out)
+//  uppercase hash suffixes, and by PauseDebugRecordHashUppercase (sub_1473A60,
+//  engine/gamemain_manager.cpp) for the pause-debug record name hash.  extern
+//  (declared in engine/gamemain_internal.h).  [NOT byte-identical]
+//  placement-dependent (relative calls to RefSharedSlot / DetachSharedSlot /
+//  toupper).
+F3SharedBuffer **DetachToUpperSharedSlot(F3SharedBuffer **src,
+                                         F3SharedBuffer **out)
 {
     RefSharedSlot(out, src);
     DetachSharedSlot(out);
@@ -3308,16 +3311,29 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);   // sub_180AC90 (
 // The manager / VFS / player objects in this build never carry a real
 // vtable (their +0x00 slot is 0), so these dispatchers only execute against
 // a live object. They model the original's `mov ecx,[obj]; mov edx,[ecx+4*slot];
-// push obj; call edx` -- a thiscall to vtable[slot] with the object as the
-// single stack argument.
+// push obj; call edx` -- a call to vtable[slot] with the object as the single
+// STACK argument, i.e. a __stdcall free function, which is how every vtable
+// slot in this build is declared (Win32FileSystemOpen / Win32FileSystemAddRef /
+// Win32FileSystemRelease and the rest are all plain stdcall).
+//
+// The cast used to be __thiscall, which passes the object in ECX and leaves
+// nothing on the stack: the stdcall callee then read its argument from the
+// caller's stack slot above the return address and -- worse -- cleaned 4 bytes
+// the caller never pushed, so every dispatch left ESP 4 bytes high and the
+// enclosing function's ESP-relative locals (and its return address) shifted by
+// one slot. That was harmless wherever the callee only touched its argument
+// and the caller reloaded its frame, but it corrupted the heap through
+// FileSubsysReleaseRange (sub_18030E0) and mis-returned from
+// FileSubsysLoadVfsConfig (sub_1801580) once the file subsystem's dir-handle
+// vector actually held an element.
 extern inline void F3CallVtable(void *obj, int slot)
 {
     void **vt = (void **)(*(void **)obj);
-    ((void(__thiscall *)(void *))(void *)vt[slot])(obj);
+    ((void(__stdcall *)(void *))(void *)vt[slot])(obj);
 }
 
 extern inline int F3CallVtableRet(void *obj, int slot)
 {
     void **vt = (void **)(*(void **)obj);
-    return ((int(__thiscall *)(void *))(void *)vt[slot])(obj);
+    return ((int(__stdcall *)(void *))(void *)vt[slot])(obj);
 }

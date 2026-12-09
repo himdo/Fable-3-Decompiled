@@ -1675,6 +1675,467 @@ extern void *CreateBankStringElement(void *obj)
 }
 
 
+// =============================================================
+//  The BankEntry family -- the impl + 0x04 keyed 12-byte-entry
+//  collection (the sibling of the +0x58 Vect* family and the +0x1C
+//  BankString* family): a sorted dynamic array of 12-byte entries
+//  {key, word4, word8} ordered by word 0.  The vector header is the
+//  block at obj + 0x04: [0] = the self-referencing 4-byte tag block
+//  (the tag block's word 0 holds the header address), [3] = the
+//  array start, [4] = the write cursor and [5] = the capacity limit.
+//  BankEntryFindOrInsert (0x72B660) is the find-or-insert head: it
+//  lower-bound-searches the array by the key word (BankEntrySearchFirst)
+//  and on a hit returns &entry.word4; otherwise it inserts a
+//  {key, 0, 0} entry through the guarded insert chain
+//  (BankEntryFindOrInsertSlot -> BankEntryInsertSlot ->
+//  BankEntryShiftRange / BankEntryRemoveBack / BankEntryFillN /
+//  BankEntryFillRange / BankEntryAllocSlots / BankEntryTooLongThrow)
+//  and publishes the new slot through BankEntryOutIterator.  The
+//  family mirrors the Vect* find-or-insert chain of the +0x58 vector
+//  (the same 12-byte slot shape, a separate instantiation).
+// =============================================================
+
+
+//  BankEntryAllocSlots  (sub_722EA0, 0x722EA0 - 0x722F0E) -- the LHAlloc
+//  wrapper.  cdecl, one stack arg (a1 = the slot count).  Returns
+//  LHAlloc(12 * a1) (LHAlloc(0) when a1 == 0); throws std::bad_alloc()
+//  when the 12 * a1 would overflow (0xFFFFFFFF / a1 < 12), invoking the
+//  non-NULL dword_1DDCFC8 exception hook first (the BankStringAlloc
+//  emulation).  [NOT byte-identical] placement-dependent (the E8 call +
+//  the exception machinery).
+static void *BankEntryAllocSlots(unsigned int a1)
+{
+    unsigned int v1 = a1;
+    if (a1 != 0)
+    {
+        if (0xFFFFFFFFu / a1 < 12u)
+        {
+            std::bad_alloc err;
+            if (g_dword_1DDCFC8 != 0)
+                g_dword_1DDCFC8(&err);
+            throw err;
+        }
+    }
+    else
+    {
+        v1 = 0;
+    }
+    return LHAlloc(12 * v1);
+}
+
+
+//  BankEntryTooLongThrow  (sub_729130, 0x729130 - 0x7291B9) -- the
+//  "vector<T> too long" throw.  noreturn.  Builds the length_error
+//  record {"vector<T> too long"} (the F3AStringAssign / sub_401BD0
+//  machinery is folded into the std::length_error construction) --
+//  invokes the non-NULL dword_1DDCFC8 hook, then throws
+//  std::length_error("vector<T> too long").  [NOT byte-identical]
+//  placement-dependent (the exception machinery).
+__declspec(noreturn) static void BankEntryTooLongThrow(void)
+{
+    std::length_error err("vector<T> too long");
+    if (g_dword_1DDCFC8 != 0)
+        g_dword_1DDCFC8(&err);
+    throw err;
+}
+
+
+//  BankEntryShiftRange  (sub_727F50, 0x727F50 - 0x727F85) -- the shift
+//  helper.  __stdcall, 3 stack args (a1 = source, a2 = source end,
+//  a3 = dest).  Copies the (a2 - a3) / 12 slots from a1 into a3 (the
+//  slot at address 0 is skipped) -- returns a3 + (a2 - a1).  The same
+//  shape as the Vect family's VectShiftRange.  [NOT byte-identical]
+//  placement-dependent.
+static int BankEntryShiftRange(int a1, int a2, int a3)
+{
+    int result = a3;
+    if (a1 != a2)
+    {
+        int v4 = a1 - a3;
+        do
+        {
+            if (result != 0)
+            {
+                *(DWORD *)(result) = *(DWORD *)(v4 + result);
+                *(DWORD *)(result + 4) = *(DWORD *)(v4 + result + 4);
+                *(DWORD *)(result + 8) = *(DWORD *)(v4 + result + 8);
+            }
+            result += 12;
+        }
+        while (v4 + result != a2);
+    }
+    return result;
+}
+
+
+//  BankEntryFillN  (sub_727500, 0x727500 - 0x72753D) -- the count-fill
+//  helper.  __stdcall, 3 stack args (a1 = start, a2 = count, a3 =
+//  &pattern).  Fills the a2 slots at [a1, a1 + 12 * a2) with the
+//  12-byte pattern at a3 (the slot at address 0 is skipped); returns
+//  a1 + 12 * a2.  [NOT byte-identical] placement-dependent.
+static int BankEntryFillN(int a1, int a2, const DWORD *a3)
+{
+    int v3 = a2;
+    for (int i = a1; v3 != 0; i += 12)
+    {
+        if (i != 0)
+        {
+            *(DWORD *)(i) = a3[0];
+            *(DWORD *)(i + 4) = a3[1];
+            *(DWORD *)(i + 8) = a3[2];
+        }
+        --v3;
+    }
+    return a1 + 12 * a2;
+}
+
+
+//  BankEntryFillRange  (sub_725A10, 0x725A10 - 0x725A38) -- the fill
+//  helper.  cdecl, 3 stack args (a1 = start, a2 = end, a3 = &pattern).
+//  Fills the 12-byte slots [a1, a2) with the pattern at a3 -- returns
+//  a2.  [NOT byte-identical] placement-dependent.
+static int BankEntryFillRange(int a1, int a2, const DWORD *a3)
+{
+    int result = a1;
+    for (; result != a2; result += 12)
+    {
+        *(DWORD *)(result) = a3[0];
+        *(DWORD *)(result + 4) = a3[1];
+        *(DWORD *)(result + 8) = a3[2];
+    }
+    return result;
+}
+
+
+//  BankEntryRemoveBack  (sub_724B90, 0x724B90 - 0x724BEB) -- the
+//  remove-shift helper (reached from BankEntryInsertSlot through the
+//  sub_726A30 tail-call wrapper -- the sub_726A00-tail-call precedent
+//  of the Vect family's VectRemoveBack).  cdecl, 3 stack args (a1 =
+//  start, a2 = end, a3 = dest).  Shifts the slots [a1, a2) back into
+//  [a3 - 12 * ((a2 - a1) / 12), a3) -- returns the start of the
+//  destination region.  [NOT byte-identical] placement-dependent.
+static int BankEntryRemoveBack(int a1, int a2, int a3)
+{
+    int v3 = a2;
+    int result = a3 - 12 * ((a2 - a1) / 12);
+    if (a1 != a2)
+    {
+        int v5 = a3 - a2;
+        do
+        {
+            DWORD w0 = *(DWORD *)(v3 - 12);
+            DWORD w1 = *(DWORD *)(v3 - 12 + 4);
+            DWORD w2 = *(DWORD *)(v3 - 12 + 8);
+            v3 -= 12;
+            *(DWORD *)(v5 + v3) = w0;
+            *(DWORD *)(v5 + v3 + 4) = w1;
+            *(DWORD *)(v5 + v3 + 8) = w2;
+        }
+        while (v3 != a1);
+    }
+    return result;
+}
+
+
+//  BankEntrySearchFirst  (sub_725D10, 0x725D10 - 0x725D61) -- the binary
+//  search helper (the lower_bound).  cdecl; the original call site pushes
+//  five values but the callee reads only three (a1 = start, a2 = end,
+//  a3 = &element -- the key is word 0).  Searches the 12-byte slots in
+//  [a1, a2) for the first slot whose key word is >= the key at a3 --
+//  returns the slot pointer (the insertion position).  The same shape
+//  as the Vect family's VectSearchFirst.  [NOT byte-identical]
+//  placement-dependent.
+static int BankEntrySearchFirst(int a1, int a2, const DWORD *a3)
+{
+    int v3 = a1;
+    int v4 = (a2 - a1) / 12;
+    while (v4 > 0)
+    {
+        if (*(DWORD *)(v3 + 12 * (v4 / 2)) >= *a3)
+        {
+            v4 /= 2;
+        }
+        else
+        {
+            v3 += 12 * (v4 / 2) + 12;
+            v4 += -1 - v4 / 2;
+        }
+    }
+    return v3;
+}
+
+
+//  BankEntryOutIterator  (sub_725660, 0x725660 - 0x7256C4) -- the out
+//  iterator.  thiscall + retn 8 (this = a pointer to the 2-word
+//  {tag block, array start} struct in ECX; stack args: a2 = the out,
+//  a3 = the slot index).  Guards the tag block (non-NULL) and the
+//  target slot (start + 12 * a3 within [(*tag)[3], (*tag)[4]] = the
+//  (post-insert) start / cursor bounds), then writes a2[1] = the
+//  target slot pointer and *a2 = the tag block; returns a2.  The same
+//  shape as the Vect family's VectOutIterator (12-byte stride).  [NOT
+//  byte-identical] placement-dependent (the invalid-parameter
+//  stand-in).
+static DWORD *BankEntryOutIterator(DWORD *this_, DWORD *a2, int a3)
+{
+    DWORD *v3 = (DWORD *)this_[0];
+    int v4 = (int)this_[1];
+    DWORD *v5 = 0;
+    if (this_[0] != 0)
+    {
+        v5 = (DWORD *)*v3;
+    }
+    else
+    {
+        F3InvalidParam();
+    }
+    int v6 = v4 + 12 * a3;
+    DWORD *v7 = (v3 != 0) ? (DWORD *)*v3 : 0;
+    if (v6 > *(DWORD *)((char *)v5 + 16) || v6 < *(DWORD *)((char *)v7 + 12))
+        F3InvalidParam();
+    a2[1] = (DWORD)v6;
+    *a2 = (DWORD)v3;
+    return a2;
+}
+
+
+//  BankEntryInsertSlot  (sub_729D30, 0x729D30 - 0x729F95) -- the vector
+//  insert path.  thiscall + retn 0x10 (this = the +0x04 vector header
+//  in ECX: [0] = the tag block, [3] = the array start, [4] = the write
+//  cursor, [5] = the capacity limit; stack args: a2 = the tag block
+//  (passed through, unused), a3 = the insertion position, a4 = the
+//  number of slots to insert, a5 = the 12-byte insertion payload).
+//  Fires the "vector<T> too long" throw when the array would overflow.
+//  The same shape as the Vect family's VectInsertSlot.  [NOT
+//  byte-identical] placement-dependent (the E8 calls + the
+//  __security_cookie prologue).
+static int BankEntryInsertSlot(int *this_, int a2, int a3, unsigned int a4, DWORD *a5)
+{
+    (void)a2;
+    int result;
+    unsigned int v7;
+    int v8;
+    int v9;
+    unsigned int v10;
+    int v11;
+    int v12;
+    int v13;
+    unsigned int v14;
+    unsigned int v15;
+    int v17;
+    __int64 v16;
+
+    result = this_[3];
+    if (result != 0)
+    {
+        result = (this_[5] - result) / 12;
+        v7 = result;
+    }
+    else
+    {
+        v7 = 0;
+    }
+
+    if (a4 != 0)
+    {
+        v8 = this_[4];
+        v9 = (v8 - this_[3]) / 12;
+        if (357913941 - v9 < a4)
+            BankEntryTooLongThrow();
+        if (v7 >= v9 + a4)
+        {
+            // no growth needed -- the capacity is enough
+            v16 = *(__int64 *)a5;
+            v17 = a5[2];
+            if ((v8 - a3) / 12 >= a4)
+            {
+                this_[4] = BankEntryShiftRange(v8 - 12 * a4, v8, v8);
+                BankEntryRemoveBack(a3, v8 - 12 * a4, v8);
+                return BankEntryFillRange(a3, a3 + 12 * a4, (DWORD *)&v16);
+            }
+            else
+            {
+                BankEntryShiftRange(a3, v8, 12 * a4 + a3);
+                BankEntryFillN(this_[4], a4 - (this_[4] - a3) / 12, (DWORD *)&v16);
+                this_[4] += 12 * a4;
+                return BankEntryFillRange(a3, this_[4] - 12 * a4, (DWORD *)&v16);
+            }
+        }
+        else
+        {
+            // growth -- allocate a bigger block, shift, fill, free
+            if (357913941 - (v7 >> 1) >= v7)
+            {
+                v10 = (v7 >> 1) + v7;
+                v15 = v10;
+            }
+            else
+            {
+                v15 = 0;
+                v10 = 0;
+            }
+            if (v10 < v9 + a4)
+            {
+                v15 = v9 + a4;
+                v10 = v9 + a4;
+            }
+            v11 = (int)BankEntryAllocSlots(v10);
+            v12 = (a3 - this_[3]) / 12;
+            BankEntryFillN(v11 + 12 * v12, a4, a5);
+            BankEntryShiftRange(this_[3], a3, v11);
+            BankEntryShiftRange(a3, this_[4], v11 + 12 * (a4 + v12));
+            v13 = this_[3];
+            v14 = (this_[4] - v13) / 12 + a4;
+            if (v13 != 0)
+                LHFree((void *)v13);
+            this_[3] = v11;
+            this_[5] = v11 + 12 * v15;
+            this_[4] = v11 + 12 * v14;
+            return 3 * v14;
+        }
+    }
+    return result;
+}
+
+
+//  BankEntryFindOrInsertSlot  (sub_72AC30, 0x72AC30 - 0x72ACD5) -- the
+//  guarded insert wrapper.  thiscall + retn 0x10 (this = the +0x04
+//  vector header in ECX; stack args: a2 = the out pointer, a3 = the
+//  tag block, a4 = the insertion position, a5 = the 12-byte insertion
+//  payload).  When the array is non-empty it guards the cursor pair
+//  (start <= cursor) and the tag block (a3 != 0 && a3 == this[0]) and
+//  computes the slot index; then the insert path (BankEntryInsertSlot)
+//  runs, the cursor pair is re-validated, and the out is published via
+//  BankEntryOutIterator over the (possibly reallocated) {tag, start}
+//  pair.  The same shape as the Vect family's VectFindOrInsertSlot.
+//  [NOT byte-identical] placement-dependent (the E8 calls + the
+//  __security_cookie prologue).
+static DWORD *BankEntryFindOrInsertSlot(DWORD *this_, DWORD *a2, DWORD a3, DWORD a4, DWORD *a5)
+{
+    int v6 = this_[3];
+    int v7;
+    if ((this_[4] - v6) / 12 != 0)
+    {
+        if (v6 > this_[4])
+            F3InvalidParam();
+        if (a3 == 0 || a3 != this_[0])
+            F3InvalidParam();
+        v7 = (int)(a4 - v6) / 12;
+    }
+    else
+    {
+        v7 = 0;
+    }
+    BankEntryInsertSlot((int *)this_, (int)a3, (int)a4, 1, a5);
+    if (this_[3] > this_[4])
+        F3InvalidParam();
+    {
+        DWORD out[2];   // the {tag block, array start} struct for the out-iterator
+        out[0] = this_[0];
+        out[1] = this_[3];
+        BankEntryOutIterator(out, a2, v7);
+    }
+    return a2;
+}
+
+
+//  BankEntryFindOrInsert  (sub_72B660, 0x72B660 - 0x72B7A2) -- the +0x04
+//  vector find-or-insert head.  thiscall + retn 4 (this = the impl
+//  block in ECX, the vector header at this + 0x04; one stack arg: a2 =
+//  a pointer to the in-element's word 0 -- the key).  Lower-bound
+//  searches the impl's 12-byte slot array (BankEntrySearchFirst) for
+//  the key; on a hit (the slot's word 0 matches, with the cursor-pair
+//  bounds guards through the tag block) returns the hit slot's +4
+//  (the value-word byref for the caller's word 4 / word 8 writes);
+//  otherwise inserts a {key, 0, 0} slot through the guarded insert
+//  chain (BankEntryFindOrInsertSlot) and returns the new slot's +4.
+//  The same shape as the +0x58 family's FindOrInsertNameBufferSlot
+//  (minus the VectHashNone out-buffer repurposing -- the element here
+//  is a local {key, 0, 0}).  [NOT byte-identical] placement-dependent
+//  (the E8 calls + the __security_cookie prologue).
+extern int *BankEntryFindOrInsert(int *obj, int *a2)
+{
+    DWORD *o = (DWORD *)obj;
+
+    DWORD v5 = o[5];          // the END (the write cursor at +0x14)
+    DWORD v8 = o[4];          // the START (the array start at +0x10)
+    if (v8 > v5)
+        F3InvalidParam();
+    if (v8 > o[5])
+        F3InvalidParam();
+
+    //  the {key, 0, 0} element (the original builds it in a 12-byte
+    //  stack local and rebuilds the same words on the insert path)
+    DWORD element[3];
+    element[0] = (DWORD)*a2;
+    element[1] = 0;
+    element[2] = 0;
+
+    int searchResult = BankEntrySearchFirst((int)v8, (int)v5, element);
+    DWORD v11 = o[5];         // the END (reloaded)
+    if (o[4] > v11)
+        F3InvalidParam();
+    DWORD v9 = o[1];          // the tag block (+0x04)
+    if (v9 == 0 || v9 != o[1])
+        F3InvalidParam();     // the reload comparison (the debug-iterator guard)
+
+    if (searchResult != v11)
+    {
+        //  the cursor-pair bounds guard through the tag block (the
+        //  original runs it before the key comparison, on both branches)
+        DWORD v13;
+        if (v9 != 0)
+            v13 = *(DWORD *)v9;
+        else
+        {
+            F3InvalidParam();
+            v13 = 0;
+        }
+        if ((unsigned int)searchResult >= *(DWORD *)(v13 + 16))
+            F3InvalidParam();
+
+        if (*(DWORD *)searchResult == (DWORD)*a2)
+        {
+            //  the found path -- the slot's word 0 matches the key; the
+            //  same bounds guard is repeated, then the slot's +4 byref
+            DWORD v14;
+            if (v9 != 0)
+                v14 = *(DWORD *)v9;
+            else
+            {
+                F3InvalidParam();
+                v14 = 0;
+            }
+            if ((unsigned int)searchResult >= *(DWORD *)(v14 + 16))
+                F3InvalidParam();
+            return (int *)((char *)searchResult + 4);
+        }
+        //  otherwise the key is not in the array -- fall through to the
+        //  insert path
+    }
+
+    //  the insert path -- the guarded insert chain over the object's
+    //  +0x04 vector header
+    {
+        DWORD out[2];   // the out pair ({tag block, new slot}) published by the chain
+        DWORD *v12 = (DWORD *)BankEntryFindOrInsertSlot(o + 1, out, v9, (DWORD)searchResult, element);
+        int v19 = *(int *)v12;
+        int v20 = 0;
+        if (v19 != 0)
+            v20 = *(int *)v19;
+        else
+        {
+            F3InvalidParam();
+            v19 = *(int *)v12;
+            if (v19 != 0)
+                v20 = *(int *)v19;
+        }
+        if (*(int *)(v12 + 1) >= *(int *)((char *)v20 + 16))
+            F3InvalidParam();
+        return (int *)((char *)*(int *)(v12 + 1) + 4);
+    }
+}
+
+
 //  InitBankStringCollection  (0x72C220 - 0x72C2FE)  -- the 192-byte bank
 //  container's +0x1C string init.  thiscall + retn 4 (obj in ECX, the capacity
 //  word on the stack, callee-cleans); declared object-first here.  Initialises

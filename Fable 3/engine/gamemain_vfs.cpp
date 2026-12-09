@@ -748,6 +748,734 @@ extern void *VfsDescAssign(void *obj, void *src)
 }
 
 
+// ============================================================
+//  LHVFS::CVirtualFileSystem's archive vector -- the 36-byte
+//  {archive handle, wide name, flags} entry list the object keeps at
+//  +0x20, and the MSVC std::vector<T> instantiation its append path
+//  runs through (the sub_5B25F0 .. sub_5B5510 cluster).
+//
+//  Archive entry (36 bytes).  The name field is the 28-byte MSVC string
+//  CORE of an F3WString (data pointer, the 8-wchar SSO buffer, length
+//  and capacity), so the F3WString e1 spare dword at string +0x1C is
+//  the entry's own flags word and its e2 spare at string +0x20 is the
+//  next entry's archive pointer: F3WStringReset / F3WStringAssign (the
+//  only writers of e1 / e2) are never applied to an entry, only
+//  SpeechBankWideAssign / SpeechBankWideResize (which touch len, cap and
+//  the union only).
+//
+//    +0x00  archive    the AddRef'd archive handle
+//    +0x04  nameTag    the F3WString d0 word (unused by the string code)
+//    +0x08  name.u     the string data pointer / the 8-wchar SSO buffer
+//    +0x18  name.len
+//    +0x1C  name.cap   7 while the name lives in the SSO buffer
+//    +0x20  flags      the AddArchive caller's flag argument
+//
+//  Vector head (24 bytes, at VFS +0x20 for the archives and VFS +0x38
+//  for the name hash index).  This is the MSVC _Container_base proxy:
+//  +0x00 is a 4-byte heap block whose first word points back at the
+//  head, and +0x0C / +0x10 / +0x14 are the begin / end / capacity-end
+//  pointers.  The +0x04 / +0x08 words are not read by any of these
+//  methods.
+// ============================================================
+
+typedef struct VfsArchiveEntry
+{
+    void    *archive;      // +0x00
+    DWORD    nameTag;      // +0x04 (F3WString.d0)
+    union
+    {
+        DWORD    ptr;      // +0x08
+        wchar_t  buf[8];   // +0x08
+    } name;
+    DWORD    nameLen;      // +0x18
+    DWORD    nameCap;      // +0x1C
+    int      flags;        // +0x20
+} VfsArchiveEntry;         // 36 bytes
+
+typedef struct VfsEntryVector
+{
+    void  *node;           // +0x00 the back-pointer proxy block
+    DWORD  pad0;           // +0x04
+    DWORD  pad1;           // +0x08
+    void  *begin;          // +0x0C
+    void  *end;            // +0x10
+    void  *capEnd;         // +0x14
+} VfsEntryVector;          // 24 bytes
+
+#define VFS_ENTRY_BYTES 36
+
+
+//  VfsDiv36  -- the entry count of a byte delta.  Every one of these
+//  routines divides by 36 with the MSVC magic multiply (imul by
+//  0x38E38E39, sar edx,3, sign fixup), i.e. a truncating signed divide.
+static int VfsDiv36(int delta)
+{
+    return delta / VFS_ENTRY_BYTES;
+}
+
+// The entry's name field as an F3WString view (only ever handed to
+// SpeechBankWideAssign / SpeechBankWideResize, which stay inside the
+// 28-byte string core).
+#define VFS_ENTRY_NAME(e)  ((F3WString *)((char *)(e) + 4))
+
+
+//  VfsThrowVectorTooLong  (sub_5B3700 - 0x5B3789)  -- throw the
+//  std::length_error("vector<T> too long").  The original routes it
+//  through the CRT source-string builder, the dword_1DDCFC8 exception
+//  hook and std::_Throw; the game never reaches it (the size guard is
+//  0x71C71C7 entries).
+static __declspec(noreturn) void VfsThrowVectorTooLong(void)
+{
+    throw std::length_error("vector<T> too long");
+}
+
+
+//  VfsArchiveVectorAlloc  (sub_5B4180 - 0x5B41EB)  -- allocate
+//  36 * count bytes for count entries (LHAlloc), throwing the
+//  stdext::bad_alloc when the multiply would overflow.  A zero count
+//  skips the check (the original's `test esi,esi / ja` guard) and
+//  allocates 0 bytes.
+static void *VfsArchiveVectorAlloc(unsigned int count)
+{
+    if (count != 0u && (0xFFFFFFFFu / count) < 36u)
+        throw std::bad_alloc();               // the original's stdext::bad_alloc
+    return LHAlloc(VFS_ENTRY_BYTES * count);
+}
+
+
+//  VfsArchiveEntryReset  (sub_5B2360 - 0x5B239E)  -- destroy one entry
+//  in place: free the name's heap buffer when its capacity is >= 8,
+//  reset it to the empty SSO state (cap 7, len 0, buffer word 0) and
+//  release the archive handle through its vtable slot 2.  The flags
+//  word is left untouched.
+static void VfsArchiveEntryReset(VfsArchiveEntry *e)
+{
+    if (e->nameCap >= 8u)
+        LHFree((void *)e->name.ptr);
+    e->nameCap = 7u;
+    e->nameLen = 0u;
+    e->name.buf[0] = 0;
+    if (e->archive != 0)
+        F3CallVtable(e->archive, 2);          // vt[2] Release
+}
+
+
+//  VfsArchiveEntryInit  (sub_18A9B10 - 0x18A9B4B)  -- build one entry:
+//  store the archive handle and AddRef it through its vtable slot 1,
+//  reset the name to the empty SSO state, copy the whole source wide
+//  string into it (SpeechBankWideAssign with offset 0 / count -1), then
+//  store the caller's flag argument.  Returns the entry.
+//
+//  The original is a __userpurge with the destination in ESI, the
+//  archive handle in EAX and two stack arguments (retn 8); the
+//  destination is an explicit parameter here.
+static void *VfsArchiveEntryInit(VfsArchiveEntry *e, void *archive,
+                                 F3WString *name, int flags)
+{
+    e->archive = archive;
+    if (archive != 0)
+        F3CallVtable(archive, 1);             // vt[1] AddRef
+    e->nameCap = 7u;
+    e->nameLen = 0u;
+    e->name.buf[0] = 0;
+    SpeechBankWideAssign(VFS_ENTRY_NAME(e), name, 0u, 0xFFFFFFFFu);
+    e->flags = flags;
+    return e;
+}
+
+
+//  VfsArchiveEntryCopy  (sub_5B3C20 - 0x5B3C5B)  -- copy-construct one
+//  entry: store the source's archive handle and AddRef it, reset the
+//  destination name to the empty SSO state, copy the whole source wide
+//  string, copy the flags.  Returns the destination.
+static void *VfsArchiveEntryCopy(VfsArchiveEntry *dst, const VfsArchiveEntry *src)
+{
+    dst->archive = src->archive;
+    if (dst->archive != 0)
+        F3CallVtable(dst->archive, 1);        // vt[1] AddRef
+    dst->nameCap = 7u;
+    dst->nameLen = 0u;
+    dst->name.buf[0] = 0;
+    SpeechBankWideAssign(VFS_ENTRY_NAME(dst), VFS_ENTRY_NAME(src), 0u, 0xFFFFFFFFu);
+    dst->flags = src->flags;
+    return dst;
+}
+
+
+//  VfsArchiveEntryCopyRange  (sub_5B4680 - 0x5B46DC)  -- copy-assign
+//  `count` entries FROM one source element (the MSVC
+//  _Uninitialized_fill_n / _Filling_n shape): each destination gets the
+//  source's archive AddRef'd, an emptied name assigned from the source
+//  name and the source's flags.  A null destination pointer skips the
+//  copy for that slot but still advances.
+static void VfsArchiveEntryCopyRange(const VfsArchiveEntry *src,
+                                     VfsArchiveEntry *dst, unsigned int count)
+{
+    while (count-- > 0u)
+    {
+        if (dst != 0)
+        {
+            dst->archive = src->archive;
+            if (dst->archive != 0)
+                F3CallVtable(dst->archive, 1);
+            dst->nameCap = 7u;
+            dst->nameLen = 0u;
+            dst->name.buf[0] = 0;
+            SpeechBankWideAssign(VFS_ENTRY_NAME(dst), VFS_ENTRY_NAME(src),
+                                 0u, 0xFFFFFFFFu);
+            dst->flags = src->flags;
+        }
+        dst = (VfsArchiveEntry *)((char *)dst + VFS_ENTRY_BYTES);
+    }
+}
+
+
+//  VfsArchiveVectorFillN  (sub_5B2D20 - 0x5B2D45)  -- fill `count`
+//  entries at `dst` from the single source element, returning the slot
+//  past the last one.  The original is stdcall (`retn 4`, the count in
+//  ESI and the source in EDI) and clears the low byte of the caller's
+//  destination argument slot on the way in; that write lands on a dead
+//  pushed slot and is not reproduced.
+static void *VfsArchiveVectorFillN(const VfsArchiveEntry *src,
+                                   unsigned int count, VfsArchiveEntry *dst)
+{
+    VfsArchiveEntryCopyRange(src, dst, count);
+    return (VfsArchiveEntry *)((char *)dst + VFS_ENTRY_BYTES * count);
+}
+
+
+//  VfsArchiveVectorCopyRange  (sub_5B5510 - 0x5B5574)  -- copy the
+//  entries in [src, srcEnd) into dst, element by element (the same
+//  per-entry copy as VfsArchiveEntryCopy), and return the destination
+//  cursor past the last one.
+static void *VfsArchiveVectorCopyRange(const void *src, const void *srcEnd, void *dst)
+{
+    const char *s = (const char *)src;
+    const char *e = (const char *)srcEnd;
+    VfsArchiveEntry *d = (VfsArchiveEntry *)dst;
+    while (s != e)
+    {
+        if (d != 0)
+            VfsArchiveEntryCopy(d, (const VfsArchiveEntry *)s);
+        s += VFS_ENTRY_BYTES;
+        d = (VfsArchiveEntry *)((char *)d + VFS_ENTRY_BYTES);
+    }
+    return d;
+}
+
+
+//  VfsArchiveVectorDestroyRange  (sub_5B4620 - 0x5B4675)  -- destroy
+//  the entries in [first, last): free each name's heap buffer when its
+//  capacity is >= 8, reset the name, release the archive handle.
+static void VfsArchiveVectorDestroyRange(VfsArchiveEntry *first,
+                                         VfsArchiveEntry *last)
+{
+    VfsArchiveEntry *e = first;
+    while (e != last)
+    {
+        if (e->nameCap >= 8u)
+            LHFree((void *)e->name.ptr);
+        e->nameCap = 7u;
+        e->nameLen = 0u;
+        e->name.buf[0] = 0;
+        if (e->archive != 0)
+            F3CallVtable(e->archive, 2);      // vt[2] Release
+        e = (VfsArchiveEntry *)((char *)e + VFS_ENTRY_BYTES);
+    }
+}
+
+
+//  VfsArchiveVectorMoveFill  (sub_5B4810 - 0x5B485D)  -- move the
+//  single source element into every destination slot in [dst, dstEnd):
+//  AddRef the source's archive, release the destination's, take the
+//  source's archive pointer over, assign the source name and copy the
+//  source's flags.  The source element itself is never advanced, so
+//  every destination gets the same element.
+static void VfsArchiveVectorMoveFill(VfsArchiveEntry *src, void *dst, void *dstEnd)
+{
+    VfsArchiveEntry *d = (VfsArchiveEntry *)dst;
+    VfsArchiveEntry *stop = (VfsArchiveEntry *)dstEnd;
+    while (d != stop)
+    {
+        if (src->archive != 0)
+            F3CallVtable(src->archive, 1);    // vt[1] AddRef
+        if (d->archive != 0)
+            F3CallVtable(d->archive, 2);      // vt[2] Release
+        d->archive = src->archive;
+        SpeechBankWideAssign(VFS_ENTRY_NAME(d), VFS_ENTRY_NAME(src),
+                             0u, 0xFFFFFFFFu);
+        d->flags = src->flags;
+        d = (VfsArchiveEntry *)((char *)d + VFS_ENTRY_BYTES);
+    }
+}
+
+
+//  VfsArchiveVectorShiftUp  (sub_5B5310 - 0x5B5366, reached through
+//  sub_5B4140 -> sub_5B4F10)  -- shift the entries in [stop, src) one
+//  slot UP, walking backwards from `src` so the tail stays intact:
+//  every iteration move-assigns the element one slot below the
+//  destination cursor into that cursor.  This is the room-making half
+//  of the in-place vector insert.
+//
+//  The original walks two cursors that trail each other by exactly one
+//  entry (dst starts one entry past src) and stops when the source
+//  cursor reaches `stop`; sub_5B4140 / sub_5B4F10 are the iterator
+//  glue that sets dst = end, src = end - 1 and stop = pos and returns
+//  the resulting insert position (pos + 1 entry), which the caller
+//  drops.
+static void VfsArchiveVectorShiftUp(VfsArchiveEntry *dst,
+                                    VfsArchiveEntry *src,
+                                    VfsArchiveEntry *stop)
+{
+    while (src != stop)
+    {
+        VfsArchiveEntry *s = src - 1;
+        VfsArchiveEntry *d = dst - 1;
+        if (s->archive != 0)
+            F3CallVtable(s->archive, 1);      // vt[1] AddRef
+        if (d->archive != 0)
+            F3CallVtable(d->archive, 2);      // vt[2] Release
+        d->archive = s->archive;
+        SpeechBankWideAssign(VFS_ENTRY_NAME(d), VFS_ENTRY_NAME(s),
+                             0u, 0xFFFFFFFFu);
+        d->flags = s->flags;
+        src = s;
+        dst = d;
+    }
+}
+
+
+//  VfsArchiveVectorIteratorAt  (sub_5B3B40 - 0x5B3B8B)  -- the
+//  range-checked vector iterator: build the {node, element} pair for
+//  `index` and store it in the 8-byte out.  The head is recovered from
+//  the node's back-pointer and the resulting position must lie inside
+//  [head->begin, head->end] (the original's two
+//  __invalid_parameter_noinfo guards).  Returns the out pointer.
+static void *VfsArchiveVectorIteratorAt(void *node, void *begin,
+                                        unsigned int index, void *out)
+{
+    VfsEntryVector *head = (VfsEntryVector *)(node != 0 ? *(void **)node : 0);
+    char *pos = (char *)begin + VFS_ENTRY_BYTES * (int)index;
+    if (head == 0 || pos < (char *)head->begin || pos > (char *)head->end)
+        F3InvalidParam();
+    ((void **)out)[0] = node;
+    ((void **)out)[1] = pos;
+    return out;
+}
+
+
+//  VfsArchiveVectorInsert  (sub_5B3480 - 0x5B36FA)  -- the MSVC
+//  vector::insert core for the 36-byte entries: put `value` at `pos`,
+//  growing and rebuilding the buffer when there is no spare capacity.
+//
+//  Both branches copy `value` into a 36-byte stack temporary first
+//  (VfsArchiveEntryCopy) and reset it at the end, so the vector only
+//  ever holds one reference.
+//
+//  The original is stdcall with four stack arguments (the vector, the
+//  node proxy, the position, the value) and a __security_cookie
+//  prologue; the node proxy is never read here.
+static void VfsArchiveVectorInsert(VfsEntryVector *v, void *pos,
+                                   VfsArchiveEntry *value)
+{
+    char *begin = (char *)v->begin;
+    char *end   = (char *)v->end;
+    unsigned int capacity = (begin != 0)
+        ? (unsigned int)VfsDiv36((int)((char *)v->capEnd - begin)) : 0u;
+    unsigned int size = (unsigned int)VfsDiv36((int)(end - begin));
+
+    if (0x71C71C7u - size < 1u)
+        VfsThrowVectorTooLong();
+
+    if (capacity >= size + 1u)
+    {
+        // ---- in place: there is a spare slot ----
+        VfsArchiveEntry tmp;
+        VfsArchiveEntryCopy(&tmp, value);
+
+        if (VfsDiv36((int)(end - (char *)pos)) >= 1)
+        {
+            // pos != end.  The original first duplicates the last entry
+            // at the new tail (sub_5B4100 -> sub_5B5510, one entry) and
+            // bumps the end -- that duplicate is exactly what the
+            // backwards shift below needs for its last slot, so the tail
+            // ends up one slot further along without a separate move.
+            v->end = VfsArchiveVectorCopyRange(end - VFS_ENTRY_BYTES, end, end);
+            VfsArchiveVectorShiftUp((VfsArchiveEntry *)end,
+                                    (VfsArchiveEntry *)end - 1,
+                                    (VfsArchiveEntry *)pos);
+            VfsArchiveVectorMoveFill(&tmp, pos, (char *)pos + VFS_ENTRY_BYTES);
+        }
+        else
+        {
+            // pos == end -- a plain append.  The original still runs the
+            // empty-range copy (sub_5B4100 over [pos, end), which does
+            // nothing) and the single-entry move into the new tail slot
+            // (sub_5B4810, whose range is empty because the slot it
+            // would fill is `pos` itself).
+            (void)VfsArchiveVectorCopyRange(pos, end, (char *)pos + VFS_ENTRY_BYTES);
+            VfsArchiveVectorFillN(&tmp, 1u, (VfsArchiveEntry *)end);
+            v->end = end + VFS_ENTRY_BYTES;
+            VfsArchiveVectorMoveFill(&tmp, pos, (char *)v->end - VFS_ENTRY_BYTES);
+        }
+        VfsArchiveEntryReset(&tmp);
+        return;
+    }
+
+    // ---- no spare capacity: rebuild at 1.5x (or size + 1) ----
+    {
+        unsigned int newCap;
+        char *oldBegin = begin;
+        char *oldEnd = end;
+
+        newCap = (0x71C71C7u - (capacity >> 1) >= capacity)
+               ? (capacity + (capacity >> 1)) : 0u;
+        if (newCap < size + 1u)
+            newCap = size + 1u;
+
+        {
+            char *fresh = (char *)VfsArchiveVectorAlloc(newCap);
+            unsigned int index = (unsigned int)VfsDiv36((int)((char *)pos - begin));
+
+            // the value lands at the insert slot, everything before `pos`
+            // is copied over, then the tail from `pos` on goes one slot
+            // further along.
+            VfsArchiveVectorFillN(value, 1u, (VfsArchiveEntry *)(fresh + VFS_ENTRY_BYTES * index));
+            VfsArchiveVectorCopyRange(oldBegin, pos, fresh);
+            VfsArchiveVectorCopyRange(pos, oldEnd,
+                                      fresh + VFS_ENTRY_BYTES * (index + 1u));
+
+            if (oldBegin != 0)
+            {
+                VfsArchiveVectorDestroyRange((VfsArchiveEntry *)oldBegin,
+                                             (VfsArchiveEntry *)oldEnd);
+                LHFree(oldBegin);
+            }
+            v->begin  = fresh;
+            v->end    = fresh + VFS_ENTRY_BYTES * (int)(size + 1u);
+            v->capEnd = fresh + VFS_ENTRY_BYTES * (int)newCap;
+        }
+    }
+}
+
+
+//  VfsArchiveVectorInsertAt  (sub_5B2BF0 - 0x5B2C8D)  -- the insert-at
+//  wrapper: validate the position against the vector's node proxy, run
+//  VfsArchiveVectorInsert, re-check begin <= end and return the
+//  {node, element} iterator for the inserted slot.  A vector of size 0
+//  skips the validation entirely (index 0).  stdcall, four stack args
+//  plus the vector in ECX, `retn 10h`.
+static void *VfsArchiveVectorInsertAt(VfsEntryVector *v, void *out,
+                                      VfsArchiveEntry *value, void *node,
+                                      void *pos)
+{
+    unsigned int index = 0u;
+
+    if (VfsDiv36((int)((char *)v->end - (char *)v->begin)) != 0)
+    {
+        if ((char *)v->begin > (char *)v->end)
+            F3InvalidParam();
+        if (node == 0 || node != v->node)
+            F3InvalidParam();
+        index = (unsigned int)VfsDiv36((int)((char *)pos - (char *)v->begin));
+    }
+
+    VfsArchiveVectorInsert(v, pos, value);
+
+    if ((char *)v->begin > (char *)v->end)
+        F3InvalidParam();
+    return VfsArchiveVectorIteratorAt(v->node, v->begin, index, out);
+}
+
+
+//  VfsArchiveEntryAppend  (sub_5B25F0 - 0x5B267F)  -- append one entry
+//  to the vector: when there is spare capacity, copy-construct it at
+//  the end pointer and bump the end; otherwise route through
+//  VfsArchiveVectorInsertAt at the end position.  The vector is in ECX
+//  and the entry in EAX in the original.
+static void VfsArchiveEntryAppend(VfsEntryVector *v, VfsArchiveEntry *entry)
+{
+    char *begin = (char *)v->begin;
+    char *end   = (char *)v->end;
+    unsigned int capacity = (begin != 0)
+        ? (unsigned int)VfsDiv36((int)((char *)v->capEnd - begin)) : 0u;
+    unsigned int size = (unsigned int)VfsDiv36((int)(end - begin));
+
+    if (size < capacity)
+    {
+        VfsArchiveEntryCopyRange(entry, (VfsArchiveEntry *)end, 1u);
+        v->end = end + VFS_ENTRY_BYTES;
+        return;
+    }
+    if (begin > end)
+        F3InvalidParam();
+    {
+        void *out;
+        VfsArchiveVectorInsertAt(v, &out, entry, v->node, end);
+    }
+}
+
+
+//  VfsArchiveEntryFind  (sub_5B3DE0 - 0x5B3E0A)  -- the archive lookup:
+//  a 36-byte-stride linear scan of [begin, end) comparing each entry's
+//  archive handle against the key, writing the {node, element} iterator
+//  into the 8-byte out.  An empty range leaves the element at `end`, so
+//  the caller reads "iterator element == end" as not-found.
+//
+//  The original takes six stack arguments (the out, the node, begin,
+//  the same node again, end, the key); the duplicate node is not
+//  modelled.
+static void VfsArchiveEntryFind(void *out, void *node, void *begin,
+                                void *end, void *key)
+{
+    VfsArchiveEntry *cur = (VfsArchiveEntry *)begin;
+    VfsArchiveEntry *stop = (VfsArchiveEntry *)end;
+
+    if (cur != stop)
+    {
+        for (;;)
+        {
+            if (cur->archive == key)
+                break;
+            cur = (VfsArchiveEntry *)((char *)cur + VFS_ENTRY_BYTES);
+            if (cur == stop)
+                break;
+        }
+    }
+    ((void **)out)[0] = node;
+    ((void **)out)[1] = cur;
+}
+
+
+// forward declaration (the tail of the routine is below)
+static long VirtualFileSystemReindexArchives(void *archive, void *vfs,
+                                             int entryCount,
+                                             F3WString *name, int flags);
+
+
+//  VirtualFileSystemReindexArchives  (sub_18A9C60 - 0x18AA190)  --
+//  rebuild the VFS's name hash index for one archive.
+//
+//  The original is a thiscall with the ARCHIVE handle in ECX and four
+//  stack arguments (the VFS object, the entry count, the name string,
+//  the flags), `retn 10h`.  Its head, literally:
+//
+//    - enter the VFS's critical section (+8);
+//    - when the VFS's +0x50 "node map built" byte is clear, run
+//      LHVFS::CVirtualFileSystem::RebuildNodeMap (sub_18AA2D0, 490
+//      bytes -- it sets +0x50 and re-dispatches this routine over every
+//      entry of the +0x20 archive vector) and return its result;
+//    - ask the archive for its file list through the archive's own vtable
+//      slot 6 with (out = &list, 1, name.len != 0 ? -1 : 2); a null list
+//      returns 0x80004005;
+//    - otherwise walk the list's 36-byte entries, hash each name
+//      (GetWideStringHash, sub_5B20E0) and merge (flags << 12 | index)
+//      keys into the VFS's +0x38 hash map.
+//
+//  [STUB] the hash-merge tail is not ported.  The archive handle
+//  installed by this build is the CWin32FileSystem wrapper, whose vtable
+//  slot 6 (g_Win32FileSystemVtable[6]) is still a stub, so the file list
+//  always comes back null and the whole routine returns 0x80004005 --
+//  exactly the original's behaviour while the wrapper's slot 6 is
+//  unimplemented.  The tail also needs the +0x38 map's insert / find
+//  cluster (sub_5B42E0 / sub_5B2890 / sub_5B29C0 / sub_5B4490 ...),
+//  which no other caller in this build reaches.
+static long VirtualFileSystemReindexArchives(void *archive, void *vfs,
+                                             int entryCount,
+                                             F3WString *name, int flags)
+{
+    LPCRITICAL_SECTION cs = (LPCRITICAL_SECTION)((char *)vfs + 8);
+
+    (void)entryCount;
+    (void)flags;
+
+    EnterCriticalSection(cs);
+
+    if (((BYTE *)vfs)[0x50] == 0)
+    {
+        // the "node map not built yet" path -- dead in this build:
+        // VirtualFileSystemCtor (sub_18A98F0) always sets +0x50 to 1.
+        LeaveCriticalSection(cs);
+        return 0;
+    }
+
+    {
+        void *fileList = 0;
+        const void **vt = (const void **)*(void **)archive;
+        if (vt != 0 && vt[6] != 0)
+            ((void (__stdcall *)(void *, void **, int, int))vt[6])(
+                archive, &fileList, 1,
+                ((name != 0 && name->len != 0) ? -1 : 2));
+
+        if (fileList == 0)
+        {
+            LeaveCriticalSection(cs);
+            return 0x80004005;      // E_NOTIMPL
+        }
+
+        // [STUB] the hash-merge tail over the file list.
+        LeaveCriticalSection(cs);
+        return 0;
+    }
+}
+
+
+//  VirtualFileSystemAddArchive  (sub_18AA190 - 0x18AA2CB)  -- the
+//  LHVFS::CVirtualFileSystem "add archive" method, vtable slot 10
+//  (offset 0x28): register an archive handle under a wide-string name in
+//  the object's +0x20 archive vector, then rebuild the name index.
+//
+//  Returns 0x80004005 when the archive is null, when it is the object
+//  itself, when the object's +0x51 "already registered" guard byte is
+//  set, or when the archive is ALREADY in the vector; 0 after appending
+//  it.  The whole body runs inside the object's +8 critical section
+//  (the original's SEH guard byte at var_40, released through
+//  CsGuardRelease on the success path).
+//
+//  The original is a thiscall with the object in ECX and four stack
+//  arguments (`retn 10h`): (the archive handle, the name F3WString, the
+//  flags, the reindex flag).
+extern long VirtualFileSystemAddArchive(void *self, void *archive,
+                                        F3WString *name, int flags,
+                                        int reindex)
+{
+    VfsEntryVector *v = (VfsEntryVector *)((char *)self + 0x20);
+    LPCRITICAL_SECTION cs = (LPCRITICAL_SECTION)((char *)self + 8);
+    char *begin;
+    char *end;
+    void *iter[2];
+
+    EnterCriticalSection(cs);
+
+    if (archive == 0 || archive == self || ((BYTE *)self)[0x51] != 0)
+    {
+        LeaveCriticalSection(cs);
+        return 0x80004005;
+    }
+
+    begin = (char *)v->begin;
+    end   = (char *)v->end;
+
+    // The original runs the container proxy's MSVC _STL_VERIFY(begin <= end)
+    // range check three times over the same pair (0x18AA1E5 against the
+    // saved end, 0x18AA1F8 against the re-read end, 0x18AA20B against
+    // head->end again).  F3InvalidParam is a no-op, so one carries all three.
+    if (begin > end) F3InvalidParam();
+
+    iter[0] = 0;
+    iter[1] = 0;
+    VfsArchiveEntryFind(iter, v->node, begin, end, archive);
+    if (iter[0] == 0 || iter[0] != v->node)
+        F3InvalidParam();
+
+    if (iter[1] != end)
+    {
+        // the archive is already registered -- nothing to do.
+        LeaveCriticalSection(cs);
+        return 0x80004005;
+    }
+
+    {
+        // the entry count the reindex is told about (computed BEFORE the
+        // append, from the old end - begin).
+        int entryCount = VfsDiv36((int)(end - begin));
+        VfsArchiveEntry entry;
+
+        VfsArchiveEntryInit(&entry, archive, name, flags);
+        VfsArchiveEntryAppend(v, &entry);
+        VfsArchiveEntryReset(&entry);
+
+        if (reindex != 0)
+            VirtualFileSystemReindexArchives(archive, self, entryCount,
+                                             name, flags);
+    }
+    LeaveCriticalSection(cs);
+    return 0;
+}
+
+
+// The LHVFS::CVirtualFileSystem placeholder vtable (the original's rdata
+// vftable is at 0x1BF7778).  The reference-counting slots the callers
+// dispatch and the "add archive" slot are modelled:
+//
+//   vt[1]  = sub_5B23D0 -- _InterlockedIncrement(obj + 4)      (AddRef)
+//   vt[2]  = sub_5B2410 -- _InterlockedDecrement(obj + 4); at
+//                           zero, obj->vt[13](obj, 1)          (Release)
+//   vt[10] = sub_18AA190 -- VirtualFileSystemAddArchive, the archive
+//                           registration (offset 0x28; the original is a
+//                           thiscall + `retn 10h`, the project's vtable
+//                           convention passes `self` as the first stdcall
+//                           argument)
+//
+// The remaining slots keep the raw rdata vftable tags they carry in the
+// original (0x5B2470 QI, 0x18AA6C0 / 0x18AA930 / ... / sub_18A99A0 at
+// vt[11], sub_5B2330 at vt[13]); they are documented no-ops here because
+// the VFS query / bank / device methods are still stubs.  Installing the
+// real vtable (instead of the bare 0x1BF7778 tag) is what lets the fresh
+// 84-byte VFS objects built by CreateStreamingManager (sub_18A9970) and by
+// VirtualFileSystemCtor be AddRef'd / Released through vt[1] / vt[2] the
+// way the original does.
+static long __stdcall F3VfsAddRef(void *self)
+{
+    return InterlockedIncrement((volatile LONG *)((char *)self + 4));
+}
+
+static long __stdcall F3VfsRelease(void *self)
+{
+    LONG n = InterlockedDecrement((volatile LONG *)((char *)self + 4));
+    if (n == 0)
+    {
+        // The original dispatches obj->vt[13](obj, 1) -- the deleting
+        // destructor (sub_5B2330).  That slot is a documented no-op here.
+        const void **vt = (const void **)self;
+        if (vt[13] != 0)
+            ((long (__stdcall *)(void *, int))vt[13])(self, 1);
+    }
+    return n;
+}
+
+static long __stdcall F3VfsStub(void)
+{
+    return 0;
+}
+
+//  The arity-matched placeholder for the slots dispatched with stack
+//  arguments.  sub_18AA4C0 (vt[6], the CVirtualFileSystem "file list" / manifest
+//  method) is a thiscall taking three stack arguments (`retn 0Ch`), so under
+//  the project's "self is the first stdcall argument" vtable convention a
+//  call through it must clean 12 bytes too -- routing it through the
+//  zero-argument F3VfsStub above instead would leave those 12 bytes on the
+//  stack and drift every later frame read (the same trap F3CallVtable's
+//  prototype documents).
+static long __stdcall F3VfsStub3(void *self, void *a1, void *a2, void *a3)
+{
+    (void)self; (void)a1; (void)a2; (void)a3;
+    return 0;
+}
+
+static void F3VfsDeletingDtor(void *self, int flag)
+{
+    (void)self; (void)flag;
+}
+
+static const void *F3VirtualFileSystemVtable[] = {
+    (const void *)F3VfsStub,        //  0 -- QueryInterface (sub_5B2470) [STUB]
+    (const void *)F3VfsAddRef,      //  1 -- AddRef (sub_5B23D0)
+    (const void *)F3VfsRelease,     //  2 -- Release (sub_5B2410)
+    (const void *)F3VfsStub,        //  3 -- sub_18AA6C0 [STUB]
+    (const void *)F3VfsStub,        //  4 -- sub_18AA930 [STUB]
+    (const void *)F3VfsStub,        //  5 -- sub_18AA770 [STUB]
+    (const void *)F3VfsStub3,       //  6 -- sub_18AA4C0 [STUB] (3 stack args)
+    (const void *)F3VfsStub,        //  7 -- sub_18A9870 [STUB]
+    (const void *)F3VfsStub,        //  8 -- sub_5B2190  [STUB]
+    (const void *)F3VfsStub,        //  9 -- sub_5AF450  [STUB]
+    (const void *)VirtualFileSystemAddArchive,  // 10 -- AddArchive (sub_18AA190)
+    (const void *)F3VfsStub,        // 11 -- sub_18A99A0 [STUB]
+    (const void *)F3VfsStub,        // 12 -- sub_18AA7C0 [STUB]
+    (const void *)F3VfsDeletingDtor // 13 -- sub_5B2330, the deleting dtor [STUB]
+};
+
+
 // VirtualFileSystemCtor  (0x18A98F0 - 0x18A9961)  -- construct the 88-byte
 //  LHVFS::CVirtualFileSystem object (thiscall in ECX).  Installs the
 //  CAddRelQueryImp / CVirtualFileSystem vtables, initialises the critical
@@ -760,7 +1488,7 @@ extern void *VirtualFileSystemCtor(void *obj)
     o[0] = 0x1BF77B4;   // &LHCOMUtils::CAddRelQueryImp<IVirtualFileSystem,...>::vftable
     o[1] = 0;
     InitializeCriticalSection((LPCRITICAL_SECTION)((char *)obj + 8));
-    o[0] = 0x1BF7778;   // &LHVFS::CVirtualFileSystem::vftable
+    o[0] = (DWORD)F3VirtualFileSystemVtable;   // the CVirtualFileSystem vftable (0x1BF7778)
     DWORD *n1 = (DWORD *)((char *)obj + 0x20);
     void *h1 = LHAlloc(4); if (h1 != 0) *(void **)h1 = n1;
     n1[0x00 / 4] = (DWORD)h1;
@@ -1047,6 +1775,437 @@ extern int VfsWorkerPoolInit(DWORD dwIdealProcessor, int a2)
     }
     g_byte_1DDC9C0 = 1;
     return 1;
+}
+
+
+// ============================================================
+//  LHVFS::CBasicRequestManager -- the process-wide VFS request manager
+//  singleton (the object global 0x20B5FB4 behind the critical section
+//  0x2122E08).  GetRequestManagerSlot (sub_18A4670) is the accessor the
+//  CWin32FileSystem wrapper stores at its +0x28 member.  The singleton is
+//  a 304-byte record:
+//
+//    +0x00  the manager vtable (`??_7CBasicRequestManager@LHVFS@@6B@`,
+//           the original 0x1BF7AF0)
+//    +0x04  the embedded LHThread::CThread head: +0x04 the thread handle
+//           (-1 = not spawned), +0x08 the thread id, +0x0C the thread state
+//           (0 = never spawned, 1 = spawned, 2 = spawn failed / the thread
+//           already ran), +0x10 the 0x10000 thread stack size
+//    +0x14  the embedded IRequestOperationManager COM base
+//           (`CSingletonAddRelQueryImp<IRequestOperationManager,...>`
+//           vtable, the original 0x1BF7AFC -- the tail of the manager
+//           vtable array, so one array serves both)
+//    +0x18  the 4-byte self-ref wrapper block (its first word points back
+//           at +0x18); +0x30 the request-list sentinel and +0x34 its count
+//           (both seeded by RequestListInit)
+//    +0x38  the stop byte the worker thread polls
+//    +0x40  the 0x24-byte audio-queue control block (AudioQueueInit, the
+//           AudioQueuePop 0x5BC1C0 producer-side counterpart)
+//    +0x68  the embedded LHVFS::CBasicRequestFinalizer worker (196 bytes:
+//           the same CThread head, the
+//           "CBasicRequestManager_FinalizerThread::ShutdownSignal" name at
+//           +0x14, the +0x94 shutdown event, the +0xA0 queue block)
+// ============================================================
+
+// 0x20B5FB4: the global CBasicRequestManager singleton (zero-filled .bss in
+// the original; NULL until GetRequestManagerSlot brings it up).
+static DWORD g_dword_20B5FB4 = 0;
+
+// 0x2122E08: the singleton's critical section.  The original zero-fills it in
+// .bss and brings it up in its CRT-init function sub_1A5AEA0
+// (InitializeCriticalSection + atexit(sub_1AC1C90) -> DeleteCriticalSection),
+// so it is live before any caller; this build initialises it on first use.
+static CRITICAL_SECTION g_stru_2122E08;
+static int              g_stru_2122E08Init = 0;
+
+// 0x207553D: the opaque owner word the two queue/list ctors below store at
+// +0x20 of the object they build (a zero-filled .bss placeholder).
+static BYTE g_unk_207553D = 0;
+
+
+//  AudioQueueInit  (sub_5BBF50 - 0x5BBF50 - 0x5BBF9E)  -- the 0x24-byte
+//  audio-queue control-block ctor (thiscall: the block in ECX, the owner word
+//  on the stack).  Zeroes the queue's head / tail pair, the +0x10 count and
+//  the +0x14..+0x1C spinlock (the AudioQueuePop 0x5BC1C0 control block),
+//  stores the caller's owner word at +0x20, and pre-allocates the 16-byte
+//  queue item (its +8 / +0xC words zeroed) that both the head (+0x00) and
+//  the tail (+0x08) start out pointing at.  [NOT byte-identical]
+//  placement-dependent (the LHAlloc call).  The other four call sites of
+//  sub_5BBF50 (0x5BC3F0 / 0x5BC990) are out of scope.
+static void *AudioQueueInit(void *queue, void *owner)
+{
+    DWORD *q = (DWORD *)queue;
+    q[0] = 0;  q[1] = 0;  q[2] = 0;  q[3] = 0;      // head / tail / tail+1
+    q[5] = 0;  q[6] = 0;  q[7] = 0;                 // the +0x14..+0x1C spinlock
+    q[8] = (DWORD)owner;                            // +0x20 the owner word
+    void *item = LHAlloc(16);
+    if (item != 0)
+    {
+        ((DWORD *)item)[2] = 0;
+        ((DWORD *)item)[3] = 0;
+    }
+    else
+    {
+        item = 0;
+    }
+    ((DWORD *)item)[2] = 0;      // the original's second (folded) store pair,
+    ((DWORD *)item)[3] = 0;      // which also runs on the null-item path
+    q[0] = (DWORD)item;          // the head
+    q[2] = (DWORD)item;          // the tail
+    q[4] = 0;                    // the count
+    return queue;
+}
+
+
+//  RequestListInit  (sub_5BD1D0 - 0x5BD1D0 - 0x5BD214)  -- seed the holder's
+//  +0x18 request-list sentinel: LHAlloc(92) a node, zero its first three
+//  words, set its +0x58 / +0x59 flag bytes to 1, self-link its +0x00 / +0x04
+//  / +0x08 words to the node itself (the one-element circular list the
+//  request pump walks), store the node in the holder's +0x18 slot and zero
+//  the holder's +0x1C count; return the node.  [NOT byte-identical]
+//  placement-dependent (the LHAlloc call).  The `!= -4` / `!= -8` null-page
+//  guards the original emits around the two middle stores are folded here.
+//  The other four call sites of sub_5BD1D0 are out of scope.
+static void *RequestListInit(void *holder)
+{
+    BYTE *node = (BYTE *)LHAlloc(92);
+    if (node != 0)
+        *(DWORD *)node = 0;
+    ((DWORD *)node)[1] = 0;
+    ((DWORD *)node)[2] = 0;
+    node[88] = 1;
+    void **slot = (void **)((BYTE *)holder + 0x18);
+    *slot = node;
+    node[89] = 1;
+    ((DWORD *)node)[1] = (DWORD)node;
+    *(DWORD *)node      = (DWORD)node;
+    ((DWORD *)node)[2]  = (DWORD)node;
+    ((DWORD *)holder)[7] = 0;                  // holder + 0x1C: the count
+    return node;
+}
+
+
+// ---- the manager vtable's slots ----
+// The original keeps the three vtables of this cluster in one contiguous
+// .rdata array at 0x1BF7AE4: [0..2] the CBasicRequestFinalizer vtable
+// (0x1BF7AE4), [3..5] the CBasicRequestManager vtable (0x1BF7AF0) and
+// [6..8] the embedded COM base vtable (0x1BF7AFC).  The split below keeps
+// that layout (the base vtable is the tail of the manager array).
+
+//  CBasicRequestManagerDeletingDtor  (sub_5BBD20 - 0x5BBD20 - 0x5BBD43)  --
+//  the manager vt[0] deleting dtor (thiscall + retn 4, the free flag on the
+//  stack): run the complete-object dtor sub_18A4740, then free the object
+//  through the heap when the flag bit is set; return the object.
+//  [NOT byte-identical] placement-dependent (the two E8 calls).  The
+//  complete-object dtor sub_18A4740 (re-store both vtables, sub_5BBD60, the
+//  +0x40 queue-item free walk, sub_5BC4F0 and the CThread stop / join)
+//  stays a [remaining stub] -- this path only runs when the very first
+//  CreateThread of the singleton fails.
+static void *CBasicRequestManagerDeletingDtor(void *obj, int freeFlag)
+{
+    if (freeFlag & 1)
+        LHFree(obj);
+    return obj;
+}
+
+//  CBasicRequestManagerThread  (sub_18A47A0 - 0x18A47A0 - 0x18A4CC1)  -- the
+//  "VFS - Request Manager" worker thread body (the manager vt[1], the entry
+//  VfsWorkerStartThread dispatches through [[obj] + 4]).  [remaining stub]
+//  the deep request pump (SetThreadName, the +0x68 finalizer handshake, the
+//  +0x40 queue drain through AudioQueuePop and the SleepEx(1, TRUE) park on
+//  the +0x38 stop byte) is out of scope, so the spawned thread returns at
+//  once; VfsWorkerStartThread then runs its own teardown (the +0x0C state
+//  2, the handle close and the handle-slot reset).
+//  Pure thiscall (the object in ECX, plain `retn`, exactly like the original
+//  sub_18A47A0): VfsWorkerStartThread dispatches it with `mov ecx,obj;
+//  call edx` and pushes NO stack argument, so a stdcall body here would drift
+//  the caller's stack by 4 and pop its saved registers through the wrong
+//  slots.  Naked asm, since MSVC has no free-function __thiscall.
+static __declspec(naked) int CBasicRequestManagerThread(void)
+{
+    __asm
+    {
+        xor     eax, eax
+        ret
+    }
+}
+
+// 0x1BF7604: the IUnknown IID (the same blob the device / file COM bases
+// accept).  0x1BF7B28: the IRequestOperationManager IID.
+static const IID g_riid_1BF7604 = { 0, 0, 0, { 0xC0, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x46 } };
+static const IID g_riid_1BF7B28 = { 0x19B5BA59, 0xD6A5, 0x4731,
+    { 0xAA, 0xA4, 0xFB, 0xC4, 0x9E, 0x4C, 0xBC, 0x2D } };
+
+
+//  CBasicRequestManagerQueryInterface  (sub_5BC380 - 0x5BC380 - 0x5BC3EC)  --
+//  the embedded COM base's vt[0]: the IUnknown IID (0x1BF7604) or the
+//  IRequestOperationManager IID (0x1BF7B28); on a match *ppv gets the object
+//  and the object's vt[1] (AddRef) is dispatched, S_OK is returned; otherwise
+//  *ppv is cleared and E_NOINTERFACE (0x80004002) is returned.  stdcall, three
+//  stack args (self / riid / ppv), `retn 0Ch`.  [NOT byte-identical]
+//  placement-dependent (the memcmp / AddRef dispatch / the high-VA IID
+//  globals; the original compares the IIDs word-wise through sub_5AE060).
+static long WINAPI CBasicRequestManagerQueryInterface(void *obj,
+                                                      const IID *riid,
+                                                      void **ppv)
+{
+    if (memcmp(riid, &g_riid_1BF7604, sizeof(IID)) != 0 &&
+        memcmp(riid, &g_riid_1BF7B28, sizeof(IID)) != 0)
+    {
+        *ppv = 0;
+        return (long)0x80004002;   // E_NOINTERFACE
+    }
+    *ppv = obj;
+    ((long (WINAPI *)(void *))F3_VT(obj)[1])(obj);   // AddRef (vtable slot 1)
+    return 0;                                        // S_OK
+}
+
+//  CBasicRequestManagerAddRef  (sub_5BC360 - 0x5BC360 - 0x5BC368)  -- the
+//  embedded COM base's vt[1]: the CSingletonAddRelQueryImp base carries no
+//  refcount at all, so AddRef is the constant 2 (and Release the constant 1,
+//  sub_5BC370) -- a permanent single "owner" reference.  Both are stdcall
+//  `retn 4` single-argument slots.
+static long WINAPI CBasicRequestManagerAddRef(void *obj)
+{
+    (void)obj;
+    return 2;
+}
+
+static long WINAPI CBasicRequestManagerRelease(void *obj)
+{
+    (void)obj;
+    return 1;
+}
+
+// The LHVFS::CBasicRequestManager vtable (the original 0x1BF7AF0, 3 slots):
+// vt[0] the deleting dtor, vt[1] the worker thread body, vt[2] sub_1C6E058.
+// [remaining stub] vt[2] (the releasing-deleting dtor pair's second half) --
+// nothing dispatches it in this build.
+static void *g_CBasicRequestManagerVtable[6] =
+{
+    (void *)CBasicRequestManagerDeletingDtor,    // [0] sub_5BBD20
+    (void *)CBasicRequestManagerThread,          // [1] sub_18A47A0
+    (void *)0x01C6E058,                          // [2] sub_1C6E058 [STUB]
+    // [3..5] the embedded COM base vtable (the original 0x1BF7AFC), which is
+    // exactly the tail of this array -- the object's +0x14 member points at
+    // entry 3 below.
+    (void *)CBasicRequestManagerQueryInterface,  // [3] sub_5BC380
+    (void *)CBasicRequestManagerAddRef,          // [4] sub_5BC360
+    (void *)CBasicRequestManagerRelease          // [5] sub_5BC370
+};
+
+
+// ---- the finalizer worker ----
+
+//  CBasicRequestFinalizerThread  (sub_18A4420 - 0x18A4420 - 0x18A44CA)  --
+//  the "VFS - Request Finalizer" worker thread body (the finalizer vt[1]).
+//  [remaining stub] the original waits on the +0x94 shutdown event
+//  (WaitForSingleObjectEx, INFINITE), maps the wait result onto its exit code
+//  (WAIT_TIMEOUT / WAIT_OBJECT_0 / WAIT_ABANDONED_0), bails on the +0x98 flag
+//  byte and drains the +0xA0 queue (AudioQueuePop, then the item's vt[7] +
+//  vt[2]); this build's thread returns at once and VfsWorkerStartThread runs
+//  its own teardown.  [NOT byte-identical] (the stub body).
+//  Pure thiscall like its manager twin (see the comment there): the object in
+//  ECX and a plain `retn`, implemented as a naked stub.
+static __declspec(naked) int CBasicRequestFinalizerThread(void)
+{
+    __asm
+    {
+        xor     eax, eax
+        ret
+    }
+}
+
+// 0x1BF7AE4: the LHVFS::CBasicRequestFinalizer vtable (3 slots): vt[0]
+// sub_5BBF20, vt[1] the finalizer thread body, vt[2] sub_1C6E06C.
+// [remaining stub] vt[0] / vt[2] -- nothing dispatches them in this build.
+static void *g_CBasicRequestFinalizerVtable[3] =
+{
+    (void *)0x005BBF20,                          // [0] sub_5BBF20 [STUB]
+    (void *)CBasicRequestFinalizerThread,        // [1] sub_18A4420
+    (void *)0x01C6E06C                           // [2] sub_1C6E06C [STUB]
+};
+
+
+//  RequestFinalizerCtor  (sub_18A4500 - 0x18A4500 - 0x18A456E)  -- build the
+//  196-byte LHVFS::CBasicRequestFinalizer worker at the tail of the manager
+//  object (the original takes the object in ESI and returns it in EAX).  The
+//  CThread head (+0x04 handle = -1, +0x08 id = 0, +0x0C state = 0, +0x10 the
+//  0x10000 stack), the finalizer vtable (the original first stores the
+//  LHThread::CThread vtable, immediately overwritten -- folded), the 128-byte
+//  "CBasicRequestManager_FinalizerThread::ShutdownSignal" name at +0x14, the
+//  auto-reset +0x94 shutdown event, the +0x98 flag byte and the +0xA0 queue
+//  control block; returns the object.  [NOT byte-identical] placement-
+//  dependent (the _strcpy_s / CreateEventA / sub_5BBF50 calls).
+static void *RequestFinalizerCtor(void *obj)
+{
+    BYTE *o = (BYTE *)obj;
+    ((DWORD *)o)[0] = (DWORD)g_CBasicRequestFinalizerVtable;   // +0x00
+    ((DWORD *)o)[1] = (DWORD)-1;                              // +0x04 handle
+    ((DWORD *)o)[2] = 0;                                      // +0x08 id
+    ((DWORD *)o)[3] = 0;                                      // +0x0C state
+    ((DWORD *)o)[4] = 0x10000;                                // +0x10 stack
+    strcpy_s((char *)(o + 0x14), 0x80,
+             "CBasicRequestManager_FinalizerThread::ShutdownSignal");
+    *((HANDLE *)(o + 0x94)) = CreateEventA(0, FALSE, FALSE, 0);
+    o[0x98] = 0;
+    AudioQueueInit((void *)(o + 0xA0), (void *)&g_unk_207553D);
+    return obj;
+}
+
+
+//  RequestManagerCtor  (sub_18A45D0 - 0x18A45D0 - 0x18A466A)  -- build the
+//  304-byte LHVFS::CBasicRequestManager singleton (the original takes the
+//  object in EDI and returns it in EAX; its only caller is
+//  GetRequestManagerSlot).  The CThread head, the two vtable stores, the
+//  +0x18 self-ref wrapper block, the request-list sentinel, the stop byte,
+//  the +0x40 queue block, the embedded finalizer worker and the engine-time
+//  capture (InitEngineTime); then it starts the finalizer worker the same way
+//  VfsWorkerCtor (0x18C5A60) does -- +0x74 state 1, VfsWorkerSpawnThread, and
+//  state 2 when the spawn fails.  Returns the object.  [NOT byte-identical]
+//  placement-dependent (the E8 calls and the folded vtable stores).
+static void *RequestManagerCtor(void *obj)
+{
+    BYTE *o = (BYTE *)obj;
+    ((DWORD *)o)[0] = (DWORD)g_CBasicRequestManagerVtable;      // +0x00
+    ((DWORD *)o)[1] = (DWORD)-1;                               // +0x04 handle
+    ((DWORD *)o)[2] = 0;                                       // +0x08 id
+    ((DWORD *)o)[3] = 0;                                       // +0x0C state
+    ((DWORD *)o)[4] = 0x10000;                                 // +0x10 stack
+    ((DWORD *)o)[5] = (DWORD)g_CBasicRequestManagerVtable + 12; // +0x14 the COM base vtable
+
+    // +0x18: the 4-byte self-ref wrapper block -- the block's first word is
+    // the address of +0x18 and +0x18 holds the block (NULL when the alloc
+    // fails).  [NOT byte-identical] the original's `push 4` is hoisted above
+    // the vtable stores.
+    void **selfRef = (void **)(o + 0x18);
+    void *block = LHAlloc(4);
+    if (block != 0)
+        *((DWORD *)block) = (DWORD)selfRef;
+    *selfRef = block;
+
+    RequestListInit((void *)(o + 0x18));                        // sub_5BD1D0
+    o[0x38] = 0;                                                // the stop byte
+    AudioQueueInit((void *)(o + 0x40), (void *)&g_unk_207553D); // sub_5BBF50
+    RequestFinalizerCtor((void *)(o + 0x68));                   // sub_18A4500
+    InitEngineTime();
+
+    DWORD *state = (DWORD *)(o + 0x74);   // the finalizer's +0x0C state word
+    if (*state != 1)
+    {
+        *state = 1;
+        if (VfsWorkerSpawnThread((void *)(o + 0x68)) == 0)
+            *state = 2;
+    }
+    return obj;
+}
+
+
+//  RequestManagerJoinThread  (sub_18A4370 - 0x18A4370 - 0x18A43DA)  -- stop
+//  and join the manager worker: set the +0x38 stop byte, then poll
+//  GetExitCodeThread over the +0x04 thread handle until it reports anything
+//  but STILL_ACTIVE (259) or the handle stops being valid.  The first poll
+//  decides whether the wait loop runs at all (the thread may already be
+//  gone).  Returns 0.  [NOT byte-identical] placement-dependent (the
+//  GetExitCodeThread IAT slot and the high-VA singleton global).
+static int RequestManagerJoinThread(void)
+{
+    BYTE *o = (BYTE *)g_dword_20B5FB4;
+    DWORD exitCode = 0;
+    BOOL  ok = GetExitCodeThread((HANDLE)(DWORD_PTR)((DWORD *)o)[1], &exitCode);
+    int   done = (exitCode != 259 || ok == 0) ? 1 : 0;
+    o[0x38] = 1;                       // the stop byte the thread polls
+    while (done == 0)
+    {
+        DWORD code = 0;
+        BOOL  ok2 = GetExitCodeThread((HANDLE)(DWORD_PTR)((DWORD *)o)[1], &code);
+        if (code != 259 || ok2 == 0)
+            break;
+    }
+    return 0;
+}
+
+
+//  ShutdownRequestManagerSingleton  (sub_18A43E0, the original's `Func` -
+//  0x18A43E0 - 0x18A4411)  -- the _onexit handler GetRequestManagerSlot
+//  registers when the worker thread comes up: under the 0x2122E08 critical
+//  section, join the worker and clear the singleton pointer (the object
+//  itself is left for the process to reclaim).  Returns 0.  [NOT
+//  byte-identical] placement-dependent (the two E8 calls and the high-VA
+//  globals).  Only ever reached after the getter ran, so the critical
+//  section is already up.
+static int ShutdownRequestManagerSingleton(void)
+{
+    EnterCriticalSection(&g_stru_2122E08);
+    if (g_dword_20B5FB4 != 0)
+    {
+        RequestManagerJoinThread();
+        g_dword_20B5FB4 = 0;
+    }
+    LeaveCriticalSection(&g_stru_2122E08);
+    return 0;
+}
+
+
+//  GetRequestManagerSlot  (sub_18A4670 - 0x18A4670 - 0x18A4732)  -- the
+//  request-manager singleton accessor (the same shape as GetWin32DeviceSlot,
+//  0x18C4270): on first use, under the 0x2122E08 critical section, LHAlloc(304)
+//  + RequestManagerCtor and spawn the manager's own "VFS - Request Manager"
+//  worker thread (+0x0C state 1, VfsWorkerSpawnThread, the _onexit shutdown
+//  registration on success; state 2 plus a vt[0](obj, 1) teardown and a
+//  cleared singleton when the spawn fails).  Then store the object's +0x14
+//  IRequestOperationManager COM base into the caller's out slot, AddRef it
+//  through its vt[1] and return the out slot -- every caller reads the object
+//  back with `*GetRequestManagerSlot(&s)`.  [NOT byte-identical]
+//  placement-dependent (the E8 calls, the high-VA globals and the indirect
+//  vtable dispatches).
+extern void **GetRequestManagerSlot(void **out)
+{
+    if (g_dword_20B5FB4 == 0)
+    {
+        if (g_stru_2122E08Init == 0)
+        {
+            InitializeCriticalSection(&g_stru_2122E08);
+            g_stru_2122E08Init = 1;
+        }
+        EnterCriticalSection(&g_stru_2122E08);
+        if (g_dword_20B5FB4 == 0)
+        {
+            void *raw = LHAlloc(304);
+            void *obj = (raw != 0) ? RequestManagerCtor(raw) : 0;   // sub_18A45D0
+            g_dword_20B5FB4 = (DWORD)obj;
+            DWORD *state = (DWORD *)((BYTE *)obj + 0x0C);   // the CThread state
+            if (*state != 1)
+            {
+                *state = 1;
+                if (VfsWorkerSpawnThread(obj) != 0)
+                {
+                    _onexit(ShutdownRequestManagerSingleton);
+                }
+                else
+                {
+                    *state = 2;
+                    void *live = (void *)g_dword_20B5FB4;
+                    if (live != 0)
+                        ((void (*)(void *, int))F3_VT(live)[0])(live, 1);
+                    g_dword_20B5FB4 = 0;
+                }
+            }
+            LeaveCriticalSection(&g_stru_2122E08);
+        }
+        else
+        {
+            LeaveCriticalSection(&g_stru_2122E08);
+        }
+    }
+
+    void *obj = (void *)g_dword_20B5FB4;
+    void *sub = (obj != 0) ? (void *)((BYTE *)obj + 0x14) : 0;
+    *out = sub;
+    if (sub != 0)
+        ((long (WINAPI *)(void *))F3_VT(sub)[1])(sub);   // AddRef (vtable slot 1)
+    return out;
 }
 
 

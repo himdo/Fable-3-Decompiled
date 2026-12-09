@@ -60,7 +60,6 @@ void NameMapIterNext(void *iter);
 // now calls it for the container's +0x94 tree.
 void *InitNameMapTree(void *obj);
 
-#endif  // F3_NAMEMAP_H
 
 // sub_5AC5C0 (0x5AC5C0 - 0x5AC627) -- the recursive free-subtree (the
 // thiscall idiom: the tree object in ECX, the root node on the stack).
@@ -70,3 +69,28 @@ void *InitNameMapTree(void *obj);
 // replay (SyncNameMapMemberReplay, 0x72BA90), whose preamble frees the whole
 // tree and self-loops the sentinel.
 void NameMapFreeSubtree(void *obj, void *node);
+
+
+// sub_5AA950 (0x5AA950 - 0x5AAB12) -- the name-map hinted insert (the MSVC
+// debug std::map<u32, wstring>::insert with a position hint).  thiscall +
+// `retn 0x10` = 4 stack args (out, tag, node, value), declared object-first.
+// Inserts the {key, wide-string} `value` pair (value + 0x00 the u32 key,
+// value + 0x04 the source wide string) into the tree at the position hinted
+// by the `{tag, node}` iterator, and writes the resulting `{head, node}`
+// iterator into the 2-dword `out` (returning it).  Direct-link fast paths:
+// an empty tree (the +0x1C count is 0) links the node as the root, a
+// leftmost hint whose key is smaller links it as the new leftmost, and an
+// end hint whose key is larger than the tree's rightmost links it as the new
+// rightmost.  An interior hint steps its iterator back when its key is
+// larger and forward when its key is smaller, linking at the node itself
+// only when that forward step reaches the end (the node is the maximum);
+// everything else falls through to the full lower-bound find-or-insert
+// (sub_5AB4F0), whose {iterator, inserted} pair result is copied into `out`
+// with the flag dropped.  The iterator tag is validated against the tree
+// head on every branch (F3InvalidParam on a null / foreign tag).
+// Replaces the sub_5AA950 stub in gamemain_gui.cpp; its deep callee chain
+// (sub_5AB750 / sub_5AB4F0 / sub_5ACBB0 / sub_5AC7C0 / sub_5AAD40) is now
+// implemented as statics in engine/namemap.cpp.
+void *NameMapInsertHinted(void *obj, void *out, void *tag, void *node, void *value);
+
+#endif  // F3_NAMEMAP_H

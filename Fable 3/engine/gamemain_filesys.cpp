@@ -169,6 +169,419 @@ static void *SharedRefAssign(void **dst, void **src)
 }
 
 
+// ============================================================
+//  The LHVFS request machinery that the CMemoryFile builder
+//  (sub_18A9440) and the CWin32File vt[4] read (sub_18A39D0) below need.
+//  It lives ahead of the CMemoryFile section because both dispatch
+//  through it.
+// ============================================================
+
+// The VFS verbose-logging pair (the "OPEN: ..." / "CLOSE: ..." / "ALLOC: ..."
+// printer): the flag byte (dword_20B5FA8 & 1) gates the printf-style function
+// at dword_20B5FB0 (MSVC printf -- "%S" prints a wide string).
+static unsigned char g_VerboseLogFlag = 0;   // 0x20B5FA8
+
+static void (WINAPI *g_VerboseLogFn)(const char *, ...) = 0;  // 0x20B5FB0
+
+// sub_18A4670 (0x18A4670 - 0x18A4732) -- the request-manager singleton
+// accessor (implemented in engine/gamemain_vfs.cpp): stores the +0x14
+// IRequestOperationManager COM base of the 304-byte LHVFS::CBasicRequestManager
+// at dword_20B5FB4 into the caller's out slot, already AddRef'd.  Re-declared
+// here for the CMemoryFile builder; the full description sits at the
+// CreateFileSystemWrapper section further down this file.
+extern void **GetRequestManagerSlot(void **out);
+
+
+// The original image VAs of the vtables the request ctors store.  The rebuilt
+// image does not place .rdata there, so these are only ever stored (never
+// dispatched through) -- the dispatched vtables are the local arrays below.
+static const DWORD kIRequestOperationVftable       = 0x01BC8550;  // ??_7IRequestOperation@LHVFS@@6B@
+static const DWORD kAddRelQueryRequestVftable      = 0x01BC84DC;  // CAddRelQueryImp<IRequest,IRequestOperation,CNULLCompose,CNULLCompose>
+static const DWORD kAddRelQueryRequestVftable0     = 0x01BC84AC;  // the IRequestOperation base view of the same
+static const DWORD kCCompositeRequestVftable       = 0x01BF7FA4;  // ??_7CCompositeRequest@LHVFS@@6B@
+static const DWORD kCCompositeRequestVftable0      = 0x01BF7FE0;  // ??_7CCompositeRequest@LHVFS@@6B@_0
+static const DWORD kCWin32CompletedRequestVftable  = 0x01BF7EB0;  // ??_7CWin32CompletedRequest@LHVFS@@6B@
+static const DWORD kCWin32CompletedRequestVftable0 = 0x01BF7EEC;  // ??_7CWin32CompletedRequest@LHVFS@@6B@_0
+
+
+// The shared LHVFS request AddRef / Release (sub_5BE5F0 / sub_5BE630): the
+// refcount is at +0x08 of every request object (NOT +0x04 like the IFile
+// family), and Release runs the object's deleting dtor through vt[13]
+// (obj->vt[13](obj, 1)) when the count drops to zero.  stdcall, one stack
+// arg.  [NOT byte-identical] placement-dependent.
+static LONG WINAPI RequestAddRef(void *obj)
+{
+    return InterlockedIncrement((volatile LONG *)((char *)obj + 8));
+}
+
+
+static LONG WINAPI RequestRelease(void *obj)
+{
+    LONG left = InterlockedDecrement((volatile LONG *)((char *)obj + 8));
+    if (left == 0 && obj != 0)
+        ((void (__thiscall *)(void *, int))F3_VT(obj)[13])(obj, 1);
+    return left;
+}
+
+
+// sub_5C1670 / sub_5C16A0 (0x5C1670 - 0x5C1695 and 0x5C16A0 - 0x5C16C5 -- the
+// same body twice) -- publish a request's IRequestOperation view into the
+// caller's out slot: `*out = (req != 0) ? req + 4 : 0` (the object's second
+// vtable word, the IRequestOperation base of the very same object), plus an
+// AddRef on the request.  The original reads the request through EAX and the
+// out slot through EDX; one static stands in for both.  It dereferences the
+// request unconditionally (so a null request faults in the original too);
+// guarded here.  [NOT byte-identical] placement-dependent.
+static void RequestPublishOperation(void **reqSlot, void **out)
+{
+    void *req = *reqSlot;
+    *out = (req != 0) ? (void *)((char *)req + 4) : 0;
+    if (req != 0)
+        ((void (WINAPI *)(void *))F3_VT(req)[1])(req);   // AddRef
+}
+
+
+// ---- the 8-byte-element request vector.  Its three words live at +0x18 /
+//  +0x1C / +0x20 of the owning object (begin / end / capacity end) and the
+//  +0x0C word is a 4-byte LHAlloc'd cell pointing back at +0x0C (the allocator
+//  side of the growth path).  The original is a std::vector family --
+//  sub_5C26F0 = LHAlloc(8 * n), sub_5C2C50 = copy-construct a range with an
+//  AddRef on both words, sub_5C2850 = destroy a range with a Release, sub_5C1C00
+//  = reserve, sub_5C1D30 / sub_5C1EF0 / sub_5C2270 = push_back and its growth,
+//  sub_5C1BB0 = the teardown -- which is out of scope here, so it is modelled
+//  inline over the {begin, end, capEnd} triple.  [NOT byte-identical]
+//  placement-dependent, and the growth branch models sub_5C2270's
+//  "new capacity = cap + cap / 2, never less than count + 1" rule rather than
+//  transcribing the sub_5C1D30 -> sub_5C1EF0 -> sub_5C2270 chain.
+
+// copy-construct [src, srcEnd) into dst: shallow-copy both words of every
+// element and AddRef each (sub_5C2C50).
+static void VectorCopyElements(void **dst, void *const *src, void *const *srcEnd)
+{
+    while (src != srcEnd)
+    {
+        void *a = src[0];
+        void *b = src[1];
+        dst[0] = a;
+        if (a != 0)
+            ((void (WINAPI *)(void *))F3_VT(a)[1])(a);
+        dst[1] = b;
+        if (b != 0)
+            ((void (WINAPI *)(void *))F3_VT(b)[1])(b);
+        src += 2;
+        dst += 2;
+    }
+}
+
+
+// destroy [begin, end): Release the second word of every element, then the
+// first (sub_5C2850 -- the original releases +4 before +0).
+static void VectorDestroyElements(void *begin, void *end)
+{
+    void **p = (void **)begin;
+    while (p != (void **)end)
+    {
+        void *b = p[1];
+        void *a = p[0];
+        if (b != 0)
+            ((void (WINAPI *)(void *))F3_VT(b)[2])(b);
+        if (a != 0)
+            ((void (WINAPI *)(void *))F3_VT(a)[2])(a);
+        p += 2;
+    }
+}
+
+
+// sub_5C1C00 (0x5C1C00 - 0x5C1CA7) -- reserve at least 5 element slots in the
+// vector at `vec` (thiscall: the vector base in ESI).  When the buffer already
+// holds 5 slots it is left alone; otherwise LHAlloc(40) (sub_5C26F0(5)),
+// copy-construct the live elements into it, destroy them in the old buffer,
+// free the old buffer through the heap table (dword_2075B24 + 16) and re-point
+// begin / end / capacity end.  CCompositeRequestCtor always calls it on a
+// freshly zeroed vector, so the count is 0 in practice.
+static void VectorReserveFiveSlots(void **vec)
+{
+    void *begin  = vec[0];
+    void *end    = vec[1];
+    void *capEnd = vec[2];
+    if (begin != 0 && (((char *)capEnd - (char *)begin) / 8) >= 5)
+        return;
+    unsigned int count = (unsigned int)(((char *)end - (char *)begin) / 8);
+    void *base = LHAlloc(8 * 5);
+    VectorCopyElements((void **)base, (void *const *)begin, (void *const *)end);
+    if (begin != 0)
+    {
+        VectorDestroyElements(begin, end);
+        LHFree(begin);
+    }
+    vec[0] = base;
+    vec[1] = (char *)base + 8 * count;
+    vec[2] = (char *)base + 40;
+}
+
+
+// sub_5C1D30 (0x5C1D30 - 0x5C1DA9) -- push_back one 8-byte element (thiscall:
+// the vector base in EDI, the value's address on the stack, `retn 4`).  With
+// room left it construct-copies the pair in place at `end` and advances it
+// (sub_5C2880 with a count of 1); when the buffer is full it goes through the
+// growth path (sub_5C1EF0 -> sub_5C2270).
+static void VectorPushBackElement(void **vec, void *const *value)
+{
+    void *begin  = vec[0];
+    void *end    = vec[1];
+    void *capEnd = vec[2];
+    unsigned int count = (unsigned int)(((char *)end - (char *)begin) / 8);
+    unsigned int cap   = (unsigned int)(((char *)capEnd - (char *)begin) / 8);
+    if (count < cap)
+    {
+        VectorCopyElements((void **)end, value, value + 2);
+        vec[1] = (char *)end + 8;
+        return;
+    }
+    unsigned int newCap = cap + (cap >> 1);
+    if (newCap < count + 1)
+        newCap = count + 1;
+    void *base = LHAlloc(8 * newCap);                 // sub_5C26F0(newCap)
+    VectorCopyElements((void **)base, (void *const *)begin, (void *const *)end);
+    VectorCopyElements((void **)((char *)base + 8 * count), value, value + 2);
+    if (begin != 0)
+    {
+        VectorDestroyElements(begin, end);
+        LHFree(begin);
+    }
+    vec[0] = base;
+    vec[1] = (char *)base + 8 * (count + 1);
+    vec[2] = (char *)base + 8 * newCap;
+}
+
+
+// The LHVFS::CCompositeRequest vtable (the original ??_7CCompositeRequest@
+// LHVFS@@6B@, 0x1BF7FA4).  Slot 1 / 2 are the shared request AddRef / Release
+// and slot 6 is sub_18A1F10 (`return *(this + 0x28)` -- the running byte
+// total); slot 13 is the deleting dtor (sub_5C1B00).  Slot 0 (the shared
+// request QueryInterface, sub_5BE690) and slots 3..12 (sub_18A2500 /
+// sub_18A2450 / sub_18A1F40 / sub_18A1F00 / sub_18A1F20 / sub_18A23A0 /
+// sub_18A2350 and the two 0xFFFFFFFF stubs) are remaining stubs -- nothing in
+// this build dispatches them.
+// sub_18A1F10 (0x18A1F10 - 0x18A1F14) -- the CCompositeRequest vt[6]: return
+// the +0x28 word (the running byte total the appended requests accumulate).
+// thiscall (obj in ECX, no stack args), `retn`.  [BYTE-IDENTICAL] no E8 /
+// E9 / 0F 8x / absolute refs -- the original's exact 4-byte sequence.
+static __declspec(naked) DWORD CompositeRequestGetByteTotal(void *obj)
+{
+    __asm
+    {
+        mov eax, [ecx+0x28]
+        retn
+    }
+}
+
+
+static void WINAPI CompositeRequestDeletingDtor(void *obj, int freeFlag);
+
+static void *g_CompositeRequestVtable[14] =
+{
+    0,                                        // [0]  sub_5BE690 (stub)
+    (void *)RequestAddRef,                    // [1]  sub_5BE5F0
+    (void *)RequestRelease,                   // [2]  sub_5BE630
+    0, 0, 0,                                  // [3..5] sub_18A2500 / sub_18A2450 / sub_18A1F40 (stubs)
+    (void *)CompositeRequestGetByteTotal,     // [6]  sub_18A1F10
+    0, 0, 0, 0, 0,                            // [7..11] (stubs)
+    0,                                        // [12] sub_5BE030 (stub)
+    (void *)CompositeRequestDeletingDtor      // [13] sub_5C1B00
+};
+
+
+// The LHVFS::CWin32CompletedRequest vtable (the original ??_7CWin32CompletedRequest
+// @LHVFS@@6B@, 0x1BF7EB0).  Slot 1 / 2 are the shared request AddRef / Release
+// and slot 6 is sub_5C1420 (`return *(this + 0x14)` -- the read size the ctor
+// recorded); slot 13 is the deleting dtor (sub_5C1520).  Slot 0 and slots
+// 3..12 (sub_5C13E0 / sub_5C13F0 / sub_5C1400 / sub_5C1430 / sub_5C1450 /
+// sub_5C1440 / sub_5C1460 and the two 0xFFFFFFFF stubs) are remaining stubs.
+// sub_5C1420 (0x5C1420 - 0x5C1424) -- the CWin32CompletedRequest vt[6]: return
+// the +0x14 word (the byte count the ctor recorded).  thiscall (obj in ECX,
+// no stack args), `retn`.  [BYTE-IDENTICAL] the original's exact 4 bytes.
+static __declspec(naked) DWORD Win32CompletedRequestGetSize(void *obj)
+{
+    __asm
+    {
+        mov eax, [ecx+0x14]
+        retn
+    }
+}
+
+
+static void WINAPI Win32CompletedRequestDeletingDtor(void *obj, int freeFlag);
+
+static void *g_Win32CompletedRequestVtable[14] =
+{
+    0,                                        // [0]  sub_5BE690 (stub)
+    (void *)RequestAddRef,                    // [1]  sub_5BE5F0
+    (void *)RequestRelease,                   // [2]  sub_5BE630
+    0, 0, 0,                                  // [3..5] (stubs)
+    (void *)Win32CompletedRequestGetSize,     // [6]  sub_5C1420
+    0, 0, 0, 0, 0,                            // [7..11] (stubs)
+    0,                                        // [12] sub_5BE030 (stub)
+    (void *)Win32CompletedRequestDeletingDtor // [13] sub_5C1520
+};
+
+
+// sub_5C1520 (0x5C1520 - 0x5C154B) -- the CWin32CompletedRequest deleting dtor:
+// swap the vtables back to the CAddRelQueryImp request pair and LHFree the
+// object when the caller's free flag is set.  thiscall + retn 4 (the free flag
+// on the stack).  [NOT byte-identical] placement-dependent (the high-VA vtable
+// refs and the heap-table free).
+static void WINAPI Win32CompletedRequestDeletingDtor(void *obj, int freeFlag)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = kAddRelQueryRequestVftable;
+    o[1] = kAddRelQueryRequestVftable0;
+    if ((freeFlag & 1) != 0)
+        LHFree(obj);
+}
+
+
+// sub_5C1B00 (0x5C1B00 - 0x5C1B51) -- the CCompositeRequest deleting dtor:
+// swap the vtables back to the CCompositeRequest pair, release the +0x24
+// member through its vt[2], tear down the element vector (sub_5C1BB0 --
+// destroy the live elements, free the buffer and the +0x0C allocator cell and
+// clear begin / end / capacity end), swap the vtables back to the
+// CAddRelQueryImp request pair, and LHFree the object when the caller's free
+// flag is set.  thiscall + retn 4.  [NOT byte-identical] placement-dependent.
+static void WINAPI CompositeRequestDeletingDtor(void *obj, int freeFlag)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = kCCompositeRequestVftable;
+    o[1] = kCCompositeRequestVftable0;
+    if (o[9] != 0)
+    {
+        ((void (WINAPI *)(void *))F3_VT((void *)o[9])[2])((void *)o[9]);
+        o[9] = 0;
+    }
+    // sub_5C1BB0 over the vector base at obj + 0x0C
+    {
+        void **vec = (void **)((char *)obj + 0x18);
+        void *cell = (void *)o[3];
+        if (vec[0] != 0)
+        {
+            VectorDestroyElements(vec[0], vec[1]);
+            LHFree(vec[0]);
+        }
+        vec[0] = 0; vec[1] = 0; vec[2] = 0;
+        if (cell != 0)
+            LHFree(cell);
+        o[3] = 0;
+    }
+    o[0] = kAddRelQueryRequestVftable;
+    o[1] = kAddRelQueryRequestVftable0;
+    if ((freeFlag & 1) != 0)
+        LHFree(obj);
+}
+
+
+// sub_18A2610 (0x18A2610 - 0x18A2679) -- the LHVFS::CCompositeRequest ctor
+// (userpurge: the object in EDI, the mode on the stack, `retn 4`).  It stacks
+// five vtable words over each other (the IRequestOperation base, then the
+// CAddRelQueryImp<IRequest, IRequestOperation, ...> pair, then the
+// CCompositeRequest pair), zeroes the refcount at +8, self-links a 4-byte
+// LHAlloc'd cell into +0x0C (the allocator side of the element vector, 0 when
+// the allocation fails), zeroes the vector's begin / end / capacity-end words
+// at +0x18..+0x20 and +0x24..+0x2C, stores the mode at +0x30, clears the +0x34
+// flag byte, and reserves 5 element slots.  Returns the object.
+//  [NOT byte-identical] placement-dependent (the high-VA vtable refs, the
+//  LHAlloc and the sub_5C1C00 relative call).
+static void *CompositeRequestCtor(void *obj, int mode)
+{
+    DWORD *o = (DWORD *)obj;
+    o[1] = kIRequestOperationVftable;
+    o[0] = kAddRelQueryRequestVftable;
+    o[1] = kAddRelQueryRequestVftable0;
+    o[2] = 0;                                  // the refcount
+    o[0] = kCCompositeRequestVftable;
+    o[1] = kCCompositeRequestVftable0;
+    // the +0x0C allocator cell: a 4-byte block whose first word points back at
+    // +0x0C itself (0 when the allocation fails)
+    void **selfRef = (void **)((char *)obj + 0x0C);
+    void *cell = LHAlloc(4);
+    if (cell != 0)
+        *((DWORD *)cell) = (DWORD)selfRef;
+    *selfRef = (void *)cell;
+    // the element vector (begin / end / capacity end) and the +0x24..+0x2C tail
+    o[6] = 0; o[7] = 0; o[8] = 0;
+    o[9] = 0; o[10] = 0; o[11] = 0;
+    o[12] = (DWORD)mode;                       // +0x30
+    ((BYTE *)obj)[0x34] = 0;
+    VectorReserveFiveSlots((void **)((char *)obj + 0x18));
+    return obj;
+}
+
+
+// sub_18A26C0 (0x18A26C0 - 0x18A2788) -- append one read request to the
+// CCompositeRequest's element vector (stdcall, 3 args, `retn 0Ch`).  When the
+// vector already holds elements it first "closes" the previous one: the last
+// element's vt[5] (with a scratch out word) and then its vt[6].  Then
+// obj->+0x28 += request->vt[6] () (the running byte total), the
+// {request, extra} pair is AddRef'd on both words and pushed to the back of
+// the vector (sub_5C1D30), and both caller references are dropped.  Returns 0
+// for a null request, 1 otherwise.
+//  [NOT byte-identical] placement-dependent (the indirect vt[1] / vt[2] /
+//  vt[5] / vt[6] dispatches, the high-VA vtable refs and the sub_5C1D30 call).
+static int WINAPI CompositeRequestAppendRequest(void *obj, void *request, void *extra)
+{
+    DWORD *o = (DWORD *)obj;
+    void **vec = (void **)((char *)obj + 0x18);      // begin / end / capacity end
+    if (request == 0)
+        return 0;
+    if (vec[1] != vec[0])                            // the vector is not empty
+    {
+        unsigned int index = (unsigned int)(((char *)vec[1] - (char *)vec[0]) / 8) - 1;
+        void **last = (void **)((char *)vec[0] + 8 * index);
+        void *scratch = 0;
+        ((void (__thiscall *)(void *, void *))F3_VT(last)[5])(last, &scratch);
+        ((void (__thiscall *)(void *))F3_VT(last)[6])(last);
+    }
+    o[10] += (DWORD)((int (__thiscall *)(void *))F3_VT(request)[6])(request);
+    {
+        void *pair[2];
+        pair[0] = request;
+        ((void (WINAPI *)(void *))F3_VT(request)[1])(request);   // AddRef
+        pair[1] = extra;
+        if (extra != 0)
+            ((void (WINAPI *)(void *))F3_VT(extra)[1])(extra);   // AddRef
+        VectorPushBackElement(vec, pair);
+        if (extra != 0)
+            ((void (WINAPI *)(void *))F3_VT(extra)[2])(extra);   // Release
+    }
+    ((void (WINAPI *)(void *))F3_VT(request)[2])(request);       // Release
+    return 1;
+}
+
+
+// sub_5C1380 (0x5C1380 - 0x5C13C4) -- the LHVFS::CWin32CompletedRequest ctor
+// (userpurge: the object in EAX, the 2-word destination descriptor in ECX,
+// the size and the extra on the stack, `retn 8`).  Same five-vtable stack as
+// the composite request (IRequestOperation, the CAddRelQueryImp pair, then the
+// CWin32CompletedRequest pair), then +0x0C / +0x10 take the descriptor's two
+// words (the buffer pointer and its companion word) and +0x14 / +0x18 take the
+// size and the extra.  Returns the object.
+//  [NOT byte-identical] placement-dependent (the high-VA vtable refs).
+static void *Win32CompletedRequestCtor(void *obj, void *const *dst, int size, int extra)
+{
+    DWORD *o = (DWORD *)obj;
+    o[1] = kIRequestOperationVftable;
+    o[0] = kAddRelQueryRequestVftable;
+    o[1] = kAddRelQueryRequestVftable0;
+    o[2] = 0;                                  // the refcount
+    o[0] = kCWin32CompletedRequestVftable;
+    o[1] = kCWin32CompletedRequestVftable0;
+    o[3] = (DWORD)dst[0];                      // +0x0C (the buffer pointer)
+    o[4] = (DWORD)dst[1];                      // +0x10
+    o[5] = (DWORD)size;                        // +0x14 (the byte count)
+    o[6] = (DWORD)extra;                       // +0x18
+    return obj;
+}
+
+
 // ---- LHVFS::CMemoryFile (76 bytes) -- the in-memory IFile the open-setup
 //  builds over an opened file:
 //    +0x00 vtable  +0x04 refcount  +0x08 / +0x09 flag bytes
@@ -267,18 +680,194 @@ static void *CreateEmptyMemoryFile(void **out)
 }
 
 
-// sub_18A9440 (0x18A9440 - 0x18A96E7) -- read the source IFile into the
-// CMemoryFile buffer (the deep IFile read / offset / stream chain).
-// [remaining stub]
-static void *MemoryFileReadFromSource(void *mem, void *src, int flag)
-{ (void)mem; (void)src; (void)flag; return 0; }
+// The source IFile's vt[4] read (CCompositeFile::Read sub_18A1010, or
+// CWin32File's request read sub_18A39D0): thiscall with the object in ECX and
+// out handle / destination descriptor / 64-bit offset / size / mode /
+// request-out / extra.
+typedef void *(__thiscall *SrcFileReadFn)(void *, void **, void **, int, int,
+                                          DWORD, int, void **, int);
+
+
+// 0x1B38AA8: ??_7?$CAddRelQueryImp@VIFile@LHVFS@@VCNULLCompose@LHCOMUtils@@V34@
+// V34@@LHCOMUtils@@6B@ -- the CMemoryFile's IFile base vtable (the ctor stores
+// it and immediately overwrites +0 with the CMemoryFile vtable).
+static const DWORD kAddRelQueryIFileVftable = 0x01B38AA8;
+
+
+// sub_18A9440 (0x18A9440 - 0x18A96E7) -- build the LHVFS::CMemoryFile over an
+// already-opened source IFile: install the CMemoryFile vtable, allocate the
+// source's whole image, read it in and hand the object back.  The original is
+// a register hybrid (the object in ESI, an optional `void **outStream` slot in
+// EAX, two stack args, `retn 8`), so it returns the CMemoryFile in EAX; the C
+// form takes the out slot first and returns the object, exactly as its two
+// callers use it (OpenMemoryFile passes null, sub_18A96F0 forwards the caller's
+// slot -- sub_18A96F0 itself has no code or data xrefs and is deliberately left
+// an unimplemented stub with only this comment).
+//
+//   - the ctor block: the CAddRelQueryImp<IFile,CNULLCompose,CNULLCompose,
+//     CNULLCompose> vtable at +0 with the refcount word zeroed, then the
+//     CMemoryFile vtable over it, the flag bytes +8 / +9 = 1 / 1, the four
+//     buffer words +0x0C..+0x18 zeroed, the +0x24 member zeroed,
+//     InitializeCriticalSection over +0x28 and +0x40 / +0x44 / +0x48 zeroed;
+//   - src->vt[7] () (GetLength / GetFileSize) gives the image size, stored in
+//     BOTH +0x1C and +0x20 (the original also parks the 64-bit high word in a
+//     stack slot it never reads again);
+//   - LHAlloc(size) becomes the image buffer: +0x14 (the cursor) and +0x0C
+//     (the start) both take it, +0x18 / +0x10 stay 0;
+//   - src->vt[10] () (the file id) lands at +0x44 (the ALLOC log prints it).
+//
+// Then two read paths, both through the source's vt[4] read (thiscall, eight
+// stack args: out handle / destination descriptor / 64-bit offset / size /
+// mode / request-out / extra):
+//
+//   flag != 0 -- one whole-image read with the caller's mode.  The return
+//   value's first word is AddRef'd, swapped into +0x24 past the old member's
+//   vt[2], and the local handle is released -- so +0x24 ends up owning one
+//   reference on the read handle.
+//
+//   flag == 0 -- the chunked request path: LHAlloc(56) + CompositeRequestCtor
+//   (mode 0) + AddRef, then the image read in 1 MB (0x100000) chunks, each
+//   chunk's handle appended to the composite request through
+//   CompositeRequestAppendRequest.  The request manager slot
+//   (GetRequestManagerSlot) is then handed the request's IRequestOperation
+//   view (request + 4) through its vt[3] to start it, and the composite
+//   request's own reference is dropped; the request becomes +0x24.
+//
+// Finally: when +0x24 is set, hand it (AddRef'd) to the caller's out slot and
+// print the ALLOC line; when it is null the buffer is released through the
+// heap table (dword_2075B24 + 16) and the four buffer words cleared instead.
+// Both exits return the object.
+//  [NOT byte-identical] placement-dependent (the LHAlloc /
+//  InitializeCriticalSection IAT + E8 calls, the high-VA globals and the
+//  indirect vtable dispatches), so C++ reimplementation.
+static void *MemoryFileReadFromSource(void **outStream, void *mem, void *src, int flag)
+{
+    DWORD *o = (DWORD *)mem;
+    BYTE  *b = (BYTE *)mem;
+
+    // the ctor block (the base vtable store is dead -- overwritten below)
+    o[0] = kAddRelQueryIFileVftable;
+    o[1] = 0;
+    o[0] = (DWORD)g_MemoryFileVtable;
+    b[8] = 1;
+    b[9] = 1;
+    o[3] = 0; o[4] = 0; o[5] = 0; o[6] = 0;
+    o[9] = 0;
+    InitializeCriticalSection((CRITICAL_SECTION *)(o + 10));
+    o[16] = 0; o[17] = 0; o[18] = 0;
+
+    // the image size (the source vt[7]), in both position words
+    DWORD size = (DWORD)((int (WINAPI *)(void *))F3_VT(src)[7])(src);
+    o[7] = size;
+    o[8] = size;
+
+    // the image buffer (the source's vt[10] file id goes to +0x44)
+    void *buf = LHAlloc(size);
+    o[5] = (DWORD)buf;
+    o[6] = 0;
+    o[3] = (DWORD)buf;
+    o[4] = 0;
+    o[17] = (DWORD)((int (WINAPI *)(void *))F3_VT(src)[10])(src);
+
+    // the source IFile's vt[4] read (see SrcFileReadFn above)
+    SrcFileReadFn readFrom = (SrcFileReadFn)F3_VT(src)[4];
+
+    if (flag != 0)
+    {
+        // one whole-image read; the destination descriptor is &mem->+0x14
+        void *handle = 0;
+        void **ret = (void **)readFrom(src, &handle, (void **)&o[5],
+                                       0, 0, size, flag, 0, 0);
+        if (ret[0] != 0)
+            ((void (WINAPI *)(void *))F3_VT(ret[0])[1])(ret[0]);   // AddRef
+        if (o[9] != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)o[9])[2])((void *)o[9]);
+        o[9] = (DWORD)ret[0];
+        if (handle != 0)
+            ((void (WINAPI *)(void *))F3_VT(handle)[2])(handle);   // Release
+    }
+    else
+    {
+        // the chunked request path
+        void *req = 0;
+        void *raw = LHAlloc(56);
+        if (raw != 0)
+        {
+            req = CompositeRequestCtor(raw, 0);
+            if (req != 0)
+                ((void (WINAPI *)(void *))F3_VT(req)[1])(req);     // AddRef
+        }
+
+        // the destination descriptor the source read advances ({cursor, +0x18})
+        void *dst[2];
+        dst[0] = (void *)o[5];
+        dst[1] = (void *)o[6];
+        DWORD remaining = o[7];
+        DWORD offset    = 0;
+        while (remaining != 0)
+        {
+            DWORD chunk = (remaining < 0x100000u) ? remaining : 0x100000u;
+            void *chunkHandle = 0;
+            void *chunkExtra  = 0;
+            readFrom(src, &chunkHandle, dst, (int)offset, 0, (DWORD)chunk,
+                     0, &chunkExtra, 0);
+            CompositeRequestAppendRequest(req, chunkHandle, chunkExtra);
+            offset    += chunk;
+            dst[0] = (char *)dst[0] + chunk;
+            remaining -= chunk;
+            if (chunkHandle != 0)
+                ((void (WINAPI *)(void *))F3_VT(chunkHandle)[2])(chunkHandle);
+            if (chunkExtra != 0)
+                ((void (WINAPI *)(void *))F3_VT(chunkExtra)[2])(chunkExtra);
+        }
+
+        // start the request through the request manager (its vt[3])
+        void *manager = 0;
+        GetRequestManagerSlot(&manager);
+        if (manager != 0)
+        {
+            void *operation = (req != 0) ? (void *)((char *)req + 4) : 0;
+            ((void (__thiscall *)(void *, void *))F3_VT(manager)[3])(manager, operation);
+        }
+        if (req != 0)
+            ((void (WINAPI *)(void *))F3_VT(req)[1])(req);         // AddRef
+        if (o[9] != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)o[9])[2])((void *)o[9]);
+        o[9] = (DWORD)req;
+        if (manager != 0)
+            ((void (WINAPI *)(void *))F3_VT(manager)[2])(manager); // Release
+        if (req != 0)
+            ((void (WINAPI *)(void *))F3_VT(req)[2])(req);         // Release
+    }
+
+    // the tail: hand the +0x24 member to the caller's out slot, or drop the
+    // buffer when the read produced none.
+    void *member = (void *)o[9];
+    if (member != 0)
+    {
+        if (outStream != 0)
+        {
+            *outStream = member;
+            ((void (WINAPI *)(void *))F3_VT(member)[1])(member);   // AddRef
+        }
+        if ((g_VerboseLogFlag & 1) != 0 && g_VerboseLogFn != 0)
+            g_VerboseLogFn("ALLOC: #%08x #%08x %d MEM",
+                           (DWORD)o[17], (DWORD)o[5], (DWORD)o[7]);
+    }
+    else
+    {
+        LHFree((void *)o[5]);
+        o[5] = 0; o[6] = 0; o[3] = 0; o[4] = 0;
+    }
+    return mem;
+}
 
 
 // sub_18A9770 (0x18A9770 - 0x18A97BB) -- open a CMemoryFile over a source
-// file: when src is null, null the out slot; otherwise LHAlloc(76), build
-// the CMemoryFile from the source (sub_18A9440, remaining stub), store the
-// object in the out slot and take a reference.  [NOT byte-identical]
-// placement-dependent (the LHAlloc / sub_18A9440 relative calls).
+// file: when src is null, null the out slot; otherwise LHAlloc(76), build the
+// CMemoryFile from the source (MemoryFileReadFromSource, with a null out slot),
+// store the object in the out slot and take a reference.  [NOT byte-identical]
+// placement-dependent (the LHAlloc / MemoryFileReadFromSource relative calls).
 static void *OpenMemoryFile(void **out, void *src, int flag)
 {
     if (src == 0)
@@ -289,7 +878,7 @@ static void *OpenMemoryFile(void **out, void *src, int flag)
     void *mem = LHAlloc(76);
     void *r = 0;
     if (mem != 0)
-        r = MemoryFileReadFromSource(mem, src, flag);
+        r = MemoryFileReadFromSource(0, mem, src, flag);
     *out = r;
     if (r != 0)
         MemoryFileAddRef(r);
@@ -370,17 +959,18 @@ extern void F3WStringNormalizeSeparators(F3WString *s);
 
 extern void XApiErrorReport(int code, int subCode);
 
+// the sub_5AF2E0 join + normalize helper: defined further below in this file,
+// in the wide-string helper chain (needed by the vt[5] create-directory).
+static F3WString *WideStringJoinNormalize(F3WString *desc, F3WString *out,
+                                          F3WString *src);
+
 
 // sub_56DFD0 (0x56DFD0 - 0x56E023) -- the cached FNV wide-string hash
 // (GetWideStringHash): now implemented below with the F3WString family,
 // declared in gamemain.h (shared with engine/luavm.cpp).
 
-// The VFS verbose-logging pair (the "OPEN: ..." / "CLOSE: ..." printer):
-// the flag byte (dword_20B5FA8 & 1) gates the printf-style function at
-// dword_20B5FB0 (MSVC printf -- "%S" prints a wide string).
-static unsigned char g_VerboseLogFlag = 0;   // 0x20B5FA8
-
-static void (WINAPI *g_VerboseLogFn)(const char *, ...) = 0;  // 0x20B5FB0
+// (g_VerboseLogFlag / g_VerboseLogFn -- the dword_20B5FA8 / dword_20B5FB0
+//  verbose-log pair -- are defined ahead of the CMemoryFile section above.)
 
 
 // Win32FileSystemGetPath  (0x5AF5E0 - 0x5AF62F)  -- copy the wrapper's
@@ -482,12 +1072,25 @@ static void WINAPI Win32FileDtor(void *obj)
 }
 
 
-//  Win32FileDeletingDtor  (0x5C1550)  -- the CWin32File deleting dtor
-//  (the wrapper vtable's vt[11], run by Win32FileRelease at refcount 0).
-static void WINAPI Win32FileDeletingDtor(void *obj)
+//  Win32FileDeletingDtor  (0x5C1550 - 0x5C1573, 35 B)  -- the CWin32File
+//  releasing-deleting dtor (g_Win32FileVtable's vt[11]; its only reference is
+//  the vtable slot at 0x1BF7EA8, dispatched by Win32FileRelease (0x5B5740) at
+//  refcount 0 with the free flag 1): run the Win32FileDtor body (close the
+//  +0x08 / +0x0C handles, the verbose CLOSE log, Release the +0x20 sub-object
+//  and the +0x1C path description through their vt[2]), then LHFree the object
+//  only when the free flag's bit 0 is set, and return the object pointer.
+//  The original is a thiscall + retn 4 hybrid (obj in ECX, one stack arg, the
+//  callee pops it); here a plain two-arg free function per the project
+//  convention (the sibling BasicFolderDeletingDtor 0x5C1890 does the same).
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  Win32FileDtor and the short jz, plus the high-VA heap-table free slot
+//  [dword_2075B24+0x10] reached through LHFree).
+static void *Win32FileDeletingDtor(void *obj, int flag)
 {
     Win32FileDtor(obj);
-    LHFree(obj);
+    if ((flag & 1) != 0)
+        LHFree(obj);
+    return obj;
 }
 
 
@@ -690,6 +1293,223 @@ static int WINAPI Win32FileWrite(void *obj, void **outBuffer, LONG positionLow,
 }
 
 
+//  Win32FileReadRequest  (0x18A39D0 - 0x18A3B9F)  -- the CWin32File vt[4]
+//  method: the same read as Win32FileRead, but wrapped in an LHVFS request
+//  object.  thiscall + retn 0x20 (the object in ECX, eight stack dwords:
+//  out handle / destination descriptor / 64-bit offset / size / mode /
+//  request-out / extra).  When offset + size runs past GetFileSize, or the
+//  vt[3] read fails, or the 28-byte request allocation fails, the out handle
+//  is nulled and the position is left alone; otherwise it builds a
+//  CWin32CompletedRequest over the destination descriptor + size + extra,
+//  publishes its IRequestOperation view (request + 4) into the request-out
+//  slot when one was given, stores the request into the caller's out slot
+//  (AddRef'd / released around it), records the new position (offset + size)
+//  in +0x30 / +0x34 and returns the out slot.
+//
+//  The mode branch (+0x3C) selects the async LHVFS request path when it is 0
+//  or 1: LHAlloc(408) + sub_189C0B0 (the async read request), then the same
+//  publish / out-slot dance.  That branch is dead in this build -- +0x3C is the
+//  ctor caller's return address (always >= 2, see Win32FileInit) -- so it is
+//  reproduced as a documented remaining stub that leaves the handle null.
+//  [NOT byte-identical] placement-dependent (the LHAlloc / Win32FileRead /
+//  sub_5C1380 / sub_5C1670 / SharedRefAssign calls and the indirect dispatches).
+static void *Win32FileReadRequest(void *obj, void **outHandle, void **dst,
+                                  int offsetLow, int offsetHigh, DWORD nBytes,
+                                  int mode, void **requestOut, int extra)
+{
+    DWORD *o = (DWORD *)obj;
+    // the original's 64-bit offset + size with the carry into the high word
+    DWORD  endPos  = (DWORD)offsetLow + nBytes;
+    DWORD  carry   = (endPos < (DWORD)offsetLow) ? 1u : 0u;
+    DWORD  endHigh = (DWORD)offsetHigh + carry;
+    if (endHigh > 0 || endPos > Win32FileGetFileSize(obj))
+    {
+        *outHandle = 0;                          // the range runs off the end
+        return outHandle;
+    }
+    if (requestOut != 0)
+        *requestOut = 0;
+    void *request = 0;
+
+    if ((DWORD)o[15] == 0 || (DWORD)o[15] == 1)
+    {
+        // the async LHVFS request path (sub_189C0B0) -- [remaining stub],
+        // unreachable in this build (+0x3C is the ctor return address).
+        *outHandle = 0;
+        return outHandle;
+    }
+
+    if (Win32FileRead(obj, dst, (LONG)offsetLow, (LONG)offsetHigh,
+                      nBytes, extra) < 0)
+    {
+        *outHandle = 0;
+        return outHandle;
+    }
+    void *raw = LHAlloc(28);
+    if (raw != 0)
+        request = Win32CompletedRequestCtor(raw, dst, (int)nBytes, extra);
+    if (request == 0)
+    {
+        *outHandle = 0;
+        return outHandle;
+    }
+    ((void (WINAPI *)(void *))F3_VT(request)[1])(request);          // AddRef
+    if (requestOut != 0)
+        RequestPublishOperation(&request, requestOut);
+    void *keep = 0;
+    SharedRefAssign(&keep, &request);          // sub_5B56A0: keep one reference
+    ((void (WINAPI *)(void *))F3_VT(request)[2])(request);          // Release
+
+    o[12] = endPos;                            // +0x30 (the new position low)
+    o[13] = endHigh;                           // +0x34 (the new position high)
+    *outHandle = keep;
+    request = keep;
+    if (request != 0)
+    {
+        ((void (WINAPI *)(void *))F3_VT(request)[1])(request);   // AddRef
+        ((void (WINAPI *)(void *))F3_VT(request)[2])(request);   // Release
+    }
+    return outHandle;
+}
+
+
+//  Win32ScatterRequestCtor  (0x189C2F0 - 0x189C638)  -- the 456-byte
+//  LHVFS::CWin32ScatterRequest ctor: [remaining stub] -- the original stores
+//  the CWin32ScatterRequest vtable pair, coalesces contiguous scatter
+//  entries, creates the completion event (CreateEventA) and primes the
+//  4K-page request list (its callees sub_189C0B0 / sub_5C4E90 / sub_5C4F70
+//  are also remaining stubs); it returns the constructed object.  Modelled
+//  here as returning 0 (so the request handle stays null) per the
+//  Win32FileReadRequest async-path precedent -- and the branch that calls
+//  it is dead in this build anyway (see Win32FileCreateScatterRequest).
+//  The original passes the scatter-entry vector in EAX, the extra word in
+//  ECX, the raw block in the first stack slot, the file in the second and
+//  the mode in the third.
+static void *Win32ScatterRequestCtor(void *rawObj, void *entries, int extra,
+                                     void *file, int mode)
+{
+    (void)rawObj; (void)entries; (void)extra; (void)file; (void)mode;
+    return 0;   // [remaining stub]
+}
+
+
+//  BasicScatterRequestCtor  (0x18A18F0 - 0x18A1A6D)  -- the 48-byte
+//  LHVFS::CBasicScatterRequest ctor: [remaining stub] -- the original stores
+//  the CAddRelQueryImp / IRequestOperation / CBasicScatterRequest vtable
+//  pair, stores the AddRef'd file, and dispatches the file's vt[4]
+//  (Win32FileReadRequest) once per scatter entry ({dst pair, offset, size}).
+//  Modelled here as returning 0 (the same dead-branch argument as above).
+//  The original passes the file in EAX, the scatter-entry vector in ECX, the
+//  raw block in the first stack slot, the mode in the second and the extra
+//  word in the third.
+static void *BasicScatterRequestCtor(void *file, void *entries, void *rawObj,
+                                     int mode, int extra)
+{
+    (void)file; (void)entries; (void)rawObj; (void)mode; (void)extra;
+    return 0;   // [remaining stub]
+}
+
+
+//  Win32FileCreateScatterRequest  (0x18A3BA0 - 0x18A3D22)  -- the CWin32File
+//  vt[5] scatter-request creator.  thiscall + retn 0x14 (the object in ECX,
+//  five stack dwords: out handle / scatter-entry vector / mode /
+//  operation-out / extra).  Unless the mode selector (+0x3C) is exactly 4
+//  it nulls the out handle and returns -- and in this build +0x3C is the
+//  ctor caller's return address (always >= 2, see Win32FileInit), so that
+//  early out is the only live path.  On the live-in-principle mode-4 path it
+//  clears the operation-out slot, AddRefs the +0x20 fs sub-object, dispatches
+//  its vt[7] scatter-support query and Releases it; when the query is set it
+//  builds the 456-byte CWin32ScatterRequest (Win32ScatterRequestCtor), else
+//  the 48-byte CBasicScatterRequest (BasicScatterRequestCtor) over the entry
+//  vector.  It then runs the keep-alive dance (AddRef the request twice, add
+//  an AddRef on the IRequestOperation view at request + 4, drop one request
+//  reference), publishes the operation view into the caller's operation-out
+//  slot when one was given (AddRef'd) else into the +0x1C member's vt[3]
+//  (the original faults on a null +0x1C member here; guarded), resets the
+//  file position (+0x30 / +0x34 := 0), stores the request into the out slot
+//  (AddRef'd, with the operation view and the extra request reference
+//  Released around it) and returns the out slot.  [NOT byte-identical]
+//  placement-dependent (the LHAlloc / ctor calls and the indirect vtable
+//  dispatches).
+static void *Win32FileCreateScatterRequest(void *obj, void **outHandle,
+                                           void *entries, int mode,
+                                           void **operationOut, int extra)
+{
+    DWORD *o = (DWORD *)obj;
+    if ((DWORD)o[15] != 4)
+    {
+        *outHandle = 0;                          // not the mode-4 selector
+        return outHandle;
+    }
+    if (operationOut != 0)
+        *operationOut = 0;
+
+    // the +0x20 fs sub-object (Win32FileGetSubobject's member): AddRef,
+    // query its vt[7] scatter-support flag, Release.  The original
+    // dispatches vt[7] / vt[2] even with a null sub-object (fault);
+    // guarded here (the query stays 0).
+    void *sub = (void *)o[8];
+    int scatter = 0;
+    if (sub != 0)
+    {
+        ((void (WINAPI *)(void *))F3_VT(sub)[1])(sub);   // AddRef
+        scatter = ((int (__thiscall *)(void *))F3_VT(sub)[7])(sub);
+        ((void (WINAPI *)(void *))F3_VT(sub)[2])(sub);   // Release
+    }
+
+    // build the scatter request: the Win32 scatter flavour over a 456-byte
+    // block when the sub-object supports it, else the basic 48-byte flavour.
+    void *request = 0;
+    void *raw = LHAlloc((scatter != 0) ? 456u : 48u);
+    if (raw != 0)
+    {
+        request = (scatter != 0)
+            ? Win32ScatterRequestCtor(raw, entries, extra, obj, mode)
+            : BasicScatterRequestCtor(obj, entries, raw, mode, extra);
+    }
+
+    void *operation = 0;
+    if (request != 0)
+    {
+        // the original's keep-alive dance: AddRef the request twice, add an
+        // AddRef on the IRequestOperation view (request + 4), then drop one
+        // request reference.
+        ((void (WINAPI *)(void *))F3_VT(request)[1])(request);      // AddRef
+        ((void (WINAPI *)(void *))F3_VT(request)[1])(request);      // AddRef
+        operation = (void *)((char *)request + 4);
+        ((void (WINAPI *)(void *))F3_VT(operation)[1])(operation);  // AddRef
+        ((void (WINAPI *)(void *))F3_VT(request)[2])(request);      // Release
+    }
+
+    // publish the operation view: into the caller's slot when one was given
+    // (AddRef'd), else into the +0x1C member's vt[3].
+    if (operation != 0)
+    {
+        if (operationOut != 0)
+        {
+            *operationOut = operation;
+            ((void (WINAPI *)(void *))F3_VT(operation)[1])(operation);   // AddRef
+        }
+        else if (o[7] != 0)
+        {
+            ((void (__thiscall *)(void *, void *))F3_VT((void *)o[7])[3])(
+                (void *)o[7], operation);
+        }
+    }
+
+    o[12] = 0;      // +0x30 (reset the file position)
+    o[13] = 0;      // +0x34
+    *outHandle = request;
+    if (request != 0)
+        ((void (WINAPI *)(void *))F3_VT(request)[1])(request);      // AddRef
+    if (operation != 0)
+        ((void (WINAPI *)(void *))F3_VT(operation)[2])(operation);  // Release
+    if (request != 0)
+        ((void (WINAPI *)(void *))F3_VT(request)[2])(request);      // Release
+    return outHandle;
+}
+
+
 // The two accepted IIDs for the CWin32File (and the other LHVFS IFile-derived
 // classes, which dispatch through the same vt[0] body): IUnknown and the IFile
 // interface.  Kept at their original addresses.
@@ -728,16 +1548,18 @@ static long __stdcall Win32FileQueryInterface(void *obj, const void *riid, void 
 // the CWin32File vtable (original `??_7CWin32File@LHVFS@@6B@`, 13 slots:
 // the base vtable's QueryInterface / AddRef / Release, the IFile methods
 // (sub_18A3730 / sub_18A36C0 / sub_18A37A0 / sub_18A36B0 / sub_18A37C0 /
-// sub_18A3D30 now implemented; sub_18A39D0 / sub_18A3BA0 -- remaining stubs,
-// out of scope: they build the LHVFS request machinery), the deleting dtor
-// (sub_5C1550), and the IFile base-class descriptor ([12] RTTI stub).
+// sub_18A3D30 / sub_18A39D0 / sub_18A3BA0 now implemented -- the last two
+// build the LHVFS request machinery; their deep request ctors remain
+// documented stubs), the deleting dtor (sub_5C1550), and the IFile
+// base-class descriptor ([12] RTTI stub).
 static void *g_Win32FileVtable[13] =
 {
     (void *)Win32FileQueryInterface,  // [0] sub_5B57A0
     (void *)Win32FileAddRef,    // [1] sub_5B5700
     (void *)Win32FileRelease,   // [2] sub_5B5740
     (void *)Win32FileRead,      // [3] sub_18A37C0
-    0, 0,                       // [4] sub_18A39D0 / [5] sub_18A3BA0 (remaining stubs)
+    (void *)Win32FileReadRequest,  // [4] sub_18A39D0 (the request-wrapped read)
+    (void *)Win32FileCreateScatterRequest,  // [5] sub_18A3BA0 (the scatter-request creator)
     (void *)Win32FileWrite,      // [6] sub_18A3D30
     (void *)Win32FileGetFileSize,    // [7] sub_18A3730
     (void *)Win32FileSeekAndTruncate,  // [8] sub_18A36C0
@@ -943,6 +1765,204 @@ static void *WINAPI Win32FileSystemOpen(void *obj, void **out,
 }
 
 
+// ---- LHVFS::CBasicFolder (40 bytes) -- the VFS folder object the wrapper's
+//  vt[5] (create-directory) stores in the caller's out slot: the vtable at
+//  +0x00, the refcount at +0x04, the owning CWin32FileSystem at +0x08, and
+//  the 36-byte F3WString holding the folder's path at +0x0C.
+
+//  BasicFolderAddRef  (sub_5C1960, 0x5C1960 - 0x5C199D) -- the CBasicFolder
+//  (and the composed CAddRelQueryImp<IFolder,...> base) AddRef: Interlocked-
+//  Increment the +0x04 refcount and return the new count.  stdcall, 1 stack
+//  arg.  [NOT byte-identical] placement-dependent (the InterlockedIncrement
+//  IAT slot).
+static long WINAPI BasicFolderAddRef(void *obj)
+{
+    return InterlockedIncrement((volatile LONG *)((char *)obj + 4));
+}
+
+
+//  BasicFolderDeletingDtor  (sub_5C1890, 0x5C1890 - 0x5C18EE) -- the
+//  releasing-deleting dtor (vt[8], dispatched by BasicFolderRelease at
+//  refcount 0 with the free flag 1): drop the embedded +0x0C path string's
+//  heap buffer and reset it to the empty SSO layout, Release the +0x08 owner
+//  through its vt[2], then LHFree the object when the flag's bit 0 is set.
+//  The original also swaps the vtable to the composed
+//  CAddRelQueryImp<IFolder,CNULLCompose,CNULLCompose,CNULLCompose,CNULLCompose>
+//  base vtable first; the object is freed right after, so it is never
+//  re-dispatched through the new vtable (folded, as in
+//  FileManifestDeletingDtor).  The original is a thiscall + retn 4 hybrid;
+//  here a plain two-arg free function per the project convention.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls plus the
+//  high-VA heap table dword_2075B24 via LHFree).
+static void *BasicFolderDeletingDtor(void *obj, int flag)
+{
+    F3WString *s = (F3WString *)((char *)obj + 0x0C);
+    if (s->cap >= 8)
+        LHFree((void *)s->u.ptr);
+    s->cap = 7;
+    s->len = 0;
+    s->u.buf[0] = 0;
+    void *owner = (void *)((DWORD *)obj)[2];       // +0x08 the owner
+    if (owner != 0)
+        ((void (WINAPI *)(void *))F3_VT(owner)[2])(owner);
+    if ((flag & 1) != 0)
+        LHFree(obj);
+    return obj;
+}
+
+
+//  BasicFolderRelease  (sub_5C19A0, 0x5C19A0 - 0x5C19F6) -- the CBasicFolder
+//  Release (vt[2]): InterlockedDecrement the +0x04 refcount; at zero dispatch
+//  vt[8] (the releasing-deleting dtor) with the free flag 1; return the new
+//  count.  [NOT byte-identical] placement-dependent (the InterlockedDecrement
+//  IAT slot + the indirect vt[8] dispatch).
+static long WINAPI BasicFolderRelease(void *obj)
+{
+    long count = InterlockedDecrement((volatile LONG *)((char *)obj + 4));
+    if (count == 0 && obj != 0)
+        ((void (WINAPI *)(void *, int))F3_VT(obj)[8])(obj, 1);
+    return count;
+}
+
+
+// the CBasicFolder vtable (original `??_7CBasicFolder@LHVFS@@6B@`, 9 slots:
+// the composed CAddRelQueryImp<IFolder,...> base vtable's QueryInterface /
+// AddRef / Release trio at [0..2] -- sub_5C1A00 / sub_5C1960 / sub_5C19A0,
+// the last two implemented above -- followed by the folder's own methods).
+// [0] (sub_5C1A00, the IFolder QueryInterface over the IUnknown IID 0x1BF7604
+// and the all-0xFF compose IID reached through the 0x1BF7F8C pointer) and
+// [3..7] (sub_1A037F0 / sub_1A038A0 / sub_1A03900 / sub_1A037E0 / sub_1A037D0
+// -- the three out-slot clears and the two owner-dispatched request builders)
+// are remaining stubs: nothing in this build dispatches them (the folder is
+// only ever created and AddRef'd here).
+static void *g_CBasicFolderVtable[9] =
+{
+    0,                                  // [0] sub_5C1A00 (IFolder QueryInterface)
+    (void *)BasicFolderAddRef,          // [1] sub_5C1960
+    (void *)BasicFolderRelease,         // [2] sub_5C19A0
+    0,                                  // [3] sub_1A037F0 (clear the out slot)
+    0,                                  // [4] sub_1A038A0 (the owner vt[4] request)
+    0,                                  // [5] sub_1A03900 (the owner vt[5] request)
+    0,                                  // [6] sub_1A037E0 (clear the out slot)
+    0,                                  // [7] sub_1A037D0 (clear the out slot)
+    (void *)BasicFolderDeletingDtor     // [8] sub_5C1890
+};
+
+
+//  BasicFolderInit  (sub_1A03800, 0x1A03800 - 0x1A0384B) -- build the 40-byte
+//  LHVFS::CBasicFolder over the caller's LHAlloc'd block: store the
+//  CBasicFolder vtable (the original first stores the composed
+//  CAddRelQueryImp<IFolder,...> base vtable, immediately overwritten --
+//  folded), zero the refcount, store the owning CWin32FileSystem at +0x08 and
+//  AddRef it through its vt[1], reset the embedded 36-byte F3WString at +0x0C,
+//  then assign the folder's path into it (SpeechBankWideAssign, offset 0 /
+//  count -1).  The original is a register-staged hybrid (the block in ESI, the
+//  owner in EAX, the path on the stack, retn 4); here a plain three-arg free
+//  function per the project convention.  [NOT byte-identical] placement-
+//  dependent (the ESI/EAX staging + the relative E8 calls).
+static void *BasicFolderInit(void *obj, void *fs, const F3WString *path)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = (DWORD)g_CBasicFolderVtable;   // +0x00 (the base store is folded)
+    o[1] = 0;                             // +0x04 refcount
+    o[2] = (DWORD)fs;                     // +0x08 the owning file system
+    if (fs != 0)
+        ((void (WINAPI *)(void *))F3_VT(fs)[1])(fs);
+    F3WString *s = (F3WString *)((char *)obj + 0x0C);
+    s->cap = 7;
+    s->len = 0;
+    s->u.buf[0] = 0;
+    SpeechBankWideAssign(s, path, 0, 0xFFFFFFFFu);
+    return obj;
+}
+
+
+//  BasicFolderCreate  (sub_1A03850, 0x1A03850 - 0x1A03892) -- build a
+//  CBasicFolder into the caller's out slot: with a null file system the slot is
+//  nulled, otherwise LHAlloc(40) + BasicFolderInit, store the result in the out
+//  slot and AddRef it.  Returns the out slot.  The original takes the file
+//  system in EDI (its caller's live register) with the out slot / path on the
+//  stack and caller cleanup; here a plain three-arg free function per the
+//  project convention.  [NOT byte-identical] placement-dependent (the EDI
+//  staging + the LHAlloc / BasicFolderInit relative calls).
+static void *BasicFolderCreate(void **out, void *fs, const F3WString *path)
+{
+    if (fs == 0)
+    {
+        *out = 0;
+        return out;
+    }
+    void *mem = LHAlloc(40);
+    void *folder = 0;
+    if (mem != 0)
+        folder = BasicFolderInit(mem, fs, path);
+    *out = folder;
+    if (folder != 0)
+        ((void (WINAPI *)(void *))F3_VT(folder)[1])(folder);   // AddRef
+    return out;
+}
+
+
+//  Win32FileSystemCreateDirectory  (sub_18AB770, 0x18AB770 - 0x18AB82E)  --
+//  the CWin32FileSystem wrapper's vt[5] method: make the folder for a
+//  relative path.  It joins the wrapper's embedded root path (+0x08) with the
+//  caller's relative path and normalizes the result (WideStringJoinNormalize,
+//  sub_5AF2E0) into a local string, then -- for the write-capable open modes
+//  (0 / 2 / 5, the same set the open gives write / CREATE access to) --
+//  CreateDirectoryW's that joined disk path, tolerating ERROR_ALREADY_EXISTS
+//  (183); a real failure nulls the out slot and builds no folder.  The
+//  read-only modes (1 / 3 / 4) skip the disk create entirely.  Any other mode
+//  builds nothing at all (the out slot is just cleared).  Whenever the folder
+//  is built it is a 40-byte LHVFS::CBasicFolder over the caller's *relative*
+//  path (not the joined disk path), owned by the wrapper
+//  (BasicFolderCreate, sub_1A03850), and the local string is dropped
+//  (sub_4359A0 -- the free + reset idiom, i.e. F3WStringClear; the original's
+//  reset leaves the +28 / +32 hash-cache words alone).
+//  Returns the out slot.  The original is thiscall + retn 0Ch (the wrapper in
+//  ECX, the out slot / path / mode on the stack); here a plain free function
+//  per the project convention.  [NOT byte-identical] placement-dependent (the
+//  CreateDirectoryW / GetLastError IAT slots, the E8 calls, the six-case
+//  switch jump table, and the __security_cookie prologue).
+static void *WINAPI Win32FileSystemCreateDirectory(void *obj, void **out,
+                                                   const F3WString *relPath,
+                                                   int mode)
+{
+    DWORD *o = (DWORD *)obj;
+    F3WString str;
+    str.d0 = 0;
+    str.u.ptr = 0;
+    str.len = 0;
+    str.cap = 7;
+    str.e1 = 0;
+    str.e2 = 0;
+    // the joined + normalized disk path (the wrapper's root path + relPath)
+    WideStringJoinNormalize((F3WString *)(o + 2), &str, (F3WString *)relPath);
+
+    switch (mode)
+    {
+    case 0: case 2: case 5:              // the write-capable open modes
+        if (!CreateDirectoryW(F3WStringData(&str), 0) &&
+            GetLastError() != ERROR_ALREADY_EXISTS)
+        {
+            *out = 0;                    // the directory could not be made
+            F3WStringClear(&str);        // sub_4359A0 (free + reset)
+            break;
+        }
+        // fall through to the folder build (the create worked, or the
+        // directory already existed)
+    case 1: case 3: case 4:              // the read-only modes: no disk create
+        BasicFolderCreate(out, obj, relPath);
+        F3WStringClear(&str);            // sub_4359A0 (free + reset)
+        break;
+    default:                             // any other mode: no folder at all
+        *out = 0;
+        F3WStringFree(&str);
+        break;
+    }
+    return out;
+}
+
+
 // Win32FileSystemHashResolve  (0x18AACA0 - 0x18AAC30)  -- the CWin32FileSystem
 // vtable's vt[3] (the manifest hash resolve): dispatch vt[4] (the open) on
 // the wrapper with the manifest-advanced position.
@@ -1054,13 +2074,21 @@ static void *WINAPI Win32FileSystemDeletingDtor(void *obj)
 }
 
 
+//  Win32FileSystemGetFileList  (sub_18AB010) -- the wrapper vtable's vt[6]
+//  file-list method; defined with the GetFileList helper chain below (its
+//  callees are the 28-byte entry-vector family).  Forward-declared here for
+//  the vtable.  thiscall + retn 0Ch (WINAPI).
+static void *WINAPI Win32FileSystemGetFileList(void *obj, void **out,
+                                               int mode, unsigned int flags);
+
+
 // the wrapper vtable (original `??_7CWin32FileSystem@LHVFS@@6B@`, 11
 // slots: the base vtable's QueryInterface / AddRef / Release, the vt[3]
-// hash resolve (sub_18AACA0, implemented), the vt[4] open, the vt[5..7]
-// methods (sub_18AB770 / sub_18AB010 -- remaining stubs, the vt[7]
-// out-slot clear (sub_18AAB50, implemented)), the vt[8] root-path copy,
-// the vt[9] volume-info query (sub_18AAB60, implemented), and the vt[10]
-// deleting dtor).
+// hash resolve (sub_18AACA0, implemented), the vt[4] open, the vt[5]
+// create-directory (sub_18AB770, implemented above), the vt[6] file list
+// (sub_18AB010, implemented), the vt[7] out-slot clear (sub_18AAB50,
+// implemented), the vt[8] root-path copy, the vt[9] volume-info query
+// (sub_18AAB60, implemented), and the vt[10] deleting dtor).
 static void *g_Win32FileSystemVtable[11] =
 {
     (void *)Win32FileSystemDtor,     // [0] sub_5AFC10 (base dtor shape)
@@ -1068,7 +2096,8 @@ static void *g_Win32FileSystemVtable[11] =
     (void *)Win32FileSystemRelease,  // [2] sub_5AFBB0 (Release)
     (void *)Win32FileSystemHashResolve,  // [3] sub_18AACA0 (the manifest hash resolve)
     (void *)Win32FileSystemOpen,     // [4] sub_18AB470 (vt+16, the open)
-    0, 0,                         // [5..6] remaining stubs
+    (void *)Win32FileSystemCreateDirectory,  // [5] sub_18AB770 (the create-dir)
+    (void *)Win32FileSystemGetFileList,  // [6] sub_18AB010 (the file list)
     (void *)Win32FileSystemClearOutSlot,  // [7] sub_18AAB50 (clear the out slot)
     (void *)Win32FileSystemGetPath,  // [8] sub_5AF5E0 (root-path copy)
     (void *)Win32FileSystemGetVolumeInfo,  // [9] sub_18AAB60
@@ -1114,27 +2143,838 @@ static DWORD *GetGlobalFileSystemSlot(void)
 }
 
 
-// sub_18ABA60 (0x18ABA60 - 0x18ABB45) -- build the 48-byte
-// CWin32FileSystem wrapper: LHAlloc(48), reference the two singletons
-// (sub_18C4270 -> the dword_212304C path description; sub_18A4670 -> the
-// +0x20 sub-object of the 304-byte CFileSystem at dword_20B5FB4), build
-// the wrapper around them (sub_18AB850), store it in the out slot, and
-// take a reference.  [remaining stub] the singleton getters / path resolve
-// / CFileManifest are out of scope, so the stub builds a zero-member
-// wrapper (the vtable + refcount only).
+// forward decl (the definition is further below in this file, in the
+// file-subsystem VFS-config section)
+static void ReleaseRecordRange(void *first, void *last);
+
+// forward decl (the real definition is further below in this file; the
+// original sub_5AF290 takes the source wide string on the stack)
+static void F3DescInitSource(void *desc, const wchar_t *source);
+
+
+// ---- LHVFS::CFileManifest (32 bytes) -- the wrapper's +0x2C manifest
+//  member: the COM-style {vtable, refcount, 4-byte self-ref wrapper, zeroed
+//  record-range triple} object built by FileManifestCtor (sub_5AF390) over
+//  the LHAlloc(32) block.  The record-range fields (+0x14 / +0x18) stay
+//  zero in this build (no manifest is ever loaded), so the owner reset only
+//  clears them.
+
+//  FileManifestQueryInterface  (sub_5AFA70, 0x5AFA70 - 0x5AFAE0) -- the
+//  CFileManifest vt[0] QueryInterface: the IUnknown IID (0x1BF7604) only
+//  (the original compares the same IID twice -- both branches identical).
+//  stdcall, 3 stack args (self / riid / ppv), retn 0x0C.  [NOT
+//  byte-identical] placement-dependent (the relative E8 call to the 16-byte
+//  IID compare sub_5AE060 + the indirect AddRef dispatch + the high-VA IID
+//  global).
+static long __stdcall FileManifestQueryInterface(void *obj, const void *riid,
+                                                 void **ppv)
+{
+    if (memcmp(riid, &g_riid_1BF7604, sizeof(IID)) != 0)
+    {
+        *ppv = 0;
+        return (long)0x80004002;   // E_NOINTERFACE
+    }
+    *ppv = obj;
+    ((void (WINAPI *)(void *))F3_VT(obj)[1])(obj);   // AddRef (vtable[1])
+    return 0;                                         // S_OK
+}
+
+
+//  sub_5AF9D0 (0x5AF9D0) -- CFileManifest AddRef (vt[1]).
+static long WINAPI FileManifestAddRef(void *obj)
+{
+    return InterlockedIncrement((volatile LONG *)((char *)obj + 4));
+}
+
+
+//  sub_5B0350 (0x5B0350 - 0x5B0397) -- the CFileManifest owner-sub-block
+//  reset (run by the deleting dtor on the +0x08 sub-block): release the
+//  36-byte record range at +0x0C / +0x10 (ReleaseRecordRange) and LHFree
+//  the range pointer when present, then zero the +0x0C / +0x10 / +0x14
+//  fields.  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void FileManifestOwnerReset(void *block)
+{
+    DWORD *b = (DWORD *)block;
+    if (b[3] != 0)
+    {
+        ReleaseRecordRange((void *)b[3], (void *)b[4]);
+        LHFree((void *)b[3]);
+    }
+    b[3] = 0;
+    b[4] = 0;
+    b[5] = 0;
+}
+
+
+//  FileManifestDeletingDtor  (sub_5AF400, 0x5AF400 - 0x5AF440) -- the
+//  CFileManifest releasing-deleting dtor (vt[3], dispatched by
+//  FileManifestRelease at refcount 0 with the free flag 1): reset the owner
+//  sub-block, LHFree the 4-byte self-ref wrapper at +0x08, and LHFree the
+//  object itself when the flag's bit 0 is set.  The original also swaps the
+//  vtable to the base CAddRelQueryImp<IUnknown,...> vtable first; the
+//  object is freed right after, so it is never re-dispatched (folded).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  high-VA heap table dword_2075B24 via LHFree).
+static void *WINAPI FileManifestDeletingDtor(void *obj, int flag)
+{
+    DWORD *m = (DWORD *)obj;
+    FileManifestOwnerReset((char *)obj + 8);
+    if (m[2] != 0)
+        LHFree((void *)m[2]);
+    if ((flag & 1) != 0)
+        LHFree(obj);
+    return obj;
+}
+
+
+//  sub_5AFA10 (0x5AFA10 - 0x5AFA68) -- CFileManifest Release (vt[2]):
+//  InterlockedDecrement the +4 refcount; at zero dispatch vt[3] (the
+//  releasing-deleting dtor) with the free flag 1; return the new count.
+//  [NOT byte-identical] placement-dependent (the Interlocked IAT slot + the
+//  indirect vt[3] dispatch).
+static long WINAPI FileManifestRelease(void *obj)
+{
+    long count = InterlockedDecrement((volatile LONG *)((char *)obj + 4));
+    if (count == 0)
+        ((void (WINAPI *)(void *, int))F3_VT(obj)[3])(obj, 1);
+    return count;
+}
+
+
+// the CFileManifest vtable (original `??_7CFileManifest@LHVFS@@6B@`, 16
+// slots): [0..3] the COM base (QueryInterface / AddRef / Release /
+// releasing-deleting dtor, implemented above); [4] the 0x1C62528 data /
+// RTTI slot; [5..7] the composed CAddRelQueryImp<IUnknown,...> base vtable
+// (sub_5AFC10 / sub_5AFB70 / sub_5AFBB0 -- the same base trio the wrapper
+// vtable's [0..2] hold, not implemented here); [8..15] the manifest's own
+// methods (sub_18047F0 / sub_1804AE0 / sub_1804750 / sub_18053D0 /
+// sub_1804760 / sub_1804BF0 / sub_5AF450 / sub_18099E0 -- remaining stubs,
+// out of scope: they load / query the manifest records).
+static void *g_CFileManifestVtable[16] =
+{
+    (void *)FileManifestQueryInterface,  // [0] sub_5AFA70
+    (void *)FileManifestAddRef,          // [1] sub_5AF9D0
+    (void *)FileManifestRelease,         // [2] sub_5AFA10
+    (void *)FileManifestDeletingDtor,    // [3] sub_5AF400
+    0,                                   // [4] the 0x1C62528 data / RTTI slot
+    0, 0, 0,                             // [5..7] the composed base vtable trio
+    0, 0, 0, 0, 0, 0, 0, 0               // [8..15] the manifest methods (stubs)
+};
+
+
+//  FileManifestCtor  (sub_5AF390, 0x5AF390 - 0x5AF3CC) -- build the 32-byte
+//  CFileManifest over the caller's LHAlloc(32) block: the +0x08 owner
+//  sub-block gets a 4-byte self-ref wrapper (LHAlloc(4); the wrapper holds
+//  the owner back-pointer), the +0x14 / +0x18 / +0x1C record-range fields
+//  are zeroed, the CFileManifest vtable is stored (the original first stores
+//  the base CAddRelQueryImp<IUnknown,...> vtable, immediately overwritten --
+//  folded), and the refcount is zeroed.  [NOT byte-identical]
+//  placement-dependent (the relative E8 call to LHAlloc + the vtable ref).
+static void *FileManifestCtor(void *obj)
+{
+    DWORD *m = (DWORD *)obj;
+    DWORD *owner = m + 2;                    // the +0x08 owner sub-block
+    DWORD *slot = (DWORD *)LHAlloc(4);
+    if (slot != 0)
+        *slot = (DWORD)owner;                // the owner back-pointer
+    owner[0] = (DWORD)slot;                  // +0x08 (the 4-byte self-ref wrapper)
+    owner[3] = 0;                            // +0x14
+    owner[4] = 0;                            // +0x18
+    owner[5] = 0;                            // +0x1C
+    m[0] = (DWORD)g_CFileManifestVtable;
+    m[1] = 0;                                // refcount
+    return obj;
+}
+
+
+// ---- the wide-string helper chain (sub_436610 / sub_5B12A0 / sub_5AF2E0)
+
+// SpeechBankWideResize  (sub_436730, 0x436730 - 0x4367F6) -- the wide-string
+// grow: allocate a fresh buffer for `newLen` wide chars (the original's 1.5x
+// grow), copy the existing content over, release the outgoing heap buffer,
+// and write the terminator.  The original is __thiscall.  Same body as the
+// gamemain_banks.cpp / gamemain_gui.cpp copies of this file-local helper.
+static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
+{
+    unsigned int cap = newLen | 7u;
+    if (cap <= 0x7FFFFFFEu)
+    {
+        unsigned int half = s->cap >> 1;
+        if (cap / 3u < half && s->cap <= 2147483646u - half)
+            cap = half + s->cap;       // the original's 1.5x grow
+    }
+    else
+    {
+        cap = newLen;
+    }
+    wchar_t *newBuf = (wchar_t *)LHAlloc(2u * (cap + 1u));
+    if (s->len != 0)
+        memcpy_s(newBuf, 2u * (cap + 1u), F3WStringData(s), 2u * s->len);
+    if (s->cap >= 8)
+        LHFree((void *)s->u.ptr);
+    s->u.ptr = (DWORD)newBuf;
+    s->cap = cap;
+    newBuf[s->len] = 0;
+}
+
+
+//  WideStringAppendSlice  (sub_436610, 0x436610 - 0x43671C) -- append the
+//  [offset, offset + count) slice of `src` (count 0xFFFFFFFF = the whole
+//  remainder) onto `dst`: clamp the slice, run the original's two overflow
+//  guards (the sub_15196EA stand-ins), grow `dst` through SpeechBankWideResize
+//  when the capacity is insufficient, memcpy the slice past the current end,
+//  advance the length, and NUL-terminate.  The original is thiscall + retn
+//  0Ch (the destination in ECX, src / offset / count on the stack).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  overflow guards / SpeechBankWideResize / _memcpy_s).
+static F3WString *WideStringAppendSlice(F3WString *dst, const F3WString *src,
+                                        unsigned int offset, unsigned int count)
+{
+    if (src->len < offset)
+        F3InvalidParam();                       // the original's sub_1519722
+    unsigned int sliceLen = src->len - offset;
+    if (count < sliceLen)
+        sliceLen = count;
+    unsigned int room = 0xFFFFFFFFu - dst->len;
+    if (room <= sliceLen || dst->len + sliceLen < dst->len)
+        F3InvalidParam();                       // the original's sub_15196EA
+    if (sliceLen == 0)
+        return dst;
+    unsigned int newLen = dst->len + sliceLen;
+    if (newLen > 0x7FFFFFFEu)
+        F3InvalidParam();                       // the original's sub_15196EA
+    if (dst->cap < newLen)
+        SpeechBankWideResize(dst, newLen);      // the content-preserving grow
+    const wchar_t *srcData = F3WStringData((F3WString *)src);
+    wchar_t *dstData = F3WStringData(dst);
+    memcpy_s(dstData + dst->len, 2u * (dst->cap - dst->len),
+             srcData + offset, 2u * sliceLen);
+    dst->len = newLen;
+    dstData[newLen] = 0;
+    return dst;
+}
+
+
+//  WideStringConcat  (sub_5B12A0, 0x5B12A0 - 0x5B1320) -- build `out` as the
+//  concatenation of the two source wide strings: copy `s1` into a local
+//  temp, append all of `s2` (WideStringAppendSlice), reset `out` to the
+//  empty SSO layout (the original's unconditional no-free reset), copy the
+//  temp into `out`, and free the temp's heap buffer (cap >= 8).  The
+//  sources are
+//  typically 28-byte descriptor blocks, read through the 36-byte F3WString
+//  layout (len at +0x14, cap at +0x18, data at +0x04).  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls).
+static F3WString *WideStringConcat(F3WString *out, const F3WString *s1,
+                                   const F3WString *s2)
+{
+    F3WString tmp;
+    tmp.d0 = 0;
+    tmp.u.ptr = 0;
+    tmp.len = 0;
+    tmp.cap = 7;
+    tmp.e1 = 0;
+    tmp.e2 = 0;
+    SpeechBankWideAssign(&tmp, (F3WString *)s1, 0, 0xFFFFFFFFu);
+    WideStringAppendSlice(&tmp, (F3WString *)s2, 0, 0xFFFFFFFFu);
+    // the original's unconditional out reset (cap 7 / len 0 / the +4 word 0,
+    // no free of the old buffer) before the temp is assigned in
+    out->cap = 7;
+    out->len = 0;
+    out->u.buf[0] = 0;
+    SpeechBankWideAssign(out, &tmp, 0, 0xFFFFFFFFu);
+    if (tmp.cap >= 8)
+        LHFree((void *)tmp.u.ptr);
+    return out;
+}
+
+
+//  WideStringJoinNormalize  (sub_5AF2E0, 0x5AF2E0 - 0x5AF35C) -- assign the
+//  normalized concatenation (WideStringConcat of `desc` + `src`) into `out`,
+//  then F3WStringNormalize `out` (the '/' -> '\\' pass + the trailing
+//  separator), freeing the temp's heap buffer.  The original is thiscall
+//  (the descriptor in ECX, out / src on the stack) and returns out.  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls).
+static F3WString *WideStringJoinNormalize(F3WString *desc, F3WString *out,
+                                          F3WString *src)
+{
+    F3WString tmp;
+    tmp.d0 = 0;
+    tmp.u.ptr = 0;
+    tmp.len = 0;
+    tmp.cap = 7;
+    tmp.e1 = 0;
+    tmp.e2 = 0;
+    WideStringConcat(&tmp, desc, src);
+    SpeechBankWideAssign(out, &tmp, 0, 0xFFFFFFFFu);
+    F3WStringNormalize(out);
+    if (tmp.cap >= 8)
+        LHFree((void *)tmp.u.ptr);
+    return out;
+}
+
+
+// ---- LHVFS::CWin32FileSystem wrapper construction (the Group 1 chain)
+
+//  Win32FileSystemBuildRootPath  (sub_5AF470, 0x5AF470 - 0x5AF5AC) -- build
+//  the wrapper's root path into the 28-byte out block from the caller's
+//  source path (the 36-byte F3WString): when the source contains a ':'
+//  (wcscspn against L":" 0x1BF7630) or starts with a backslash, it is used
+//  as-is (SpeechBankWideAssign); otherwise the path is relative -- the
+//  current directory (GetCurrentDirectoryW 0x104 + wcsncat_s L"\\") becomes
+//  the descriptor (F3DescInitSource, sub_5AF290), the join is built and
+//  normalized (WideStringJoinNormalize, sub_5AF2E0 over sub_5B12A0 / sub_
+//  436610), assigned into the out block, and both temp blocks are freed
+//  (heap buffers when cap >= 8, through the high-VA heap table).
+//  The original is thiscall (the source in ECX, the out block in ESI -- a
+//  register-passed out-parameter of its inlined caller's local) and returns
+//  the out block.  [NOT byte-identical] placement-dependent (the _wcscspn /
+//  _wcsstr / GetCurrentDirectoryW / _wcsncat_s IAT slots, the relative E8
+//  calls, the __security_cookie prologue, and the high-VA string globals).
+static F3WString28 *Win32FileSystemBuildRootPath(F3WString *src,
+                                                 F3WString28 *out)
+{
+    const wchar_t *data = F3WStringData(src);
+    if (data[wcscspn(data, L":")] != 0 || wcsstr(data, L"\\") == data)
+    {
+        out->cap = 7;
+        out->pad0 = 0;
+        out->sso[0] = 0;
+        SpeechBankWideAssign((F3WString *)out, src, 0, 0xFFFFFFFFu);
+    }
+    else
+    {
+        wchar_t cwd[0x106];
+        GetCurrentDirectoryW(0x104, cwd);
+        wcsncat_s(cwd, 0x106, L"\\", 1);
+        F3WString28 desc;
+        desc.ptr = 0;
+        desc.sso[0] = 0;
+        desc.pad0 = 0;
+        desc.cap = 7;
+        F3DescInitSource(&desc, cwd);                    // sub_5AF290
+        F3WString28 joined;
+        joined.ptr = 0;
+        joined.sso[0] = 0;
+        joined.pad0 = 0;
+        joined.cap = 7;
+        F3WString28 *r = (F3WString28 *)WideStringJoinNormalize((F3WString *)&desc,
+                                                                (F3WString *)&joined, src);
+        out->cap = 7;
+        out->pad0 = 0;
+        out->sso[0] = 0;
+        SpeechBankWideAssign((F3WString *)out, (F3WString *)r,
+                             0, 0xFFFFFFFFu);
+        if (joined.cap >= 8)
+            LHFree((void *)joined.ptr);
+        if (desc.cap >= 8)
+            LHFree((void *)desc.ptr);
+    }
+    return out;
+}
+
+
+//  Win32FileSystemCtor  (sub_18AB850, 0x18AB850 - 0x18AB90B) -- the 48-byte
+//  LHVFS::CWin32FileSystem wrapper ctor (the original thiscall + retn 0Ch:
+//  the object in ECX, the source path / path-description / file-system
+//  sub-object on the stack, returning the object).  Stores the
+//  CWin32FileSystem vtable (the original first stores the base
+//  CAddRelQueryImp<IFileSystem,...> vtable and zeroes the refcount, both
+//  immediately overwritten / folded), builds the embedded root-path F3WString
+//  at +0x08 from the caller's source path (Win32FileSystemBuildRootPath,
+//  sub_5AF470; the pre-init cap 7 / len 0 / low word 0, then the assign, then
+//  the temp's heap-buffer free), AddRefs the +0x24 request-manager
+//  sub-object and +0x28 CWin32Device members (vtable slot 1), builds the
+//  +0x2C 32-byte CFileManifest (LHAlloc(32) + FileManifestCtor, sub_5AF390)
+//  and AddRefs it.  [NOT byte-identical] placement-dependent (the relative E8
+//  calls + the high-VA heap table dword_2075B24 via LHFree).
+//
+//  The +0x24 / +0x28 assignment follows the original: sub_18ABA60 pushes the
+//  device first and the request-manager sub-object second, so Win32FileSystemCtor's
+//  second stack arg (its arg_4, stored at +0x24) is the request-manager
+//  sub-object and its third (arg_8, stored at +0x28) is the device -- which is
+//  the object Win32FileSystemReportOpenFailure dispatches its vt[6] error
+//  report through (the device's sub_18C4460, a thiscall + retn 8, against the
+//  sub-object's retn 0Ch QueryInterface).
+static void *Win32FileSystemCtor(void *obj, F3WString28 *srcPath,
+                                 void *fsSub, void *device)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = (DWORD)g_Win32FileSystemVtable;
+    o[1] = 0;                                // refcount
+    F3WString28 root;
+    root.ptr = 0;
+    root.sso[0] = 0;
+    root.pad0 = 0;
+    root.cap = 7;
+    Win32FileSystemBuildRootPath((F3WString *)srcPath, &root);
+    F3WString *r = (F3WString *)(o + 2);     // the embedded root path at +0x08
+    r->cap = 7;                              // +0x20
+    r->len = 0;                              // +0x1C
+    r->u.buf[0] = 0;                         // +0x0C (the SSO / data low word)
+    SpeechBankWideAssign(r, (F3WString *)&root, 0, 0xFFFFFFFFu);
+    if (root.cap >= 8)
+        LHFree((void *)root.ptr);
+    o[9] = (DWORD)fsSub;                     // +0x24 (the request-manager sub-object)
+    if (fsSub != 0)
+        ((void (WINAPI *)(void *))F3_VT(fsSub)[1])(fsSub);
+    o[10] = (DWORD)device;                   // +0x28 (the CWin32Device singleton)
+    if (device != 0)
+        ((void (WINAPI *)(void *))F3_VT(device)[1])(device);
+    void *m = LHAlloc(32);
+    if (m != 0)
+        m = FileManifestCtor(m);             // sub_5AF390
+    o[11] = (DWORD)m;                        // +0x2C (the CFileManifest)
+    if (m != 0)
+        ((void (WINAPI *)(void *))F3_VT(m)[1])(m);
+    return obj;
+}
+
+
+// ============================================================
+//  LHVFS::CWin32Device (0x64 bytes) -- the process-wide LHVFS device
+//  singleton (the object global at 0x212304C, the lazy-init flag byte at
+//  0x212C1AC).  The device is the CWin32FileSystem wrapper's +0x28 member
+//  and the object the front-end error handlers are installed on; it owns
+//  two maps behind its critical section:
+//
+//    +0x00  the vtable (`??_7CWin32Device@LHVFS@@6B@`, 9 slots)
+//    +0x04  the refcount (InterlockedIncrement / InterlockedDecrement)
+//    +0x08  0 (unused)
+//    +0x0C  CRITICAL_SECTION (24 bytes) -- serialises both maps
+//    +0x24  the 0x20-byte small-map tree object: the per-level
+//           error-handler map (24-byte nodes -- the key at +0x0C, the
+//           handler word at +0x10, the sentinel flag at +0x15; the tree's
+//           head word at +0x24, the sentinel slot at +0x3C, the count at
+//           +0x40)
+//    +0x44  the 0x20-byte RB debug-map tree object: the LHVFS_REQSTAT_*
+//           status-name map (48-byte nodes -- the head word at +0x44, the
+//           sentinel slot at +0x5C, the count at +0x60)
+// ============================================================
+
+// 0x212304C: the global CWin32Device singleton object (NULL until the
+// first GetWin32DeviceSlot brings it up).
+static DWORD g_Win32DeviceObject = 0;
+
+// 0x212C1AC: the CWin32Device lazy-init flag (bit 0 = the singleton has
+// been brought up once and ReleaseWin32DeviceSingleton is registered).
+static DWORD g_Win32DeviceFlags = 0;
+
+// 0x1BF7614: the device's second accepted IID (IWin32Device).
+static const IID g_riid_1BF7614 = { 0x89AB4895, 0xBF45, 0x42C0,
+    { 0xA2, 0xA8, 0xF6, 0x51, 0x8E, 0x61, 0x72, 0x24 } };
+
+
+//  Win32DeviceQueryInterface  (0x5A9F40 - 0x5A9FAC) -- the device vt[0]:
+//  the IUnknown IID (0x1BF7604) or the IWin32Device IID (0x1BF7614); on a
+//  match *ppv is set to the object, the object's vt[1] (AddRef) is
+//  dispatched and S_OK is returned, otherwise *ppv is cleared and
+//  E_NOINTERFACE (0x80004002) is returned.  stdcall, 3 stack args
+//  (self / riid / ppv), `retn 0Ch`.  [NOT byte-identical] placement-
+//  dependent (the relative E8 call to the 16-byte IID compare sub_5AE060,
+//  the indirect AddRef dispatch and the high-VA IID globals).
+static long __stdcall Win32DeviceQueryInterface(void *obj, const void *riid,
+                                                void **ppv)
+{
+    if (memcmp(riid, &g_riid_1BF7604, sizeof(IID)) != 0 &&
+        memcmp(riid, &g_riid_1BF7614, sizeof(IID)) != 0)
+    {
+        *ppv = 0;
+        return (long)0x80004002;   // E_NOINTERFACE
+    }
+    *ppv = obj;
+    ((void (WINAPI *)(void *))F3_VT(obj)[1])(obj);   // AddRef (vtable[1])
+    return 0;                                         // S_OK
+}
+
+
+//  Win32DeviceAddRef  (0x5A9EA0 - 0x5A9EDC) -- the device vt[1]:
+//  InterlockedIncrement over the +0x04 refcount, the new count returned.
+//  [NOT byte-identical] the Interlocked IAT slot.
+static long WINAPI Win32DeviceAddRef(void *obj)
+{
+    return InterlockedIncrement((volatile LONG *)((char *)obj + 4));
+}
+
+
+// forward decls (the vtables below wire them into vt[2] / vt[8]).
+static long WINAPI Win32DeviceRelease(void *obj);
+static void *WINAPI Win32DeviceDeletingDtor(void *obj, int freeFlag);
+
+
+// sub_6148C0 (nullsub_162) -- the CNULLCompose base's empty slot body the
+// COM base vtable pads with.
+static void WINAPI Win32DeviceComposeNop(void)
+{
+}
+
+
+// the COM base vtable (original
+// `??_7?$CAddRelQueryImp@VIWin32Device@LHVFS@@...6B@` at 0x1B37CF8, 16
+// slots): the shared QueryInterface / AddRef / Release trio, the nullsub
+// compose slots, the sub_5AA4F0 compose hook (a remaining stub) and the
+// two RTTI base-class descriptor words (0x1C6D7BC / 0x1C6D76C).  The
+// deleting dtor swaps +0x00 back to it.
+static void *g_Win32DeviceBaseVtable[16] =
+{
+    (void *)Win32DeviceQueryInterface,   // [0] sub_5A9F40
+    (void *)Win32DeviceAddRef,           // [1] sub_5A9EA0
+    (void *)Win32DeviceRelease,          // [2] sub_5A9EE0
+    (void *)Win32DeviceComposeNop,       // [3] nullsub_162 (0x6148C0)
+    (void *)Win32DeviceComposeNop,       // [4] nullsub_162
+    (void *)Win32DeviceComposeNop,       // [5] nullsub_162
+    (void *)Win32DeviceComposeNop,       // [6] nullsub_162
+    (void *)Win32DeviceComposeNop,       // [7] nullsub_162
+    (void *)Win32DeviceComposeNop,       // [8] sub_5AA4F0 (remaining stub)
+    0,                                   // [9] the RTTI base descriptor
+    (void *)Win32DeviceComposeNop,       // [10] nullsub_162
+    (void *)Win32DeviceComposeNop,       // [11] nullsub_162
+    (void *)Win32DeviceComposeNop,       // [12] nullsub_162
+    (void *)Win32DeviceComposeNop,       // [13] nullsub_162
+    (void *)Win32DeviceComposeNop,       // [14] nullsub_162
+    0                                    // [15] the RTTI base descriptor
+};
+
+
+//  Win32DeviceRelease  (0x5A9EE0 - 0x5A9F37) -- the device vt[2]:
+//  InterlockedDecrement over the +0x04 refcount; at zero the vt[8]
+//  deleting dtor runs with the free flag 1 (thiscall + `retn 4`, the
+//  callee cleaning the flag).  Returns the new count.  [NOT
+//  byte-identical] placement-dependent (the Interlocked IAT slot + the
+//  indirect vt[8] dispatch).
+static long WINAPI Win32DeviceRelease(void *obj)
+{
+    long result = InterlockedDecrement((volatile LONG *)((char *)obj + 4));
+    if (result == 0 && obj != 0)
+        ((void *(WINAPI *)(void *, int))F3_VT(obj)[8])(obj, 1);
+    return result;
+}
+
+
+//  Win32DeviceClearTrees  -- the deleting dtor's two map resets: the
+//  +0x44 LHVFS_REQSTAT status-name RB map (sub_5AA320, 0x5AA320 -
+//  0x5AA36F: the whole-range erase through NameMapEraseRange, then the
+//  sentinel + head block frees and the +0x5C / +0x60 zero) followed by the
+//  +0x24 error-handler small map (sub_5AA080, 0x5AA080 - 0x5AA0CB: the
+//  same shape through the 24-byte-node erase range sub_5AAFD0).  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls + the LHFree
+//  heap-table slot).  [remaining stub] the small map's 24-byte-node erase
+//  range (sub_5AAFD0) is not implemented -- the map is empty in this build
+//  (see CreateWin32DeviceSingleton), so only the two block frees run.
+static void Win32DeviceClearTrees(void *obj)
+{
+    char *o = (char *)obj;
+
+    // +0x44: the status-name RB debug map (48-byte nodes).
+    {
+        DWORD tmp[2];
+        void *head = *(void **)(o + 0x44);        // the tree's head word
+        void *sent = *(void **)(o + 0x5C);        // the tree's sentinel node
+        if (head != 0 && sent != 0)
+            NameMapEraseRange(o + 0x44, tmp, head, *(void **)sent, head, sent);
+        LHFree(sent);
+        LHFree(head);
+        *(void **)(o + 0x5C) = 0;
+        *(void **)(o + 0x60) = 0;
+    }
+
+    // +0x24: the per-level error-handler small map (24-byte nodes).
+    {
+        void *head = *(void **)(o + 0x24);
+        void *sent = *(void **)(o + 0x3C);
+        // [remaining stub] sub_5AAFD0 -- the 24-byte-node erase range.
+        LHFree(sent);
+        LHFree(head);
+        *(void **)(o + 0x3C) = 0;
+        *(void **)(o + 0x40) = 0;
+    }
+}
+
+
+//  Win32DeviceDeletingDtor  (0x5A9D50 - 0x5A9D8E) -- the device vt[8]:
+//  clear the two maps, DeleteCriticalSection the +0x0C section, swap the
+//  vtable back to the CAddRelQueryImp COM base, and LHFree the object on
+//  the free flag.  thiscall + `retn 4` (the free flag on the stack, the
+//  callee cleaning it), declared stdcall object-first here.  [NOT
+//  byte-identical] placement-dependent (the E8 calls, the
+//  DeleteCriticalSection / LHFree heap-table slots and the high-VA base
+//  vtable ref).
+static void *WINAPI Win32DeviceDeletingDtor(void *obj, int freeFlag)
+{
+    Win32DeviceClearTrees(obj);
+    DeleteCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+    *(void **)obj = (void *)g_Win32DeviceBaseVtable;
+    if ((freeFlag & 1) != 0)
+        LHFree(obj);
+    return obj;
+}
+
+
+//  Win32DeviceReportHandler  (sub_18C4460 - 0x18C4460 - 0x18C450F) -- the
+//  CWin32Device vt[6]: the front-end error-handler dispatch.  Takes the
+//  last error, enters the device's +0x0C critical section, reports it with
+//  XApiErrorReport(lastError, category), then looks `category` up in the
+//  device's +0x24 handler map (the find-or-insert sub_5A9FE0, with the
+//  MSVC debug-tree iterator check sub_5AA0E0) and calls the handler it finds
+//  with the path hash; when nothing is installed it leaves the section and
+//  returns 0.  thiscall + retn 8 (the object in ECX, the category and the
+//  hash on the stack); the rebuild takes all three on the stack.
+//  [remaining stub] the +0x24 handler map stays empty in this build
+//  (CreateWin32DeviceSingleton cannot install the three default handlers
+//  without sub_5A9FE0), so the lookup always misses and the call reduces to
+//  the reported error.  [NOT byte-identical] (the stub body).
+static int WINAPI Win32DeviceReportHandler(void *obj, int category, int hash)
+{
+    (void)hash;
+    int err = GetLastError();
+    EnterCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+    XApiErrorReport(err, category);
+    LeaveCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+    return 0;
+}
+
+
+// the device vtable (original `??_7CWin32Device@LHVFS@@6B@` at 0x1BF75E0,
+// 9 slots: the COM base's QueryInterface / AddRef / Release, the vt[3]
+// "Win32" device-name assign (sub_18B1760), the vt[4] handler detach
+// (sub_18B1600), the vt[5] handler store (sub_18B1520), the vt[6] error
+// report (sub_18C4460) and the vt[7] `return 1` stub (sub_18B1510) --
+// remaining stubs, out of scope -- and the vt[8] deleting dtor).
+static void *g_Win32DeviceVtable[9] =
+{
+    (void *)Win32DeviceQueryInterface,   // [0] sub_5A9F40
+    (void *)Win32DeviceAddRef,           // [1] sub_5A9EA0
+    (void *)Win32DeviceRelease,          // [2] sub_5A9EE0
+    0, 0, 0,                             // [3..5] remaining stubs
+    (void *)Win32DeviceReportHandler,    // [6] sub_18C4460 (the vt[6] dispatch)
+    0,                                   // [7] sub_18B1510 [STUB]
+    (void *)Win32DeviceDeletingDtor      // [8] sub_5A9D50
+};
+
+
+//  InitSmallNameMapSentinel  (0x5AB0B0 - 0x5AB0F6) -- the error-handler
+//  small map's sentinel node init (the 24-byte-node sibling of
+//  InitNameMapSentinel's 48-byte RB debug node).  The tree object is the
+//  first argument (the original threads it in ESI, the node in EAX).
+//  Allocates a 24-byte block, zeroes the left / parent / right words,
+//  sets the +0x14 colour / +0x15 sentinel-flag bytes to 1, self-loops the
+//  three pointers, stores the block in the +0x18 sentinel slot and zeroes
+//  the +0x1C node count.  The original's OOM path is a wild write through
+//  the NULL node (it stores the flags and the self-loop unconditionally),
+//  so the stand-in skips it on failure -- the same approach as
+//  InitNameMapSentinel.  [NOT byte-identical] placement-dependent (the
+//  relative E8 call to LHAlloc).
+static void *InitSmallNameMapSentinel(void *tree)
+{
+    char *t = (char *)tree;
+    char *block = (char *)LHAlloc(24);
+
+    if (block != 0)
+        *(DWORD *)block = 0;                     // +0x00 left
+    if (block != 0)
+        *(DWORD *)(block + 4) = 0;               // +0x04 parent
+    if (block != 0)
+        *(DWORD *)(block + 8) = 0;               // +0x08 right
+    if (block != 0)
+    {
+        *(BYTE *)(block + 0x14) = 1;             // +0x14 colour = black
+        *(void **)(t + 0x18) = block;            // +0x18 the sentinel slot
+        *(BYTE *)(block + 0x15) = 1;             // +0x15 the sentinel flag
+        *(DWORD *)(block + 4)  = (DWORD)block;   // parent = the block
+        *(DWORD *)block        = (DWORD)block;   // left = the block
+        *(DWORD *)(block + 8)  = (DWORD)block;   // right = the block
+        *(DWORD *)(t + 0x1C)   = 0;              // +0x1C the node count
+    }
+    else
+    {
+        *(void **)(t + 0x18) = 0;                // the OOM stand-in
+        *(DWORD *)(t + 0x1C) = 0;
+    }
+    return block;
+}
+
+
+//  Win32DeviceCtor  (0x18C4130 - 0x18C41AD) -- the 0x64-byte
+//  LHVFS::CWin32Device ctor.  usercall in the original (the object in EDI,
+//  the object returned in EAX); declared object-first here returning the
+//  object.  Stores the COM base vtable then overwrites +0x00 with the
+//  CWin32Device vtable (the base store is folded away by the compiler),
+//  zeroes the +0x04 refcount and +0x08, InitializeCriticalSection's the
+//  +0x0C section, builds the +0x24 error-handler small map (the 4-byte
+//  self-referencing head word + the 24-byte-node sentinel through
+//  InitSmallNameMapSentinel) and the +0x44 status-name RB map (InitNameMapTree:
+//  the 4-byte head word + the 48-byte-node sentinel + the count zero).
+//  [NOT byte-identical] placement-dependent (the InitializeCriticalSection /
+//  LHAlloc E8 calls and the high-VA vtable refs).
+//  [remaining stub] sub_18B17E0 (0x18B17E0, 0x12872 bytes) -- the
+//  status-name table init that fills the +0x44 map with the ~80
+//  LHVFS_REQSTAT_* / LHVFS_* wide-string entries.
+static void *Win32DeviceCtor(void *obj)
+{
+    char *o = (char *)obj;
+
+    *(void **)o = (void *)g_Win32DeviceBaseVtable;   // the base vtable (folded)
+    *(DWORD *)(o + 0x04) = 0;                        // the refcount
+    *(void **)o = (void *)g_Win32DeviceVtable;       // the CWin32Device vtable
+    *(DWORD *)(o + 0x08) = 0;
+    InitializeCriticalSection((CRITICAL_SECTION *)(o + 0x0C));
+
+    // +0x24: the per-level error-handler small map -- the 4-byte
+    // self-referencing head word, then the 24-byte-node sentinel.
+    {
+        DWORD *head = (DWORD *)LHAlloc(4);
+        if (head != 0)
+            head[0] = (DWORD)(o + 0x24);
+        *(DWORD *)(o + 0x24) = (DWORD)head;
+        InitSmallNameMapSentinel(o + 0x24);
+    }
+
+    // +0x44: the LHVFS_REQSTAT status-name RB debug map.
+    InitNameMapTree(o + 0x44);
+
+    return obj;
+}
+
+
+//  CreateWin32DeviceSingleton  (0x18C41B0 - 0x18C426C) -- bring up the
+//  global device: LHAlloc(0x64) + Win32DeviceCtor, install the three
+//  default error handlers into the +0x24 map under the +0x0C critical
+//  section (the keys 0 / 2 / 1 -> sub_18B1620 the log-error report / the
+//  `return 1` stub sub_18B15B0 / sub_18B1620 again), store the object in
+//  the global slot and take a reference on it.  Returns the global slot
+//  (the original's return value, which every caller ignores).  [NOT
+//  byte-identical] placement-dependent (the E8 calls to LHAlloc /
+//  EnterCriticalSection / LeaveCriticalSection and the high-VA global).
+//  [remaining stub] the three handler installs: each takes the map's
+//  find-or-insert node (sub_5A9FE0, which falls into the MSVC debug
+//  _Rb_tree insert sub_5AA660 / sub_5AB100 -- not implemented) and writes
+//  the handler over the node's +0x10 value word, so the +0x24 map stays
+//  empty in this build and the vt[6] handler dispatch finds nothing.
+static DWORD *CreateWin32DeviceSingleton(void)
+{
+    void *obj = LHAlloc(0x64);
+
+    if (obj != 0)
+        obj = Win32DeviceCtor(obj);
+
+    if (obj != 0)
+    {
+        EnterCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+        LeaveCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+    }
+
+    g_Win32DeviceObject = (DWORD)obj;
+    if (obj != 0)
+        ((void (WINAPI *)(void *))F3_VT(obj)[1])(obj);
+    return &g_Win32DeviceObject;
+}
+
+
+// sub_1AC1C00 (0x1AC1C00 - 0x1AC1C12) -- the atexit release of the global
+// CWin32Device singleton: release the object through its vt[2].
+static void ReleaseWin32DeviceSingleton(void)
+{
+    void *o = (void *)g_Win32DeviceObject;
+    if (o != 0)
+        ((void (WINAPI *)(void *))F3_VT(o)[2])(o);
+}
+
+
+//  GetWin32DeviceSlot  (0x18C4270 - 0x18C42BA) -- the global device
+//  accessor: on first use set the 0x212C1AC flag bit, run
+//  CreateWin32DeviceSingleton and register ReleaseWin32DeviceSingleton
+//  with atexit; then store the global object into the caller's out slot,
+//  take a reference on it through its vt[1] (AddRef) and return the out
+//  slot (every caller reads the object back with `*GetWin32DeviceSlot(&s)`).
+//  [NOT byte-identical] placement-dependent (the two E8 calls, the atexit
+//  IAT slot, the high-VA 0x212304C / 0x212C1AC globals and the indirect
+//  vt[1] dispatch).
+static void **GetWin32DeviceSlot(void **out)
+{
+    if ((g_Win32DeviceFlags & 1) == 0)
+    {
+        g_Win32DeviceFlags |= 1;
+        CreateWin32DeviceSingleton();
+        atexit(ReleaseWin32DeviceSingleton);
+    }
+
+    void *obj = (void *)g_Win32DeviceObject;
+    *out = obj;
+    if (obj != 0)
+        ((void (WINAPI *)(void *))F3_VT(obj)[1])(obj);
+    return out;
+}
+
+
+// sub_18A4670 (0x18A4670 - 0x18A4732) -- the request-manager singleton
+// accessor (engine/gamemain_vfs.cpp): the +0x14 IRequestOperationManager COM
+// base of the 304-byte LHVFS::CBasicRequestManager at dword_20B5FB4.
+extern void **GetRequestManagerSlot(void **out);
+
+
+//  CreateFileSystemWrapper  (0x18ABA60 - 0x18ABB45) -- the lazy builder of
+//  the process-wide 48-byte LHVFS::CWin32FileSystem wrapper (cdecl, one
+//  `void **out` argument, returning that same out pointer in EAX).
+//
+//  The original's shape, instruction for instruction:
+//    - zero the two local singleton slots, then LHAlloc(48); on a null
+//      result the wrapper stays 0 and the whole body is skipped;
+//    - set the unwind guard byte to 7 (bits 1 / 2 / 4 = "the device slot is
+//      live" / "the request-manager slot is live" / "the source-path SSO
+//      buffer may need freeing"), then reference the two singletons --
+//      GetWin32DeviceSlot (sub_18C4270) into the first local slot and
+//      GetRequestManagerSlot (sub_18A4670, the +0x14 IRequestOperationManager
+//      COM base of the 304-byte CBasicRequestManager at dword_20B5FB4) into
+//      the second -- reading each accessor's returned out pointer back with
+//      `*out` (the device is read into a register before the second accessor
+//      overwrites its slot, exactly as the original does);
+//    - pre-init the 28-byte source-path F3WString local empty (len 0, cap 7,
+//      the SSO low word 0) and run Win32FileSystemCtor (sub_18AB850) over it:
+//      the request-manager sub-object is the ctor's arg_4 and lands at the
+//      wrapper's +0x24, the CWin32Device is its arg_8 and lands at +0x28 (the
+//      ctor AddRefs both through vt[1]);
+//    - store the result into the caller's out slot and AddRef it (vt[1]) when
+//      non-null;
+//    - unwind the guard byte highest bit first: bit 4 frees the source-path
+//      SSO heap buffer when its cap >= 8 (through the high-VA heap table
+//      dword_2075B24 + 16) and resets the string, bit 2 releases the
+//      request-manager sub-object through its vt[2], bit 1 releases the device
+//      through its vt[2].  Those are the two references the ctor took on the
+//      singletons, so the wrapper ends up owning them alone.
+//
+//  The source path is empty here (as in the original), so the wrapper's root
+//  path is CWD-resolved by Win32FileSystemBuildRootPath (sub_5AF470) and the
+//  +0x2C 32-byte CFileManifest is built for real by FileManifestCtor
+//  (sub_5AF390).  Callers: CLegacyFileOpen / CLegacyMemoryFileOpen /
+//  sub_17FE480 / sub_17FE8F0 / sub_180B030 / sub_180B120 / sub_18AA770 /
+//  sub_18AA7C0 / sub_18AA930 / sub_19D4FC0.
+//
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+//  GetWin32DeviceSlot / GetRequestManagerSlot / Win32FileSystemCtor, the
+//  high-VA heap table dword_2075B24 behind the SSO free, and the indirect
+//  vt[1] / vt[2] dispatches), so C++ reimplementation.  Functionally
+//  identical: same allocation size, same singleton order, same argument
+//  order, same guard-bit unwind order, same returned value.
 static void *CreateFileSystemWrapper(void **out)
 {
     void *w = LHAlloc(48);
     void *r = 0;
     if (w != 0)
     {
-        DWORD *o = (DWORD *)w;
-        o[0] = (DWORD)g_Win32FileSystemVtable;
-        o[1] = 0;
-        int i = 2;
-        for (i = 2; i < 12; i++)
-            o[i] = 0;
-        r = w;
+        // the original's empty 28-byte F3WString source path (len 0, cap 7)
+        F3WString28 emptyPath;
+        emptyPath.ptr = 0;
+        emptyPath.sso[0] = 0;
+        emptyPath.pad0 = 0;
+        emptyPath.cap = 7;
+        void *device = 0;
+        GetWin32DeviceSlot(&device);          // sub_18C4270 -> the wrapper's +0x28
+        void *fsSub = 0;
+        GetRequestManagerSlot(&fsSub);        // sub_18A4670 -> the wrapper's +0x24
+        r = Win32FileSystemCtor(w, &emptyPath, fsSub, device);
+        if (fsSub != 0)
+            ((void (WINAPI *)(void *))F3_VT(fsSub)[2])(fsSub);
+        if (device != 0)
+            ((void (WINAPI *)(void *))F3_VT(device)[2])(device);
     }
     *out = r;
     if (r != 0)
@@ -1874,15 +3714,6 @@ static int ExeDirSlotIsDirectory(F3SharedBuffer *slot)
 }
 
 
-// sub_18C4270: the global current-directory string slot (dword_212304C,
-// lazy-init) with a reference. 0 until the framework is implemented.
-static F3SharedBuffer **GetCurrentDirSlot(F3SharedBuffer **out)
-{
-    *out = 0;
-    return out;
-}
-
-
 // sub_6199B0: the fatal-error handler -- a no-op returning 0.
 static int FrontendFatalErrorNoop(void) { return 0; }
 
@@ -1958,47 +3789,1567 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out)
 }
 
 
-// sub_18AB910: resolve a wide path against the CWD / archive into a fresh
-// 48-byte path handle. 0 until the archive framework is implemented.
-static void *ResolveArchivePath(void *out, F3WString *path, int a3, int a4)
+//  CreateFileSystemFromPath  (sub_18AB910, 0x18AB910 - 0x18ABA55) -- build a
+//  fresh 48-byte LHVFS::CWin32FileSystem wrapper rooted at the caller's source
+//  path (the 36-byte F3WString), with optional request-manager / device
+//  overrides (0 = take the corresponding singleton slot).  Resolves the
+//  wrapper's +0x24 request-manager sub-object and +0x28 CWin32Device member
+//  first: a caller override is AddRef'd through its vt[1]; a null one is taken
+//  from GetRequestManagerSlot (sub_18A4670) / GetWin32DeviceSlot (sub_18C4270)
+//  -- the accessor's own AddRef'd slot reference is then dropped through
+//  vt[2] -- so the reference the ctor takes is the only one left.  Then
+//  LHAlloc(48) + Win32FileSystemBuildRootPath (sub_5AF470 -- the CWD-joined
+//  root path built into the original's 28-byte stack block, the F3WString
+//  layout minus e1/e2) + Win32FileSystemCtor (sub_18AB850) over the built
+//  block as its source path (the ctor re-runs the root-path build over it --
+//  an as-is copy now that the block is absolute).  The result is stored into
+//  the caller's out slot and AddRef'd, the root block's heap buffer is freed
+//  (cap >= 8, through the high-VA heap table dword_2075B24 + 16) and reset
+//  (cap 7 / len 0 / the SSO low word 0), and both member references are
+//  dropped -- device first, then the request manager (the original's guard-
+//  bit unwind order).  Returns the out slot (every caller reads the wrapper
+//  back with `*out`), like CreateFileSystemWrapper.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls to LHAlloc / the two singleton
+//  accessors / Win32FileSystemBuildRootPath / Win32FileSystemCtor, the
+//  high-VA heap table behind the SSO free, and the indirect vt[1] / vt[2]
+//  dispatches).
+static void *CreateFileSystemFromPath(void **out, F3WString *srcPath,
+                                      void *reqMgr, void *device)
 {
-    (void)path; (void)a3; (void)a4;
-    *(void **)out = 0;
-    return *(void **)out;   // the resolved handle (0 until the framework lands)
+    // The +0x24 request-manager sub-object: the caller's override or the
+    // request-manager singleton slot.  The temporary reference taken here is
+    // dropped again at the tail; the ctor's own AddRef is what keeps it alive.
+    void *reqSlot = 0;
+    if (reqMgr == 0)
+    {
+        GetRequestManagerSlot(&reqSlot);      // sub_18A4670 (AddRef'd into the slot)
+        reqMgr = reqSlot;
+    }
+    if (reqMgr != 0)
+        ((void (WINAPI *)(void *))F3_VT(reqMgr)[1])(reqMgr);   // AddRef (vt[1])
+    if (reqSlot != 0)
+        ((void (WINAPI *)(void *))F3_VT(reqSlot)[2])(reqSlot); // drop the slot ref
+
+    // The +0x28 CWin32Device member: the same override / singleton-slot
+    // pattern (GetWin32DeviceSlot AddRefs into the slot itself).
+    void *devSlot = 0;
+    if (device == 0)
+    {
+        GetWin32DeviceSlot(&devSlot);         // sub_18C4270 (AddRef'd into the slot)
+        device = devSlot;
+    }
+    if (device != 0)
+        ((void (WINAPI *)(void *))F3_VT(device)[1])(device);   // AddRef (vt[1])
+    if (devSlot != 0)
+        ((void (WINAPI *)(void *))F3_VT(devSlot)[2])(devSlot); // drop the slot ref
+
+    void *w = LHAlloc(48);
+    void *r = 0;
+    int rootLive = 0;
+    // The original's 28-byte root-path block (the F3WString layout minus
+    // e1/e2; pre-seeded empty -- the build resets cap 7 / len 0 / the SSO
+    // low word itself): resolve the source path into it (the CWD join when
+    // the path is relative), then hand the built block to the ctor as its
+    // source path.
+    F3WString root;
+    root.d0 = 0;
+    root.u.ptr = 0;
+    root.len = 0;
+    root.cap = 7;
+    if (w != 0)
+    {
+        Win32FileSystemBuildRootPath(srcPath, (F3WString28 *)&root);
+        rootLive = 1;
+        r = Win32FileSystemCtor(w, (F3WString28 *)&root, reqMgr, device);
+    }
+    *out = r;
+    if (r != 0)
+        Win32FileSystemAddRef(r);             // the caller's own reference
+    if (rootLive != 0)
+    {
+        // the original's guard-bit-4 unwind step (runs after the result
+        // AddRef): free the root block's heap buffer, then reset the block.
+        if (root.cap >= 8)
+            LHFree((void *)root.u.ptr);
+        root.cap = 7;
+        root.len = 0;
+        root.u.buf[0] = 0;
+    }
+    if (device != 0)
+        ((void (WINAPI *)(void *))F3_VT(device)[2])(device);
+    if (reqMgr != 0)
+        ((void (WINAPI *)(void *))F3_VT(reqMgr)[2])(reqMgr);
+    return out;
 }
 
 
-// sub_180A240: resolve dirHandle's "dir.manifest" directory listing.
-static void *ResolveDirManifest(void *out, void *dirHandle, void *extra)
+// ============================================================
+//  The dir.manifest directory listing (sub_180A240) and its record-vector
+//  machinery -- the 36-byte F3WString record family of the 32-byte
+//  LHVFS::CFileManifest (the MSVC vector<T> insert / grow / assign helpers
+//  over the manifest owner block's +0x14 / +0x18 / +0x1C record-range triple).
+// ============================================================
+
+//  VectorTooLongThrow  (sub_5B03E0, 0x5B03E0 - 0x5B0469) -- the vector
+//  overflow throw: builds the std::length_error("vector<T> too long") record
+//  (the F3AString message + the stdext machinery + std::_Throw).  Emulated
+//  with a plain C++ throw (the project convention -- the high-VA length_error
+//  vftable / the stdext string machinery are not present in this build).
+static void VectorTooLongThrow(void)
 {
-    (void)dirHandle; (void)extra;
-    *(void **)out = 0;
-    return *(void **)out;   // the resolved handle (0 until the framework lands)
+    throw 1;   // the original throws std::length_error("vector<T> too long")
+}
+
+//  VectorAllocRecords  (sub_5B14B0, 0x5B14B0 - 0x5B151E) -- allocate
+//  36 * count bytes through the game heap for the record vector; the original
+//  throws stdext::bad_alloc when the size overflows (0xFFFFFFFF / count < 36).
+//  Emulated with a plain C++ throw (the project convention).  cdecl.
+static void *VectorAllocRecords(unsigned int count)
+{
+    unsigned int v1 = count;
+    if (count != 0)
+    {
+        if (0xFFFFFFFFu / count < 36u)
+            throw 1;   // the original throws stdext::bad_alloc
+    }
+    else
+    {
+        v1 = 0;
+    }
+    return LHAlloc(36 * v1);
+}
+
+//  WideRecordReset  (sub_435780, 0x435780 - 0x4357B1) -- the record's string
+//  reset: free the heap buffer when cap >= 8 (through the high-VA heap table
+//  dword_2075B24 + 16 -- modelled as LHFree), then cap = 7 / len = 0 / the
+//  +4 SSO word = 0.  Returns 0 in the original (unused).  thiscall.
+static void WideRecordReset(F3WString *r)
+{
+    if (r->cap >= 8)
+        LHFree((void *)r->u.ptr);
+    r->cap = 7;
+    r->len = 0;
+    r->u.buf[0] = 0;
+}
+
+//  FileManifestRecordInit  (sub_1808070, 0x1808070 - 0x18080A9) -- write one
+//  36-byte record: reset the SSO layout (cap 7 / len 0 / the +4 word 0),
+//  assign the source wide string (SpeechBankWideAssign, offset 0 / count
+//  0xFFFFFFFF), copy the source's e1 (+0x1C, the wide-hash cache) and store
+//  the caller's e2 (+0x20 -- the record index in the dir.manifest loader).
+//  Returns the record.  thiscall + retn 8 in the original.
+static void *FileManifestRecordInit(F3WString *rec, F3WString *src, DWORD e2)
+{
+    rec->cap = 7;
+    rec->len = 0;
+    rec->u.buf[0] = 0;
+    SpeechBankWideAssign(rec, src, 0, 0xFFFFFFFFu);
+    rec->e1 = src->e1;
+    rec->e2 = e2;
+    return rec;
+}
+
+//  VectorFillRecords  (sub_5B1800, 0x5B1800 - 0x5B184E) -- construct `count`
+//  records at `dest`, each a full copy of `src` (FileManifestRecordInit with
+//  the source's own e2); the per-record null guard is kept (a null dest skips
+//  every write).  The original's extra a4 / a5 / a6 arguments (the allocator
+//  pair -- owner+8 / 0 / 0 at the push site) are unused by the body.  cdecl.
+static void VectorFillRecords(void *dest, unsigned int count, F3WString *src)
+{
+    char *p = (char *)dest;
+    for (unsigned int i = 0; i < count; i++, p += 36)
+    {
+        if (p != 0)
+            FileManifestRecordInit((F3WString *)p, src, src->e2);
+    }
+}
+
+//  VectorCopyRecordRange  (sub_5B1F60, 0x5B1F60 - 0x5B1FB9) -- copy the
+//  [srcFirst, srcLast) record range into `dest` (each record a full copy --
+//  FileManifestRecordInit with the source's own e2; the per-record null
+//  guard kept) and return the dest end.  sub_5B15E0 (0x5B15E0) is the
+//  stdcall + retn 0Ch convention wrapper around it (its extra ecx / zero
+//  arguments are unused by the body) -- folded into the direct calls.
+//  cdecl.
+static void *VectorCopyRecordRange(void *dest, void *srcFirst, void *srcLast)
+{
+    char *s = (char *)srcFirst;
+    char *d = (char *)dest;
+    while (s != (char *)srcLast)
+    {
+        if (d != 0)
+            FileManifestRecordInit((F3WString *)d, (F3WString *)s, ((F3WString *)s)->e2);
+        s += 36;
+        d += 36;
+    }
+    return d;
+}
+
+//  VectorFillRecordsN  (sub_5B03A0, 0x5B03A0 - 0x5B03D9) -- VectorFillRecords
+//  plus the dest-end return (dest + 36 * count).  stdcall + retn 0Ch.
+static void *VectorFillRecordsN(void *dest, unsigned int count, F3WString *src)
+{
+    VectorFillRecords(dest, count, src);
+    return (char *)dest + 36 * count;
+}
+
+//  VectorAssignRecordRange  (sub_5B1920, 0x5B1920 - 0x5B1956) -- assign-copy
+//  `src` into the already-initialized records of [dest, end) (no re-init:
+//  SpeechBankWideAssign + the e1 / e2 copy); returns the last source e1 read
+//  (unused).  cdecl.
+static void *VectorAssignRecordRange(void *dest, void *end, F3WString *src)
+{
+    char *d = (char *)dest;
+    DWORD result = 0;
+    while (d != (char *)end)
+    {
+        SpeechBankWideAssign((F3WString *)d, src, 0, 0xFFFFFFFFu);
+        ((F3WString *)d)->e1 = src->e1;
+        ((F3WString *)d)->e2 = src->e2;
+        result = src->e1;
+        d += 36;
+    }
+    return (void *)result;
+}
+
+//  VectorAssignRecordRangeBack  (sub_5B1EF0, 0x5B1EF0 - 0x5B1F32) -- the
+//  backward assign-copy: walk [srcFirst, srcLast) and the dest region ending
+//  at `destEnd` backward in lockstep, assign-copying each record (no re-init);
+//  returns the final dest pointer.  The empty-range guard returns destEnd.
+//  cdecl.
+static void *VectorAssignRecordRangeBack(void *srcFirst, void *srcLast, void *destEnd)
+{
+    char *s = (char *)srcLast;
+    char *d = (char *)destEnd;
+    if (srcFirst == srcLast)
+        return destEnd;
+    for (;;)
+    {
+        s -= 36;
+        d -= 36;
+        SpeechBankWideAssign((F3WString *)d, (F3WString *)s, 0, 0xFFFFFFFFu);
+        ((F3WString *)d)->e1 = ((F3WString *)s)->e1;
+        ((F3WString *)d)->e2 = ((F3WString *)s)->e2;
+        if (s == (char *)srcFirst)
+            break;
+    }
+    return d;
+}
+
+//  VectorAssignBackAdvance  (sub_5B1C90, 0x5B1C90 - 0x5B1CED) --
+//  VectorAssignRecordRangeBack plus the adjusted-end return
+//  (destEnd - 36 * ((srcLast - srcFirst) / 36)).  sub_5B1620 (0x5B1620) is
+//  its plain-retn convention wrapper -- folded into the direct call.  cdecl.
+static void *VectorAssignBackAdvance(void *srcFirst, void *srcLast, void *destEnd)
+{
+    VectorAssignRecordRangeBack(srcFirst, srcLast, destEnd);
+    return (char *)destEnd - 36 * (((DWORD)srcLast - (DWORD)srcFirst) / 36);
+}
+
+//  VectorIterAdvance  (sub_5B11F0, 0x5B11F0 - 0x5B123E) -- the bounds-checked
+//  vector iterator advance: `pair` is the 2-word {wrapper, position} stack
+//  pair; the position + 36 * count is checked against the owner block's
+//  [+0xC, +0x10] record range (the owner = the wrapper's first word -- the
+//  self-ref back-pointer) and the position advanced.  The original's
+//  __invalid_parameter_noinfo paths (noreturn there) reproduce as F3InvalidParam
+//  with a graceful return.  thiscall.
+static void VectorIterAdvance(void **pair, unsigned int count)
+{
+    DWORD *wrapper = (DWORD *)pair[0];
+    DWORD *owner = 0;
+    if (wrapper != 0)
+        owner = (DWORD *)*wrapper;
+    else
+    {
+        F3InvalidParam();
+        return;
+    }
+    DWORD np = (DWORD)pair[1] + 36 * count;
+    if (np > owner[4] || np < owner[3])
+    {
+        F3InvalidParam();
+        return;
+    }
+    pair[1] = (void *)(DWORD)np;
+}
+
+//  FileManifestReserveInsert  (sub_5B0AC0, 0x5B0AC0 - 0x5B0D49) -- the record
+//  vector's reserve-insert: insert `count` copies of `record` at `pos`.
+//  When the capacity suffices, the temp record copy (the
+//  VfsEntryWriteWideString-shape record write, sub_56E080's body) is made and
+//  the range shifted / assigned in place (the two sub-branches of the
+//  original, both kept -- the push_back path always takes the second); when
+//  it does not, the 1.5x grow runs (VectorAllocRecords + the fill / copy
+//  ranges + the old-buffer release through ReleaseRecordRange and the heap
+//  table free + the triple rebind).  The 119304647 overflow guards and the
+//  std::length_error throw are kept.  thiscall + retn in the original (the
+//  result unused).  [NOT byte-identical] placement-dependent (the relative
+//  E8 calls + the high-VA heap table behind the old-buffer free).
+static void *FileManifestReserveInsert(void *owner, void *wrapper,
+                                       void *pos, unsigned int count,
+                                       F3WString *record)
+{
+    DWORD *o = (DWORD *)owner;
+    DWORD begin = o[3];                        // +0xC
+    DWORD capacity = (begin != 0) ? ((int)o[5] - (int)begin) / 36 : 0;   // +0x14
+    if (count == 0)
+        return record;                         // the original's initial result
+    DWORD curCount = ((int)o[4] - (int)begin) / 36;
+    if (119304647u - curCount < count)
+        VectorTooLongThrow();
+    DWORD newCount = curCount + count;
+    if (capacity >= newCount)
+    {
+        F3WString tmp;
+        // the temp record copy (VfsEntryWriteWideString, sub_56E080: the
+        // reset + the assign + the e1 / e2 copy == FileManifestRecordInit)
+        FileManifestRecordInit(&tmp, record, record->e2);
+        // sub_5B15E0 (0x5B15E0, the stdcall + retn 0Ch convention thunk) is
+        // folded into the direct calls below: it permutes its arguments --
+        // VectorCopyRecordRange(a3, a1, a2) -- at every call site.
+        if (((int)o[4] - (int)pos) / 36 >= (int)count)
+        {
+            DWORD v17 = o[4];                  // the original's cached end
+            // shift the tail [end-36c, end) right to [end, end+36c); the
+            // thunk's return (the new end) lands in +0x10.
+            o[4] = (DWORD)VectorCopyRecordRange(
+                (void *)v17, (void *)(v17 - 36 * count), (void *)v17);
+            VectorAssignBackAdvance(pos, (void *)(v17 - 36 * count), (void *)v17);
+            VectorAssignRecordRange(pos, (char *)pos + 36 * count, &tmp);
+        }
+        else
+        {
+            // shift [pos, end) right by 36c (an empty range on the push_back
+            // path, where pos == end).
+            VectorCopyRecordRange((char *)pos + 36 * count, pos, (void *)o[4]);
+            VectorFillRecordsN((void *)o[4],
+                               count - (unsigned int)(((int)o[4] - (int)pos) / 36),
+                               &tmp);
+            o[4] = o[4] + 36 * count;
+            VectorAssignRecordRange(pos, (char *)o[4] - 36 * count, &tmp);
+        }
+        WideRecordReset(&tmp);
+        return 0;
+    }
+    // the grow: newCap = max(capacity + capacity / 2, newCount) behind the
+    // original's overflow guard, then the fresh buffer + the fill / copy
+    // ranges + the old-buffer release + the triple rebind.
+    {
+        DWORD half = capacity >> 1;
+        DWORD newCap = (119304647u - half >= capacity) ? (half + capacity) : 0;
+        if (newCap < newCount)
+            newCap = newCount;
+        char *nb = (char *)VectorAllocRecords(newCap);
+        int idx = ((int)pos - (int)begin) / 36;
+        VectorFillRecordsN((void *)(nb + 36 * idx), count, record);
+        // [begin, pos) -> the new buffer, then [pos, end) -> the new buffer
+        // after the inserted records (again through the sub_5B15E0
+        // VectorCopyRecordRange(a3, a1, a2) permutation).
+        VectorCopyRecordRange((void *)nb, (void *)begin, pos);
+        VectorCopyRecordRange((void *)(nb + 36 * (count + idx)), pos, (void *)o[4]);
+        if (begin != 0)
+        {
+            ReleaseRecordRange((void *)begin, (void *)o[4]);   // sub_5B0330
+            LHFree((void *)begin);          // the heap table's free slot
+        }
+        // the original re-reads the triple for the new end; the copies leave
+        // it untouched, so newCount is the same value.
+        o[3] = (DWORD)nb;
+        o[5] = (DWORD)(nb + 36 * newCap);
+        o[4] = (DWORD)(nb + 36 * newCount);
+        return (void *)(nb + 36 * newCap);
+    }
+}
+
+//  FileManifestInsertAtEnd  (sub_5B0210, 0x5B0210 - 0x5B02CF) -- the
+//  grow-path insert: the wrapper consistency check (the passed wrapper must
+//  be the owner block's +0 word -- FileManifestPushRecord always passes
+//  owner[0], so the check never fires), the begin bounds check, the
+//  reserve-insert of one record at the position, the begin bounds re-check,
+//  and the bounds-checked iterator advance (VectorIterAdvance) that writes
+//  the {wrapper, advanced-position} pair into the out slot (the vector::insert
+//  iterator; the caller ignores it).  thiscall + retn 10h in the original.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  F3InvalidParam stand-ins).
+static void *FileManifestInsertAtEnd(void *owner, void **out, void *wrapper,
+                                     void *pos, F3WString *record)
+{
+    DWORD *o = (DWORD *)owner;
+    int idx = 0;
+    DWORD begin = o[3];
+    if (((int)o[4] - (int)begin) / 36 != 0)
+    {
+        if (begin > o[4])
+            F3InvalidParam();
+        // the original fires invalid_parameter when the wrapper is null too
+        // (the push path always passes owner[0], so it never happens there)
+        if (wrapper == 0 || wrapper != (void *)o[0])
+            F3InvalidParam();
+        idx = ((int)pos - (int)begin) / 36;
+    }
+    FileManifestReserveInsert(owner, wrapper, pos, 1u, record);
+    begin = o[3];
+    if (begin > o[4])
+        F3InvalidParam();
+    void *pair[2];
+    pair[0] = (void *)o[0];
+    pair[1] = (void *)begin;
+    VectorIterAdvance(pair, (unsigned int)idx);
+    out[0] = pair[0];
+    out[1] = pair[1];
+    return out;
+}
+
+//  FileManifestPushRecord  (sub_5AF900, 0x5AF900 - 0x5AF9A2) -- the record
+//  vector's push_back over the manifest owner block (manifest + 8): when the
+//  record count is below the capacity, the record is constructed in place at
+//  the end (VectorFillRecords -- the original's sub_5B1800 with its unused
+//  allocator arguments folded) and the end advanced; otherwise the grow path
+//  (FileManifestInsertAtEnd) runs.  The original returns the {wrapper,
+//  advanced-position} pair the grow path writes into a stack local (the
+//  vector::insert iterator); both callers ignore it, so 0 is returned.  thiscall
+//  + retn 4 in the original.  [NOT byte-identical] placement-dependent.
+static void *FileManifestPushRecord(void *owner, F3WString *record)
+{
+    DWORD *o = (DWORD *)owner;
+    DWORD begin = o[3];
+    DWORD capacity = (begin != 0) ? ((int)o[5] - (int)begin) / 36 : 0;
+    DWORD end = o[4];
+    DWORD count = ((int)end - (int)begin) / 36;
+    if (count < capacity)
+    {
+        VectorFillRecords((void *)end, 1u, record);
+        o[4] = end + 36;
+        return 0;
+    }
+    void *outPair[2];
+    FileManifestInsertAtEnd(owner, outPair, (void *)o[0], (void *)end, record);
+    return 0;
+}
+
+//  NewFileManifest  (sub_5AF360, 0x5AF360 - 0x5AF390) -- LHAlloc(32) +
+//  FileManifestCtor + the AddRef (vt[1]) of the fresh object; returns the out
+//  slot.  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void *NewFileManifest(void **out)
+{
+    void *m = LHAlloc(32);
+    if (m != 0)
+        m = FileManifestCtor(m);               // sub_5AF390
+    *out = m;
+    if (m != 0)
+        ((void (WINAPI *)(void *))F3_VT(m)[1])(m);
+    return out;
+}
+
+// ============================================================
+//  The GetFileList chain (sub_18AB010, the CWin32FileSystem vt[6]
+//  method): the 28-byte entry-vector family (the enumeration buffer),
+//  the record-vector reserve, the wide-string join / append helpers and
+//  the recursive directory enumeration.  The 28-byte entry family mirrors
+//  the 36-byte record-vector family above function for function; the
+//  substantive difference is the swap-based move (EntrySwap /
+//  EntryMoveRange / EntryShiftRange) instead of the plain record copy.
+//  [NOT byte-identical] throughout (placement-dependent relative E8
+//  calls + the high-VA heap table dword_2075B24 + 16 behind the frees).
+// ============================================================
+
+//  StringTooLongThrow  (sub_15196EA, 0x15196EA - 0x1519721) -- the string
+//  overflow throw: std::length_error("string too long").  Emulated with a
+//  plain C++ throw (the project convention).  noreturn in the original.
+static void StringTooLongThrow(void)
+{
+    throw 1;   // the original throws std::length_error("string too long")
+}
+
+//  StringOutOfRangeThrow  (sub_1519722, 0x1519722 - 0x1519759) -- the
+//  string position guard throw: std::out_of_range("invalid string
+//  position").  noreturn in the original.
+static void StringOutOfRangeThrow(void)
+{
+    throw std::out_of_range("invalid string position");
+}
+
+//  WideCompareRange  (sub_436100, 0x436100 - 0x436136) -- compare the
+//  first `count` wide chars of the two buffers; returns 0 when equal (or
+//  count == 0), otherwise -1 / +1 from the first differing pair compared
+//  as an unsigned 16-bit value.  cdecl.
+static int WideCompareRange(const wchar_t *a, const wchar_t *b, int count)
+{
+    if (count == 0)
+        return 0;
+    for (;;)
+    {
+        if (*a != *b)
+            return ((unsigned short)*a < (unsigned short)*b) ? -1 : 1;
+        a++;
+        b++;
+        if (--count == 0)
+            return 0;
+    }
+}
+
+//  WideSliceCompare  (sub_5B0160, 0x5B0160 - 0x5B01CE) -- compare the
+//  [offset, offset + count) slice of `s` against `str` (at most maxLen
+//  chars): the compared length is clamped to min(count, s->len - offset,
+//  maxLen) and the slices compared with WideCompareRange; when they are
+//  equal up to the clamp the shorter side wins (-1), a tie is 0 and a
+//  longer slice is +1.  The offset guard is the original's sub_1519722
+//  (StringOutOfRangeThrow).  thiscall + retn 10h in the original.
+static int WideSliceCompare(F3WString *s, unsigned int offset,
+                            unsigned int count, const wchar_t *str,
+                            unsigned int maxLen)
+{
+    if (s->len < offset)
+        StringOutOfRangeThrow();
+    unsigned int v5 = count;
+    if (s->len - offset < count)
+        v5 = s->len - offset;
+    unsigned int v6 = v5;
+    if (v5 >= maxLen)
+        v6 = maxLen;
+    int result = WideCompareRange(F3WStringData(s) + offset, str, (int)v6);
+    if (result == 0)
+    {
+        if (v5 >= maxLen)
+            return v5 != maxLen;
+        return -1;
+    }
+    return result;
+}
+
+//  WideStringAppendRaw  (sub_436A00, 0x436A00 - 0x436B19) -- append
+//  Source[0..count) in place: when Source points inside the destination's
+//  own character range it delegates to WideStringAppendSlice with the
+//  adjusted offset, otherwise it runs the two overflow guards (the
+//  sub_15196EA stand-ins), grows with SpeechBankWideResize, memcpy_s the
+//  source past the current end, NUL-terminates and advances the length.
+//  Returns dst.  The original is fastcall (the destination in ECX); its
+//  second register argument is unused by the body.  [NOT byte-identical]
+//  placement-dependent.
+static F3WString *WideStringAppendRaw(F3WString *dst, const wchar_t *src,
+                                      unsigned int count)
+{
+    if (src != 0)
+    {
+        const wchar_t *data = F3WStringData(dst);
+        if (src >= data && data + dst->len > src)
+            return WideStringAppendSlice(dst, dst,
+                                         (unsigned int)(src - data), count);
+    }
+    if (0xFFFFFFFFu - dst->len <= count || dst->len + count < dst->len)
+        StringTooLongThrow();
+    if (count == 0)
+        return dst;
+    unsigned int newLen = dst->len + count;
+    if (newLen > 0x7FFFFFFEu)
+        StringTooLongThrow();
+    if (dst->cap < newLen)
+        SpeechBankWideResize(dst, newLen);
+    if (newLen != 0)
+    {
+        wchar_t *data = F3WStringData(dst);
+        memcpy_s(data + dst->len, 2u * (dst->cap - dst->len), src,
+                 2u * count);
+        dst->len = newLen;
+        data = F3WStringData(dst);
+        data[newLen] = 0;
+        return dst;
+    }
+    dst->len = 0;
+    if (dst->cap < 8)
+        dst->u.buf[0] = 0;
+    else
+        *(wchar_t *)dst->u.ptr = 0;
+    return dst;
+}
+
+//  WideStringJoin  (sub_5B1330, 0x5B1330 - 0x5B13C3) -- build `dst` as
+//  `src` + the wide literal: copy src into a local temp, append the
+//  literal in place (WideStringAppendRaw), reset dst unconditionally
+//  (cap 7 / len 0 / the +4 word 0 -- no free of the old buffer, which is
+//  what makes a freed-but-not-reset dst slot safe), assign the temp in,
+//  and free the temp's heap buffer.  Returns dst.  cdecl.
+static F3WString *WideStringJoin(F3WString *dst, const F3WString *src,
+                                 const wchar_t *literal)
+{
+    F3WString tmp;
+    tmp.cap = 7;
+    tmp.len = 0;
+    tmp.u.buf[0] = 0;
+    SpeechBankWideAssign(&tmp, (F3WString *)src, 0, 0xFFFFFFFFu);
+    WideStringAppendRaw(&tmp, literal, (unsigned int)wcslen(literal));
+    dst->cap = 7;
+    dst->len = 0;
+    dst->u.buf[0] = 0;
+    SpeechBankWideAssign(dst, &tmp, 0, 0xFFFFFFFFu);
+    if (tmp.cap >= 8)
+        LHFree((void *)tmp.u.ptr);
+    return dst;
+}
+
+//  EntryAlloc  (sub_5B1560, 0x5B1560 - 0x5B15D2) -- allocate 28 * count
+//  bytes through the game heap for the entry vector; the original throws
+//  stdext::bad_alloc when the size overflows (0xFFFFFFFF / count < 28).
+//  Emulated with a plain C++ throw (the project convention).  The 28-byte
+//  twin of VectorAllocRecords.  cdecl.
+static void *EntryAlloc(unsigned int count)
+{
+    unsigned int v1 = count;
+    if (count != 0)
+    {
+        if (0xFFFFFFFFu / count < 28u)
+            throw 1;   // the original throws stdext::bad_alloc
+    }
+    else
+    {
+        v1 = 0;
+    }
+    return LHAlloc(28 * v1);
+}
+
+//  EntryTooLongThrow  (sub_5B0810, 0x5B0810 - 0x5B0899) -- the entry
+//  vector overflow throw: std::length_error("vector<T> too long").  The
+//  28-byte twin of VectorTooLongThrow.  noreturn in the original.
+static void EntryTooLongThrow(void)
+{
+    throw 1;   // the original throws std::length_error("vector<T> too long")
+}
+
+//  EntryReleaseRange  (sub_5B1860, 0x5B1860 - 0x5B189C) -- release the
+//  [first, last) entry range: free each entry's heap buffer (cap >= 8,
+//  through the high-VA heap table), then reset it to the empty SSO layout
+//  (cap 7 / len 0 / the +4 word 0).  The 28-byte twin of
+//  ReleaseRecordRange (7-dword steps instead of 9).  usercall.
+static void EntryReleaseRange(void *first, void *last)
+{
+    DWORD *i = (DWORD *)first;
+    DWORD *end = (DWORD *)last;
+    for (; i != end; i += 7)
+    {
+        if (i[6] >= 8u)
+            LHFree((void *)i[1]);
+        i[6] = 7;
+        i[5] = 0;
+        *(WORD *)(i + 1) = 0;
+    }
+}
+
+//  EntrySwap  (sub_5B1FD0, 0x5B1FD0 - 0x5B2033) -- swap two 28-byte
+//  entries' 16-byte SSO/heap union (+4), length (+0x14) and capacity
+//  (+0x18) with movq pairs; the +0 word is left untouched (it is never
+//  initialised for 28-byte entries).  A no-op when the pointers are
+//  equal.  thiscall + retn in the original.
+static void EntrySwap(F3WString28 *a, F3WString28 *b)
+{
+    if (a == b)
+        return;
+    wchar_t tmp[8];
+    int i;
+    for (i = 0; i < 8; i++)
+        tmp[i] = a->sso[i];
+    for (i = 0; i < 8; i++)
+        a->sso[i] = b->sso[i];
+    for (i = 0; i < 8; i++)
+        b->sso[i] = tmp[i];
+    DWORD la = a->pad0;
+    a->pad0 = b->pad0;
+    b->pad0 = la;
+    DWORD ca = a->cap;
+    a->cap = b->cap;
+    b->cap = ca;
+}
+
+//  EntryShiftRange  (sub_5B1A30, 0x5B1A30 - 0x5B1A7F) -- right-shift the
+//  [a2, a1) entry range by (a3 - a1) bytes via a backward swap walk
+//  (EntrySwap), leaving slot a2 free for the entry assigned afterwards;
+//  the final swap is at v3 == a2 (inclusive) and the walk is skipped when
+//  a2 == a1.  Returns a3 - 28 * ((a1 - a2) / 28).  usercall in the
+//  original; its sub_5B16C0 convention wrapper is folded into the call.
+//  [NOT byte-identical] placement-dependent.
+static void *EntryShiftRange(void *a1, void *a2, void *a3)
+{
+    void *ret = (char *)a3 - 28 * (((int)a1 - (int)a2) / 28);
+    if (a2 != a1)
+    {
+        int shift = (int)a3 - (int)a1;
+        char *v3 = (char *)a1;
+        do
+        {
+            v3 -= 28;
+            EntrySwap((F3WString28 *)v3, (F3WString28 *)(v3 + shift));
+        } while (v3 != (char *)a2);
+    }
+    return ret;
+}
+
+//  EntryMoveRange  (sub_5B1BE0, 0x5B1BE0 - 0x5B1C7B) -- move-copy the
+//  [src, limit) entry range into `dst`: reset each destination entry,
+//  assign an empty stack temp into it (redundant after the reset), then
+//  EntrySwap src and dst so the destination takes the content and the
+//  source becomes empty -- which prevents a double free when the old
+//  range is later released.  Returns the final dst cursor.  sub_5B1660
+//  (0x5B1660) is its argument-permuting fastcall wrapper -- folded into
+//  the direct calls.  fastcall.
+static void *EntryMoveRange(void *src, void *dst, void *limit)
+{
+    F3WString28 temp;
+    temp.cap = 7;
+    temp.pad0 = 0;
+    temp.sso[0] = 0;
+    if (src != limit)
+    {
+        do
+        {
+            if (dst != 0)
+            {
+                F3WString28 *d = (F3WString28 *)dst;
+                d->cap = 7;
+                d->pad0 = 0;
+                d->sso[0] = 0;
+                SpeechBankWideAssign((F3WString *)d, (F3WString *)&temp,
+                                     0, 0xFFFFFFFFu);
+            }
+            EntrySwap((F3WString28 *)src, (F3WString28 *)dst);
+            src = (char *)src + 28;
+            dst = (char *)dst + 28;
+        } while (src != limit);
+        if (temp.cap >= 8)
+            LHFree((void *)temp.ptr);   // dead: temp.cap stays 7
+    }
+    return dst;
+}
+
+//  EntryAssignCopy  (sub_56E520, 0x56E520 - 0x56E54C) -- reset the entry
+//  to the empty SSO layout (cap 7 / len 0 / the +4 word 0) then assign a
+//  full copy of the source wide string (SpeechBankWideAssign, offset 0 /
+//  count 0xFFFFFFFF).  Returns this.  The FileManifestRecordInit twin
+//  minus the e1 / e2 copy.  thiscall.
+static F3WString *EntryAssignCopy(F3WString *dst, const F3WString *src)
+{
+    dst->cap = 7;
+    dst->len = 0;
+    dst->u.buf[0] = 0;
+    SpeechBankWideAssign(dst, src, 0, 0xFFFFFFFFu);
+    return dst;
+}
+
+//  EntryFill  (sub_5B18A0, 0x5B18A0 - 0x5B18DF) -- construct `count`
+//  entries at `dest`, each a full copy of `record` (reset the empty SSO
+//  layout, then SpeechBankWideAssign); the per-entry null guard is kept.
+//  sub_5B07E0 (0x5B07E0) is its thunk (which additionally returns
+//  dest + 28 * count -- unused at both call sites) -- folded into the
+//  direct calls.  usercall.
+static void EntryFill(void *dest, unsigned int count, const F3WString *record)
+{
+    char *p = (char *)dest;
+    for (unsigned int i = 0; i < count; i++, p += 28)
+    {
+        if (p != 0)
+        {
+            F3WString28 *e = (F3WString28 *)p;
+            e->cap = 7;
+            e->pad0 = 0;
+            e->sso[0] = 0;
+            SpeechBankWideAssign((F3WString *)e, (F3WString *)record,
+                                 0, 0xFFFFFFFFu);
+        }
+    }
+}
+
+//  EntryAssignRange  (sub_5B1690, 0x5B1690 - 0x5B16B6) -- assign `record`
+//  into each entry of the [first, last) range (SpeechBankWideAssign -- no
+//  reset; the 28-byte entries carry no e1 / e2).  usercall.
+static void EntryAssignRange(void *first, void *last, const F3WString *record)
+{
+    for (char *p = (char *)first; p != (char *)last; p += 28)
+        SpeechBankWideAssign((F3WString *)p, (F3WString *)record,
+                             0, 0xFFFFFFFFu);
+}
+
+//  EntryVectorReserveInsert  (sub_5B0DA0, 0x5B0DA0 - 0x5B104B) -- the
+//  entry vector's reserve-insert: insert one copy of `entry` at `pos`.
+//  When the capacity suffices, the temp entry copy (EntryAssignCopy) is
+//  made and the range is shifted / assigned in place (the two sub-branches
+//  are both kept -- the push_back path always takes the second); when it
+//  does not, the 1.5x grow runs (EntryAlloc + the fill / move ranges + the
+//  old-buffer release + the begin / end / cap triple rebind).  The
+//  153391689 overflow guards and the EntryTooLongThrow are kept.  The
+//  `wrapper` argument is unused by the original's body.  The 28-byte twin
+//  of FileManifestReserveInsert -- the substantive difference being the
+//  swap-based move (EntryMoveRange / EntryShiftRange) instead of the plain
+//  record copy.  stdcall-like in the original (the result unused).
+//  [NOT byte-identical] placement-dependent.
+static void *EntryVectorReserveInsert(void *owner, void *wrapper,
+                                      void *pos, F3WString *entry)
+{
+    DWORD *o = (DWORD *)owner;
+    DWORD begin = o[3];
+    DWORD capacity = (begin != 0) ? ((int)o[5] - (int)begin) / 28 : 0;
+    DWORD end = o[4];
+    int curCount = ((int)end - (int)begin) / 28;
+    if (curCount == 153391689)
+        EntryTooLongThrow();
+    int newCount = curCount + 1;
+    if ((unsigned int)capacity >= (unsigned int)newCount)
+    {
+        F3WString28 temp;
+        EntryAssignCopy((F3WString *)&temp, (F3WString *)entry);
+        if (((int)end - (int)pos) / 28 != 0)
+        {
+            // pos < end: move the last entry [end-28, end) to [end, end+28)
+            // and store the new end back (the sub_5B1660 thunk folded),
+            // shift [pos, end-28) right by 28 to free slot pos (the
+            // sub_5B16C0 thunk folded into the direct call), then write the
+            // temp entry at pos.
+            DWORD v17 = end;
+            o[4] = (DWORD)EntryMoveRange((void *)(v17 - 28), (void *)v17,
+                                         (void *)v17);
+            EntryShiftRange((void *)(v17 - 28), pos, (void *)v17);
+            EntryAssignRange(pos, (char *)pos + 28, (F3WString *)&temp);
+        }
+        else
+        {
+            // pos == end (the push_back path): the shift is a no-op.
+            EntryMoveRange(pos, (char *)pos + 28, (void *)o[4]);
+            // fill the slot at end with the temp entry (the sub_5B07E0
+            // thunk folded -- the original's count = 1 - tailCount = 1).
+            EntryFill((void *)o[4], 1u, (F3WString *)&temp);
+            o[4] = o[4] + 28;
+            // defensive no-op: first == last == end (empty range).
+            EntryAssignRange(pos, (char *)o[4] - 28, (F3WString *)&temp);
+        }
+        WideRecordReset((F3WString *)&temp);   // sub_435A10
+        return 0;
+    }
+    // the grow: newCap = max(capacity + capacity / 2, newCount) behind the
+    // original's overflow guard, then the fresh buffer + the fill / move
+    // ranges + the old-buffer release + the triple rebind.
+    DWORD half = capacity >> 1;
+    DWORD newCap = (153391689u - half >= capacity) ? (half + capacity) : 0;
+    if (newCap < (DWORD)newCount)
+        newCap = (DWORD)newCount;
+    char *nb = (char *)EntryAlloc(newCap);
+    int idx = ((int)pos - (int)begin) / 28;
+    // fill the insert slot FIRST.
+    EntryFill((void *)(nb + 28 * idx), 1u, entry);
+    // [begin, pos) -> the new buffer, then [pos, end) -> the new buffer
+    // after the inserted entry.
+    EntryMoveRange((void *)begin, (void *)nb, pos);
+    EntryMoveRange(pos, (void *)(nb + 28 * (idx + 1)), (void *)o[4]);
+    int newCount2 = ((int)o[4] - (int)begin) / 28 + 1;
+    if (begin != 0)
+    {
+        EntryReleaseRange((void *)begin, (void *)o[4]);
+        LHFree((void *)begin);              // the heap table's free slot
+    }
+    void *result = (void *)(nb + 28 * newCap);
+    o[3] = (DWORD)nb;
+    o[5] = (DWORD)result;
+    o[4] = (DWORD)(nb + 28 * newCount2);
+    return result;
+}
+
+//  EntryIterAdvance  (sub_5B1240, 0x5B1240 - 0x5B1292) -- the bounds-checked
+//  entry iterator advance: `pair` is the 2-word {wrapper, position} stack
+//  pair; the position + 28 * count is checked against the owner block's
+//  [+0xC, +0x10] entry range (the owner = the wrapper's first word -- the
+//  self-ref back-pointer) and the position advanced.  The 28-byte twin of
+//  VectorIterAdvance.  userpurge.
+static void EntryIterAdvance(void **pair, unsigned int count)
+{
+    DWORD *wrapper = (DWORD *)pair[0];
+    DWORD *owner = 0;
+    if (wrapper != 0)
+        owner = (DWORD *)*wrapper;
+    else
+    {
+        F3InvalidParam();
+        return;
+    }
+    DWORD np = (DWORD)pair[1] + 28 * count;
+    if (np > owner[4] || np < owner[3])
+    {
+        F3InvalidParam();
+        return;
+    }
+    pair[1] = (void *)(DWORD)np;
+}
+
+//  EntryVectorInsertAtEnd  (sub_5B0690, 0x5B0690 - 0x5B0745) -- the
+//  grow-path insert: the wrapper consistency check, the begin bounds check,
+//  the reserve-insert of one entry at the position, the begin bounds
+//  re-check, and the bounds-checked iterator advance (EntryIterAdvance)
+//  that writes the {wrapper, advanced-position} pair into the out slot.
+//  The 28-byte twin of FileManifestInsertAtEnd.  userpurge + retn 10h in
+//  the original (the owner in EAX).  [NOT byte-identical] placement-
+//  dependent.
+static void *EntryVectorInsertAtEnd(void *owner, void **out,
+                                    F3WString *entry, void *wrapper,
+                                    void *pos)
+{
+    DWORD *o = (DWORD *)owner;
+    int idx = 0;
+    DWORD begin = o[3];
+    if (((int)o[4] - (int)begin) / 28 != 0)
+    {
+        if (begin > o[4])
+            F3InvalidParam();
+        if (wrapper == 0 || wrapper != (void *)o[0])
+            F3InvalidParam();
+        idx = ((int)pos - (int)begin) / 28;
+    }
+    EntryVectorReserveInsert(owner, wrapper, pos, entry);
+    begin = o[3];
+    if (begin > o[4])
+        F3InvalidParam();
+    void *pair[2];
+    pair[0] = (void *)o[0];
+    pair[1] = (void *)begin;
+    EntryIterAdvance(pair, (unsigned int)idx);
+    out[0] = pair[0];
+    out[1] = pair[1];
+    return out;
+}
+
+//  EntryVectorPush  (sub_5AFF50, 0x5AFF50 - 0x5AFFF C) -- the entry
+//  vector's push_back over the owner block: when the entry count is below
+//  the capacity, the entry is constructed in place at the end (reset the
+//  empty SSO layout, then SpeechBankWideAssign) and the end advanced;
+//  otherwise the grow path (EntryVectorInsertAtEnd) runs.  The original
+//  returns the {wrapper, advanced-position} pair the grow path writes into
+//  a stack local (the vector::insert iterator); both callers ignore it, so
+//  the count is returned.  cdecl + retn 8.  [NOT byte-identical]
+//  placement-dependent.
+static unsigned int EntryVectorPush(void *owner, F3WString *entry)
+{
+    DWORD *o = (DWORD *)owner;
+    DWORD begin = o[3];
+    unsigned int capacity = (begin != 0) ? ((int)o[5] - (int)begin) / 28 : 0;
+    DWORD end = o[4];
+    unsigned int count = ((int)end - (int)begin) / 28;
+    if (count >= capacity)
+    {
+        if (begin > end)
+            F3InvalidParam();
+        void *outPair[2];
+        EntryVectorInsertAtEnd(owner, outPair, entry, (void *)o[0],
+                               (void *)end);
+        return count;   // the original returns the grow path's out pair
+    }
+    if (end != 0)   // dead: end == 0 implies begin == 0, so the grow path runs
+    {
+        F3WString28 *slot = (F3WString28 *)end;
+        slot->cap = 7;
+        slot->pad0 = 0;
+        slot->sso[0] = 0;
+        SpeechBankWideAssign((F3WString *)slot, (F3WString *)entry,
+                             0, 0xFFFFFFFFu);
+    }
+    o[4] = end + 28;
+    return count;
+}
+
+//  EntryVectorReserve  (sub_5AFE10, 0x5AFE10 - 0x5AFEEE) -- reserve 10000
+//  entries (280000 bytes) for the entry vector: when the block is already
+//  allocated with capacity >= 10000 it returns, otherwise it allocates the
+//  fresh buffer (EntryAlloc), move-copies every entry across
+//  (EntryMoveRange), releases + frees the old buffer, and rebinds the
+//  begin / end / cap triple (the new end preserving the old entry count).
+//  thiscall + retn.  [NOT byte-identical] placement-dependent.
+static void *EntryVectorReserve(void *owner)
+{
+    DWORD *o = (DWORD *)owner;
+    DWORD begin = o[3];
+    if (begin != 0 && (unsigned int)(((int)o[5] - (int)begin) / 28) >= 0x2710u)
+        return 0;
+    char *nb = (char *)EntryAlloc(10000);
+    if (begin > o[4])
+        F3InvalidParam();
+    if (begin > o[4])
+        F3InvalidParam();
+    EntryMoveRange((void *)begin, (void *)nb, (void *)o[4]);
+    int count = ((int)o[4] - (int)begin) / 28;
+    if (begin != 0)
+    {
+        EntryReleaseRange((void *)begin, (void *)o[4]);
+        LHFree((void *)begin);              // the heap table's free slot
+    }
+    o[5] = (DWORD)nb + 280000;
+    o[4] = (DWORD)nb + 28 * count;
+    o[3] = (DWORD)nb;
+    return nb;
+}
+
+//  EntryVectorRelease  (sub_5AFDC0, 0x5AFDC0 - 0x5AFE0D) -- release the
+//  entry vector: release + free the old entry buffer (when allocated),
+//  zero the begin / end / cap triple, and free the self-ref wrapper block.
+//  thiscall + retn.  [NOT byte-identical] placement-dependent.
+static void EntryVectorRelease(void *owner)
+{
+    DWORD *o = (DWORD *)owner;
+    if (o[3] != 0)
+    {
+        EntryReleaseRange((void *)o[3], (void *)o[4]);
+        LHFree((void *)o[3]);              // the heap table's free slot
+    }
+    DWORD *wrapper = (DWORD *)o[0];
+    o[3] = 0;
+    o[4] = 0;
+    o[5] = 0;
+    LHFree((void *)wrapper);
+}
+
+//  RecordVectorReserve  (sub_5AF760, 0x5AF760 - 0x5AF857) -- the record
+//  vector's reserve: when the capacity is below `count`, allocate the
+//  fresh buffer (VectorAllocRecords), copy every record across
+//  (VectorCopyRecordRange), release + free the old buffer, and rebind the
+//  begin / end / cap triple (the new end preserving the old record count).
+//  The 119304647 overflow guard (VectorTooLongThrow) is kept.  The
+//  original's copy thunk (sub_5B13F0) is folded into the direct call.  The
+//  36-byte sibling of EntryVectorReserve.  thiscall + retn.  [NOT
+//  byte-identical] placement-dependent.
+static void *RecordVectorReserve(void *owner, unsigned int count)
+{
+    DWORD *o = (DWORD *)owner;
+    if (count > 0x71C71C7u)
+        VectorTooLongThrow();
+    int capacity = (o[3] != 0) ? ((int)o[5] - (int)o[3]) / 36 : 0;
+    if (capacity < (int)count)
+    {
+        char *nb = (char *)VectorAllocRecords(count);
+        if (o[3] > o[4])
+            F3InvalidParam();
+        if (o[3] > o[4])
+            F3InvalidParam();
+        VectorCopyRecordRange((void *)nb, (void *)o[3], (void *)o[4]);
+        int curCount = ((int)o[4] - (int)o[3]) / 36;
+        if (o[3] != 0)
+        {
+            ReleaseRecordRange((void *)o[3], (void *)o[4]);
+            LHFree((void *)o[3]);          // the heap table's free slot
+        }
+        o[5] = (DWORD)nb + 36 * (DWORD)count;
+        o[4] = (DWORD)nb + 36 * curCount;
+        o[3] = (DWORD)nb;
+        return nb;
+    }
+    return 0;
+}
+
+//  F3WStringCopyRaw  (sub_5A9E20, 0x5A9E20 - 0x5A9E60) -- reset the wide
+//  string to the empty SSO layout (cap 7 / len 0 / the +4 word 0) then
+//  assign a full copy of the source (F3WStringAssign over the inline
+//  wcslen).  Never frees the prior buffer, so it is only safe on
+//  uninitialized stack storage.  Returns this.  thiscall + retn 4.
+//  [NOT byte-identical] placement-dependent.
+static F3WString *F3WStringCopyRaw(F3WString *dst, const wchar_t *src)
+{
+    dst->cap = 7;
+    dst->len = 0;
+    dst->u.buf[0] = 0;
+    F3WStringAssign(dst, src, (unsigned int)wcslen(src));
+    return dst;
+}
+
+//  Win32FileSystemEnumerateDir  (sub_18AACD0, 0x18AACD0 - 0x18AB004) --
+//  recursively enumerate the directory tree under `prefix` (the search
+//  pattern being prefix + pattern), pushing one 28-byte entry per file into
+//  the owner block's entry vector.  The recorded path is the prefix
+//  truncated to the root path's length (path->len) plus the file name, so
+//  the entries are relative to the root directory.  A directory is skipped
+//  unless `includeDirs` is set; when it is, the directory's own path
+//  (prefix + name + "\\") becomes the recursion's prefix and includeDirs is
+//  forced to 1.  The "." / ".." names are skipped (WideSliceCompare).
+//  Returns E_FAIL (0x80004005) when FindFirstFileW fails, else 0.  cdecl.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  high-VA heap table + the FindFirstFileW / FindNextFileW / FindClose IAT
+//  slots).
+static int Win32FileSystemEnumerateDir(F3WString *path, F3WString *prefix,
+                                       F3WString *pattern, DWORD *owner,
+                                       int includeDirs)
+{
+    // search = prefix + pattern (WideStringConcat resets `out`)
+    F3WString search;
+    WideStringConcat(&search, prefix, pattern);
+    WIN32_FIND_DATAW findFileData;
+    HANDLE hFind = FindFirstFileW(F3WStringData(&search), &findFileData);
+    if (hFind == INVALID_HANDLE_VALUE)
+    {
+        if (search.cap >= 8)
+            LHFree((void *)search.u.ptr);
+        return 0x80004005;                 // E_FAIL
+    }
+    do
+    {
+        // nameA = cFileName
+        F3WString nameA;
+        nameA.cap = 7;
+        nameA.len = 0;
+        nameA.u.buf[0] = 0;
+        F3WStringAssign(&nameA, findFileData.cFileName,
+                        (unsigned int)wcslen(findFileData.cFileName));
+        int process = 1;
+        if (WideSliceCompare(&nameA, 0, nameA.len, L".", 1) == 0)
+        {
+            // nameB = cFileName; skip ".." too
+            F3WString nameB;
+            nameB.cap = 7;
+            nameB.len = 0;
+            nameB.u.buf[0] = 0;
+            F3WStringAssign(&nameB, findFileData.cFileName,
+                            (unsigned int)wcslen(findFileData.cFileName));
+            if (WideSliceCompare(&nameB, 0, nameB.len, L"..", 2) == 0)
+                process = 0;
+            if (nameB.cap >= 8)
+                LHFree((void *)nameB.u.ptr);   // free nameB (no reset)
+        }
+        if (nameA.cap >= 8)
+            LHFree((void *)nameA.u.ptr);       // free nameA (no reset)
+        if (process)
+        {
+            if (findFileData.dwFileAttributes & 0x10)   // a directory
+            {
+                if (includeDirs == 0)
+                    continue;
+                // dirPath = prefix + cFileName; nameA = dirPath + "\\"
+                F3WString dirPath;
+                WideStringJoin(&dirPath, prefix, findFileData.cFileName);
+                WideStringJoin(&nameA, &dirPath, L"\\");
+                if (dirPath.cap >= 8)
+                    LHFree((void *)dirPath.u.ptr);
+                Win32FileSystemEnumerateDir(path, &nameA, pattern, owner, 1);
+            }
+            else                                        // a file
+            {
+                // nameA = prefix[path->len..end] (strip the root)
+                nameA.cap = 7;
+                nameA.len = 0;
+                nameA.u.buf[0] = 0;
+                SpeechBankWideAssign(&nameA, prefix, path->len,
+                                     0xFFFFFFFFu);
+                // entryPath = nameA + cFileName; push it
+                F3WString entryPath;
+                WideStringJoin(&entryPath, &nameA, findFileData.cFileName);
+                EntryVectorPush(owner, &entryPath);
+                if (entryPath.cap >= 8)
+                    LHFree((void *)entryPath.u.ptr);
+            }
+            if (nameA.cap >= 8)
+                LHFree((void *)nameA.u.ptr);   // free nameA (no reset)
+        }
+    } while (FindNextFileW(hFind, &findFileData));
+    FindClose(hFind);
+    if (search.cap >= 8)
+        LHFree((void *)search.u.ptr);
+    return 0;
+}
+
+//  Win32FileSystemGetFileList  (sub_18AB010, 0x18AB010 - 0x18AB347) --
+//  the CWin32FileSystem vtable slot 6 (vt+18h): return the file-system's
+//  manifest of every file under the root directory.  When the manifest at
+//  obj+0x2C already holds records it is returned AddRef'd into the out
+//  slot; otherwise the entry vector is built (a 24-byte stack owner block
+//  + the LHAlloc(4) self-ref wrapper, pre-reserved for 10000 entries), the
+//  directory tree is enumerated (Win32FileSystemEnumerateDir -- the search
+//  pattern being root + "*", includeDirs = (mode == 1)), the record vector
+//  is reserved for the entry count, and one 36-byte manifest record per
+//  entry is pushed (F3WStringNormalizeSeparators + FileManifestPushRecord,
+//  the record's e2 = the record index).  The entry vector is then released
+//  and the manifest returned AddRef'd.  The third stack argument is unused.
+//  thiscall + retn 0Ch (WINAPI).  [NOT byte-identical] placement-dependent.
+static void *WINAPI Win32FileSystemGetFileList(void *obj, void **out,
+                                               int mode, unsigned int flags)
+{
+    void *manifest = *(void **)((char *)obj + 0x2C);
+    DWORD *mv = (DWORD *)((char *)manifest + 8);   // the record vector owner
+    if ((mv[4] - mv[3]) / 36 != 0)
+    {
+        // the manifest is already populated: return it AddRef'd
+        *out = manifest;
+        if (manifest != 0)
+            ((void (WINAPI *)(void *))F3_VT(manifest)[1])(manifest);
+        return out;
+    }
+    // the 24-byte enumeration owner block + the LHAlloc(4) self-ref wrapper
+    DWORD owner[6];
+    DWORD *wrap = (DWORD *)LHAlloc(4);
+    if (wrap != 0)
+    {
+        *wrap = (DWORD)owner;
+        owner[0] = (DWORD)wrap;
+    }
+    else
+        owner[0] = 0;
+    owner[3] = 0;
+    owner[4] = 0;
+    owner[5] = 0;
+    EntryVectorReserve(owner);              // pre-reserve 10000 entries
+    // the search pattern L"*"
+    F3WString pattern;
+    pattern.cap = 7;
+    pattern.len = 0;
+    pattern.u.buf[0] = 0;
+    F3WStringAssign(&pattern, L"*", 1);
+    // two independent root-path copies (the truncation path + the growing
+    // directory prefix)
+    const wchar_t *rootData = F3WStringData((F3WString *)((char *)obj + 0x08));
+    F3WString prefixCopy;
+    F3WString pathCopy;
+    F3WStringCopyRaw(&prefixCopy, rootData);
+    F3WStringCopyRaw(&pathCopy, rootData);
+    Win32FileSystemEnumerateDir(&pathCopy, &prefixCopy, &pattern, owner,
+                                (mode == 1) ? 1 : 0);
+    // free + reset the path / prefix blocks; free the pattern block (no
+    // reset -- it is reused as the per-entry record below)
+    if (pathCopy.cap >= 8)
+        LHFree((void *)pathCopy.u.ptr);
+    pathCopy.cap = 7;
+    pathCopy.len = 0;
+    pathCopy.u.buf[0] = 0;
+    if (prefixCopy.cap >= 8)
+        LHFree((void *)prefixCopy.u.ptr);
+    prefixCopy.cap = 7;
+    prefixCopy.len = 0;
+    prefixCopy.u.buf[0] = 0;
+    if (pattern.cap >= 8)
+        LHFree((void *)pattern.u.ptr);
+    // reserve the record vector for the entry count
+    if (owner[3] > owner[4])
+        F3InvalidParam();
+    RecordVectorReserve(mv, (unsigned int)(((int)owner[4] - (int)owner[3]) / 28));
+    // push one manifest record per entry
+    DWORD *wrapper = (DWORD *)owner[0];
+    char *cursor = (char *)owner[3];
+    for (;;)
+    {
+        DWORD end = owner[4];
+        if (owner[3] > end)
+            F3InvalidParam();
+        if (wrapper == 0 || wrapper != (DWORD *)owner[0])
+            F3InvalidParam();
+        if ((DWORD)cursor == end)
+            break;
+        unsigned int recordIndex = (unsigned int)((mv[4] - mv[3]) / 36);
+        DWORD *selfTag;
+        if (wrapper != 0)
+            selfTag = (DWORD *)*wrapper;
+        else
+        {
+            F3InvalidParam();
+            selfTag = 0;
+        }
+        if ((DWORD)cursor >= selfTag[4])
+            F3InvalidParam();
+        // the entry's name
+        const wchar_t *name = F3WStringData((F3WString *)cursor);
+        // record = name (the pattern block reused; re-pre-initialized)
+        pattern.cap = 7;
+        pattern.len = 0;
+        pattern.u.buf[0] = 0;
+        F3WStringAssign(&pattern, name, (unsigned int)wcslen(name));
+        pattern.e1 = 0;
+        pattern.e2 = recordIndex;
+        F3WStringNormalizeSeparators(&pattern);
+        FileManifestPushRecord(mv, &pattern);
+        if (pattern.cap >= 8)
+            LHFree((void *)pattern.u.ptr);   // free (no reset -- re-pre-init)
+        // the second self-tag / cursor-bound check
+        DWORD *selfTag2;
+        if (wrapper != 0)
+            selfTag2 = (DWORD *)*wrapper;
+        else
+        {
+            F3InvalidParam();
+            selfTag2 = 0;
+        }
+        if ((DWORD)cursor >= selfTag2[4])
+            F3InvalidParam();
+        cursor += 28;
+    }
+    // the epilogue: return the manifest AddRef'd + release the entry vector
+    *out = manifest;
+    if (manifest != 0)
+        ((void (WINAPI *)(void *))F3_VT(manifest)[1])(manifest);
+    EntryVectorRelease(owner);
+    return out;
+}
+
+//  NewBasicStream  (sub_18A6660, 0x18A6660 - 0x18A66B7) -- wrap `entry` in
+//  the 72-byte LHVFS::CBasicStream reloaded object: 0 when the entry is null
+//  or the LHAlloc(72) fails, otherwise BuildReloadedObject (sub_18A65B0, the
+//  shared gamemain_gui.cpp build) over the block; the out slot gets the
+//  result with an AddRef (vt[1]).  Returns the out slot.  The dir.manifest
+//  call site passes (0, 0, 0x10000) -- the 64 KiB stream width.  cdecl.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void *NewBasicStream(void **out, void *entry, int a3, int a4,
+                            unsigned int bitscanValue)
+{
+    void *s = 0;
+    if (entry != 0)
+    {
+        char *blk = (char *)LHAlloc(72);
+        s = (blk != 0)
+            ? (void *)BuildReloadedObject(blk, entry, bitscanValue, a3, a4)
+            : 0;
+    }
+    *out = s;
+    if (s != 0)
+        ((void (WINAPI *)(void *))F3_VT(s)[1])(s);
+    return out;
+}
+
+//  ManifestFileSystemCtor  (sub_180A050, 0x180A050 - 0x180A0A9) -- build the
+//  20-byte LHVFS::CManifestFileSystem block: the CManifestFileSystem vtable
+//  (0x1BC8268, `??_7CManifestFileSystem@LHVFS@@6B@`; the original's first
+//  base CAddRelQueryImp<IFileSystem,...> vtable store (0x1BC814C) is
+//  immediately overwritten -- folded), the +4 refcount 0, +8 = the file
+//  system (AddRef'd through vt[1]), +0xC = the manifest (the AddRef-then-
+//  Release idiom -- the member absorbs the caller's reference), and the
+//  +16 flag byte.  thiscall + retn 0Ch in the original.
+//  [NOT byte-identical] placement-dependent (the vtable refs + the vt[1] /
+//  vt[2] dispatches).
+static void *ManifestFileSystemCtor(void *obj, void *fileSystem, void *manifest,
+                                    int flag)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = 0x1BC8268;               // LHVFS::CManifestFileSystem::`vftable'
+    o[1] = 0;                       // the refcount
+    o[2] = (DWORD)fileSystem;
+    if (fileSystem != 0)
+        ((void (WINAPI *)(void *))F3_VT(fileSystem)[1])(fileSystem);
+    o[3] = (DWORD)manifest;
+    if (manifest != 0)
+        ((void (WINAPI *)(void *))F3_VT(manifest)[1])(manifest);
+    ((BYTE *)o)[16] = (BYTE)flag;
+    if (manifest != 0)
+        ((void (WINAPI *)(void *))F3_VT(manifest)[2])(manifest);
+    return obj;
+}
+
+//  SharedSlotCopyInit  (sub_5AFB00, 0x5AFB00 - 0x5AFB1D) -- *dest = *srcSlot,
+//  AddRef (vt[1]) when non-null.  thiscall + retn 4 in the original.
+static void SharedSlotCopyInit(void **dest, void **srcSlot)
+{
+    void *v = *srcSlot;
+    *dest = v;
+    if (v != 0)
+        ((void (WINAPI *)(void *))F3_VT(v)[1])(v);
+}
+
+//  SharedSlotAssign  (sub_56F9A0, 0x56F9A0 - 0x56F9BB) -- *slot = v, AddRef
+//  (vt[1]) when non-null.  thiscall in the original.
+static void SharedSlotAssign(void **slot, void *v)
+{
+    *slot = v;
+    if (v != 0)
+        ((void (WINAPI *)(void *))F3_VT(v)[1])(v);
+}
+
+//  FileManifestPushLine  (the ResolveDirManifest line flush, shared by the
+//  two push sites) -- push one wide line as a record: the record count is
+//  (manifest end - begin) / 36 (the +0x18 / +0x14 triple), the record's e2 is
+//  the 1-based record index (count + 1); FileManifestRecordInit +
+//  FileManifestPushRecord over the owner block (manifest + 8).  After the
+//  push the record's heap buffer is freed and its SSO layout reset (the
+//  original's cap 7 / len 0 / +4 word 0 idiom), and the wide temp's heap
+//  buffer is freed (no field reset).
+static void FileManifestPushLine(void *manifest, F3WString *wide, F3WString *rec)
+{
+    DWORD *m = (DWORD *)manifest;
+    DWORD count = (DWORD)(((int)m[6] - (int)m[5]) / 36);
+    FileManifestRecordInit(rec, wide, count + 1);
+    FileManifestPushRecord((char *)manifest + 8, rec);
+    if (rec->cap >= 8)
+        LHFree((void *)rec->u.ptr);
+    rec->cap = 7;
+    rec->len = 0;
+    rec->u.buf[0] = 0;
+    if (wide->cap >= 8)
+        LHFree((void *)wide->u.ptr);
+}
+
+//  ResolveDirManifest  (sub_180A240, 0x180A240 - 0x180A612) -- the
+//  dir.manifest directory-listing resolver (the sole caller: InitFrontendData
+//  0x61B24A).  Opens `name` (the "dir.manifest" wide string) through the dir
+//  handle's vt[4] (Win32FileSystemOpen, thiscall + retn 0Ch: (dirHandle,
+//  &file, name, 1)); when the open fails the out slot gets the AddRef'd dir
+//  handle itself (the plain-directory fallback).  Otherwise the file is wrapped
+//  in the 72-byte LHVFS::CBasicStream (NewBasicStream, the 0x10000 width) and
+//  streamed through the 0x20000-byte LHAlloc'd read buffer in 128 KiB chunks
+//  (the stream's vt[7] length + the vt[3] read, both thiscall callee-cleanup),
+//  splitting every '\r' / '\n' byte into a line; each line is ANSI->wide
+//  converted (F3WStringFromAnsi) and pushed as a 36-byte record onto a fresh
+//  32-byte CFileManifest (NewFileManifest) through FileManifestPushLine (the
+//  e2 = the 1-based index).  A line longer than 2048 chars or a negative read
+//  result abandons the listing (the out slot 0).  On success the 20-byte
+//  LHVFS::CManifestFileSystem block (ManifestFileSystemCtor: +8 = the AddRef'd
+//  dir handle, +0xC = the manifest -- absorbing the slot-copy reference,
+//  +16 = the flag 1) is stored into the out slot with a reference
+//  (SharedSlotAssign); the cleanup frees the read buffer and releases the
+//  stream / file / manifest.  The original returns the out slot; the
+//  __security_cookie prologue is not modelled.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls, the vtable dispatches and the
+//  __security_cookie prologue).
+static void *ResolveDirManifest(void **out, void *dirHandle, F3WString *name)
+{
+    void   *file     = 0;     // v19 -- the opened file handle
+    void   *manifest = 0;     // v21 -- the fresh CFileManifest
+    void   *stream   = 0;     // v18 -- the CBasicStream wrap
+    char   *buf      = 0;     // v20 -- the 0x20000-byte read buffer
+    char    lineBuf[2049];    // the line accumulator (the original's SrcBuf)
+    char   *line     = lineBuf;
+    char   *lineEnd  = lineBuf + 2049;   // v37 -- the line-overflow marker
+    F3WString wide;           // the ANSI->wide line conversion temp
+    F3WString rec;            // the 36-byte record temp
+
+    if (dirHandle == 0)
+    {
+        *out = 0;
+        return out;
+    }
+
+    NewFileManifest(&manifest);                          // sub_5AF360 (the manifest lives in its own slot, as the original's v24)
+
+    // the dir handle's vt[4] (Win32FileSystemOpen): (dirHandle, &file, name, 1)
+    ((void (WINAPI *)(void *, void **, F3WString *, int))F3_VT(dirHandle)[4])(
+        dirHandle, &file, name, 1);
+
+    if (file == 0)
+    {
+        // the directory fallback: the out slot gets the AddRef'd dir handle
+        *out = dirHandle;
+        ((void (WINAPI *)(void *))F3_VT(dirHandle)[1])(dirHandle);
+        goto cleanup;
+    }
+
+    NewBasicStream(&stream, file, 0, 0, 0x10000u);       // sub_18A6660
+    if (stream == 0)
+    {
+        *out = dirHandle;
+        ((void (WINAPI *)(void *))F3_VT(dirHandle)[1])(dirHandle);
+        goto cleanup;
+    }
+
+    buf = (char *)LHAlloc(0x20000);
+    if (buf == 0)
+    {
+        *out = dirHandle;
+        ((void (WINAPI *)(void *))F3_VT(dirHandle)[1])(dirHandle);
+        goto cleanup;            // the original's LHFree(0) == LHFree(buf) here
+    }
+
+    {
+        // the size query is the stream's vt[7] (thiscall in the original --
+        // the project's WINAPI-cast convention, the frame absorbs the pop)
+        unsigned int remaining = (unsigned int)((int (WINAPI *)(void *))F3_VT(stream)[7])(stream);
+        if (remaining != 0)
+        {
+            for (;;)
+            {
+                unsigned int chunk = remaining;
+                if (chunk >= 0x20000u)
+                    chunk = 0x20000u;
+                void *desc[2];
+                desc[0] = buf;
+                desc[1] = 0;
+                if (((int (WINAPI *)(void *, void **, unsigned int))
+                        F3_VT(stream)[3])(stream, desc, chunk) < 0)
+                {
+                    *out = 0;
+                    goto cleanup;
+                }
+                unsigned int left = remaining - chunk;
+                char *p = buf;
+                char *pEnd = buf + chunk;
+                for (;;)
+                {
+                    char c = *p;
+                    if (c == '\n' || c == '\r')
+                    {
+                        if (line != lineBuf)
+                        {
+                            *line = 0;
+                            F3WStringFromAnsi(&wide, lineBuf);
+                            FileManifestPushLine(manifest, &wide, &rec);
+                            line = lineBuf;
+                        }
+                    }
+                    else
+                        *line++ = c;
+                    if (++p == pEnd)
+                        break;
+                    if (line == lineEnd)
+                    {
+                        *out = 0;
+                        goto cleanup;
+                    }
+                }
+                if (line == lineEnd)
+                {
+                    *out = 0;
+                    goto cleanup;
+                }
+                if (left != 0)
+                {
+                    remaining = left;
+                    continue;
+                }
+                // EOF: flush the trailing line (the original's sub_1808070
+                // + sub_5AF900 site -- the same record write)
+                if (line != lineBuf)
+                {
+                    *line = 0;
+                    F3WStringFromAnsi(&wide, lineBuf);
+                    FileManifestPushLine(manifest, &wide, &rec);
+                }
+                break;
+            }
+        }
+        // build the 20-byte CManifestFileSystem block (the original's LABEL_44)
+        {
+            void *block = LHAlloc(20);
+            void *result = 0;
+            if (block != 0)
+            {
+                void *slot = 0;
+                SharedSlotCopyInit(&slot, &manifest);           // sub_5AFB00
+                result = ManifestFileSystemCtor(block, dirHandle, manifest, 1);
+            }
+            SharedSlotAssign(out, result);                      // sub_56F9A0
+        }
+    }
+
+cleanup:
+    LHFree(buf);
+    if (stream != 0)
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+    if (file != 0)
+        ((void (WINAPI *)(void *))F3_VT(file)[2])(file);
+    if (manifest != 0)
+        ((void (WINAPI *)(void *))F3_VT(manifest)[2])(manifest);
+    return out;
 }
 
 
-// sub_18A9970: the 84-byte streaming manager (LHAlloc + the VirtualFileSystemCtor
-// (0x18A98F0) ctor). A full page is allocated so the +0x161 flag byte the
-// front-end writes past the 84-byte object stays in the allocation.
+// The InitFrontendData variant of sub_18A9970 (the 84-byte streaming
+// manager / LHVFS::CVirtualFileSystem): the same LHAlloc + VirtualFileSystemCtor
+// (0x18A98F0) construction + the vt[1] AddRef, but taken over a whole page.
+// The front-end writes a flag byte at manager+0x161 (0x61B4C4 sets it, 0x61B502
+// clears it), 269 bytes past the 0x54-byte object the original allocates, so
+// the page keeps that write inside the allocation instead of spilling into the
+// next heap block.  See CreateStreamingManager84 below for the raw 0x54 path.
 static void *CreateStreamingManager(void **out)
 {
     void *m = LHAlloc(0x300);
     if (m != 0)
+    {
         memset(m, 0, 0x300);
+        m = VirtualFileSystemCtor(m);                   // 0x18A98F0
+    }
     *out = m;
+    if (m != 0)
+        F3CallVtable(m, 1);                             // vtable slot 1 (AddRef)
     return m;
-}
-
-
-// the streaming manager's "add archive" method (vtable slot 10):
-// (this, dataHandle, namePath, 2, 1, + the four caller register args)
-static void StreamingMgrAddArchive(void *mgr, void *handle, F3WString *name,
-                                   int flags1, int flags2,
-                                   int rD, int rS, int rB, int rP)
-{
-    (void)mgr; (void)handle; (void)name;
-    (void)flags1; (void)flags2;
-    (void)rD; (void)rS; (void)rB; (void)rP;
 }
 
 
@@ -2023,11 +5374,11 @@ static void DataFileRegisterEntry(void *file, void *handle, void *nameBuf,
 
 
 // the archive manager's "add path" method (vtable slot 4):
-// (this, cwdSlot, bookPath, namePtr, flags)
-static void ArchiveMgrAddPath(void *archive, F3SharedBuffer **cwdSlot,
+// (this, deviceSlot, bookPath, namePtr, flags)
+static void ArchiveMgrAddPath(void *archive, void **deviceSlot,
                               void *bookPath, void *namePtr, int flags)
 {
-    (void)archive; (void)cwdSlot; (void)bookPath;
+    (void)archive; (void)deviceSlot; (void)bookPath;
     (void)namePtr; (void)flags;
 }
 
@@ -2385,56 +5736,85 @@ void *GetFileSubsystem(void *obj)
 
 
 // sub_180F350 (0x180F350 - 0x180F3C4) -- initialize the 0x20-byte
-// VFS archive-collection object's 44-byte red-black-tree sentinel: the
-// 4-byte heap wrapper (pointing back at the object) at [0], the 44-byte
-// sentinel node (all three child/self pointers set to itself, the 40/41
-// flag bytes set) at [6], and [7] = 0.  The archive framework is stubbed, so
-// the tree stays empty (a single sentinel).
-static void VfsCollectionTreeInit(void *slot)
+// VFS archive-collection object's 44-byte red-black-tree sentinel
+// (thiscall + `retn 8`: the collection record in ECX, two stack arguments the
+// callers push but this body never reads, and the record itself returned in
+// EAX -- `mov eax, esi; pop esi; retn 8`).
+//
+//  void *VfsCollectionTreeInit(void *obj)   -- thiscall in ECX, returns obj
+//
+// Lays out the three-word collection header the rest of the VFS archive
+// framework walks:
+//   [0]       = the 4-byte heap wrapper, whose single word points back at the
+//               object (the {base} half of every collection iterator; a null
+//               or mismatched base is __invalid_parameter_noinfo in the
+//               range-erase / search paths)
+//   [6] (+0x18) = the 44-byte sentinel node, its three child links (+0x00 /
+//               +0x04 / +0x08) self-linked and its two flag bytes set
+//               (+0x28 = 1, +0x29 = 1 -- +0x29 is the end-of-tree marker every
+//               node walk and the tree search test against)
+//   [7] (+0x1C) = 0 (the live element count)
+// The original stores zeros into only the three child words before
+// self-linking them and leaves +0x0C .. +0x27 untouched, so this mirrors
+// exactly those stores (the +0x1C / +0x20 record-range words belong to
+// inserted nodes -- VfsCollectionTreeNodeDtor -- and are never read on a
+// sentinel).  The archive framework is stubbed, so the tree stays empty
+// (a single self-linked sentinel).
+// [NOT byte-identical] placement-dependent (two relative E8 calls to LHAlloc,
+// so the body cannot match the original's displacement-free form) and the two
+// ignored stack arguments are not pushed by our callers.
+static void *VfsCollectionTreeInit(void *obj)
 {
+    DWORD *o = (DWORD *)obj;
     void *w = LHAlloc(4);
     if (w != 0)
-        *(void **)w = slot;
-    *(void **)slot = w;                       // slot[0] = wrapper
-    BYTE *n = (BYTE *)LHAlloc(44);            // the 44-byte sentinel node
-    DWORD *o = (DWORD *)slot;
-    o[6] = (DWORD)n;                          // slot[6] = node (+0x18)
+        *(void **)w = obj;
+    o[0] = (DWORD)w;                            // [0] = the wrapper block
+    BYTE *n = (BYTE *)LHAlloc(44);              // the 44-byte sentinel node
+    o[6] = (DWORD)n;                            // [6] (+0x18) = the node
     if (n != 0)
     {
-        memset(n, 0, 44);
-        n[40] = 1;
-        n[41] = 1;
-        ((DWORD *)n)[0] = (DWORD)n;           // node[0] = node (self)
-        ((DWORD *)n)[1] = (DWORD)n;           // node[1] = node (self)
-        ((DWORD *)n)[2] = (DWORD)n;           // node[2] = node (self)
+        ((DWORD *)n)[0] = 0;                    // +0x00 child link
+        ((DWORD *)n)[1] = 0;                    // +0x04 child link
+        ((DWORD *)n)[2] = 0;                    // +0x08 child link
+        n[40] = 1;                              // +0x28 flag
+        n[41] = 1;                              // +0x29 end-of-tree flag
+        ((DWORD *)n)[0] = (DWORD)n;             // self-linked
+        ((DWORD *)n)[1] = (DWORD)n;
+        ((DWORD *)n)[2] = (DWORD)n;
     }
-    o[7] = 0;                                 // slot[7] = 0 (+0x1C)
+    o[7] = 0;                                   // [7] (+0x1C) = count 0
+    return obj;
 }
 
 
 // sub_180F3D0 (0x180F3D0 - 0x180F444) -- the vector sibling of the above:
-// the same {wrapper, sentinel, count} init but with a 24-byte sentinel node
-// (the 20/21 flag bytes set).  The archive framework is stubbed, so the
-// vector stays empty.
-static void VfsCollectionVecInit(void *slot)
+// the byte-for-byte same shape (thiscall + `retn 8`, returning the record) but
+// with a 24-byte sentinel node whose flag bytes are +0x14 / +0x15 instead of
+// +0x28 / +0x29.  The archive framework is stubbed, so the vector stays empty.
+// [NOT byte-identical] placement-dependent (two relative E8 calls to LHAlloc).
+static void *VfsCollectionVecInit(void *obj)
 {
+    DWORD *o = (DWORD *)obj;
     void *w = LHAlloc(4);
     if (w != 0)
-        *(void **)w = slot;
-    *(void **)slot = w;                       // slot[0] = wrapper
-    BYTE *n = (BYTE *)LHAlloc(24);            // the 24-byte sentinel node
-    DWORD *o = (DWORD *)slot;
-    o[6] = (DWORD)n;                          // slot[6] = node (+0x18)
+        *(void **)w = obj;
+    o[0] = (DWORD)w;                            // [0] = the wrapper block
+    BYTE *n = (BYTE *)LHAlloc(24);              // the 24-byte sentinel node
+    o[6] = (DWORD)n;                            // [6] (+0x18) = the node
     if (n != 0)
     {
-        memset(n, 0, 24);
-        n[20] = 1;
-        n[21] = 1;
-        ((DWORD *)n)[0] = (DWORD)n;           // node[0] = node (self)
-        ((DWORD *)n)[1] = (DWORD)n;           // node[1] = node (self)
-        ((DWORD *)n)[2] = (DWORD)n;           // node[2] = node (self)
+        ((DWORD *)n)[0] = 0;                    // +0x00 link
+        ((DWORD *)n)[1] = 0;                    // +0x04 link
+        ((DWORD *)n)[2] = 0;                    // +0x08 link
+        n[20] = 1;                              // +0x14 flag
+        n[21] = 1;                              // +0x15 end-of-list flag
+        ((DWORD *)n)[0] = (DWORD)n;             // self-linked
+        ((DWORD *)n)[1] = (DWORD)n;
+        ((DWORD *)n)[2] = (DWORD)n;
     }
-    o[7] = 0;                                 // slot[7] = 0 (+0x1C)
+    o[7] = 0;                                   // [7] (+0x1C) = count 0
+    return obj;
 }
 
 
@@ -2444,7 +5824,7 @@ static void VfsCollectionVecInit(void *slot)
 // LHFree), then set the type to 7, zero the +0x14 word, and zero the payload
 // pointer's low word.  Shared by the VFS archive-collection tree nodes
 // (VfsCollectionTreeNodeDtor) and the general record-table teardown
-// (sub_5AF760 / sub_5B0330 / sub_5B0350 / sub_5B1460).
+// (RecordVectorReserve / sub_5B0330 / sub_5B0350 / sub_5B1460).
 // [NOT byte-identical] placement-dependent (relative call) and refs the
 // high-VA heap table (0x02075B24) via LHFree.
 static void ReleaseRecordRange(void *first, void *last)
@@ -3004,8 +6384,17 @@ extern void *VfsReloadFileEntry(void *collection, void **out, void *entry, void 
     if (search[1] == (DWORD)sentinel)
     {
         // Fast path -- the tree search found nothing (the empty tree).
-        // The entry's vtable[4] (thiscall) on the original path.
-        typedef void (__thiscall *EntryReloadFn)(void *self, void **arg0, void *arg1, int flag);
+        // The entry's vtable[4] on the original path.  The original dispatches
+        // it thiscall (the entry in ECX, three stack arguments); here the
+        // object goes in as the first STACK argument instead, because every
+        // vtable slot in this build is a plain stdcall free function and slot 4
+        // of a CWin32FileSystem entry is Win32FileSystemOpen, whose project
+        // form already takes the object as its first parameter -- the same form
+        // Win32FileSystemHashResolve / CLegacyMemoryFileOpen / CLegacyFileOpen /
+        // ResolveDirManifest / DataStreamingBnkExists use for the same slot.
+        // A __thiscall cast here would hand Win32FileSystemOpen the out slot as
+        // its object and shift every later argument by one.
+        typedef void (WINAPI *EntryReloadFn)(void *self, void **arg0, void *arg1, int flag);
         void **vt = F3_VT(entry);
         ((EntryReloadFn)vt[4])(entry, out, v4, 1);
         return out;
@@ -3037,7 +6426,7 @@ extern void *VfsReloadFileEntry(void *collection, void **out, void *entry, void 
         DWORD v16 = *v15;
         if (v14 >= *(DWORD *)(v16 + 16))
             F3InvalidParam();
-        typedef void (__thiscall *EntryReloadFn)(void *self, void **arg0, void *arg1, int flag);
+        typedef void (WINAPI *EntryReloadFn)(void *self, void **arg0, void *arg1, int flag);
         ((EntryReloadFn)F3_VT(entry)[4])(entry, &entry, (void *)(DWORD)v14, 1);
         if (entry != 0)
         {
@@ -3080,7 +6469,7 @@ extern void *VfsReloadFileEntry(void *collection, void **out, void *entry, void 
             DWORD v24 = *v21;
             if (v14 >= *(DWORD *)(v24 + 16))
                 F3InvalidParam();
-            typedef void (__thiscall *EntryReloadFn)(void *self, void **arg0, void *arg1, int flag);
+            typedef void (WINAPI *EntryReloadFn)(void *self, void **arg0, void *arg1, int flag);
             ((EntryReloadFn)F3_VT(entry)[4])(entry, (void **)&hash, (void *)(DWORD)v14, 1);
             if (hash != 0)
             {
@@ -3242,13 +6631,18 @@ static int FileSubsysLoadVfsConfigFile(void *fs, void *entry, void *path)
 //  from the path (sub_1813850 -> FileSubsysLoadVfsConfigFile), and unlocks
 //  it (vtable slot 2).  The original's _invalid_parameter_noinfo bounds
 //  asserts are dropped (the collection is zero-initialized and never
-//  inconsistent in this build).  Dead in this build: no entries are ever
-//  registered in g_fileSubsys, so the loop body never runs.  Six call sites
+//  inconsistent in this build).  Runs once per registered dir handle: the
+//  collection starts empty (FileSubsysCtor zeroes +0x58 / +0x5C / +0x60) and
+//  FileSubsysRegisterDir -- reached from InitFrontendData with the resolved
+//  "data" handle -- appends exactly one entry through the dir-handle vector
+//  (FileSubsysAppendDirNode -> FileSubsysVecGrow, sub_1803F80), so the loop
+//  body executes a single time with the data handle as the entry.  Six call sites
 //  in the original: RunFrontEnd ("startup.vfsconfig") and the speech / lipsync /
 //  cutscene config loaders (MountPermanentBanks 0x61C320 / sub_719DA0 /
 //  sub_9F4B50 / sub_11C4C30, the latter three still stubs).  [NOT byte-identical] placement-dependent
 //  (relative calls to __invalid_parameter_noinfo / sub_1813850 / the entry
-//  vtable dispatches).
+//  vtable dispatches, which go through F3CallVtable -- the stdcall slot
+//  dispatcher -- rather than the original's thiscall).
 extern void FileSubsysLoadVfsConfig(void *fs, void *path)
 {
     DWORD *o = (DWORD *)fs;
@@ -3266,12 +6660,29 @@ extern void FileSubsysLoadVfsConfig(void *fs, void *path)
 }
 
 
-// sub_18A9970 (0x18A9970 - 0x18A99A0) -- allocate (LHAlloc 0x54) and
-// construct the 84-byte streaming manager (VirtualFileSystemCtor, 0x18A98F0),
-// store it in *out (AddRef'd through vtable slot 1) and return out.  The
-// 0x54 size here is the raw ctor's allocation (distinct from the full-page
-// CreateStreamingManager the front-end uses so the +0x161 flag stays in the
-// allocation).
+// sub_18A9970 (0x18A9970 - 0x18A99A0) -- the streaming-manager factory: allocate
+// (LHAlloc 0x54) and construct the 84-byte streaming manager (the
+// LHVFS::CVirtualFileSystem, VirtualFileSystemCtor, 0x18A98F0), store it in
+// *out, take a reference on it through vtable slot 1 (AddRef, sub_5B23D0) and
+// return *out (the out pointer, as the original returns the slot it wrote).
+// cdecl, one pointer argument; the ctor's return value is discarded and the
+// allocation itself is the object.
+//
+//   push esi / mov esi,[esp+4+arg_0] / push 54h / call LHAlloc / add esp,4
+//   test eax,eax / jz short null / mov ecx,eax / call VirtualFileSystemCtor
+//   jmp short have / null: xor eax,eax / have: mov [esi],eax
+//   test eax,eax / jz short done / mov ecx,[eax] / mov edx,[ecx+4]
+//   push eax / call edx / done: mov eax,esi / pop esi / retn
+//
+// Two call sites: FileSubsysBuildDirNode (sub_18013D0, 0x18013FB -- dead in
+// this build, a2 is always 0) and the CRT static-initialiser thunk sub_1AA64F0
+// (which publishes the result into dword_1E2D864 next to an atexit hook).
+// InitFrontendData (0x61B2A6) reaches the same original function but takes the
+// page-sized CreateStreamingManager above instead, so the original's
+// manager+0x161 flag write stays in the allocation.
+// [NOT byte-identical] placement-dependent (the two relative E8 calls to
+// LHAlloc / VirtualFileSystemCtor and the stdcall vtable-slot-1 dispatch, which
+// goes through F3CallVtable rather than the original's inline thiscall).
 static void *CreateStreamingManager84(void **out)
 {
     void *m = LHAlloc(0x54);
@@ -3279,23 +6690,30 @@ static void *CreateStreamingManager84(void **out)
         m = VirtualFileSystemCtor(m);                       // 0x18A98F0
     *out = m;
     if (m != 0)
-        ((void (*)(void *))F3_VT(m)[1])(m);                 // vtable slot 1 (AddRef)
+        F3CallVtable(m, 1);                                 // vtable slot 1 (AddRef)
     return out;
 }
 
 
 // sub_5AF290 (0x5AF290 - 0x5AF2D7) -- re-initialise the 28-byte path
-// descriptor to the "Source" wide string (cap = 7, len = 0, buf[0] = 0, then
-// the wide-string assign + finalize, sub_435C10 / sub_436BA0).  Only used on
-// the a3 != 0 branch of FileSubsysRegisterDir (dead in this build); the wide
-// "Source" assign / finalize are remaining no-op stubs.
-static void F3DescInitSource(F3AString *desc)
+// descriptor to the source wide string (cap = 7, len = 0, buf[0] = 0, then
+// the wide-string assign (sub_435C10, F3WStringAssign) + the normalize
+// finalize (sub_436BA0, F3WStringNormalize)).  The original is thiscall +
+// retn 4 (the descriptor in ECX, the source on the stack); declared as a
+// plain two-arg free function per the project convention.  Two call sites:
+// Win32FileSystemBuildRootPath (sub_5AF470, the CWD + "\\" descriptor) and
+// the a3 != 0 branch of FileSubsysRegisterDir (dead in this build; the
+// original passes the empty wide string at word_1BDFD50).
+// [NOT byte-identical] placement-dependent (the relative E8 calls + the
+// high-VA string globals).
+static void F3DescInitSource(void *desc, const wchar_t *source)
 {
-    desc->d0 = 0;
-    desc->u.buf[0] = 0;
-    desc->len = 0;
-    desc->cap = 7;
-    // sub_435C10(desc, L"Source", L"Source", wcslen) + sub_436BA0(desc).
+    F3WString28 *s = (F3WString28 *)desc;
+    s->cap = 7;
+    s->pad0 = 0;
+    s->sso[0] = 0;
+    F3WStringAssign((F3WString *)s, source, (unsigned int)wcslen(source));
+    F3WStringNormalize((F3WString *)s);
 }
 
 
@@ -3313,9 +6731,9 @@ static void *FileSubsysBuildDirNode(void **out, void *a2, void *a3)
         return out;
     if (a3 == 0)
     {
-        ((void (*)(void *))F3_VT(a2)[1])(a2);               // vtable slot 1 (AddRef)
+        ((void (WINAPI *)(void *))F3_VT(a2)[1])(a2);               // vtable slot 1 (AddRef)
         if (*out != 0)
-            ((void (*)(void *))F3_VT(*out)[2])(*out);       // release old (dead)
+            ((void (WINAPI *)(void *))F3_VT(*out)[2])(*out);       // release old (dead)
         *out = a2;
         return out;
     }
@@ -3332,25 +6750,292 @@ static void *FileSubsysBuildDirNode(void **out, void *a2, void *a3)
         F3_VT(mgr)[10])(mgr, a3, &desc, 2, 1);
     if (desc.cap >= 8)
         LHFree((void *)desc.u.ptr);
-    ((void (*)(void *))F3_VT(mgr)[1])(mgr);                 // vtable slot 1 (AddRef)
+    ((void (WINAPI *)(void *))F3_VT(mgr)[1])(mgr);                 // vtable slot 1 (AddRef)
     if (*out != 0)
-        ((void (*)(void *))F3_VT(*out)[2])(*out);           // release old (dead)
+        ((void (WINAPI *)(void *))F3_VT(*out)[2])(*out);           // release old (dead)
     *out = mgr;
-    ((void (*)(void *))F3_VT(mgr)[2])(mgr);                 // vtable slot 2 (Release)
+    ((void (WINAPI *)(void *))F3_VT(mgr)[2])(mgr);                 // vtable slot 2 (Release)
     return out;
 }
 
 
-// sub_1803F80 (0x1803F80 - 0x180402F) -- grow the file-subsystem dir-handle
-// vector and append the new handle (the std::vector grow path, the sub_18039B0
-// insert underneath).  The vector at obj+0x4C is empty in this build (its begin
-// / end / capacity-end words all image-initialize to 0), so the append always
-// takes this grow path; it is only ever reached when the archive framework
-// lands, so it is left as a safe no-op stub.
-static void FileSubsysVecGrow(void *vec, void *out8, void *wrapper,
-                              void *end, void **value)
+// ---- the 4-byte-element dir-handle vector at obj+0x4C.  Its three live words
+//  are at +0x58 / +0x5C / +0x60 of the file-subsystem object (begin / end /
+//  capacity end, all zeroed by FileSubsysCtor, sub_1801A30) and the +0x4C word
+//  is a 4-byte LHAlloc'd cell pointing back at +0x4C itself (the allocator side
+//  of the growth path).  The original is a std::vector family over refcounted
+//  handles (AddRef = vtable slot 1, Release = vtable slot 2); the pieces the
+//  append path needs are modelled here -- sub_18020E0 = LHAlloc(4 * n) with the
+//  0xFFFFFFFF / n < 4 bad_alloc guard, sub_1802C20 = copy-construct a range
+//  with an AddRef per element, sub_1802860 = assign a range (AddRef the new
+//  element, Release the old one), sub_1803150 (over sub_1802E50) = fill n slots
+//  with one value, sub_1802D80 (over sub_1802600) = the backwards half of an
+//  overlapping shift, sub_1803940 = a `retn 0Ch` forwarder to sub_1802C20 and
+//  sub_1803250 = the "vector<T> too long" length_error throw.  The rest of the
+//  family (sub_18023D7 / sub_1802B60 / sub_1802EB2 / sub_1803061 / sub_1803432
+//  / sub_18038B4 / sub_1803BB9 ...) stays out of scope.
+
+// sub_18020E0 (0x18020E0 - 0x180214D) -- allocate `count` 4-byte vector slots:
+// LHAlloc(4 * count).  A zero count allocates nothing; a count over 0x3FFFFFFF
+// (0xFFFFFFFF / count < 4) throws the stdext::bad_alloc record through the
+// exception hook (dword_1DDCFC8) and std::_Throw.  The second stack argument
+// (always 0 at both call sites) is unused.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+//  the bad_alloc record writer / std::_Throw) and refs the high-VA exception
+//  hook dword_1DDCFC8.
+static void *FileSubsysVecAlloc(unsigned int count)
 {
-    (void)vec; (void)out8; (void)wrapper; (void)end; (void)value;
+    if (count != 0 && (0xFFFFFFFFu / count) < 4u)
+        throw std::bad_alloc();                 // the original's stdext::bad_alloc + std::_Throw
+    return LHAlloc(4u * count);
+}
+
+// sub_1802C20 (0x1802C20 - 0x1802C5D) -- copy-construct [src, srcEnd) into dst:
+// shallow-copy every element and AddRef it through vtable slot 1.  Returns the
+// advanced destination (dst + 4 * element count); an empty range returns dst.
+static void *FileSubsysVecCopyRange(void *dst, void *src, void *srcEnd)
+{
+    void **d = (void **)dst;
+    void *const *s = (void *const *)src;
+    void *const *e = (void *const *)srcEnd;
+    while (s != e)
+    {
+        void *h = *s;
+        *d = h;
+        if (h != 0)
+            ((void (WINAPI *)(void *))F3_VT(h)[1])(h);        // vtable slot 1 (AddRef)
+        s++;
+        d++;
+    }
+    return d;
+}
+
+// sub_1802860 (0x1802860 - 0x180289D) -- assign every slot in [dst, dstEnd) the
+// element behind `value`: AddRef the new element (vtable slot 1), Release the
+// element the slot holds (vtable slot 2), then store.  The source is re-read
+// per slot, exactly as the original does.  An empty range does nothing.
+static void FileSubsysVecAssignRange(void *dst, void *dstEnd, void **value)
+{
+    void **d = (void **)dst;
+    void *const *e = (void *const *)dstEnd;
+    while (d != e)
+    {
+        void *h = *value;
+        if (h != 0)
+            ((void (WINAPI *)(void *))F3_VT(h)[1])(h);        // vtable slot 1 (AddRef)
+        void *old = *d;
+        if (old != 0)
+            ((void (WINAPI *)(void *))F3_VT(old)[2])(old);    // vtable slot 2 (Release)
+        *d = h;
+        d++;
+    }
+}
+
+// sub_1803150 (0x1803150 - 0x1803185, thiscall + `retn 0Ch`) -- fill `count`
+// slots at dst with the element behind `value` (the sub_1802E50 core: store it
+// and AddRef it, once per slot) and return dst + 4 * count.
+static void *FileSubsysVecFill(void *dst, unsigned int count, void **value)
+{
+    void **p = (void **)dst;
+    unsigned int i = count;
+    while (i != 0)
+    {
+        void *h = *value;
+        *p = h;
+        if (h != 0)
+            ((void (WINAPI *)(void *))F3_VT(h)[1])(h);        // vtable slot 1 (AddRef)
+        p++;
+        i--;
+    }
+    return p;
+}
+
+// sub_1802D80 (0x1802D80 - 0x1802DC9, `retn`) -- the backwards half of an
+// overlapping shift (the sub_1802600 core): copy [src, srcEnd) into the region
+// ENDING at dst, walking backwards, so a right-shifting move does not clobber
+// itself -- AddRef the source element, Release the destination entry, store.
+// Returns the start of the destination region (dst - 4 * element count); the
+// original's only caller (FileSubsysVecInsert) discards it.  An empty range is
+// a no-op (the original tests src == srcEnd before the do / while).
+static void *FileSubsysVecMoveRangeBack(void *dst, void *src, void *srcEnd)
+{
+    void *const *s = (void *const *)srcEnd;
+    void *const *e = (void *const *)src;
+    void **d = (void **)dst;
+    if (s == e)
+        return d;
+    do
+    {
+        s--;
+        d--;
+        void *h = *s;
+        if (h != 0)
+            ((void (WINAPI *)(void *))F3_VT(h)[1])(h);        // vtable slot 1 (AddRef)
+        void *old = *d;
+        if (old != 0)
+            ((void (WINAPI *)(void *))F3_VT(old)[2])(old);    // vtable slot 2 (Release)
+        *d = h;
+    } while (s != e);
+    return d;
+}
+
+// sub_1803250 (0x1803250 - 0x18032D8) -- the vector's "too long" trap: build the
+// stdext::logic_error / length_error record ("vector<T> too long" over the
+// "unknown" source name) through the exception hook (dword_1DDCFC8) and
+// std::_Throw.  Never returns in practice.
+static void FileSubsysVecTooLong(void)
+{
+    throw std::length_error("vector<T> too long");
+}
+
+// FileSubsysVecInsert (sub_18039B0, 0x18039B0 - 0x1803BD6) -- the dir-handle
+// vector's insert: place `count` copies of the element behind `value` at element
+// position `pos`, growing the buffer when the capacity is short.  thiscall +
+// `retn 10h` (the vector base in ECX, the allocator cell / position / count /
+// value slot on the stack); the allocator cell argument is unused by the body.
+// A zero count is a no-op, and size + count over 0x3FFFFFFF traps through
+// FileSubsysVecTooLong.
+//  Fits branch (capacity >= size + count -- no reallocation).  When the tail
+//  from `pos` is at least `count` elements long the shift runs right through
+//  both halves (forward-copy [end - 4*count, end) past the end, then reverse-
+//  copy [pos, end - 4*count) over it); otherwise the whole tail is copied
+//  forward to pos + 4*count and the gap between the old end and there is filled
+//  with the value.  Either way the new slots are then assigned the value and
+//  the extra AddRef the insert took on it is dropped.
+//  Grow branch: the new capacity is cap + cap / 2 (floored at size + count, and
+//  0 -- hence size + count -- when cap + cap / 2 overflows), allocated through
+//  FileSubsysVecAlloc; the insertion slots are filled first, both halves of the
+//  live range are copied around them, the old elements are released through
+//  FileSubsysReleaseRange (sub_18030E0) and the old buffer LHFree'd, and
+//  begin / end / capacity end are re-pointed at the new block.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  FileSubsysVecTooLong / FileSubsysVecAlloc / FileSubsysVecFill /
+//  FileSubsysVecCopyRange / FileSubsysVecAssignRange / FileSubsysVecMoveRangeBack
+//  / FileSubsysReleaseRange / LHFree, plus the indirect vtable dispatches).
+static void FileSubsysVecInsert(void *vec, void *alloc, void *pos,
+                                unsigned int count, void **value)
+{
+    (void)alloc;                                        // the allocator cell (unused)
+    DWORD *v = (DWORD *)vec;
+    if (count == 0)
+        return;
+    void *first = (void *)v[0x0C / 4];
+    void *last  = (void *)v[0x10 / 4];
+    unsigned int cap  = (first != 0)
+        ? (unsigned int)(((char *)v[0x14 / 4] - (char *)first) >> 2) : 0;
+    unsigned int size = (unsigned int)(((char *)last - (char *)first) >> 2);
+    if (0x3FFFFFFFu - size < count)
+    {
+        FileSubsysVecTooLong();                         // sub_1803250 (throws)
+        return;
+    }
+    unsigned int newSize = size + count;
+    if (cap >= newSize)
+    {
+        if ((unsigned int)(((char *)last - (char *)pos) >> 2) >= count)
+        {
+            // right shift in two halves: the tail first, then the head backwards
+            void *h = *value;
+            if (h != 0)
+                ((void (WINAPI *)(void *))F3_VT(h)[1])(h);    // vtable slot 1 (AddRef)
+            char *split = (char *)last - 4 * count;
+            v[0x10 / 4] = (DWORD)FileSubsysVecCopyRange(split, last, last);
+            FileSubsysVecMoveRangeBack(pos, split, last);     // sub_1802D80
+            FileSubsysVecAssignRange(pos, (char *)pos + 4 * count, value);  // sub_1802860
+            if (*value != 0)
+                ((void (WINAPI *)(void *))F3_VT(*value)[2])(*value);   // vtable slot 2 (Release)
+        }
+        else
+        {
+            // the tail cannot overlap itself: copy it forward, fill the gap
+            void *h = *value;
+            if (h != 0)
+                ((void (WINAPI *)(void *))F3_VT(h)[1])(h);    // vtable slot 1 (AddRef)
+            FileSubsysVecCopyRange((char *)pos + 4 * count, pos, last);   // sub_1803940
+            FileSubsysVecFill(last,                                       // sub_1803150
+                count - (unsigned int)(((char *)last - (char *)pos) >> 2), value);
+            v[0x10 / 4] += 4 * count;
+            FileSubsysVecAssignRange(pos, (char *)v[0x10 / 4] - 4 * count, value);   // sub_1802860
+            if (h != 0)
+                ((void (WINAPI *)(void *))F3_VT(h)[2])(h);    // vtable slot 2 (Release)
+        }
+        return;
+    }
+    unsigned int newCap;
+    if (0x3FFFFFFFu - (cap >> 1) >= cap)
+        newCap = cap + (cap >> 1);
+    else
+        newCap = 0;                       // the overflow path floors to 0, then to newSize
+    if (newCap < newSize)
+        newCap = newSize;
+    char *base = (char *)FileSubsysVecAlloc(newCap);           // sub_18020E0
+    unsigned int index = (unsigned int)(((char *)pos - (char *)first) >> 2);
+    FileSubsysVecFill(base + 4 * index, count, value);         // sub_1803150
+    FileSubsysVecCopyRange(base, first, pos);                  // sub_1802C20
+    FileSubsysVecCopyRange(base + 4 * (index + count), pos, last);
+    if (first != 0)
+    {
+        FileSubsysReleaseRange(first, last);                 // sub_18030E0
+        LHFree(first);
+    }
+    v[0x0C / 4] = (DWORD)base;
+    v[0x14 / 4] = (DWORD)(base + 4 * newCap);
+    v[0x10 / 4] = (DWORD)(base + 4 * newSize);
+}
+
+
+// FileSubsysVecGrow (sub_1803F80, 0x1803F80 - 0x180402F) -- append one dir
+// handle through the file-subsystem's +0x4C vector and hand the caller the
+// {owner cell, cursor} pair.  thiscall + `retn 10h`: ECX = the vector base, and
+// on the stack the 8-byte cursor out slot, the +0x4C allocator cell, the
+// position and the value slot.  The index is only counted when the vector is
+// non-empty (a non-zero (end - begin) & ~3 size): then begin <= end and the
+// allocator cell must be the vector's own +0x4C word (both `__invalid_parameter
+// _noinfo` traps), and the index is (pos - begin) >> 2; an empty vector takes
+// index 0 with no checks at all.
+//  The append itself is FileSubsysVecInsert of exactly ONE element at `pos`
+//  (the caller always passes the vector's own end pointer).  Afterwards the
+//  cursor is the new end plus 4 * index and must fall inside the owner's
+//  [begin, end] range -- read back through the +0x4C cell, whose word points at
+//  the vector itself -- or the two further `__invalid_parameter_noinfo` traps
+//  fire (the new end past capacity end, a null owner cell, a cursor outside the
+//  owner's range).  The pair is written to the out slot and returned; its only
+//  caller (FileSubsysAppendDirNode) drops it into an 8-byte stack temp.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  __invalid_parameter_noinfo -- modelled as the F3InvalidParam no-op -- and to
+//  FileSubsysVecInsert).
+static void **FileSubsysVecGrow(void *vec, void **out, void *alloc,
+                               void *pos, void **value)
+{
+    DWORD *v = (DWORD *)vec;
+    void *first = (void *)v[0x0C / 4];
+    unsigned int index = 0;
+    if (((unsigned int)((char *)v[0x10 / 4] - (char *)first) & 0xFFFFFFFCu) != 0)
+    {
+        if (first > (void *)v[0x10 / 4])
+            F3InvalidParam();
+        if (alloc == 0 || alloc != *(void **)vec)
+            F3InvalidParam();
+        index = (unsigned int)(((char *)pos - (char *)first) >> 2);
+    }
+    FileSubsysVecInsert(vec, alloc, pos, 1, value);
+    void *last = (void *)v[0x10 / 4];
+    if (last > (void *)v[0x14 / 4])
+        F3InvalidParam();                                 // the new end past capacity end
+    void *owner = *(void **)vec;
+    if (owner == 0)
+        F3InvalidParam();
+    void *bound = (owner != 0) ? *(void **)owner : 0;     // the original's null-path trap read
+    char *cursor = (char *)last + 4 * index;
+    if (bound != 0)
+    {
+        if (cursor > (char *)((DWORD *)bound)[0x10 / 4] ||
+            cursor < (char *)((DWORD *)bound)[0x0C / 4])
+            F3InvalidParam();
+    }
+    out[1] = cursor;
+    out[0] = owner;
+    return out;
 }
 
 
@@ -3359,8 +7044,9 @@ static void FileSubsysVecGrow(void *vec, void *out8, void *wrapper,
 // (+0x0C) / end (+0x10) / capacity-end (+0x14): when the current element count
 // (end - begin) >> 2 is within capacity, copy *value into the next slot and
 // AddRef it through vtable slot 1, then advance end; otherwise take the grow
-// path (sub_1803F80, a no-op stub in this build).  Shared by four file
-// subsystem registration methods.
+// path (FileSubsysVecGrow, sub_1803F80), whose {owner cell, cursor} pair the
+// original writes to an uninitialized 8-byte stack slot it never reads.  Shared
+// by four file subsystem registration methods.
 static void FileSubsysAppendDirNode(void *vec, void **value)
 {
     DWORD *v = (DWORD *)vec;
@@ -3368,7 +7054,10 @@ static void FileSubsysAppendDirNode(void *vec, void **value)
     DWORD capacity = (begin != 0) ? ((v[0x14 / 4] - begin) >> 2) : 0;
     DWORD end = v[0x10 / 4];
     if ((int)((end - begin) >> 2) >= (int)capacity)
-        FileSubsysVecGrow(vec, 0, (void *)v[0], (void *)end, value);
+    {
+        void *cursor[2];                      // the original's dead stack temp
+        FileSubsysVecGrow(vec, cursor, (void *)v[0], (void *)end, value);
+    }
     else
     {
         if (end != 0)
@@ -3376,7 +7065,7 @@ static void FileSubsysAppendDirNode(void *vec, void **value)
             void *h = *value;
             *(void **)end = h;
             if (h != 0)
-                ((void (*)(void *))F3_VT(h)[1])(h);        // vtable slot 1 (AddRef)
+                ((void (WINAPI *)(void *))F3_VT(h)[1])(h);        // vtable slot 1 (AddRef)
         }
         end += 4;
         v[0x10 / 4] = end;
@@ -3386,15 +7075,18 @@ static void FileSubsysAppendDirNode(void *vec, void **value)
 
 // sub_1801890 (0x1801890 - 0x1801990) -- register archiveHandle as the file
 // subsystem's current directory (thiscall + retn 8; obj in ECX, the two handles
-// on the stack).  a2 (the "data" archive handle) is 0 in this build, so the
-// body is skipped (the original's `test ebx,ebx; jz` straight to the epilogue).
-//  Faithful body: resolve a2's path through the +0x88 provider (vtable slot 10)
-// freeing the descriptor's heap buffer when capacity >= 8, unregister the old
-// dir (slot 11 on the provider), and -- when a3 is set -- re-init the descriptor
-// to the "Source" wide string (sub_5AF290), register a3 (slot 10, flag 3),
-// AddRef a3 and Release the old dir handle; store a3 at +0x84, build the
-// combined dir node (sub_18013D0), append it to the +0x4C dir-handle vector
-// (sub_18041D0), and Release the combined node.
+// on the stack).  Faithful body: resolve a2's path through the +0x88 provider
+// (vtable slot 10) freeing the descriptor's heap buffer when capacity >= 8,
+// unregister the old dir (slot 11 on the provider), and -- when a3 is set --
+// re-init the descriptor to the "Source" wide string (sub_5AF290), register
+// a3 (slot 10, flag 3), AddRef a3 and Release the old dir handle; store a3 at
+// +0x84, build the combined dir node (sub_18013D0), append it to the +0x4C
+// dir-handle vector (sub_18041D0), and Release the combined node.  The
+// original dispatches the +0x88 provider unguarded (the archive-manager slot
+// dword_1E2D864 is always populated once the framework runs); in this build
+// the slot is still null (the archive framework is stubbed), so the three
+// provider dispatches carry a `provider != 0` guard -- identical behaviour
+// once the framework lands, no fault while it does not.
 //  [NOT byte-identical] placement-dependent (relative calls to LHFree /
 //  sub_5AF290 / sub_18013D0 / sub_18041D0) and refs the high-VA "Source" wide
 //  string (word_1BDFD50, 0x01BDFD50).
@@ -3405,30 +7097,32 @@ static void FileSubsysRegisterDir(void *obj, void *a2, void *a3)
     void *provider = *(void **)((char *)obj + 0x88);
     F3AString desc;
     desc.d0 = 0; desc.u.buf[0] = 0; desc.len = 0; desc.cap = 7;
-    ((void (__thiscall *)(void *, void *, F3AString *, int, int))
-        F3_VT(provider)[10])(provider, a2, &desc, 2, 1);
+    if (provider != 0)
+        ((void (__thiscall *)(void *, void *, F3AString *, int, int))
+            F3_VT(provider)[10])(provider, a2, &desc, 2, 1);
     if (desc.cap >= 8)
         LHFree((void *)desc.u.ptr);
     void *oldDir = *(void **)((char *)obj + 0x84);
-    if (oldDir != 0)
+    if (oldDir != 0 && provider != 0)
         ((void (__thiscall *)(void *, void *))F3_VT(provider)[11])(provider, oldDir);
     if (a3 != 0)
     {
-        F3DescInitSource(&desc);                            // sub_5AF290
-        ((void (__thiscall *)(void *, void *, F3AString *, int, int))
-            F3_VT(provider)[10])(provider, a3, &desc, 3, 1);
+        F3DescInitSource(&desc, L"");                       // sub_5AF290 (the empty wide string at word_1BDFD50)
+        if (provider != 0)
+            ((void (__thiscall *)(void *, void *, F3AString *, int, int))
+                F3_VT(provider)[10])(provider, a3, &desc, 3, 1);
         if (desc.cap >= 8)
             LHFree((void *)desc.u.ptr);
-        ((void (*)(void *))F3_VT(a3)[1])(a3);               // vtable slot 1 (AddRef)
+        ((void (WINAPI *)(void *))F3_VT(a3)[1])(a3);               // vtable slot 1 (AddRef)
     }
     if (oldDir != 0)
-        ((void (*)(void *))F3_VT(oldDir)[2])(oldDir);       // vtable slot 2 (Release)
+        ((void (WINAPI *)(void *))F3_VT(oldDir)[2])(oldDir);       // vtable slot 2 (Release)
     *(void **)((char *)obj + 0x84) = a3;
     void *node = a2;
     FileSubsysBuildDirNode(&node, a2, a3);                  // sub_18013D0
     FileSubsysAppendDirNode((char *)obj + 0x4C, &node);     // sub_18041D0
     if (node != 0)
-        ((void (*)(void *))F3_VT(node)[2])(node);           // vtable slot 2 (Release)
+        ((void (WINAPI *)(void *))F3_VT(node)[2])(node);           // vtable slot 2 (Release)
 }
 
 
@@ -3488,9 +7182,9 @@ long LegacyFileDtor(void *obj)
 {
     DWORD *b = (DWORD *)obj;
     if (b[3] != 0 && F3_VT((void *)b[3]) != 0)
-        ((void (*)(void *))F3_VT((void *)b[3])[2])((void *)b[3]);
+        ((void (WINAPI *)(void *))F3_VT((void *)b[3])[2])((void *)b[3]);
     if (b[2] != 0 && F3_VT((void *)b[2]) != 0)
-        ((void (*)(void *))F3_VT((void *)b[2])[2])((void *)b[2]);
+        ((void (WINAPI *)(void *))F3_VT((void *)b[2])[2])((void *)b[2]);
     long r = ReleaseSharedSlot((F3SharedBuffer **)&b[1]);
     b[0] = (DWORD)g_CAFileVtable;
     return r;
@@ -3498,8 +7192,11 @@ long LegacyFileDtor(void *obj)
 
 
 // sub_61AFA0: does data/streaming.bnk exist in the "data" archive? (Builds
-// the "streaming.bnk" + "data" path strings, resolves the path, and queries
-// the handle's vtable slot 4.)
+// the "streaming.bnk" + "data" path strings, builds the wrapper with
+// CreateFileSystemFromPath over the "data" root, dispatches the wrapper's
+// vt[4] open -- (wrapper, &outSlot, &bnkPath, mode 1), 0x61B003-0x61B015 --
+// and exists = (outSlot != 0); the wrapper and the resolved IFile are then
+// released through their vt[2].)
 static int DataStreamingBnkExists(void)
 {
     F3WString bnk, dir;
@@ -3508,17 +7205,17 @@ static int DataStreamingBnkExists(void)
     F3WStringAssign(&dir, L"data", 4);
     F3WStringNormalize(&dir);
     void *handle = 0;
-    ResolveArchivePath(&handle, &dir, 0, 0);
+    CreateFileSystemFromPath(&handle, &dir, 0, 0);
     F3WStringClear(&dir);
-    int exists = 0;
     void *result = 0;
     if (handle != 0 && F3_VT(handle) != 0)
-        ((void (*)(void *, void *, int *, int))F3_VT(handle)[4])(handle, &result, &exists, 1);
+        ((void (__stdcall *)(void *, void **, const F3WString *, int))
+            F3_VT(handle)[4])(handle, &result, &bnk, 1);
     if (handle != 0 && F3_VT(handle) != 0)
-        ((void (*)(void *))F3_VT(handle)[2])(handle);
+        ((void (WINAPI *)(void *))F3_VT(handle)[2])(handle);
     int r = (result != 0);
     if (result != 0)
-        ((void (*)(void *))F3_VT(result)[2])(result);
+        ((void (WINAPI *)(void *))F3_VT(result)[2])(result);
     F3WStringClear(&bnk);
     return r;
 }
@@ -3551,8 +7248,8 @@ static int DataStreamingBnkExists(void)
 //  - resolves the "data" directory (re-resolving it through dir.manifest
 //    when streaming.bnk is present but not fakeDVD, and skipping the
 //    archive registration when streaming.bnk is absent and not fakeDVD),
-//    creates the 84-byte streaming manager, and registers the archive with
-//    the four caller registers.
+//    creates the 84-byte streaming manager and registers the resolved data
+//    archive with it (LHVFS::CVirtualFileSystem::AddArchive, vtable slot 10).
 //  - registers the "language" data set, the two Bink banks (levels.bnk /
 //    streaming.bnk) and the "language\\en-uk\\text\\book.babel" text book.
 //  - hands the archive handle to the global file subsystem, builds the
@@ -3566,11 +7263,15 @@ static int DataStreamingBnkExists(void)
 // ============================================================
 extern long InitFrontendData(void *obj, int regB, int regP, int regD, int regS)
 {
+    // regB / regP / regD / regS are the caller's live registers at the
+    // AddArchive call site (the original stores EDI / EBP into its frame
+    // there); they are not arguments of any callee here.
     (void)obj;
+    (void)regB; (void)regP; (void)regD; (void)regS;
 
     // ---- the original's 0x74-byte stack frame (selected slots) ----
     F3SharedBuffer *exeDir   = 0;          // the exe-directory string slot
-    F3SharedBuffer *cwdSlot  = 0;          // the current-directory slot
+    void           *device   = 0;          // the global CWin32Device singleton
     F3SharedBuffer *archive  = 0;          // the archive manager slot
     F3WString       dataPath = { 0 };      // the 36-byte "data" path slot
     F3WString       langSet  = { 0 };      // the 36-byte "language" name slot
@@ -3598,9 +7299,9 @@ extern long InitFrontendData(void *obj, int regB, int regP, int regD, int regS)
         g_byte_1DBD02A = 1;
 
     // 3. Error handlers + the data region + the global slots.
-    GetCurrentDirSlot(&cwdSlot);
-    RegisterFrontendErrorHandler(cwdSlot, 1, FrontendFatalErrorNoop);
-    RegisterFrontendErrorHandler(cwdSlot, 0, FrontendLogError);
+    GetWin32DeviceSlot(&device);            // sub_18C4270 (the device singleton)
+    RegisterFrontendErrorHandler(device, 1, FrontendFatalErrorNoop);
+    RegisterFrontendErrorHandler(device, 0, FrontendLogError);
     ReserveDataRegion(0x20000);
     GetArchiveSlot(&archive);
 
@@ -3608,7 +7309,9 @@ extern long InitFrontendData(void *obj, int regB, int regP, int regD, int regS)
     F3WStringReset(&dataPath);
     F3WStringAssign(&dataPath, L"data", 4);
     F3WStringNormalize(&dataPath);
-    dataHandle = (F3SharedBuffer *)ResolveArchivePath(&dataHandle, &dataPath, 0, 0);
+    // The wrapper lands directly in dataHandle through the out slot (the
+    // original's var_2C); the returned out pointer is unused here (0x61B184).
+    CreateFileSystemFromPath((void **)&dataHandle, &dataPath, 0, 0);
     F3WStringClear(&dataPath);
 
     if (bnkExists == 0)
@@ -3624,12 +7327,19 @@ extern long InitFrontendData(void *obj, int regB, int regP, int regD, int regS)
     {
         F3WStringClear(&langSet);
         F3WStringFromAnsi(&langSet, "dir.manifest");    // sub_4358A0
-        tmpHandle = (F3SharedBuffer *)ResolveDirManifest(&tmpHandle, dataHandle, &langSet);
+        // sub_180A240 writes the resolved handle into the out slot (tmpHandle)
+        // and returns the out slot itself (unused, as in the original); the
+        // original then AddRefs the result, releases the old data handle, moves
+        // the result in, and drops the out slot's own reference -- net: the
+        // data handle ends owning a single reference.
+        ResolveDirManifest((void **)&tmpHandle, dataHandle, &langSet);
         if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
-            ((void (*)(void *))F3_VT(tmpHandle)[1])(tmpHandle);
+            ((void (WINAPI *)(void *))F3_VT(tmpHandle)[1])(tmpHandle);
         if (dataHandle != 0 && F3_VT(dataHandle) != 0)
-            ((void (*)(void *))F3_VT(dataHandle)[2])(dataHandle);
+            ((void (WINAPI *)(void *))F3_VT(dataHandle)[2])(dataHandle);
         dataHandle = tmpHandle;
+        if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
+            ((void (WINAPI *)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
         tmpHandle  = 0;
         F3WStringClear(&langSet);
     }
@@ -3641,22 +7351,31 @@ registerData:
         F3WStringReset(&dataPath);
         F3WStringAssign(&dataPath, L"data", 4);
         F3WStringNormalize(&dataPath);
-        tmpHandle = (F3SharedBuffer *)ResolveArchivePath(&tmpHandle, &dataPath, 0, 0);
+        CreateFileSystemFromPath((void **)&tmpHandle, &dataPath, 0, 0);
         if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
-            ((void (*)(void *))F3_VT(tmpHandle)[1])(tmpHandle);
+            ((void (WINAPI *)(void *))F3_VT(tmpHandle)[1])(tmpHandle);
         if (dataHandle != 0 && F3_VT(dataHandle) != 0)
-            ((void (*)(void *))F3_VT(dataHandle)[2])(dataHandle);
+            ((void (WINAPI *)(void *))F3_VT(dataHandle)[2])(dataHandle);
         dataHandle = tmpHandle;
+        // the original's post-move drop of the out slot's own reference
+        // (0x61B1FF - 0x61B20D): the AddRef above is what keeps the handle.
+        if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
+            ((void (WINAPI *)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
         tmpHandle  = 0;
         F3WStringClear(&dataPath);
     }
 
 afterArchive:
-    // 5. The streaming manager + the archive registration (the four caller
-    //    registers thread through as the method's trailing args).
+    // 5. The streaming manager + the archive registration.  The original
+    //    dispatches LHVFS::CVirtualFileSystem::AddArchive (sub_18AA190)
+    //    through the fresh manager's vtable slot 10 (0x61B2CE: `mov eax,
+    //    [ecx] / mov eax,[eax+28h] / call eax`) with exactly four stack
+    //    arguments (0x61B2B4-0x61B2D4: the data handle, &dataPath, 2, 1);
+    //    EDI / EBP are only saved into the frame there, so they are not
+    //    arguments.
     CreateStreamingManager(&streamMgr);
-    StreamingMgrAddArchive(streamMgr, dataHandle, &dataPath, 2, 1,
-                           regD, regS, regB, regP);
+    if (streamMgr != 0)
+        VirtualFileSystemAddArchive(streamMgr, dataHandle, &dataPath, 2, 1);
     F3WStringClear(&bookPath);
 
     // 6. The "language" name + the "data\\language" set registration.
@@ -3665,28 +7384,29 @@ afterArchive:
     F3WStringReset(&langPath);
     F3WStringAssign(&langPath, L"data\\language", 13);
     F3WStringNormalize(&langPath);
-    tmpHandle = (F3SharedBuffer *)ResolveArchivePath(&tmpHandle, &langPath, 0, 0);
-    DataFileRegisterEntry(fileBlock, (tmpHandle != 0) ? (void *)tmpHandle->data : 0,
-                          &langSet.u, 2, 1);
+    CreateFileSystemFromPath((void **)&tmpHandle, &langPath, 0, 0);
+    // the original passes the resolved wrapper itself (0x61B347: `push eax`
+    // with eax = *out) as the register-entry handle
+    DataFileRegisterEntry(fileBlock, (void *)tmpHandle, &langSet.u, 2, 1);
     if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
-        ((void (*)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
+        ((void (WINAPI *)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
     F3WStringClear(&langSet);
 
     // 7. The two Bink banks (levels.bnk, then streaming.bnk).
     F3WStringAssign(&bookPath, L"levels.bnk", 10);
-    tmpHandle = (F3SharedBuffer *)LookupBnk(&tmpHandle, cwdSlot, &bookPath, 0);
+    tmpHandle = (F3SharedBuffer *)LookupBnk(&tmpHandle, device, &bookPath, 0);
     DataFileRegisterEntry(fileBlock, (tmpHandle != 0) ? (void *)tmpHandle->data : 0,
                           &bookPath, 2, 1);
     if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
-        ((void (*)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
+        ((void (WINAPI *)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
     F3WStringClear(&bookPath);
 
     F3WStringAssign(&bookPath, L"streaming.bnk", 13);
-    tmpHandle = (F3SharedBuffer *)LookupBnk(&tmpHandle, cwdSlot, &bookPath, 0);
+    tmpHandle = (F3SharedBuffer *)LookupBnk(&tmpHandle, device, &bookPath, 0);
     DataFileRegisterEntry(fileBlock, (tmpHandle != 0) ? (void *)tmpHandle->data : 0,
                           &bookPath, 2, 0);
     if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
-        ((void (*)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
+        ((void (WINAPI *)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
     F3WStringClear(&bookPath);
 
     // 8. The babel text book + the manager flag byte (the original writes
@@ -3695,7 +7415,7 @@ afterArchive:
     F3WStringFromAnsi(&bookPath, "language\\en-uk\\text\\book.babel");  // sub_4358A0
     if (streamMgr != 0)
         ((char *)streamMgr)[0x161] = 1;
-    ArchiveMgrAddPath(archive, &cwdSlot, &bookPath, &langSet.u, 1);
+    ArchiveMgrAddPath(archive, &device, &bookPath, &langSet.u, 1);
     int bookPtrWasSet = (bookPath.u.ptr != 0);
     F3WStringClear(&bookPath);
     if (streamMgr != 0 && !bookPtrWasSet)
@@ -3703,13 +7423,13 @@ afterArchive:
 
     // The manager / handle releases (the original's order).
     if (streamMgr != 0 && F3_VT(streamMgr) != 0)
-        ((void (*)(void *))F3_VT(streamMgr)[1])(streamMgr);
+        ((void (WINAPI *)(void *))F3_VT(streamMgr)[1])(streamMgr);
     if (dataHandle != 0 && F3_VT(dataHandle) != 0)
-        ((void (*)(void *))F3_VT(dataHandle)[2])(dataHandle);
+        ((void (WINAPI *)(void *))F3_VT(dataHandle)[2])(dataHandle);
     if (fileBlock[0] != 0 && F3_VT((void *)fileBlock[0]) != 0)
-        ((void (*)(void *))F3_VT((void *)fileBlock[0])[2])((void *)fileBlock[0]);
+        ((void (WINAPI *)(void *))F3_VT((void *)fileBlock[0])[2])((void *)fileBlock[0]);
     if (streamMgr != 0 && F3_VT(streamMgr) != 0)
-        ((void (*)(void *))F3_VT(streamMgr)[2])(streamMgr);
+        ((void (WINAPI *)(void *))F3_VT(streamMgr)[2])(streamMgr);
 
 dataSubsys:
     // 9. The file subsystem + the build_version.txt legacy file + the
@@ -3742,10 +7462,10 @@ dataSubsys:
 
     // 10. Final releases (the original's order).
     if (dataHandle != 0 && F3_VT(dataHandle) != 0)
-        ((void (*)(void *))F3_VT(dataHandle)[2])(dataHandle);
+        ((void (WINAPI *)(void *))F3_VT(dataHandle)[2])(dataHandle);
     if (archive != 0 && F3_VT(archive) != 0)
-        ((void (*)(void *))F3_VT(archive)[2])(archive);
-    if (cwdSlot != 0 && F3_VT(cwdSlot) != 0)
-        ((void (*)(void *))F3_VT(cwdSlot)[2])(cwdSlot);
+        ((void (WINAPI *)(void *))F3_VT(archive)[2])(archive);
+    if (device != 0 && F3_VT(device) != 0)
+        ((void (WINAPI *)(void *))F3_VT(device)[2])(device);   // the device's vt[2] release
     return ReleaseSharedSlot(&exeDir);
 }

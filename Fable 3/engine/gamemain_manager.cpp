@@ -289,6 +289,273 @@ extern void *RegisterManagerPlayer(void *mgr, const float *vec)
 
 
 // ============================================================
+//  PauseDebugRecordInitFields  (0x145FDA0 - 0x145FE22)  -- the 72-byte
+//  pause-debug record field initializer (thiscall, no args)
+//
+//  void PauseDebugRecordInitFields(PauseDebugStatusRecord *rec)
+//
+//  Zeroes the whole record (the original's field-by-field zeroing of the
+//  +0x08..+0x44 words, the +0x40/+0x41 bytes and the +0x14/+0x18/+0x1C
+//  pair), SetSaveGamePath(&rec->nameSlot, "") -- the empty string, which
+//  leaves the slot null -- then kind = 1 and the three 1.0f scalars
+//  (+0x28 / +0x30 / +0x34, the dword_1AE4618 global).  [NOT byte-identical]
+//  placement-dependent (relative call to SetSaveGamePath).
+static void PauseDebugRecordInitFields(PauseDebugStatusRecord *rec)
+{
+    memset((void *)rec, 0, sizeof(*rec));
+    SetSaveGamePath(&rec->nameSlot, "");
+    rec->kind = 1;
+    rec->field28 = 1.0f;   // dword_1AE4618
+    rec->field30 = 1.0f;
+    rec->field34 = 1.0f;
+}
+
+
+// ============================================================
+//  PauseDebugRecordInit  (0x14600B0 - 0x14600C6)  -- the pause-debug record
+//  constructor (thiscall; the original returns the record)
+//
+//  void PauseDebugRecordInit(PauseDebugStatusRecord *rec)
+//
+//  InitSharedSlot(&rec->nameSlot) (the null-slot ctor, g_Addend++) then
+//  PauseDebugRecordInitFields.  [NOT byte-identical] placement-dependent
+//  (relative calls).
+void PauseDebugRecordInit(PauseDebugStatusRecord *rec)
+{
+    InitSharedSlot(&rec->nameSlot);
+    PauseDebugRecordInitFields(rec);
+}
+
+
+// ============================================================
+//  PauseDebugRecordHashUppercase  (0x1473A60 - 0x1473AA4)  -- FNV-32 of the
+//  slot string's uppercased private copy (thiscall, the slot in ECX)
+//
+//  unsigned int PauseDebugRecordHashUppercase(F3SharedBuffer **slot)
+//
+//  DetachToUpperSharedSlot(slot, &upper) (the private upcase copy), the
+//  FNV-32 hash (seed 0x811C9DC5, prime 0x1000193, multiply-then-xor per
+//  byte) over GetSlotString(upper), ReleaseSharedSlot(&upper), return the
+//  hash.  [NOT byte-identical] placement-dependent (relative calls).
+static unsigned int PauseDebugRecordHashUppercase(F3SharedBuffer **slot)
+{
+    F3SharedBuffer *upper = 0;
+    DetachToUpperSharedSlot(slot, &upper);
+    unsigned int hash = 0x811C9DC5u;
+    const char *s = GetSlotString(&upper);
+    while (*s != 0)
+    {
+        hash = hash * 0x1000193u;
+        hash ^= (unsigned char)*s;
+        ++s;
+    }
+    ReleaseSharedSlot(&upper);
+    return hash;
+}
+
+
+// ============================================================
+//  PauseDebugRecordFill  (0x14600D0 - 0x14600D0 + 92)  -- fill the
+//  pause-debug record from a source slot (thiscall, the source slot on the
+//  stack, `retn 4`)
+//
+//  void PauseDebugRecordFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot)
+//
+//  flags = (flags & ~4) | 3; CopySharedSlot(&rec->nameSlot, srcSlot); then
+//  the private temp copy: the original overwrites its own argument slot with
+//  SetSharedSlot(slot, block->data-or-"", -1) (a fresh refcount-1 block,
+//  null when the string is empty), hashes the slot's uppercased private copy
+//  into rec->nameHashUpper (PauseDebugRecordHashUppercase) and releases it.
+//  The caller's own slot is left untouched (the original clobbers only its
+//  argument copy).  field0C / field10 = 0.  [NOT byte-identical]
+//  placement-dependent (relative calls to CopySharedSlot / SetSharedSlot /
+//  PauseDebugRecordHashUppercase / ReleaseSharedSlot).
+void PauseDebugRecordFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot)
+{
+    rec->flags = (rec->flags & 0xFFFFFFFBu) | 3u;
+    CopySharedSlot(&rec->nameSlot, srcSlot);
+
+    F3SharedBuffer *block = *srcSlot;
+    const char *tempStr = (block != 0) ? block->data : "";
+    F3SharedBuffer *tempSlot = 0;
+    SetSharedSlot(&tempSlot, tempStr, -1);
+    rec->nameHashUpper = PauseDebugRecordHashUppercase(&tempSlot);
+    ReleaseSharedSlot(&tempSlot);
+
+    rec->field0C = 0;
+    rec->field10 = 0;
+}
+
+
+// ============================================================
+//  PauseDebugRecordSetKind  (0x145FE80 - 0x145FE8D)  -- stamp the record
+//  kind (thiscall, the kind on the stack, `retn 4`)
+//
+//  void PauseDebugRecordSetKind(PauseDebugStatusRecord *rec, int kind)
+//
+//  flags |= 8; rec->kind = kind.  [NOT byte-identical] (relative code).
+void PauseDebugRecordSetKind(PauseDebugStatusRecord *rec, int kind)
+{
+    rec->flags |= 8u;
+    rec->kind = (unsigned int)kind;
+}
+
+
+// ============================================================
+//  PauseDebugRecordRelease  (0x145FD90 - 0x145FD98)  -- the pause-debug
+//  record destructor (thiscall; tail-jumps ReleaseSharedSlot(&rec->nameSlot))
+//
+//  void PauseDebugRecordRelease(PauseDebugStatusRecord *rec)
+void PauseDebugRecordRelease(PauseDebugStatusRecord *rec)
+{
+    ReleaseSharedSlot(&rec->nameSlot);
+}
+
+
+// ============================================================
+//  SoundListNodeAlloc  (0x55C680 - 0x55C6D9)  -- the 24-byte list-node
+//  alloc for the CSoundPlayer's +0x30 list (cdecl, three stack args,
+//  `retn 0Ch`)
+//
+//  DWORD *SoundListNodeAlloc(DWORD sentinel, DWORD oldLast, const DWORD *payload)
+//
+//  LHAlloc(24): node = {sentinel, oldLast, payload[0..3]} with payload[1]
+//  AddRef'd through its vftable slot 0 (the original's `node+4` / `node+8`
+//  tests are the MSVC overflow checks, dead on a live allocation).  Returns
+//  0 on a failed allocation.  [NOT byte-identical] placement-dependent
+//  (relative call to LHAlloc).
+static DWORD *SoundListNodeAlloc(DWORD sentinel, DWORD oldLast, const DWORD *payload)
+{
+    DWORD *node = (DWORD *)LHAlloc(24);
+    if (node != 0)
+    {
+        node[0] = sentinel;
+        node[1] = oldLast;
+        node[2] = payload[0];
+        node[3] = payload[1];
+        if (payload[1] != 0)
+            F3CallVtable((void *)(DWORD)payload[1], 0);   // AddRef
+        node[4] = payload[2];
+        node[5] = payload[3];
+    }
+    return node;
+}
+
+
+// ============================================================
+//  SoundPlayerDispatch  (0x18FA0F0 - 0x18FA29B)  -- the CSoundPlayer record
+//  dispatch (thiscall, the player in ECX, `retn 10h`)
+//
+//  int SoundPlayerDispatch(void *player, int *buffer,
+//                          const PauseDebugStatusRecord *rec,
+//                          unsigned int hash, int queueFlag)
+//
+//  Under the manager critical section (stru_20FC8AC): when the player's
+//  +0x28/+0x2C dispatch pair is empty, the +0x20 entity's vftable slot 0
+//  returns the pair ({iface, handle}) -- the result is adopted into
+//  +0x28/+0x2C (AddRef the new handle, release the old one, then release
+//  the getter's own reference, leaving the cache with exactly one) and the
+//  player's +0x10 vec4 (its first three words -- the SSE lane thunks
+//  sub_412AB0 / sub_412B50 / sub_412B00 + sub_417C50 / sub_4129F0 /
+//  sub_417B60, folded per the worker.cpp precedent) is published to the
+//  iface through vftable slot 1.  The cached pair is copied into a local
+//  (the handle AddRef'd -- the original's dead `cmp player+0x28, &local`
+//  branch never fires, heap vs stack addresses) and the iface's vftable
+//  slot 0 fills the caller's buffer ({status record, dispatch handle}) from
+//  the record.  When buffer[0] != 0, a 24-byte node
+//  {sentinel, oldLast, buffer[0], handle, hash, flag} is pushed onto the
+//  player's +0x30 list (the sentinel at +0x44, the count at +0x48,
+//  "list<T> too long" at 0x3FFFFFFF -- sub_55C680 / sub_55C6E0) with the
+//  handle AddRef'd for the node and the local's reference released (the node
+//  keeps exactly one).  The local pair's handle is released and the section
+//  left; the buffer is returned.  [NOT byte-identical] placement-dependent
+//  (the relative E8 calls to the lane helpers / SoundListNodeAlloc / the
+//  count bump, the __security_cookie prologue, the high-VA stru_20FC8AC).
+extern int SoundPlayerDispatch(void *player, int *buffer,
+                               const PauseDebugStatusRecord *rec,
+                               unsigned int hash, int queueFlag)
+{
+    EnterCriticalSection(MgrCs());
+
+    DWORD *o = (DWORD *)player;
+    DWORD localPair[2];
+    localPair[0] = 0;
+    localPair[1] = 0;
+
+    if (o[0x28 / 4] == 0)
+    {
+        // The getter path: the entity's vftable slot 0 returns the pair.
+        int entity = (int)o[0x20 / 4];
+        int outPair[2];
+        typedef int (__thiscall *fn_getPair)(int, int *);
+        int result = (int)((fn_getPair)(*(DWORD *)entity))(entity, outPair);
+        if (result != (int)&o[0x28 / 4])
+        {
+            if (outPair[1] != 0)
+                F3CallVtable((void *)(DWORD)outPair[1], 0);    // AddRef the new handle
+            if (o[0x2C / 4] != 0)
+                F3CallVtable((void *)(DWORD)o[0x2C / 4], 1);   // release the old +0x2C
+            o[0x2C / 4] = (DWORD)outPair[1];
+            o[0x28 / 4] = (DWORD)outPair[0];
+        }
+        if (outPair[1] != 0)
+            F3CallVtable((void *)(DWORD)outPair[1], 1);        // release the getter's reference
+        // Publish the player's +0x10 vec4 (three words) through vftable slot 1.
+        const float *vec = (const float *)((char *)player + 0x10);
+        float mix[3];
+        mix[0] = vec[0];
+        mix[1] = vec[1];
+        mix[2] = vec[2];
+        int iface = (int)o[0x28 / 4];
+        typedef void (__thiscall *fn_setMix)(int, const float *);
+        ((fn_setMix)(*(DWORD *)iface + 4))(iface, mix);
+    }
+
+    // Copy the cached pair into the local (the original's dead `cmp` branch:
+    // heap vs stack addresses never match).
+    localPair[0] = o[0x28 / 4];
+    localPair[1] = o[0x2C / 4];
+    if (localPair[1] != 0)
+        F3CallVtable((void *)(DWORD)localPair[1], 0);          // AddRef the handle
+
+    // The iface fills the caller's buffer from the record.
+    int iface = (int)localPair[0];
+    typedef void (__thiscall *fn_fill)(int, int *, const PauseDebugStatusRecord *);
+    ((fn_fill)(*(DWORD *)iface))(iface, buffer, rec);
+
+    if (buffer[0] != 0)
+    {
+        DWORD handle = (DWORD)buffer[1];
+        DWORD payload[4];
+        payload[0] = (DWORD)buffer[0];
+        payload[1] = handle;
+        if (handle != 0)
+            F3CallVtable((void *)handle, 0);                   // AddRef (node payload copy)
+        payload[2] = hash;
+        payload[3] = (DWORD)queueFlag;
+
+        DWORD *sentinel = *(DWORD **)((char *)player + 0x44);
+        DWORD oldLast = sentinel[1];
+        DWORD *node = SoundListNodeAlloc((DWORD)sentinel, oldLast, payload);
+        unsigned *count = (unsigned *)((char *)player + 0x48);
+        if (0x3FFFFFFFu - *count < 1u)
+            throw std::length_error("list<T> too long");
+        *count += 1u;
+        sentinel[1] = (DWORD)node;
+        *(DWORD *)oldLast = (DWORD)node;                       // oldLast->prev = node
+        if (handle != 0)
+            F3CallVtable((void *)handle, 1);                   // release the local's reference
+    }
+
+    if (localPair[1] != 0)
+        F3CallVtable((void *)(DWORD)localPair[1], 1);          // release the local pair's handle
+
+    LeaveCriticalSection(MgrCs());
+    return (int)buffer;
+}
+
+
+// ============================================================
 //  InitManagerFields  (0x18FBBA0 - 0x18FBCF5)  -- the 144-byte manager's
 //  field initializer (reads the manager global, no arguments in the original)
 //

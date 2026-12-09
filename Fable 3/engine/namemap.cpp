@@ -33,8 +33,17 @@
 #include <new>            // std::bad_alloc (NameMapAllocBlock overflow path)
 
 #include "namemap.h"
+#include "gamemain.h"        // F3WString
 #include "common/common.h"   // LHFree
 #include "xlip.h"            // F3InvalidParam
+
+// ============================================================
+//  SpeechBankWideAssign  (sub_435B20) -- the wide-string assign core
+//  (defined in engine/gamemain_banks.cpp; declared here as an extern,
+//  the same pattern that module uses for it).
+// ============================================================
+extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src,
+                                       unsigned int offset, unsigned int count);
 
 // The original's invalid-iterator guard throws std::out_of_range
 // ("invalid map/set<T> iterator") after running the message through
@@ -597,4 +606,449 @@ void *InitNameMapTree(void *obj)
     // +0x18: the 48-byte sentinel node; +0x1C: the node count (0).
     InitNameMapSentinel(obj);
     return obj;
+}
+
+// ============================================================
+//  NameMapNodeConstruct  (sub_5ACBB0 - sub_5ACC01)  -- the name-map
+//  node ctor
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  SpeechBankWideAssign).
+//
+//  void *NameMapNodeConstruct(void *node, void *left, void *parent,
+//                             void *right, void *value, BYTE color)
+//  -- thiscall + `retn 0x14` in the original (the node in ECX, five
+//  stack args), declared node-first per the project convention.
+//
+//  `value` is the source {key, wide string} pair: +0x00 the u32 key,
+//  +0x04 the source F3WString.  Initializes the 48-byte node: the three
+//  tree links, the key word, then the empty-SSO wide string (the buffer
+//  low word 0 / len 0 / cap 7 -- the same reset idiom the node free
+//  uses) which the source value is then assigned into through
+//  SpeechBankWideAssign, and finally the color byte and the sentinel
+//  flag (0 = a real node, not the sentinel).  Returns the node.
+// ============================================================
+static void *NameMapNodeConstruct(void *node, void *left, void *parent,
+                                  void *right, void *value, BYTE color)
+{
+    char *n = (char *)node;
+    *(void **)n          = left;
+    *(void **)(n + 4)    = parent;
+    *(void **)(n + 8)    = right;
+    *(DWORD *)(n + 0x0C) = *(DWORD *)value;            // the key
+    *(WORD *)(n + 0x14)  = 0;                          // the buffer low word = 0
+    *(DWORD *)(n + 0x24) = 0;                          // len = 0
+    *(DWORD *)(n + 0x28) = 7;                          // cap = the empty-SSO sentinel
+    SpeechBankWideAssign((F3WString *)(n + 0x10),
+                         (F3WString *)((char *)value + 4), 0, 0xFFFFFFFFu);
+    *(BYTE *)(n + 0x2C) = color;
+    *(BYTE *)(n + 0x2D) = 0;                           // a real node, not the sentinel
+    return node;
+}
+
+// ============================================================
+//  NameMapInsertNode  (sub_5AB750 - sub_5AB9D8)  -- the name-map node
+//  insert + red-black rebalance
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapAllocBlock / NameMapNodeConstruct / NameMapRotateLeft /
+//  NameMapRotateRight + the __security_cookie prologue).
+//
+//  void *NameMapInsertNode(void *obj, void *out, int leftHint,
+//                          void *parent, void *value)
+//  -- thiscall + `retn 0x10` in the original (the tree object in ECX,
+//  four stack args), declared object-first per the project convention.
+//
+//  Refuses the insert with std::length_error("map/set<T> too long") when
+//  the count reaches 0x7FFFFFE (the original builds a stdext::length_error
+//  through the CRT source-string builder + the global STL report handler
+//  and std::_Throw; the reachable path never trips it, so the plain throw
+//  is equivalent).  Otherwise: allocate the 48-byte node
+//  (NameMapAllocBlock(1)), construct it red with the sentinel as both
+//  the left and right child and `parent` as its parent, bump the count,
+//  then link it -- as the root / leftmost / rightmost when `parent` is
+//  the sentinel, else as `parent`'s left child when `leftHint` is
+//  nonzero or right child otherwise (keeping the sentinel's leftmost /
+//  rightmost words in sync).  Then the MSVC insert fixup: while the
+//  current node's parent is red, an all-red uncle case recolors and
+//  climbs to the grandparent, otherwise the near nephew is rotated into
+//  line and the grandparent rotated, and finally the root (the
+//  sentinel's parent) is recolored black.  Writes the {head, node}
+//  iterator into `out` and returns it.
+// ============================================================
+static void *NameMapInsertNode(void *obj, void *out, int leftHint,
+                               void *parent, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    char *par  = (char *)parent;
+
+    if (*(DWORD *)(m + 0x1C) >= 0x7FFFFFEu)
+        throw std::length_error("map/set<T> too long");
+
+    char *node = (char *)NameMapAllocBlock(1);
+    if (node != 0)
+        NameMapNodeConstruct(node, sent, parent, sent, value, 0);   // red
+
+    *(DWORD *)(m + 0x1C) = *(DWORD *)(m + 0x1C) + 1;    // ++count
+
+    if (par == sent)
+    {
+        *(void **)(sent + 4) = node;                    // the new root
+        *(void **)sent      = node;                     // the new leftmost
+        *(void **)(sent + 8) = node;                    // the new rightmost
+    }
+    else if (leftHint != 0)
+    {
+        *(void **)par = node;                           // parent->left
+        if (par == *(void **)sent)
+            *(void **)sent = node;                      // the new leftmost
+    }
+    else
+    {
+        *(void **)(par + 8) = node;                     // parent->right
+        if (par == *(void **)(sent + 8))
+            *(void **)(sent + 8) = node;                // the new rightmost
+    }
+
+    // The MSVC red-black insert fixup.
+    char *X = node;
+    while (*(BYTE *)(*(char **)(X + 4) + 0x2C) == 0)    // the parent is red
+    {
+        char *p  = *(char **)(X + 4);                   // the parent
+        char *gp = *(char **)(p + 4);                   // the grandparent
+        int isLeft = (*(void **)gp == p) ? 1 : 0;
+        char *uncle = isLeft ? *(char **)(gp + 8) : *(char **)gp;
+
+        if (*(BYTE *)(uncle + 0x2C) == 0)               // the uncle is red
+        {
+            *(BYTE *)(uncle + 0x2C) = 1;                // black
+            *(BYTE *)(gp + 0x2C)    = 0;                // the grandparent red
+            X = gp;                                     // climb and repeat
+            continue;
+        }
+        if (isLeft)
+        {
+            if (X == *(void **)(p + 8))                 // an inner nephew
+            {
+                X = p;
+                NameMapRotateLeft(obj, X);
+            }
+            p  = *(char **)(X + 4);
+            gp = *(char **)(p + 4);
+            *(BYTE *)(p  + 0x2C) = 1;                   // the parent black
+            *(BYTE *)(gp + 0x2C) = 0;                   // the grandparent red
+            NameMapRotateRight(obj, gp);
+        }
+        else
+        {
+            if (X == *(void **)p)                       // an inner nephew
+            {
+                X = p;
+                NameMapRotateRight(obj, X);
+            }
+            p  = *(char **)(X + 4);
+            gp = *(char **)(p + 4);
+            *(BYTE *)(p  + 0x2C) = 1;
+            *(BYTE *)(gp + 0x2C) = 0;
+            NameMapRotateLeft(obj, gp);
+        }
+    }
+    *(BYTE *)(*(char **)(*(char **)(m + 0x18) + 4) + 0x2C) = 1;   // the root is black
+
+    *(void **)((char *)out + 4) = node;
+    *(void **)(out) = *(void **)m;
+    return out;
+}
+
+// ============================================================
+//  NameMapIterPrev  (sub_5AC7C0 - sub_5AC848)  -- the MSVC debug
+//  _Rb_tree in-order predecessor for a `{tag, node}` iterator
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo).
+//
+//  Moves the iterator's node word (+4) backwards: the rightmost node of
+//  the node's left subtree when that subtree exists, otherwise the
+//  ancestor chain top for which the node sits in a left subtree (climbing
+//  while the current node is its parent's left child); decrementing the
+//  sentinel (the end iterator) yields the tree's rightmost node.
+//  `__invalid_parameter_noinfo` fires on a null tag, on a sentinel result
+//  of the sentinel-decrement path, and on a sentinel in the climb result.
+// ============================================================
+static void NameMapIterPrev(void *iter)
+{
+    char *it = (char *)iter;
+    if (*(void **)it == 0)
+        F3InvalidParam();
+    char *node = *(char **)(it + 4);
+
+    if (*(BYTE *)(node + 0x2D) != 0)                    // the sentinel: --end()
+    {
+        node = *(char **)(node + 8);                    // the rightmost
+        *(void **)(it + 4) = node;
+        if (*(BYTE *)(node + 0x2D) != 0)
+            F3InvalidParam();
+        return;
+    }
+
+    char *left = *(char **)node;
+    if (*(BYTE *)(left + 0x2D) == 0)
+    {
+        char *cur = left;
+        for (;;)
+        {
+            char *right = *(char **)(cur + 8);
+            if (*(BYTE *)(right + 0x2D) != 0)           // the rightmost
+                break;
+            cur = right;
+        }
+        *(void **)(it + 4) = cur;
+        return;
+    }
+
+    // The node is the leftmost: climb the ancestor chain.
+    char *anc = *(char **)(node + 4);
+    if (*(BYTE *)(anc + 0x2D) == 0)
+    {
+        for (;;)
+        {
+            if (*(void **)(it + 4) != *(void **)anc)    // not a left child
+                break;
+            *(void **)(it + 4) = anc;
+            anc = *(char **)(anc + 4);
+            if (*(BYTE *)(anc + 0x2D) != 0)             // the sentinel
+                break;
+        }
+    }
+    if (*(BYTE *)(*(char **)(it + 4) + 0x2D) != 0)
+        F3InvalidParam();
+    *(void **)(it + 4) = anc;
+}
+// ============================================================
+//  NameMapIterEqual  (sub_5AAD40 - sub_5AAD68)  -- the MSVC debug
+//  _Rb_tree iterator comparison
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo).
+//
+//  int NameMapIterEqual(void *a, void *b)  -- thiscall + `retn 4` in
+//  the original (iterator `a` in ECX, iterator `b` on the stack).
+//  Both tags must be non-null and equal (`__invalid_parameter_noinfo`
+//  otherwise); the result is whether the two node words match.
+// ============================================================
+static int NameMapIterEqual(void *a, void *b)
+{
+    if (*(void **)a == 0 || *(void **)a != *(void **)b)
+        F3InvalidParam();
+    return *(void **)((char *)a + 4) == *(void **)((char *)b + 4) ? 1 : 0;
+}
+
+// ============================================================
+//  NameMapInsertKeyValue  (sub_5AB4F0 - sub_5AB5E3)  -- the name-map
+//  full find-or-insert (the MSVC debug map::insert(value))
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapInsertNode / NameMapIterPrev + the __security_cookie
+//  prologue).
+//
+//  void *NameMapInsertKeyValue(void *obj, void *out, void *value)
+//  -- thiscall + `retn 8` in the original (the tree object in ECX, the
+//  out pair and the value on the stack), declared object-first.
+//
+//  `out` is the 12-byte {iterator, inserted} pair.  Descends from the
+//  root while the current node is real, tracking the last real node
+//  (the insert parent) and the side the key belongs on (left while
+//  key < node->key); an empty tree leaves the sentinel as the parent.
+//  When the key sorts left of the parent and the parent is the tree's
+//  leftmost, the new node is linked as the parent's left child;
+//  otherwise the iterator steps back to the parent's predecessor and,
+//  when that predecessor's key is already >= the key, the insert is
+//  refused (inserted = 0, the iterator on the predecessor).  A key
+//  sorting right of the parent is refused when the parent's key is
+//  already >= the key, else linked as the parent's right child.  Every
+//  accepted insert goes through NameMapInsertNode (inserted = 1).
+// ============================================================
+static void *NameMapInsertKeyValue(void *obj, void *out, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    DWORD *op  = (DWORD *)out;
+    void *head = *(void **)m;
+    unsigned int key = *(unsigned int *)value;
+
+    char *hint = *(char **)(sent + 4);                  // the root
+    int leftHint = 1;
+    if (*(BYTE *)(hint + 0x2D) == 0)                    // a non-empty tree
+    {
+        char *cur = hint;
+        for (;;)
+        {
+            hint = cur;
+            leftHint = (key < *(unsigned int *)(cur + 0x0C)) ? 1 : 0;
+            cur = *(char **)(leftHint ? cur : cur + 8);
+            if (*(BYTE *)(cur + 0x2D) != 0)             // the sentinel: done
+                break;
+        }
+    }
+
+    if (leftHint)                                       // key < hint->key
+    {
+        void *it[2];
+        it[0] = head;
+        it[1] = hint;
+        if (head == 0)
+            F3InvalidParam();
+        if (hint == *(char **)sent)                     // the parent is the leftmost
+        {
+            NameMapInsertNode(obj, it, 1, hint, value);
+            op[0] = *(DWORD *)it;
+            op[4] = *(DWORD *)((char *)it + 4);
+            op[8] = 1;
+            return out;
+        }
+        NameMapIterPrev(it);                            // step back to the predecessor
+        if (*(unsigned int *)((char *)it[1] + 0x0C) >= key)
+        {
+            op[0] = *(DWORD *)it;
+            op[4] = *(DWORD *)((char *)it + 4);
+            op[8] = 0;
+            return out;
+        }
+        NameMapInsertNode(obj, it, leftHint, hint, value);
+        op[0] = *(DWORD *)it;
+        op[4] = *(DWORD *)((char *)it + 4);
+        op[8] = 1;
+        return out;
+    }
+
+    if (*(unsigned int *)(hint + 0x0C) >= key)          // the parent already covers the key
+    {
+        op[0] = (DWORD)head;
+        op[4] = (DWORD)hint;
+        op[8] = 0;
+        return out;
+    }
+    {
+        void *it[2];
+        it[0] = head;
+        it[1] = hint;
+        NameMapInsertNode(obj, it, leftHint, hint, value);
+        op[0] = *(DWORD *)it;
+        op[4] = *(DWORD *)((char *)it + 4);
+        op[8] = 1;
+        return out;
+    }
+}
+
+// ============================================================
+//  NameMapLinkAtNode  (the 0x5AAA36 / 0x5AAAB4 tails of sub_5AA950)
+//  -- the hinted link-at-a-node step of NameMapInsertHinted
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  NameMapInsertNode).
+//
+//  Links the new node under `node`: as its right child when `node`'s
+//  right child is the sentinel, as its left child otherwise (the
+//  original's two copies of this test, at 0x5AAA36 and 0x5AAAB4).
+// ============================================================
+static void *NameMapLinkAtNode(void *obj, void *out, void *node, void *value)
+{
+    if (*(BYTE *)(*(char **)((char *)node + 8) + 0x2D) != 0)   // no right child
+        return NameMapInsertNode(obj, out, 0, node, value);
+    return NameMapInsertNode(obj, out, 1, node, value);
+}
+
+// ============================================================
+//  NameMapInsertHinted  (sub_5AA950 - sub_5AAB12)  -- the name-map
+//  hinted insert (the target of this task)
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapInsertNode / NameMapInsertKeyValue / NameMapIterPrev /
+//  NameMapIterNext / NameMapIterEqual / F3InvalidParam + the
+//  __security_cookie prologue).
+//
+//  void *NameMapInsertHinted(void *obj, void *out, void *tag,
+//                            void *node, void *value)
+//  -- thiscall + `retn 0x10` in the original (the tree object in ECX,
+//  four stack args), declared object-first.  Inserts the {key, wide
+//  string} `value` into the name-map tree at the position hinted by
+//  the `{tag, node}` iterator and writes the resulting `{head, node}`
+//  iterator into `out` (returning it).
+//
+//  Fast paths that link the new node directly (all through
+//  NameMapInsertNode): an empty tree (the count at +0x1C is 0) links
+//  it as the root; a leftmost hint whose key is smaller links it as
+//  the new leftmost; an end hint whose key is larger than the tree's
+//  rightmost links it as the new rightmost.  An interior hint steps
+//  its iterator back (NameMapIterPrev) when its key is larger, and
+//  forward (NameMapIterNext + NameMapIterEqual) when its key is
+//  smaller, and links at the node itself (NameMapLinkAtNode) only
+//  when the forward step reaches the end (the node is the tree's
+//  maximum).  Everything else falls through to the full find-or-insert
+//  NameMapInsertKeyValue (the lower-bound descent), whose pair result
+//  is copied into `out` with the inserted flag dropped.  Every branch
+//  validates the iterator tag against the tree head first
+//  (F3InvalidParam on a null / foreign tag).
+// ============================================================
+void *NameMapInsertHinted(void *obj, void *out, void *tag, void *node, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    DWORD *op  = (DWORD *)out;
+    char *np   = (char *)node;
+    void *head = *(void **)m;
+    unsigned int key = *(unsigned int *)value;
+
+    if (*(DWORD *)(m + 0x1C) == 0)                      // an empty tree
+        return NameMapInsertNode(obj, out, 1, sent, value);
+
+    if (tag == 0 || tag != head)
+        F3InvalidParam();
+
+    if (np == *(char **)sent)                           // the hint is the leftmost
+    {
+        if (key < *(unsigned int *)(np + 0x0C))
+            return NameMapInsertNode(obj, out, 1, np, value);
+    }
+    else
+    {
+        if (tag == 0 || tag != head)
+            F3InvalidParam();
+        if (np == sent)                                 // the hint is the end
+        {
+            char *rightmost = *(char **)(sent + 8);
+            if (*(unsigned int *)(rightmost + 0x0C) < key)
+                return NameMapInsertNode(obj, out, 0, rightmost, value);
+        }
+        else
+        {
+            if (tag == 0 || tag != head)
+                F3InvalidParam();
+            unsigned int nodeKey = *(unsigned int *)(np + 0x0C);
+            if (nodeKey > key)
+            {
+                void *it[2];
+                it[0] = tag;
+                it[1] = np;
+                NameMapIterPrev(it);
+                if (nodeKey < key)                      // unreachable: nodeKey > key
+                    return NameMapLinkAtNode(obj, out, np, value);
+            }
+            else if (nodeKey < key)
+            {
+                void *it[2];
+                void *endIt[2];
+                it[0]    = tag;
+                it[1]    = np;
+                endIt[0] = head;
+                endIt[1] = sent;
+                NameMapIterNext(it);
+                if (NameMapIterEqual(it, endIt))        // the node is the maximum
+                    return NameMapLinkAtNode(obj, out, np, value);
+            }
+        }
+    }
+
+    // The full find-or-insert path (the lower-bound descent + link).
+    {
+        void *pair[3];
+        void *r = NameMapInsertKeyValue(obj, pair, value);
+        op[0] = *(DWORD *)r;
+        op[4] = *(DWORD *)((char *)r + 4);
+        return out;
+    }
 }

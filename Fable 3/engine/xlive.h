@@ -69,6 +69,34 @@ DWORD __stdcall XContentCreateEnumerator(DWORD dwFlags, const void *pCreateEnume
 DWORD __stdcall XEnumerate(HANDLE hContent, void *pBuffer, DWORD dwBufferSize,
                            DWORD *pdwNumEntries, DWORD dwFlags);
 
+// ---- xlive.dll imports driven by GamerpicCacheUpdate (sub_D7A690) ----
+// XUserReadProfileSettings      ordinal 5331  stdcall @28
+// The original call shapes (0xD7A7E1 / 0xD7A868): the first read passes
+// (hUser = 0, dwUserIndex, cFields = 1, pFields = the 12-byte settings
+// descriptor at 0x1B2A200, pReader, pRequest = 0, pContext = 0); the
+// pending re-issue passes the live request/context pair instead of the two
+// zeros.  Returns 0x7A (122) while the read is pending.
+int   __stdcall XUserReadProfileSettings(int hUser, int dwUserIndex, int cFields,
+                                 void *pFields, void *pReader,
+                                 void *pRequest, void *pContext);
+// XUserReadProfileSettingsByXuid ordinal 5339  stdcall @36
+// The original call shape (0xD7A7FA / 0xD7A85E): (hUser = 0, dwUserIndex,
+// cFields = 1, pXuid = &the 8-byte xuid, dwFlags = 1, pFields, pReader,
+// pRequest, pContext).
+int   __stdcall XUserReadProfileSettingsByXuid(int hUser, int dwUserIndex,
+                                       int cFields, void *pXuid, int dwFlags,
+                                       void *pFields, void *pReader,
+                                       void *pRequest, void *pContext);
+// XUserReadGamerpictureByKey    ordinal 5273  stdcall @24
+// The original call site (0xD7A90F) pushes three arguments (the +0x18 of the
+// request's +4 sub-object, 0 and the settings record) and lets the callee's
+// `retn 24` consume the three leftover stack words the sub_19DB010 /
+// sub_19DB030 calls left behind -- the 6-arg prototype is xlive.dll's (the
+// ordinal-5273 epilogue is `retn 24`; IDA's inferred 6-arg pseudocode is
+// consistent with it).  Returns 0x3E5 (997) while the read is pending.
+int   __stdcall XUserReadGamerpictureByKey(int a1, int a2, int a3,
+                                   int a4, int a5, int a6);
+
 // ---- xlive.dll imports driven by InitNetworking (0x6A7210) et al. ----
 // XLiveInitializeEx      ordinal 5297  stdcall @8
 DWORD __stdcall XLiveInitializeEx(const void *pConfiguration, DWORD dwVersion);
