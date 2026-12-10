@@ -1816,12 +1816,15 @@ static char SpeechCallback(void *this_, int a2, int a3)
         LHFree((void *)entry2.u.ptr);
 
     // --- the bank lookup for each entry ---
-    bank1 = (DWORD)LookupBnk(&bank1, (void *)(DWORD)a2, (void *)(DWORD)&entry1, 0);  // sub_1806060 (its chain is stubbed)
+    // sub_1806060: the handle comes back through the out slot and the original
+    // dereferences the returned slot (0x719AAB: `mov edi,[eax]`) -- the bank
+    // variables hold the handle itself, never the slot address.
+    LookupBnk(&bank1, (void *)(DWORD)a2, (void *)(DWORD)&entry1, 0);
     if (bank1 != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)bank1)[1])((void *)bank1);          // the bank's vtable slot 1 (AddRef)
     if (bank1 != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)bank1)[2])((void *)bank1);          // the bank's vtable slot 2 (Release)
-    bank2 = (DWORD)LookupBnk(&bank2, (void *)(DWORD)a2, (void *)(DWORD)&entry2, 0);  // sub_1806060 (its chain is stubbed)
+    LookupBnk(&bank2, (void *)(DWORD)a2, (void *)(DWORD)&entry2, 0);
     if (bank2 != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)bank2)[1])((void *)bank2);          // the bank's vtable slot 1 (AddRef)
     if (bank2 != 0)

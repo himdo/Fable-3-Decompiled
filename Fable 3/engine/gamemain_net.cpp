@@ -2738,9 +2738,15 @@ static void *CGameRendererInnerCtor(void *obj)
 {
     char *b = (char *)obj;
     memset(b, 0, 776u);
-    InitializeCriticalSection((CRITICAL_SECTION *)b + 0x00);
-    InitializeCriticalSection((CRITICAL_SECTION *)b + 0x18);
-    InitializeCriticalSection((CRITICAL_SECTION *)b + 0x30);
+    // NOTE: byte offsets, not CRITICAL_SECTION* arithmetic -- the three 24-byte
+    // sections sit at b+0x00 / b+0x18 / b+0x30.  (The old `(CRITICAL_SECTION *)b
+    // + 0x18` form scaled by sizeof(CRITICAL_SECTION)=24, putting the second
+    // section at b+0x240 and the third at b+0x480 -- past the 776-byte block,
+    // so InitializeCriticalSection wrote into the adjacent heap and faulted
+    // whenever that page was not committed: crash #21, release-build-only.)
+    InitializeCriticalSection((CRITICAL_SECTION *)(b + 0x00));
+    InitializeCriticalSection((CRITICAL_SECTION *)(b + 0x18));
+    InitializeCriticalSection((CRITICAL_SECTION *)(b + 0x30));
     *(DWORD *)(b + 0x58) = 0;
     *(DWORD *)(b + 0x70) = 0xFFFFFFFFu;
     *(DWORD *)(b + 0x74) = 0xFFFFFFFFu;

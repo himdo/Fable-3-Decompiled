@@ -13300,9 +13300,13 @@ extern unsigned char AnimsBankMount(int entry, int out)
     //  collection, and write the resolved wide string into the dest block.
     VfsEntryLoad(GetVfsArchiveCollection(), (void **)&dest, entry, src);   // sub_180D3F0
 
+    //  sub_1806060: the handle comes back through the out slot and the
+    //  original dereferences the returned slot (0x61B76F: `mov esi,[eax]`)
+    //  -- v2 is the handle itself, never the slot address.
     DWORD slotOut = 0;
-    DWORD v2 = (DWORD)LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)&dest,
-                                (DWORD)((DWORD *)out)[0x24 / 4]);   // sub_1806060 (its chain is stubbed)
+    LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)&dest,
+              (DWORD)((DWORD *)out)[0x24 / 4]);
+    DWORD v2 = slotOut;
     DWORD v10 = v2;
 
     if (v2 != 0)
@@ -13586,9 +13590,13 @@ static unsigned char SpeechBankMountCallback(int entry, int record)
     //  collection, and write the resolved wide string into the dest block.
     VfsEntryLoad(GetVfsArchiveCollection(), (void **)&dest, entry, src);   // sub_180D3F0
 
+    //  sub_1806060: the handle comes back through the out slot and the
+    //  original dereferences the returned slot (0x18EC50F: `mov edi,[eax]`)
+    //  -- v2 is the handle itself, never the slot address.
     DWORD slotOut = 0;
-    DWORD v2 = (DWORD)LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)&dest,
-                                (DWORD)((DWORD *)record)[0x24 / 4]);   // sub_1806060 (its chain is stubbed)
+    LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)&dest,
+              (DWORD)((DWORD *)record)[0x24 / 4]);
+    DWORD v2 = slotOut;
     DWORD v10 = v2;
 
     if (v2 != 0)

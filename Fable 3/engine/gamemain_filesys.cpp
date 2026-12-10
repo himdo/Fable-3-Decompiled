@@ -2853,20 +2853,63 @@ static int WINAPI Win32DeviceReportHandler(void *obj, int category, int hash)
 }
 
 
+//  Win32DeviceHandlerDetach  (sub_18B1600 - 0x18B1600 - 0x18B1612) -- the
+//  device vt[4]: the original pushes this[2] (the +0x08 handler word that
+//  the vt[5] store sub_18B1520 writes), moves the caller's out-slot pointer
+//  into ECX and delegates to sub_5ACCC0 (the 0x5ACCC0 - 0x5ACFFD userpurge
+//  map merge -- unimplemented, together with its helpers sub_5AD370 /
+//  sub_5ADB80 / sub_5AD210), then returns 0.  sub_5ACCC0 gates its whole
+//  body on [outSlot+0x18] >= 2 and never writes *outSlot, so at the
+//  InitFrontendData / LookupBnk call site the detach is a no-op that leaves
+//  the out slot holding the query object -- LookupBnk then drives the bank
+//  open chain with the device as both query object and entry, exactly as
+//  the original does (its v7 = a2 re-read is the untouched device).  The
+//  handler map at +0x24 stays empty in this build (the CreateWin32DeviceSingleton
+//  insert needs sub_5A9FE0), so this[2] is 0 either way.  [NOT byte-identical]
+//  (the stub body; the original is thiscall + retn 4 over
+//  (out slot, name, mode), the rebuild is the build-wide stdcall-obj-first
+//  convention like Win32FileSystemOpen).
+static int WINAPI Win32DeviceHandlerDetach(void *obj, void *outSlot,
+                                           void *nameBuf, int mode)
+{
+    (void)obj; (void)outSlot; (void)nameBuf; (void)mode;
+    // sub_5ACCC0(outSlot, *(void **)((char *)obj + 0x08));  // [STUB]
+    return 0;
+}
+
+
+//  Win32DeviceAlwaysOne  (sub_18B1510, 0x18B1510 - 0x18B1512) -- the device
+//  vt[7] (`mov al,1; retn`): the constant-1 query the original answers with.
+//  It matters on the BankFileSystemOpen guard: with the untouched device
+//  flowing in as the entry (the vt[4] detach leaves the out slot alone), the
+//  vt[7] size accessor reports 1 < 0xC, so the bank open takes its fail path
+//  (*out = 0) exactly as the original does.  [NOT byte-identical] (the stub
+//  body; the original is a no-argument thiscall `retn 0`, the rebuild is the
+//  build-wide stdcall-obj-first convention like every other slot here).
+static unsigned WINAPI Win32DeviceAlwaysOne(void *obj)
+{
+    (void)obj;
+    return 1;
+}
+
+
 // the device vtable (original `??_7CWin32Device@LHVFS@@6B@` at 0x1BF75E0,
 // 9 slots: the COM base's QueryInterface / AddRef / Release, the vt[3]
 // "Win32" device-name assign (sub_18B1760), the vt[4] handler detach
-// (sub_18B1600), the vt[5] handler store (sub_18B1520), the vt[6] error
-// report (sub_18C4460) and the vt[7] `return 1` stub (sub_18B1510) --
-// remaining stubs, out of scope -- and the vt[8] deleting dtor).
+// (sub_18B1600 -- Win32DeviceHandlerDetach above), the vt[5] handler store
+// (sub_18B1520), the vt[6] error report (sub_18C4460), the vt[7] `return 1`
+// stub (sub_18B1510 -- Win32DeviceAlwaysOne above) and the vt[8] deleting
+// dtor -- vt[3] / vt[5] remaining stubs, out of scope).
 static void *g_Win32DeviceVtable[9] =
 {
     (void *)Win32DeviceQueryInterface,   // [0] sub_5A9F40
     (void *)Win32DeviceAddRef,           // [1] sub_5A9EA0
     (void *)Win32DeviceRelease,          // [2] sub_5A9EE0
-    0, 0, 0,                             // [3..5] remaining stubs
+    0,                                   // [3] sub_18B1760 [STUB]
+    (void *)Win32DeviceHandlerDetach,    // [4] sub_18B1600 (the vt[4] dispatch)
+    0,                                   // [5] sub_18B1520 [STUB]
     (void *)Win32DeviceReportHandler,    // [6] sub_18C4460 (the vt[6] dispatch)
-    0,                                   // [7] sub_18B1510 [STUB]
+    (void *)Win32DeviceAlwaysOne,        // [7] sub_18B1510 (the vt[7] size guard)
     (void *)Win32DeviceDeletingDtor      // [8] sub_5A9D50
 };
 
@@ -9440,19 +9483,22 @@ afterArchive:
         ((void (WINAPI *)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
     F3WStringClear(&langSet);
 
-    // 7. The two Bink banks (levels.bnk, then streaming.bnk).
+    // 7. The two Bink banks (levels.bnk, then streaming.bnk).  The handle
+    //    comes back through the out slot -- the original dereferences the
+    //    returned slot (0x61B3C9: `mov eax,[eax]`) and passes the handle
+    //    itself to the vt[10] register-entry dispatch and the vt[2] release;
+    //    assigning the returned slot address over tmpHandle would leave the
+    //    self-pointer (&tmpHandle) and dispatch through stack garbage.
     F3WStringAssign(&bookPath, L"levels.bnk", 10);
-    tmpHandle = (F3SharedBuffer *)LookupBnk(&tmpHandle, device, &bookPath, 0);
-    DataFileRegisterEntry(fileBlock, (tmpHandle != 0) ? (void *)tmpHandle->data : 0,
-                          &bookPath, 2, 1);
+    LookupBnk(&tmpHandle, device, &bookPath, 0);
+    DataFileRegisterEntry(fileBlock, tmpHandle, &bookPath, 2, 1);
     if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
         ((void (WINAPI *)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
     F3WStringClear(&bookPath);
 
     F3WStringAssign(&bookPath, L"streaming.bnk", 13);
-    tmpHandle = (F3SharedBuffer *)LookupBnk(&tmpHandle, device, &bookPath, 0);
-    DataFileRegisterEntry(fileBlock, (tmpHandle != 0) ? (void *)tmpHandle->data : 0,
-                          &bookPath, 2, 0);
+    LookupBnk(&tmpHandle, device, &bookPath, 0);
+    DataFileRegisterEntry(fileBlock, tmpHandle, &bookPath, 2, 0);
     if (tmpHandle != 0 && F3_VT(tmpHandle) != 0)
         ((void (WINAPI *)(void *))F3_VT(tmpHandle)[2])(tmpHandle);
     F3WStringClear(&bookPath);

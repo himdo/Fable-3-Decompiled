@@ -1027,3 +1027,152 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   `[SEHblock+8]` by `SetNetManager`'s return value. `poi(esp+4)` at that
   breakpoint yields a stack address from `InitNetworking`'s frame, which is what
   made the first two dump passes (56 / 57) look wrong.
+
+## Crash #18 -- LookupBnk dispatches the device's NULL vt[4] slot (2026-12-09)
+- **Symptom:** `0xC0000005: Attempt to execute non-executable address
+  00000000`, first chance, faulting thread 1c2c, found in pass 59
+  (`run_and_debug.bat cdb_cmds59.txt cdb_session59.log`).  The crash was new:
+  the last commit ("More Functions") replaced the extern `LookupBnk` stub with
+  the real implementation (sub_1806060), which dispatches the query object's
+  vt[4] -- and at the `InitFrontendData` call site the query object is the
+  `CWin32Device` singleton, whose vtable slot 4 was a NULL stub.
+- **Stack:**
+  ```
+  Fable3!LookupBnk+0x23          <- call edx, edx = [g_Win32DeviceVtable+0x10] = 0
+   <- Fable3!InitFrontendData+0x627
+   <- Fable3!RunFrontEnd+0x99c
+   <- Fable3!GameThread+0x35a
+   <- Fable3!_callthreadstart
+  ```
+  Registers at the crash: `eax=00a1eba4` (= `g_Win32DeviceVtable`, live base
+  0x970000 + 0xAEBA4), `edx=00000000`, `esi=0159ef10` (the device = queryObj).
+- **Root cause:** `engine/gamemain_filesys.cpp` `g_Win32DeviceVtable` left
+  slots [3], [4], [5], [7] NULL ("remaining stubs"), but the original
+  `??_7CWin32Device@LHVFS@@6B@` (0x1BF75E0, 9 slots) has real functions
+  there: [3] 0x18B1760 (device-name assign), [4] 0x18B1600 (handler detach),
+  [5] 0x18B1520 (handler store), [7] 0x18B1510 (`return 1`).  The new
+  `LookupBnk` (sub_1806060) dispatches vt[4] on the query object -- and the
+  original `InitFrontendData` (0x61B090) really does pass the device from
+  `GetWin32DeviceSlot` as queryObj to both `LookupBnk` calls (levels.bnk,
+  streaming.bnk), so the fix is to populate the slot, not to pass a different
+  object.
+- **Fix:** `engine/gamemain_filesys.cpp` -- added `Win32DeviceHandlerDetach`
+  for slot [4]: a documented stdcall-obj-first stub returning 0 and leaving
+  the out slot untouched.  Faithful to the original: sub_18B1600 delegates to
+  sub_5ACCC0 (the 0x5ACCC0-0x5ACFFD userpurge map merge, unimplemented with
+  its helpers sub_5AD370 / sub_5ADB80 / sub_5AD210), which gates its whole
+  body on `[outSlot+0x18] >= 2` and never writes `*outSlot` -- so at this call
+  site the detach is a no-op and `LookupBnk` drives the bank open chain with
+  the device as both queryObj and entry, exactly as the original does (its
+  `v7 = a2` re-read is the untouched device).
+- **Verification:** pass 60 (`run_and_debug.bat cdb_cmds60.txt
+  cdb_session60.log`, BUILD OK).  The vt[4] dispatch now succeeds: the crash
+  moved downstream to `BankFileSystemOpen+0x94` (crash #19), proving
+  `LookupBnk+0x6f` reached the bank open chain with the device as entry.
+
+## Crash #19 -- BankEntrySize dispatches the device's NULL vt[7] slot (2026-12-10)
+- **Symptom:** `0xC0000005: Attempt to execute non-executable address
+  00000000`, first chance, found in pass 60
+  (`run_and_debug.bat cdb_cmds60.txt cdb_session60.log`).  The crash #18 fix
+  moved the fault one step downstream: `LookupBnk` now reached
+  `BankFileSystemOpen`, whose entry-size guard dispatched a NULL slot.
+- **Stack:**
+  ```
+  Fable3!BankFileSystemOpen+0x94   <- call ecx, ecx = [g_Win32DeviceVtable+0x1C] = 0
+   <- Fable3!LookupBnk+0x6f
+   <- Fable3!InitFrontendData+0x627
+   <- Fable3!RunFrontEnd+0x99c
+   <- Fable3!GameThread+0x35a
+  ```
+  Registers at the crash: `eax=00b1eba4` (= `g_Win32DeviceVtable`, live base
+  0xA70000 + 0xAEBA4), return address 00a8cf44 = dump 0x41cf44 = the
+  `cmp eax,0Ch` right after the inlined `BankEntrySize` vt[7] dispatch
+  (`mov eax,[ecx]; push ecx; mov ecx,[eax+1Ch]; call ecx`).
+- **Root cause:** the vt[4] detach (crash #18's fix) leaves the out slot
+  holding the device, so `BankFileSystemOpen` receives the device as the
+  entry and its guard `BankEntrySize(entry) < 0xC` dispatches the device's
+  vt[7] -- `g_Win32DeviceVtable[7]` was a NULL stub, while the original's
+  slot 7 is `sub_18B1510` (`mov al,1; retn`, the constant-1 query).
+- **Fix:** `engine/gamemain_filesys.cpp` -- added `Win32DeviceAlwaysOne`
+  for slot [7]: a documented stdcall-obj-first stub returning 1.  With it the
+  guard reports 1 < 0xC and the bank open takes its fail path (`*out = 0`)
+  exactly as the original does for the untouched device.
+- **Verification:** pass 61 (`run_and_debug.bat cdb_cmds61.txt
+  cdb_session61.log`, BUILD OK).  The guard now runs clean: the crash moved
+  again, to `InitFrontendData+0x643` -- the `tmpHandle` vt[2] Release after
+  the first `LookupBnk` (crash #20), proving the vt[7] guard and the
+  `BankFileSystemOpen` fail path executed.
+
+## Crash #20 -- LookupBnk call sites assigned the out-slot pointer instead of reading the handle (2026-12-10)
+- **Symptom:** `0xC0000005: Attempt to execute non-executable address
+  02cad434` -- a stack address being executed as code, first chance, found in
+  pass 61 (`run_and_debug.bat cdb_cmds61.txt cdb_session61.log`).
+- **Stack:**
+  ```
+  Fable3!InitFrontendData+0x643   <- the vt[2] Release dispatch
+                                      (mov ecx,[eax]; mov edx,[ecx+8]; push eax; call edx)
+   <- Fable3!RunFrontEnd+0x99c
+   <- Fable3!GameThread+0x35a
+  ```
+  Registers at the crash: `eax=ecx=02cad3f4` with `[02cad3f4]=02cad3f4` -- a
+  self-referential stack word -- and `edx=02cad434`, the "vtable slot" that
+  was really stack garbage.
+- **Root cause:** `LookupBnk` returns its **out-slot pointer**, not the
+  handle (the documented contract at `gamemain_internal.h:437-440`; the
+  callers read the handle back through the slot).  All six call sites
+  assigned that return value back onto the slot variable --
+  `tmpHandle = (F3SharedBuffer *)LookupBnk(&tmpHandle, ...)`,
+  `bank1 = (DWORD)LookupBnk(&bank1, ...)`,
+  `v2 = (DWORD)LookupBnk(&slotOut, ...)` -- so the variable became a
+  self-pointer, and the following vt[2] Release dispatched through
+  `[&variable]` as the vtable: stack garbage.  The original dereferences the
+  returned slot at every site instead (0x61B3C9 / 0x61B76F / 0x719AAB /
+  0x18EC50F: `mov reg,[eax]`) and uses the handle itself for the vt[10]
+  register-entry argument and the AddRef/Release calls.
+- **Fix:** all six call sites in `engine/gamemain_filesys.cpp` (InitFrontendData,
+  levels.bnk + streaming.bnk), `engine/gamemain_banks.cpp` (SpeechCallback,
+  bank1 + bank2) and `engine/gamemain_gui.cpp` (AnimsBankMount +
+  SpeechBankMountCallback) now call `LookupBnk` without assigning the
+  returned slot and use the slot variable as the handle; in InitFrontendData
+  the vt[10] argument also changed from `tmpHandle->data` to `tmpHandle`
+  (the original pushes the handle, not a field of it).
+- **Verification:** pass 62 (`run_and_debug.bat cdb_cmds62.txt
+  cdb_session62.log`, BUILD OK).  cdb attached to pid 21672 and the game ran
+  the whole observation window with no stop -- no `STOPPED` marker in the
+  log, the process was still alive when the 600 s task timeout killed it.
+  Pass 61 had crashed within seconds at this exact point.
+
+## Crash #21 -- CGameRendererInnerCtor init'd critical sections at scaled (wrong) offsets (2026-12-10)
+- **Symptom:** `0xC0000005: Attempt to write to 0x0fbdf024` -- release build
+  (`Release\Win32\F3Secu.exe` chain) died shortly after launch; the debug build
+  and cdb-attached runs survived (heap-layout dependent).  Captured in the WER
+  dump `Fable3.exe.11636.dmp` (09:23 test run).  With a debugger attached the
+  same bug showed as a hang ("not responding") instead of a fault.
+- **Stack:**
+  ```
+  ntdll!RtlInitializeCriticalSectionEx+0x5f   <- mov [esi+4],0FFFFFFFFh, esi=0x0fbdf020
+   <- ntdll!RtlInitializeCriticalSection+0x12
+   <- Fable3!CGameRendererInnerCtor (sub_4328F0+0x9E)  <- the THIRD InitializeCriticalSection
+   <- Fable3!GameThread init (sub_4099E0)
+  ```
+  The renderer inner state object was at 0x0FBD EBA0; the faulting write was at
+  object+0x484 -- past the end of the 776-byte (0x308) block.
+- **Root cause:** in `CGameRendererInnerCtor` the three critical sections were
+  initialised as `(CRITICAL_SECTION *)b + 0x00 / + 0x18 / + 0x30` -- pointer
+  arithmetic scaled by `sizeof(CRITICAL_SECTION)` (24 = 0x18), giving byte
+  offsets 0x00 / **0x240** / **0x480** instead of the documented 0x00 / 0x18 /
+  0x30.  The block is 776 bytes, so the third `InitializeCriticalSection`
+  wrote 24 bytes past the allocation: it corrupted the adjacent heap block
+  (hang / "not responding" when that block mattered) or faulted outright when
+  the following page was not yet committed (release, no debugger).  The debug
+  build's 10 s debugger-wait changed the allocation timing enough to usually
+  dodge the fault.
+- **Fix:** `engine/gamemain_net.cpp` -- `CGameRendererInnerCtor` now casts
+  after the byte offset: `(CRITICAL_SECTION *)(b + 0x00 / 0x18 / 0x30)`, with
+  a comment warning against the scaled-pointer form.
+- **Verification:** pass 67 (`run_release_debug.bat cdb_cmds65.txt
+  cdb_session67.log`, release rebuild): cdb attached to pid 88fc and the game
+  ran the whole 600 s window with no exception.  No-debugger survival probe
+  (`release_survival_probe.bat`, `probe_timeline.log`): `SEEN=1 MISS=0` --
+  Fable3.exe alive for the entire 5 m 22 s polling window, where the pre-fix
+  build died within seconds (the 09:23 WER dump).
