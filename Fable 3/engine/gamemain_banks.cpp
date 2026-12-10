@@ -1738,11 +1738,14 @@ static DWORD RecordArrayWalk(DWORD *this_, DWORD *outSlot)
 }
 
 
-//  LookupBnk  (sub_1806060, 0x1806060 - 0x1806067)  -- the bank lookup: the
-//  per-entry "levels.bnk" / "streaming.bnk" rdata wide string looked up in the
-//  archive.  Declared here (defined below) so the SpeechCallback cluster can
-//  call it.  [remaining stub]
-extern void *LookupBnk(void *out, void *cwdSlot, void *nameBuf, int flags);
+//  LookupBnk  (sub_1806060, 0x1806060 - 0x180610B)  -- the bank lookup: the
+//  per-entry "levels.bnk" / "streaming.bnk" rdata wide string opened through
+//  the query object's vt[4] and handed to the bank open chain.  Declared here
+//  (defined in engine/gamemain_filesys.cpp) so the SpeechCallback cluster can
+//  call it.  Its BankFileSystemOpen chain (sub_1805950 + ~12 leaf helpers) is
+//  implemented in engine/gamemain_filesys.cpp; only the 1,655 B CBankFileSystem
+//  clone ctor (sub_1804D40) stays a [STUB].
+extern void *LookupBnk(void *out, void *queryObj, void *nameBuf, int flags);
 
 extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 
@@ -1752,8 +1755,8 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  "language/gui/gui_texture_headers.bnk" and "language/gui/gui_textures.bnk"
 //  archives over the engine's VFS archive collection (F3WStringFromAnsi +
 //  GetVfsArchiveCollection + VfsEntryLoad + the cap >= 8 LHFree idiom for
-//  each build), then registers each entry with the bank lookup (LookupBnk, the
-//  sub_1806060 stand-in) -- the returned bank handle is AddRef'd (vtable slot 1)
+//  each build), then registers each entry with the bank lookup (LookupBnk,
+//  sub_1806060) -- the returned bank handle is AddRef'd (vtable slot 1)
 //  and released (vtable slot 2).  When BOTH banks resolve (bank1 && bank2
 //  non-null): allocate the 60-byte record out-block (RecordAllocBlock), run
 //  the record-collection op on each bank (RecordCollectionOp), take the archive
@@ -1769,7 +1772,9 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  slot-10 dispatch is dead in this build (the archive slot is null, the
 //  success path is never reached) -- it is reproduced faithfully but would
 //  crash on a null manager handle exactly like the original.
-//  [remaining stubs]: LookupBnk / FileSubsysMountCollection (the record-array growth chain is implemented).
+//  [remaining stubs]: FileSubsysMountCollection (the LookupBnk chain /
+//  BankFileSystemOpen is implemented -- only its CBankFileSystem clone ctor
+//  sub_1804D40 stays a stub; the record-array growth chain is implemented).
 //  [NOT byte-identical] placement-dependent (the E8 calls to F3WStringFromAnsi /
 //  GetVfsArchiveCollection / VfsEntryLoad / LookupBnk / RecordAllocBlock /
 //  RecordCollectionOp / GetArchiveSlot / RecordArrayWalk + the vtable dispatches
@@ -1811,12 +1816,12 @@ static char SpeechCallback(void *this_, int a2, int a3)
         LHFree((void *)entry2.u.ptr);
 
     // --- the bank lookup for each entry ---
-    bank1 = (DWORD)LookupBnk(&bank1, (void *)(DWORD)a2, (void *)(DWORD)&entry1, 0);  // sub_1806060 [remaining stub]
+    bank1 = (DWORD)LookupBnk(&bank1, (void *)(DWORD)a2, (void *)(DWORD)&entry1, 0);  // sub_1806060 (its chain is stubbed)
     if (bank1 != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)bank1)[1])((void *)bank1);          // the bank's vtable slot 1 (AddRef)
     if (bank1 != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)bank1)[2])((void *)bank1);          // the bank's vtable slot 2 (Release)
-    bank2 = (DWORD)LookupBnk(&bank2, (void *)(DWORD)a2, (void *)(DWORD)&entry2, 0);  // sub_1806060 [remaining stub]
+    bank2 = (DWORD)LookupBnk(&bank2, (void *)(DWORD)a2, (void *)(DWORD)&entry2, 0);  // sub_1806060 (its chain is stubbed)
     if (bank2 != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)bank2)[1])((void *)bank2);          // the bank's vtable slot 1 (AddRef)
     if (bank2 != 0)
@@ -2533,17 +2538,297 @@ static void SpeechBankRecordMountFinalize(F3WString *v34, DWORD *selfRef)
 }
 
 
-//  sub_145E6A0 (0x145E6A0 - 0x145E7A9) -- the audio-pack builder: the save-game-path
-//  slot + the ANSI-to-Wide string convert + the VFS descriptor vtable dispatch
-//  (dword_1D6A720 + 16) + OpenMemoryFile + the error-path chain (SetSaveGamePath +
-//  sub_145E440 -- the ~12-callee error-path chain: sub_146DDE0 / sub_146DDD0 /
-//  sub_145F100 / sub_1A00310 / AnsiFromWideSlot / sub_496030 / CopySharedSlot /
-//  ReleaseSharedSlot / ReleaseSharedSlotWide / sub_1460A10 / sub_146E1C0).  Deep
-//  dependency chain -- out of scope here.  [remaining stub]
-static int AudioPackBuild(const char *name)
+// 0x1D6A6E4: the audio-document counter -- AudioDocumentRegister passes its
+// pre-increment value to the RegisterAudioDocumentCommand stage and returns it
+// as the document index (then increments).
+static DWORD g_dword_1D6A6E4 = 0;   // 0x1D6A6E4
+
+
+//  CSourceComponentTablesInit  (sub_149AAE0, 0x149AAF0 - 0x149ABAA) -- the
+//  180-byte audio-tables block initialiser (thiscall): zero every dword of the
+//  block, then install the CSourceComponentTables vftable at +0x18 and the
+//  CEffectComponentTables vftable at +0x2C, and self-link the two list heads
+//  (+0x28 = +0x3C = the block itself).  Returns the block.
+//  [NOT byte-identical] placement-dependent (the flat store run is emitted as
+//  one memset-shaped sequence here; the original's individual mov slots and
+//  the vftable high-VA refs).
+static void *CSourceComponentTablesInit(void *obj)
 {
-    (void)name;
-    return 0;   // no provider matched (empty archive collection)
+    DWORD *o = (DWORD *)obj;
+    memset(o, 0, 180);
+    o[6]  = 0x01B71E48;   // &NLHAudio::NFramework::CSourceComponentTables::`vftable'
+    o[11] = 0x01B71E58;   // &NLHAudio::NFramework::CEffectComponentTables::`vftable'
+    o[10] = (DWORD)obj;   // the +0x28 list head self-link
+    o[15] = (DWORD)obj;   // the +0x3C list head self-link
+    return obj;
+}
+
+
+//  CDocumentTablesDtor  (sub_1_149ABA0, 0x149ABB0 - 0x149AF03) -- the 180-byte
+//  audio-tables block destructor: the ~24 Flexible-container teardown pairs
+//  (the sub_14A0950 .. sub_14A6320 family: each container's destroy walk plus
+//  its _CAutoDeleteDestroyer / _CManipulateDestroyer release), the nine
+//  embedded-buffer frees (the +0x00 / +0x10..+0x29 pointer triplets), the
+//  sub_149AA70 (this + 0x2C) effect-tables teardown and the sub_149AA00
+//  (this + 0x18) source-tables teardown.  [STUB] -- out of scope here: the
+//  block this build creates is only ever zero-initialised
+//  (CSourceComponentTablesInit) plus the +0x58 owner word, so every container
+//  and embedded buffer is empty and the whole teardown is a no-op.
+static void CDocumentTablesDtor(void *obj)
+{
+    (void)obj;
+}
+
+
+//  CDocumentCtor  (sub_1_146DDD0, 0x146DDE0 - 0x146DE18) -- the CDocument
+//  constructor (thiscall): install the CDocument vftable (0x1B6FC24), zero the
+//  +4 tables slot, then LHAlloc(180) and CSourceComponentTablesInit over it
+//  (the +4 slot takes the initialiser's return; it stays 0 on allocation
+//  failure).  Returns the document.
+//  [NOT byte-identical] placement-dependent (the LHAlloc / CSourceComponentTablesInit
+//  relative calls + the vftable high-VA ref).
+static void *CDocumentCtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = 0x01B6FC24;    // &NLHAudio::NFramework::CDocument::`vftable'
+    o[1] = 0;
+    void *block = LHAlloc(180);
+    o[1] = (block != 0) ? (DWORD)CSourceComponentTablesInit(block) : 0;
+    return obj;
+}
+
+
+//  CDocumentSetTablesVfsRef  (sub_1_146DDC0, 0x146DDD0 - 0x146DDDD) -- the
+//  one-word tables setter (thiscall + retn 4): store the owner word (the
+//  g_dword_1DDC7E4 VFS refcount wrapper) at tables + 0x58 and return the
+//  tables pointer (the original returns *(this + 1)).
+//  [NOT byte-identical] trivial body, but the original's retn-4 tail is not
+//  reproduced.
+static void *CDocumentSetTablesVfsRef(void *obj, DWORD owner)
+{
+    DWORD *tables = *(DWORD **)obj;
+    tables[22] = owner;   // + 0x58
+    return tables;
+}
+
+
+//  CDocumentDtor  (sub_1_146E1B0, 0x146E1C0 - 0x146E1EB) -- the CDocument
+//  destructor (thiscall): reinstall the CDocument vftable, then when the +4
+//  tables slot is set run CDocumentTablesDtor over the block and LHFree it,
+//  and null the slot.  Returns the document.
+//  [NOT byte-identical] placement-dependent (the CDocumentTablesDtor / LHFree
+//  relative calls + the vftable high-VA ref).
+static void *CDocumentDtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    void *block = (void *)o[1];
+    o[0] = 0x01B6FC24;    // &NLHAudio::NFramework::CDocument::`vftable'
+    if (block != 0)
+    {
+        CDocumentTablesDtor(block);
+        LHFree(block);
+    }
+    o[1] = 0;
+    return obj;
+}
+
+
+//  LoadAudioObjectFromDocument  (sub_1_145F0F0, 0x145F100 - 0x145F290) -- the
+//  AudioObject loader over a document's source file: the sub_1471C20 file-type
+//  probe (the "<?xml" header sniff vs the binary "############" magic vs the
+//  nested-entry recursion), the 72-byte LHVFS::CBasicStream over the source
+//  (NewBasicStream, the 0x10000 width), then the NSupport::Serialisation
+//  CReadXMLLogic / CReadBinaryLogic parse of the "AudioObject" element into
+//  the document.  [STUB] -- out of scope here: the whole serialisation-logic
+//  family (sub_1471C20 / sub_14713C0 / sub_1471580 / sub_1471A90 /
+//  sub_1471B30 / sub_18A9360 / sub_14721A0 / sub_1463CC0) is unimplemented, so
+//  no AudioObject is ever parsed in this build and the loader reports failure.
+static char LoadAudioObjectFromDocument(void *doc, void *file, void *a3)
+{
+    (void)doc; (void)file; (void)a3;
+    return 0;   // the serialisation-logic chain below never parses anything
+}
+
+
+//  AudioNameDictSlot  (sub_1_496020, 0x496030 - 0x49612E) -- the name-dictionary
+//  slot getter (thiscall: the dict object at 0x1DDC7F8 in ECX, the counter word
+//  address on the stack, retn 4): the std::map-style find-or-insert over the
+//  CCharString keys (the sub_1_496B80 iterator init + the sub_1_4969E0 node
+//  insert, with the RefSharedSlot key refcount dance under the Addend
+//  critical section) returning the found element's slot (the node + 16).
+//  [STUB] -- out of scope here: only reachable on the LoadAudioObjectFromDocument
+//  success path, which the stubbed loader never takes in this build.
+static F3SharedBuffer **AudioNameDictSlot(DWORD *counterWord)
+{
+    (void)counterWord;
+    return 0;
+}
+
+
+//  RegisterAudioDocumentCommand  (sub_1_1460A00, 0x1460A10 - 0x1460AAC) -- the
+//  audio-comms RegisterAudioDocument command stage: guarded by the low byte of
+//  the g_ppv_1DDC7E8 system pointer (byte_1DDC828), it builds the 0x84-byte
+//  event wrapper (EventObjCtor(this = var_88, 1, 0)), stages a 1-slot
+//  allocation (VfsAllocCacheAlloc(&g_unk_1DDC830, 1)) and, on success, installs
+//  the CRegisterAudioDocument vftable (0x1B6F790) with +4 = the document index
+//  (a1), +8 = the document's stolen tables block (a2's +4 slot, nulled in the
+//  document) and +0xC = the event object, finalises the cache and waits on the
+//  event (WaitForEvent(-1, 0)); the event is then closed (CloseHandle over the
+//  +0x80 handle -- EventStringClose).
+//  [NOT byte-identical] placement-dependent (the EventObjCtor /
+//  VfsAllocCacheAlloc / VfsAllocCacheFinalize / WaitForEvent / CloseHandle
+//  relative + IAT calls and the vftable high-VA ref).
+static void RegisterAudioDocumentCommand(void *documentIndex, void *doc)
+{
+    if (*(unsigned char *)&g_ppv_1DDC7E8 != 0)    // byte_1DDC828: the system-pointer low byte
+    {
+        BYTE eventObj[0x84];                      // var_88 -- the 0x84-byte event wrapper
+        EventObjCtor(eventObj, 1, 0);
+        DWORD *staged = (DWORD *)VfsAllocCacheAlloc(g_unk_1DDC830, 1);
+        if (staged != 0)
+        {
+            staged[1] = (DWORD)documentIndex;                 // +4  = the document index
+            staged[0] = 0x01B6F790;                           // &CRegisterAudioDocument::`vftable'
+            staged[2] = *((DWORD *)doc + 1);                  // +8  = the stolen tables block
+            *((DWORD *)doc + 1) = 0;
+            staged[3] = (DWORD)eventObj;                      // +0xC = the event object
+            VfsAllocCacheFinalize(g_unk_1DDC830);
+            WaitForEvent(eventObj, 0xFFFFFFFF, 0);
+        }
+        CloseHandle(*(HANDLE *)(eventObj + 0x80));            // EventStringClose
+    }
+}
+
+
+//  AudioDocumentRegister  (sub_1_145E430, 0x145E440 - 0x145E552) -- the
+//  audio-document registrar (stdcall, retn 8: (file, wideName)).  The
+//  save-game-path slot + the error strings ("LHAudio not initialised" /
+//  "Could not find specified document" / the 0x1BCE523 empty clear), then the
+//  CDocument build (CDocumentCtor + CDocumentSetTablesVfsRef(g_dword_1DDC7E4))
+//  and the AudioObject load (LoadAudioObjectFromDocument).  On success: the
+//  wide name -> wide shared slot (SetSlotWide, the SSO-vs-heap data pick) ->
+//  ANSI slot (AnsiFromWideSlot) -> the name-dictionary element slot
+//  (AudioNameDictSlot over 0x1DDC7F8 / &g_dword_1D6A6E4) -> CopySharedSlot of
+//  the ANSI slot into it -> both slot releases -> the RegisterAudioDocumentCommand
+//  stage (which steals the CDocument's tables block) -> the pre-increment
+//  counter value returned as the document index -> CDocumentDtor.  The failure
+//  paths run CDocumentDtor and return 0.
+//  [NOT byte-identical] placement-dependent (the E8 call chain + the high-VA
+//  globals + the retn-8 tail).
+static int AudioDocumentRegister(void *file, F3WString *wideName)
+{
+    if (g_byte_1DDC7E0 == 0)
+    {
+        SetSaveGamePath(&g_dword_1DDC7F0, "LHAudio not initialised");   // 0x1B6F2E0
+        return 0;
+    }
+    SetSaveGamePath(&g_dword_1DDC7F0, "");             // 0x1BCE523: the empty-string clear
+
+    if (file == 0)
+    {
+        SetSaveGamePath(&g_dword_1DDC7F0, "Could not find specified document");   // 0x1B6F428
+        return 0;
+    }
+
+    DWORD doc[2];
+    CDocumentCtor(doc);
+    CDocumentSetTablesVfsRef(doc, g_dword_1DDC7E4);
+
+    if (LoadAudioObjectFromDocument(doc, file, 0))
+    {
+        // the wide name's data: the SSO buffer when cap < 8, else the heap pointer
+        const WCHAR *src = (wideName->cap < 8)
+            ? (const WCHAR *)wideName->u.buf
+            : (const WCHAR *)wideName->u.ptr;
+
+        F3SharedBuffer *wideSlot = 0;
+        SetSlotWide(&wideSlot, src, -1);
+        F3SharedBuffer *ansiSlot = 0;
+        F3SharedBuffer **ansiSlotPtr = AnsiFromWideSlot(&wideSlot, &ansiSlot);
+
+        F3SharedBuffer **elem = AudioNameDictSlot(&g_dword_1D6A6E4);
+        CopySharedSlot(elem, ansiSlotPtr);
+
+        ReleaseSharedSlot(&ansiSlot);
+        ReleaseSharedSlotWide(&wideSlot);
+
+        RegisterAudioDocumentCommand((void *)g_dword_1D6A6E4, doc);
+
+        int result = (int)g_dword_1D6A6E4;
+        g_dword_1D6A6E4++;
+        CDocumentDtor(doc);
+        return result;
+    }
+
+    CDocumentDtor(doc);
+    return 0;
+}
+
+
+//  AudioPackMountRegister  (sub_145E6A0, 0x145E6A0 - 0x145E7A9) -- the
+//  audio-pack mount + registration (the thiscall hybrid: the name arg arrives
+//  in ECX and on the stack; only the stack copy is read, and the ECX copy is
+//  passed as the ignored this of AudioDocumentRegister).  The guard + the
+//  save-game-path slot + the empty-string clear, then: the ANSI -> wide name
+//  convert (F3WStringFromAnsi), the VFS descriptor's subsystem-object vt[4]
+//  lookup (g_dword_1D6A720[0] -> vt slot 4: (this, &entryOut, &wideName, 1),
+//  stdcall) returning the found-entry pointer whose +0 word is the source
+//  file, OpenMemoryFile over that source (flag 1 -- the whole-image read; the
+//  original writes the result back into its own argument slot), the AddRef /
+//  Release pair over the memory file (the aliased slot) and the vt[2] release
+//  of the found entry, the wide string's heap-buffer free + its reset to the
+//  empty SSO layout, and the rebuild of the wide name (the original targets a
+//  second stack block; the same variable is reused here -- same contents).
+//  Finally AudioDocumentRegister(mem, &wide), the wide string's second
+//  heap-buffer free and the memory file's vt[2] release; the registrar's
+//  document index is returned.
+//  [NOT byte-identical] placement-dependent (the E8 calls to SetSaveGamePath /
+//  F3WStringFromAnsi / OpenMemoryFile / LHFree / AudioDocumentRegister + the
+//  stdcall vtable dispatches + the high-VA globals).
+static int AudioPackMountRegister(const char *name)
+{
+    if (g_byte_1DDC7E0 == 0)
+    {
+        SetSaveGamePath(&g_dword_1DDC7F0, "LHAudio not initialised");   // 0x1B6F2E0
+        return 0;
+    }
+    SetSaveGamePath(&g_dword_1DDC7F0, "");             // 0x1BCE523: the empty-string clear
+
+    F3WString wide;
+    F3WStringFromAnsi(&wide, name);
+
+    void *vfsObj = (void *)g_dword_1D6A720[0];
+    void **vt = (void **)(*(void **)vfsObj);
+    void *entry = 0;
+    void *found = ((void *(WINAPI *)(void *, void **, F3WString *, int))vt[4])(
+        vfsObj, &entry, &wide, 1);
+
+    // the original OpenMemoryFile writes its result back into the caller's
+    // own argument slot (the aliased `SrcBuf` local) -- one local here
+    void *mem = 0;
+    OpenMemoryFile(&mem, *(void **)found, 1);
+    if (mem != 0)
+        F3CallVtable(mem, 1);          // the AddRef (vtable slot 1)
+    if (mem != 0)
+        F3CallVtable(mem, 2);          // the Release over the same aliased slot (vtable slot 2)
+    if (entry != 0)
+        F3CallVtable(entry, 2);        // the found-entry release (vtable slot 2)
+
+    if (wide.cap >= 8)
+        LHFree((void *)wide.u.ptr);
+    wide.u.buf[0] = 0;                 // the reset to the empty SSO layout
+    wide.len = 0;
+    wide.cap = 7;
+
+    F3WStringFromAnsi(&wide, name);    // the rebuild for the registration path
+
+    int result = AudioDocumentRegister(mem, &wide);
+
+    if (wide.cap >= 8)
+        LHFree((void *)wide.u.ptr);
+    if (mem != 0)
+        F3CallVtable(mem, 2);          // the memory file's final release
+    return result;
 }
 
 
@@ -2554,8 +2839,8 @@ extern CRITICAL_SECTION *MgrCs(void);   // 0x20FC8AC (defined below -- lazy-init
 
 //  SpeechBankRecordMountReload  (sub_18FAED0, 0x18FAED0 - 0x18FAF7E) -- the reload
 //  path's per-record dispatch: the record-name fallback (Str1, the empty string)
-//  + the audio-pack building chain (AudioPackBuild / sub_145E6A0 [remaining stub])
-//  plus the shared-slot free path (sub_145D520 -- CopySharedSlot with the
+//  + the audio-pack building chain (AudioPackMountRegister / sub_145E6A0 --
+//  implemented above) plus the shared-slot free path (sub_145D520 -- CopySharedSlot with the
 //  dword_1DDC7F0 slot) + the block refcount decrement + SharedBufferFree.  The
 //  original is a cdecl-style function (one stack DWORD argument -- the record's
 //  +4 slot-cell pointer; the decompiler's `char ***` type is a guess) guarded by
@@ -2571,7 +2856,7 @@ static int SpeechBankRecordMountReload(char **recordNameSlot)
     if (*recordNameSlot != 0)
         name = *(const char **)*recordNameSlot;
 
-    int v2 = AudioPackBuild(name);             // sub_145E6A0 [remaining stub]
+    int v2 = AudioPackMountRegister(name);     // sub_145E6A0
 
     if (v2 == 0)
     {
@@ -2820,8 +3105,9 @@ static DWORD SpeechBankRecordMountReloadDispatch(DWORD *obj, DWORD *a2)
 // begin/end entry iterators are always 0), and the reload path (sub_18FAED0 +
 // sub_42D3D0).  Deep dependency chain (sub_145E440 / sub_145E6A0 / sub_625720 /
 // sub_42FD30 / sub_145D520) -- the per-element dispatch is dead (the begin/end
-// entry iterators are always 0) and the reload path is implemented (the reload
-// result is carried in the out cell).
+// entry iterators are always 0), the reload path is implemented (the reload
+// result is carried in the out cell) and the audio-pack builder chain
+// (sub_145E6A0 / sub_145E440) is implemented above.
 //  [NOT byte-identical] placement-dependent (the E8 calls + the entry vtable
 //  slot-2 dispatch + the __security_cookie prologue).
 static void SpeechBankRecordMount(const char **nameSlotAddr)
@@ -2936,7 +3222,8 @@ static void SpeechBankRecordMount(const char **nameSlotAddr)
             void *hm = GetHeapManager();            // the 144-byte manager (getter)
             (void)hm;
             // sub_18FAED0(a1: v1 + 1) -- the per-record reload (the reload logic
-            // implemented; the audio-pack builder sub_145E6A0 [remaining stub])
+            // implemented; the audio-pack builder chain sub_145E6A0 / sub_145E440
+            // is implemented above)
             int v2 = SpeechBankRecordMountReload((char **)((char *)v1 + 4));
             // sub_42D3D0(a1: &v26 -- ecx = &record+0x0C, stack arg = &v2) -- the
             // reload dispatch (the plain-append path implemented; the vector-insert

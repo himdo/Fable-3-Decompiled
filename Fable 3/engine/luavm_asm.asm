@@ -201,4 +201,45 @@ f3_kfrefs_done:
     ret     4
 _KoreFlagAllocRefs@4 ENDP
 
+; ============================================================
+;  ElementDtorLoop  (0x401620 - 0x401652)  -- run a thiscall element
+;  destructor over `count` slots at `stride` bytes apart, starting at `p`
+;  (the vector-cleanup init helper -- 182 call sites; the mesh-ctor
+;  vector inits pass (buf, 4, 3, dtor)).  count == 0 skips the loop.
+;  stdcall retn 10h; the destructor runs thiscall (the slot pointer in
+;  ECX).  Byte-identical: the original's exact instruction sequence --
+;  the count-down loop with the indirect `call ebx` (FF D3) and the
+;  zero-count path jumping straight to the `pop edi` (skipping the three
+;  register pops).  The 7-byte `lea esp, [esp+0]` frame-align nop is
+;  emitted as raw bytes (8D A4 24 00000000) because ml normalizes the
+;  zero-displacement lea to the 3-byte 8D 24 24 form.  The C side
+;  declares `extern "C" void __stdcall ElementDtorLoop(void *, int, int,
+;  void (__thiscall *)(void *))`.
+; ============================================================
+_ElementDtorLoop@16 PROC
+    push    edi
+    mov     edi, [esp+10h]        ; count
+    sub     edi, 1
+    js      short f3_edt_popedi
+    push    ebx
+    mov     ebx, [esp+18h]        ; dtor
+    push    ebp
+    mov     ebp, [esp+14h]        ; stride
+    push    esi
+    mov     esi, [esp+14h]        ; p
+    db      8Dh, 0A4h, 24h, 00h, 00h, 00h, 00h    ; lea esp, [esp+0]
+f3_edt_loop:
+    mov     ecx, esi
+    call    ebx                   ; dtor(p) -- thiscall
+    add     esi, ebp
+    sub     edi, 1
+    jns     short f3_edt_loop
+    pop     esi
+    pop     ebp
+    pop     ebx
+f3_edt_popedi:
+    pop     edi
+    retn    10h
+_ElementDtorLoop@16 ENDP
+
 END

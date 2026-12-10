@@ -1998,7 +1998,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `VirtualFileSystemCtor` | not stated — likely `sub_18A98F0` | `0x18A98F0 – 0x18A9961` | `Fable 3/engine/gamemain_vfs.cpp:819` |
 
-| `CreateStreamingManager84` | `sub_18A9970` | `0x18A9970 – 0x18A99A0` | `Fable 3/engine/gamemain_filesys.cpp:5495` |
+| `CreateStreamingManager84` | `sub_18A9970` | `0x18A9970 – 0x18A99A0` | `Fable 3/engine/gamemain_filesys.cpp:6981` |
 | `VirtualFileSystemAddArchive` | `sub_18AA190` | `0x18AA190 – 0x18AA2CB` | `Fable 3/engine/gamemain_vfs.cpp:1338` |
 | `VirtualFileSystemReindexArchives` | `sub_18A9C60` | `0x18A9C60 – 0x18AA180` | `Fable 3/engine/gamemain_vfs.cpp:1251` |
 | `VfsArchiveEntryInit` | `sub_18A9B10` | `0x18A9B10 – 0x18A9B4E` | `Fable 3/engine/gamemain_vfs.cpp:872` |

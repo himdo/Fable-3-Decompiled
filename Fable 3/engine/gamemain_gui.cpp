@@ -262,9 +262,10 @@ static int CGuiMaybeCoreValue(void)
 //  The remaining deep-chain release helpers (sub_D73BC0 / sub_84AD90 /
 //  sub_6B6190 / sub_D9B560 / sub_D9DA50 / sub_84A390 / sub_D701B0 / sub_6ACBE0 /
 //  sub_84A4C0 / sub_18FB200 / sub_D6FD80 / sub_D2F740 / sub_BB1420 /
-//  sub_7D5330 / sub_7D5650 / nullsub_3625 -- all
+//  sub_7D5330 / nullsub_3625 -- all
 //  [remaining stubs]; the bodies are dozens of unimplemented helpers.  The
-//  outer call shapes are preserved; the bodies are no-ops.
+//  outer call shapes are preserved; the bodies are no-ops.  (sub_7D5650 was
+//  lifted out of this list -- it is now the implemented PauseLabelRefresh.)
 static DWORD CGuiMaybeReleaseAny(DWORD obj)
 {
     (void)obj;
@@ -7201,6 +7202,467 @@ static int  sub_D85020_stub(int self) { (void)self; return 0; }                /
 static int  sub_7D5410_stub(void) { return 0; }                                // 0x7D5410
 static int  sub_7D5530_stub(void) { return 0; }                                // 0x7D5530
 
+// ================================================================
+//  PauseLabelRefresh (sub_7D5650) helpers -- the transient NUI text-object
+//  cluster shared with sub_7D5330 / sub_7D5410: the counted-pointer slot
+//  helpers, the wide shared-slot string builder, the font-metric text measure
+//  and the 0x20-byte text-object ctor.
+//
+//  Every one of them is a thiscall / userpurge in the original (the object or
+//  slot in ECX, the rest on the stack, some with a callee-side `retn N`);
+//  they are declared here as plain free functions with the object / slot as
+//  the first parameter, matching the project convention.
+// ================================================================
+
+//  Single-slot placeholder vtables for the two .rdata vftables this cluster
+//  stores (unimplemented in this build).
+static void *g_NuiTextObjectVtable[1]  = { 0 };   // 0x1BE7440 -- the transient text-object vftable
+static void *g_NuiBaseClassVtable[1]   = { 0 };   // 0x1AF6E74 -- NTools::CBaseClass::vftable
+
+//  The pause-label configuration globals (all .data / .rdata at high VAs, so
+//  they are declared as module statics here).
+static BYTE  g_byte_1DBDBED  = 0;                // 0x1DBDBED -- the PauseLabelRefresh gate byte
+static int   g_dword_1DD4070 = (int)-1;          // 0x1DD4070 -- the pause-text cache key id
+static WORD  g_word_1CBB0F0  = 0;                // 0x1CBB0F0 -- the pause-label colour bytes 0/1
+static BYTE  g_byte_1CBB0F2  = 0;                // 0x1CBB0F2 -- the pause-label colour byte 2
+static float g_flt_1AEE650   = 1.0f;             // 0x1AEE650 -- the pause-label text scale
+static float g_flt_1D9E200   = 1.0f;             // 0x1D9E200 -- the font-metric scale (NuiMeasureText)
+static float g_flt_1D9E174   = 1.0f;             // 0x1D9E174 -- the font-metric final width scale
+static const WCHAR g_wstr_Paused[] = L"Paused";  // 0x1AFA0F8 -- the "Paused" wide literal
+
+//  CountedRefAssign  (sub_415370, 0x415380 - 0x4153C6)  -- the counted-pointer
+//  slot assign: `*dst = *src` and, when the new pointer is non-null, bump the
+//  refcount stored at (+4) of the pointee.  userpurge in the original (dst in
+//  ECX, src on the stack, callee cleans via `retn 4`); declared as a plain
+//  free function.
+//  [NOT byte-identical] placement-dependent (the InterlockedIncrement IAT slot).
+static void CountedRefAssign(void *dst, void *src)
+{
+    void *p = *(void **)src;
+    *(void **)dst = p;
+    if (p != 0)
+        InterlockedIncrement((volatile LONG *)((char *)p + 4));
+}
+
+//  ReleaseCountedRef  (sub_1_18EAAE0, 0x18EAAF0 - 0x18EAB46)  -- the
+//  counted-pointer slot release: when the slot holds a pointer, decrement the
+//  refcount at (+4) of the pointee and, when it reaches 0, run the pointee's
+//  vtable slot 1 (the deleting destructor) over it; null the slot either way.
+//  thiscall in the original (the slot in ECX, plain `retn`); declared as a
+//  plain free function.
+//  [NOT byte-identical] placement-dependent (the relative call to the vtable
+//  dispatch + the __security_cookie prologue).
+static void ReleaseCountedRef(void **slot)
+{
+    void *p = *slot;
+    if (p != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)((char *)p + 4)) == 0)
+        {
+            void **vt = (void **)*(void **)p;
+            ((void (__thiscall *)(void *))vt[1])(p);
+        }
+        *slot = 0;
+    }
+}
+
+//  ResetBaseClassVtable  (sub_1_1898460, 0x1898470 - 0x1898477)  -- overwrite
+//  the object's vtable with NTools::CBaseClass's vftable (the base-class
+//  "dtor" idiom: `mov dword ptr [ecx], 1AF6E74h; retn`).  thiscall in the
+//  original; declared as a plain free function.
+//  [NOT byte-identical] placement-dependent (the high-VA vftable address, not
+//  present in this build -- a local placeholder array stands in for it).
+static void ResetBaseClassVtable(void *obj)
+{
+    *(void **)obj = g_NuiBaseClassVtable;
+}
+
+//  VmCorePauseManager  (sub_673BA0, 0x673BA0 - 0x673BA8)  -- the VM core's
+//  text/font manager: `mov ecx, [ecx+8]; jmp sub_61A210`, and sub_61A210 is
+//  `mov eax, [ecx+98h]; retn`.  I.e. `*(int *)(*(int *)(core + 8) + 0x98)`.
+//  [NOT byte-identical] placement-dependent (the two relative calls / the
+//  tail jump).
+static int VmCorePauseManager(int core)
+{
+    return *(int *)(*(int *)(core + 8) + 0x98);
+}
+
+//  EngineServiceInsertInner  (sub_57B390, 0x57B3A0 - 0x57B422)  -- the engine
+//  service's container insert (userpurge: the container in EDI, the two dwords
+//  on the stack, callee cleans via `retn 8`).  [remaining stub]: the
+//  critical-section + sub_57CEB0 / sub_57B710 chain is unimplemented.
+static void EngineServiceInsertInner(int mgr, int a2, int a3)
+{
+    (void)mgr; (void)a2; (void)a3;
+}
+
+//  EngineServiceInsert  (sub_1_18E8C30, 0x18E8C40 - 0x18E8C55)  -- register a
+//  freshly built text object with the engine service: `edi = *(int *)(svc + 4)`
+//  then `sub_57B390(edi, a2, a3)` (a 2-arg stdcall wrapper, `retn 8`).  The
+//  thiscall `this` is the engine service returned by GetEngineService (0x18E8960).
+//  [NOT byte-identical] placement-dependent; the deep sub_57B390 chain is a
+//  [remaining stub].
+static void EngineServiceInsert(void *svc, void *a2, int a3)
+{
+    EngineServiceInsertInner((int)*(int *)((char *)svc + 4), (int)a2, a3);
+}
+
+//  PauseTextCacheAcquire  (sub_1_18EBC80, 0x18EBC90 - 0x18EBE7A)  -- the
+//  manager's keyed find-or-create of a counted NUI text/font object under the
+//  manager's +0x20 critical section: it resolves the key (a3 = &dword_1DD4070)
+//  through sub_5780C0, either reuses the matching cached entry or builds a new
+//  one through sub_1_18EB290, refs it (the +4 count), publishes it through
+//  sub_57A690 / sub_57A710 / sub_577C00 / sub_577A80 / sub_577A20, stores the
+//  result into *out and returns one extra reference.  stdcall in the original
+//  (a1 = the out slot, a2 = the key, callee cleans via `retn 8`).
+//  [remaining stub]: the 491-byte critical-section map chain is unimplemented;
+//  the out slot is left null (the measure / ctor then run over a null object).
+static void *PauseTextCacheAcquire(int mgr, void **out, int *key)
+{
+    (void)mgr; (void)key;
+    *out = 0;
+    return out;
+}
+
+//  SharedBufferAssignWideCopy  (sub_1_404C30, 0x404C40 - 0x404CBD)  -- the wide
+//  buffer assign that COPIES src: free the old payload, allocate
+//  (2*len+5) & ~3, retarget the capacity / length fields, copy 2*len bytes,
+//  null-terminate at code unit len and zero the tail padding.  (Distinct from
+//  the project's SharedBufferAssignWide at 0x404CC0, which only space-fills.)
+//  userpurge in the original (the block in ESI, src + len on the stack).
+//  [NOT byte-identical] placement-dependent (the relative calls to LHAlloc /
+//  memcpy_s / memset and the high-VA heap table at 0x2075AE4).
+static void SharedBufferAssignWideCopy(F3SharedBuffer *blk, const void *src, unsigned int len)
+{
+    unsigned int aligned = (2u * len + 5u) & 0xFFFFFFFCu;
+
+    if (blk->data != 0)
+    {
+        LHFree(blk->data);
+        blk->data = 0;
+    }
+
+    char *buf = (char *)LHAlloc(aligned);
+    blk->capacity = ((aligned ^ blk->capacity) & 0x7FFFFFFFu) ^ blk->capacity;
+    blk->data     = buf;
+    blk->length   = len;
+
+    if (buf != 0)
+    {
+        ((WCHAR *)buf)[len] = 0;
+        if (aligned > 2u * len + 2u)
+            memset(buf + 2u * len + 2u, 0, aligned - (2u * len + 2u));
+        if (len != 0)
+            memcpy(buf, src, 2u * len);
+    }
+}
+
+//  CreateSharedBufferWide  (sub_1_19FFB50, 0x19FFB60 - 0x19FFBD4)  -- the wide
+//  (WCHAR) shared-buffer create: LHAlloc(16), zero the three header words,
+//  assign (src, len) through sub_1_404C30 (len = the code-unit count when
+//  size == -1) and set the refcount to 1.  userpurge in the original (src in
+//  EDI, size on the stack, callee cleans via `retn 4`).
+//  [NOT byte-identical] placement-dependent (the relative calls).
+static F3SharedBuffer *CreateSharedBufferWide(const WCHAR *src, int size)
+{
+    F3SharedBuffer *blk = (F3SharedBuffer *)LHAlloc(16);
+    if (blk == 0)
+        return 0;
+
+    blk->data     = 0;
+    blk->length   = 0;
+    blk->capacity = 0;
+
+    unsigned int len;
+    if (size == -1)
+    {
+        len = 0;
+        while (src != 0 && src[len] != 0)
+            ++len;
+    }
+    else
+        len = (unsigned int)size;
+
+    SharedBufferAssignWideCopy(blk, src, len);
+    blk->refcount = 1;
+    return blk;
+}
+
+//  SetSlotWide  (sub_1_1A00300, 0x1A00310 - 0x1A00375)  -- the wide (WCHAR)
+//  shared-slot setter: the wide analogue of SetSharedSlot (0x1A01CC0).  It
+//  nulls the slot, bumps the wide live-slot count (g_WideSlotCount,
+//  0x02075C4C), builds a fresh counted wide buffer from (src, size) when src
+//  is a non-empty buffer, releases whatever the slot still held (the refcount
+//  at +12; SharedBufferFree on zero -- the original uses the family's inline
+//  clone sub_404370) and stores the new block.  thiscall in the original (the
+//  slot in ECX, src/size on the stack, callee cleans via `retn 8`).
+//  [NOT byte-identical] placement-dependent (the relative calls + the high-VA
+//  wide live-slot counter).
+void SetSlotWide(F3SharedBuffer **obj, const WCHAR *src, int size)   // non-static: used cross-file by AudioDocumentRegister (gamemain_banks.cpp)
+{
+    F3SharedBuffer *v4 = 0;
+
+    *obj = 0;
+    InterlockedIncrement(&g_WideSlotCount);
+
+    if (src != 0 && *src != 0)
+        v4 = CreateSharedBufferWide(src, size);
+
+    if (*obj != 0)
+    {
+        if (InterlockedDecrement(&(*obj)->refcount) <= 0 && *obj != 0)
+            SharedBufferFree(*obj);   // original: sub_404360 (wide release clone)
+        *obj = 0;
+    }
+
+    if (v4 != 0)
+        *obj = v4;
+}
+
+//  NuiMeasureText  (sub_1_18EA830, 0x18EA840 - 0x18EAAE3)  -- the font-metric
+//  text extent measure (thiscall: the font object's slot in ECX, five stack
+//  args, callee cleans via `retn 14h`).
+//
+//  int *NuiMeasureText(const int *font, int *out, const WCHAR *text, int wrap,
+//                      float scale, int (*tagFn)(void *, int, const WCHAR *, int))
+//
+//  `font` is the counted text/font object the cache produced (the original
+//  receives the address of its slot and derefs it first -- passing the object
+//  itself is equivalent because every use goes through `*this`).  The layout it
+//  reads: font[13] (+52) / font[14] (+56) bound the per-character glyph-index
+//  array (a WORD per character) and font[4] (+16) / font[5] (+20) bound the
+//  28-byte-per-glyph metric table (+16 = the advance width, +24 = the line
+//  height); out-of-range glyph indices fall back to 126.
+//
+//  It walks the text accumulating the advance widths into out[0] and the line
+//  heights into out[1] (both clamped to the running maximum as ints).  A '\n'
+//  (10) with wrap == 0 ends the line (adding one line step, plus 8.0f more
+//  when the line holds more than one character) and resets the per-line
+//  accumulators; with wrap != 0 the walk stops at the first newline.  '<' (60)
+//  / '>' (62) bracket an inline tag whose measured width is contributed by
+//  tagFn (null here).  The final out[0] is scaled by g_flt_1D9E174.  Returns
+//  the out pair.
+//  [NOT byte-identical] placement-dependent (the relative calls + the high-VA
+//  float constants).
+static int *NuiMeasureText(const int *font, int *out, const WCHAR *text, int wrap,
+                           float scale, int (*tagFn)(void *, int, const WCHAR *, int))
+{
+    const float k        = g_flt_1D9E200;
+    const char *metrics  = (const char *)font[4];
+    int metricCount      = (font[5] - font[4]) / 28;
+    float width          = 0.0f;
+    const WCHAR *p       = text;
+
+    out[0] = 0;
+    out[1] = 0;
+
+    unsigned short cur    = (unsigned short)*text;
+    float lineStep        = scale * k;
+    float lineY           = scale * k;
+    float tagY            = 0.0f;
+    float savedY          = scale * k;
+    int   inTag           = 0;
+    const WCHAR *tagStart = 0;
+
+    for (; *p != 0; )
+    {
+        unsigned short prev = cur;
+        ++p;
+
+        if (prev == 10)
+        {
+            if (wrap != 0)
+                return out;
+            width  = 0.0f;
+            lineY  = lineY + lineStep;
+            tagY   = 0.0f;
+            savedY = lineY;
+            {
+                unsigned short nxt = *p;
+                const WCHAR *q     = p;
+                int hitEnd = 0;
+                if (nxt != 0)
+                {
+                    while (nxt != 10)
+                    {
+                        nxt = q[1];
+                        ++q;
+                        if (nxt == 0)
+                        { hitEnd = 1; break; }
+                    }
+                    if (!hitEnd)
+                    {
+                        lineY  = lineY + 8.0f;
+                        savedY = lineY;
+                    }
+                }
+            }
+        }
+
+        {
+            const unsigned short *glyphs   = (const unsigned short *)font[13];
+            unsigned int glyphCount        = (unsigned int)((font[14] - font[13]) >> 1);
+
+            if (prev <= glyphCount &&
+                (unsigned int)glyphs[2 * prev] < (unsigned int)metricCount)
+            {
+                if (tagFn != 0 && prev == 60)
+                {
+                    inTag    = 1;
+                    tagStart = p;
+                }
+                else if (inTag != 0)
+                {
+                    if (prev == 62)
+                    {
+                        lineY = savedY;
+                        tagY  = tagY + (float)tagFn((void *)font, (int)scale, tagStart,
+                                                    (int)(p - tagStart - 1));
+                        inTag = 0;
+                        width = tagY;
+                    }
+                }
+                else
+                {
+                    int idxA = (int)(unsigned short)glyphs[2 * prev];
+                    int idxB = (int)(unsigned short)glyphs[2 * prev];
+                    if (idxA >= metricCount) idxA = 126;
+                    if (idxB >= metricCount) idxB = 126;
+                    width = (float)((float)(*(const float *)(metrics + 28 * idxB + 24) *
+                                            (scale * 0.03125f)) * k)
+                          + ((float)((float)(*(const float *)(metrics + 28 * idxA + 16) *
+                                             (scale * 0.03125f)) * k) + width);
+                    tagY = width;
+                    if (width > (float)out[0]) out[0] = (int)width;
+                    if (lineY > (float)out[1]) out[1] = (int)lineY;
+                }
+            }
+        }
+
+        cur = (unsigned short)*p;
+    }
+
+    out[0] = (int)((float)out[0] * g_flt_1D9E174);
+    return out;
+}
+
+//  NuiTextObjectCtor  (sub_1_18E8A40, 0x18E8A50 - 0x18E8AB7)  -- the ctor of
+//  the 0x20-byte transient NUI text object (thiscall + `retn 18h`: six stack
+//  args, callee cleans).  Layout it builds:
+//      +0x00  the vftable (0x1BE7440)
+//      +0x04  the counted pointer copied from srcSlot (CountedRefAssign)
+//      +0x08  rect[0], +0x0C rect[1]   (the label position pair)
+//      +0x10  style[0..3]              (the 4-byte label colour)
+//      +0x14  the wide shared slot copied from slot (CopySharedSlotWide)
+//      +0x18  the float scale
+//      +0x1C  the flag int
+//  [NOT byte-identical] placement-dependent (the relative calls + the high-VA
+//  vftable address).
+static void *NuiTextObjectCtor(void *obj, void *srcSlot, F3SharedBuffer **slot,
+                               const int *rect, const unsigned char *style,
+                               int flag, float scale)
+{
+    char *o = (char *)obj;
+
+    *(void **)o = g_NuiTextObjectVtable;
+    CountedRefAssign(o + 4, srcSlot);
+    *(int *)(o + 0x08) = rect[0];
+    *(int *)(o + 0x0C) = rect[1];
+    o[0x10] = style[0];
+    o[0x11] = style[1];
+    o[0x12] = style[2];
+    o[0x13] = style[3];
+    CopySharedSlotWide((F3SharedBuffer **)(o + 0x14), slot);
+    *(float *)(o + 0x18) = scale;
+    *(int *)(o + 0x1C)   = flag;
+    return obj;
+}
+
+//  PauseLabelRefresh  (sub_7D5650, 0x7D5650 - 0x7D57A5)  -- the per-frame
+//  transient "Paused" HUD text object, the gate + mode-1/2 variant of
+//  sub_7D5410 ("Work In Progress | Combat Testbed") and sub_7D5330.
+//  Called from CGuiTick (0x6AE0C6) on both the VM-live and the startup path.
+//
+//  void PauseLabelRefresh(void)
+//
+//  1. bails when the gate byte (0x1DBDBED) is clear.
+//  2. reads the VM entity's mode through the vt[1] slot dispatch over
+//     EntitySubObject(VMEntityOfCore(KoreGetVMCore())) and only continues in
+//     mode 1 or 2 (the original's short-circuit `f() == 1 || f() == 2`).
+//  3. acquires the cached text/font object for the pause label
+//     (PauseTextCacheAcquire over VmCorePauseManager(core), keyed by
+//     dword_1DD4070).
+//  4. interns the localized "Paused" wide string into a shared slot
+//     (SetSlotWide + GetLocalizedString).
+//  5. builds the 4-byte label colour {word_1CBB0F0 lo, word_1CBB0F0 hi,
+//     byte_1CBB0F2, 0x60}.
+//  6. measures the text extent (NuiMeasureText at scale g_flt_1AEE650).
+//  7. builds the label rect {50, screen height - text height - 30} (the
+//     screen height from ResolutionGet).
+//  8. constructs the 0x20-byte text object (NuiTextObjectCtor) and registers
+//     it with the engine service (EngineServiceInsert).
+//  9. tears everything down in the original's order: the object's wide slot,
+//     the object's counted ref, the base vtable reset, the "Paused" slot and
+//     the cached object.
+//
+//  [NOT byte-identical] placement-dependent (the relative E8 calls, the
+//  __security_cookie prologue and the high-VA .data / .rdata operands).
+static void PauseLabelRefresh(void)
+{
+    if (g_byte_1DBDBED == 0)
+        return;
+
+    //  the VM entity's mode -- the vt[1] slot dispatch over the entity
+    //  sub-object; the label only shows in mode 1 or 2.
+    int subObj = EntitySubObject((void *)VMEntityOfCore(KoreGetVMCore()));
+    int mode = (int)(*(int (__thiscall **)(int))(*(DWORD *)subObj + 4))(subObj);
+    if (mode != 1)
+        mode = (int)(*(int (__thiscall **)(int))(*(DWORD *)subObj + 4))(subObj);
+    if (mode != 2)
+        return;
+
+    //  the cached text/font object for the pause label (keyed by dword_1DD4070)
+    void *cached = 0;
+    PauseTextCacheAcquire(VmCorePauseManager(KoreGetVMCore()), &cached, &g_dword_1DD4070);
+
+    //  the localized "Paused" string slot (the wide shared-slot family)
+    F3SharedBuffer *textSlot = 0;
+    SetSlotWide(&textSlot, g_wstr_Paused, -1);
+
+    //  the 4-byte label colour
+    unsigned char style[4];
+    style[0] = (unsigned char)(g_word_1CBB0F0 & 0xFF);
+    style[1] = (unsigned char)((g_word_1CBB0F0 >> 8) & 0xFF);
+    style[2] = g_byte_1CBB0F2;
+    style[3] = 0x60;
+
+    const WCHAR *text = GetLocalizedString((const WCHAR ***)&textSlot);
+
+    //  the measured text extent
+    int extent[2];
+    NuiMeasureText((const int *)cached, extent, text, 1, g_flt_1AEE650, 0);
+
+    //  the label rect: x = 50, y = screen height - text height - 30
+    int res[2];
+    ResolutionGet(res);
+    int rect[2];
+    rect[0] = 50;
+    rect[1] = res[1] - extent[1] - 30;
+
+    //  the transient text object + its engine-service registration
+    char obj[0x20];
+    NuiTextObjectCtor(obj, &cached, &textSlot, rect, style, 0, g_flt_1AEE650);
+    EngineServiceInsert(GetEngineService(), obj, 0);
+
+    //  the teardown (the original's order)
+    ReleaseSharedSlotWide((F3SharedBuffer **)(obj + 0x14));
+    ReleaseCountedRef((void **)(obj + 4));
+    ResetBaseClassVtable(obj);
+
+    ReleaseSharedSlotWide(&textSlot);
+    ReleaseCountedRef(&cached);
+}
+
 //  PauseDebugSubUpdate  (sub_84A090, 0x84A090 - 0x84A389) -- the per-frame
 //  update / send of the NUI::CGUI +0x1C sub-object (the pause-debug sub, the
 //  same object GetCGuiPauseDebugSub returns): maintains the obj+0x0C float
@@ -7721,7 +8183,8 @@ static int CGuiTick(void *obj, double a2)
         //  EntitySubObject + the vt[1] dispatch, GetCGuiThisObject (implemented),
         //  sub_BB1420 [remaining stub], PauseDebugPairHasEntry (implemented),
         //  sub_6321F0 (implemented trivial getter), CGuiGateCheck (implemented
-        //  faithfully), sub_7D5330 / sub_7D5650 [remaining stubs].
+        //  faithfully), sub_7D5330 [remaining stub], PauseLabelRefresh
+        //  (sub_7D5650, implemented).
         double v12 = 1.0 / g_dbl_1C94068;
         *(float *)(o + 0xC0) = (float)(((double)CGuiMaybeCoreValue() - (double)*(float *)(o + 0xC4)) * v12);
         *(float *)(o + 0xC4) = (float)CGuiMaybeCoreValue();
@@ -7751,7 +8214,7 @@ static int CGuiTick(void *obj, double a2)
             slot12(obj10);
             goto TAIL;
         }
-        (void)CGuiMaybeReleaseAny(0);                  // sub_7D5650 [remaining stub]
+        PauseLabelRefresh();                           // sub_7D5650 (implemented)
     }
     else
     {
@@ -7767,7 +8230,7 @@ static int CGuiTick(void *obj, double a2)
                 slot12(obj10);
                 goto TAIL;
             }
-            (void)CGuiMaybeReleaseAny(0);              // sub_7D5650 [remaining stub]
+            PauseLabelRefresh();                       // sub_7D5650 (implemented)
         }
     }
 
@@ -8915,7 +9378,7 @@ static DWORD *SelfRefBlockInit(DWORD *block)
 //  self-ref block init (sub_4C74F0) runs over the block.  Returns this.
 //  [NOT byte-identical] placement-dependent (the LHAlloc call + the
 //  SelfRefBlockInit call).
-static DWORD *SelfWrapperInit(DWORD *block)
+DWORD *SelfWrapperInit(DWORD *block)   // non-static: shared with BankFileSystemOpen (gamemain_filesys.cpp)
 {
     DWORD *wrap = (DWORD *)LHAlloc(4);
     if (wrap != 0)
@@ -8970,7 +9433,7 @@ static int SelfRefFreeChain(DWORD *block)
 //  the caller.  The original is thiscall (this = the 32-byte block in ECX);
 //  declared object-first here.  [NOT byte-identical] placement-dependent
 //  (the F3InvalidParam stand-in + the LHFree calls).
-static int SelfRefCollectionIterate(DWORD *block)
+int SelfRefCollectionIterate(DWORD *block)   // non-static: shared with BankFileSystemOpen (gamemain_filesys.cpp)
 {
     //  v2 = block[0] -- the wrapper block (the original's v2 = *this)
     if (block[0] == 0)
@@ -9188,7 +9651,7 @@ static DWORD *BankStringCollectionReset(DWORD *obj)
 //  the flag-byte codec helper is defined further down the
 //  file next to the other +0x1C string-collection helpers -- forward-declare
 //  it here.
-static int ObjectFlagCodec(DWORD *object, int *buffer);
+int ObjectFlagCodec(DWORD *object, int *buffer);   // non-static: shared with BankFileSystemOpen
 
 static int BankStringImplPhase(DWORD *object, DWORD *a2)
 {
@@ -9287,7 +9750,7 @@ static BYTE *PayloadWriteCodec(BYTE *object, int payloadByref)
 
 //  the pipeline helpers (ObjectFlagCodec / ContainerDecodeCodec / CursorBootstrap)
 //  are defined further down the file; forward-declare them here.
-static int ObjectFlagCodec(DWORD *object, int *buffer);
+int ObjectFlagCodec(DWORD *object, int *buffer);
 static int ContainerDecodeCodec(DWORD *object, int *buffer);
 static DWORD *CursorBootstrap(DWORD *v39);
 
@@ -9545,7 +10008,7 @@ static F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src,
 //  the dispatch is inert (the out-buffer is left untouched and the slot is
 //  treated as having succeeded, result = 0).  [NOT byte-identical] the
 //  indirect vt[3] call (FF D0) and the E8 byte-swap.
-static int ObjectFlagCodec(DWORD *object, int *buffer)
+int ObjectFlagCodec(DWORD *object, int *buffer)   // non-static: shared with BankFileSystemOpen (gamemain_filesys.cpp)
 {
     //  [object + 0] is the inner object (the vt[3] this) -- inert dispatch
     //  (see the header), kept as a (void) placeholder.
@@ -12592,20 +13055,18 @@ extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src,
 
 
 //  sub_5AA1A0 -- the impl's name-map tree find-or-insert (the +0x94 member
-//  sync's deep step).  Out of scope (deep dependency chain: sub_5AAB20 /
+//  sync's deep step).  The deep dependency chain (sub_5AAB20 /
 //  NameMapInsertHinted (sub_5AA950) -> NameMapInsertNode (sub_5AB750) /
 //  NameMapInsertKeyValue (sub_5AB4F0) / NameMapIterPrev (sub_5AC7C0) /
 //  NameMapIterEqual (sub_5AAD40) / NameMapNodeConstruct (sub_5ACBB0) -- the
 //  tree find-or-insert with red-black rebalance + the "too long" exception
-//  path, all now implemented in engine/namemap.cpp; only sub_5AA1A0 /
-//  sub_5AAB20 (the lower-bound parent search) are left).
-//  Remaining stub.  Returns the destination node's payload pointer (node + 0x10)
-//  in the real path; here it returns NULL (the payload copy is skipped, the
-//  replay stays dormant).
+//  path) is all implemented in engine/namemap.cpp now, including sub_5AA1A0
+//  itself (NameMapTreeFindOrInsert) and its sub_5AAB20 hint search, so this
+//  wrapper just forwards: it returns the destination node's payload pointer
+//  (node + 0x10), inserting a default-constructed entry when the key is new.
 static void *NameMapTreeSyncFindOrInsert(const char *obj, unsigned int key)
 {
-    (void)obj; (void)key;
-    return 0;
+    return NameMapTreeFindOrInsert((void *)obj, key);
 }
 
 
@@ -12800,7 +13261,7 @@ extern void *GetVfsArchiveCollection(void);
 
 extern void *VfsEntryLoad(void *collection, void **out, int a2, F3WString *path);
 
-extern void *LookupBnk(void *out, void *cwdSlot, void *nameBuf, int flags);
+extern void *LookupBnk(void *out, void *queryObj, void *nameBuf, int flags);
 
 extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 
@@ -12811,10 +13272,12 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  the wide outblock (the GetVfsArchiveCollection / VfsEntryLoad / sub_1806060
 //  / GetArchiveSlot / LHFree / vtable-dispatch chain), and writes the
 //  wide-outblock record over the caller's 64-byte out block.  The bank
-//  lookup stays a [remaining stub] (sub_1806060 -- its deep chain: sub_1805950
-//  and its ~15 leaves -- out of scope); the record-array append (RecordArrayAppend,
-//  sub_56FB30) is implemented for the happy path (the overflow growth chain
-//  stays [remaining stub]).  In this build the archive slot is null and the
+//  lookup (sub_1806060, implemented in engine/gamemain_filesys.cpp) is itself
+//  real and its BankFileSystemOpen chain (sub_1805950 + its ~12 leaf helpers)
+//  is implemented (only the 1,655 B CBankFileSystem clone ctor sub_1804D40
+//  stays a [STUB]); the record-array append (RecordArrayAppend, sub_56FB30)
+//  is implemented for the happy path (the overflow growth chain stays
+//  [remaining stub]).  In this build the archive slot is null and the
 //  bank handle is 0, so the whole slot-10 dispatch block is dormant (identical
 //  to the no-op tail the original falls through to).
 //  [NOT byte-identical] placement-dependent (the E8 calls to
@@ -12839,7 +13302,7 @@ extern unsigned char AnimsBankMount(int entry, int out)
 
     DWORD slotOut = 0;
     DWORD v2 = (DWORD)LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)&dest,
-                                (DWORD)((DWORD *)out)[0x24 / 4]);   // sub_1806060 [remaining stub]
+                                (DWORD)((DWORD *)out)[0x24 / 4]);   // sub_1806060 (its chain is stubbed)
     DWORD v10 = v2;
 
     if (v2 != 0)
@@ -13096,10 +13559,11 @@ static void SpeechBankRecordBuild(F3WString *src, BYTE *rec, DWORD vfsObj)
 //  object directly (not GetArchiveSlot), the SSO wide-string name block is NOT
 //  reset after the slot-10 dispatch, the slot's slot-2 release is NOT repeated
 //  after the dispatch, and the record-array append's this = &record + 0x2C
-//  (not +0x28).  The bank lookup (sub_1806060 -- its deep chain: sub_1805950
-//  and its ~15 leaves -- out of scope) is [remaining stub]; the record-array
-//  append (sub_56FB30) is implemented for the happy path (the overflow growth
-//  chain stays [remaining stub]).  In this build the bank handle is 0 so the
+//  (not +0x28).  The bank lookup (sub_1806060, implemented in
+//  engine/gamemain_filesys.cpp) is itself real but its BankFileSystemOpen
+//  chain (sub_1805950 + its ~15 leaves) stays a [remaining stub]; the
+//  record-array append (sub_56FB30) is implemented for the happy path (the
+//  overflow growth chain stays [remaining stub]).  In this build the bank handle is 0 so the
 //  whole slot-10 dispatch block is dormant (identical to the no-op tail the
 //  original falls through to).
 //  The original is a cdecl function with a __security_cookie prologue, this
@@ -13124,7 +13588,7 @@ static unsigned char SpeechBankMountCallback(int entry, int record)
 
     DWORD slotOut = 0;
     DWORD v2 = (DWORD)LookupBnk((void *)&slotOut, (void *)(DWORD)entry, (void *)&dest,
-                                (DWORD)((DWORD *)record)[0x24 / 4]);   // sub_1806060 [remaining stub]
+                                (DWORD)((DWORD *)record)[0x24 / 4]);   // sub_1806060 (its chain is stubbed)
     DWORD v10 = v2;
 
     if (v2 != 0)
@@ -14093,6 +14557,9 @@ static DWORD g_dword_1DB11A8[3] = { 0 };
 // address passed in ecx as the `this` owner to OwnerListDestroy.  The ecx owner
 // is propagated to the recursion but never read inside the body, so it is
 // unrepresented here (same pattern as g_dword_1DB1160 / g_dword_1DB11A8).
+// NOTE: the wide-load element factory (sub_190F9D0) also passes 0x1DB116C in
+// EDI as the OwnerListValidate owner and reads the same slot as the emitter
+// family's marker variable -- see g_dword_1DB116C below.
 
 // 0x1DB1184 (dword_1DB1184): the owner-list container for
 // WideLoadElementDispatch4 -- self-referencing: +0 = &container, +4 = the head
@@ -15142,21 +15609,870 @@ static void WideLoadElementTripleConsume(DWORD *o, DWORD *outWords)
     }
 }
 
-//  sub_190F9D0  (0x190F9D0 - 0x190FB9B)  [remaining stub] -- the per-element
-//  build-and-dispatch over the three-word triple-consume: switches the built
-//  block's shape on the third consumed word (a2, the primary switch) and the
-//  first (a1, the sub-switch), and dispatches the per-case builder (sub_53BC60 /
-//  sub_1A235D0 / sub_1A25F00 / sub_1A24640 / sub_190EF70 / sub_1903CF0 /
-//  sub_19031B0 / sub_1A254E0 / sub_53C1C0 / sub_53C750 / sub_53CCE0) over the
-//  second consumed word (a4).  Out of scope -- its deep chain (sub_53BC60 /
-//  sub_1A235D0 / sub_53D330 / sub_53C190 / sub_53C720 / ... / sub_52E6A0 /
-//  sub_52E970 / ...) is not modeled in this build, so the built block and the
-//  lpAddend both stay null and the vtable slot +0x1C dispatch is unreachable.
-static void sub_190F9D0(DWORD *outPair, DWORD word)
+// ============================================================================
+//  The wide-load element factory (sub_190F9D0) and its eleven per-kind builders
+// ============================================================================
+//
+//  0x1DB1168 (off_1DB1168): the emitter-family marker block -- the 4-byte
+//  self-referencing block whose [0] slot is the marker variable's address.  It
+//  is the second argument of the shared publish step (sub_1912B10 / 0x1912B20)
+//  and the marker the owner-list validation writes into its out pair.
+static DWORD g_dword_1DB1168[1] = { 0 };
+
+// 0x1DB116C (dword_1DB116C): the emitter-family wide-load marker variable --
+//  its content is the marker block pointer, and its [+0x18] slot (0x1DB1184)
+//  holds the emitter-family validation container pointer that OwnerListValidate
+//  walks.  (The same packed marker-variable / container-pointer layout the
+//  WideLoadElementDispatch2 family uses at 0x1DB1148 / 0x1DB1160.)  Every
+//  emitter-family builder also passes 0x1DB116C itself in EDI as the
+//  OwnerListValidate owner -- the same unrepresented-owner pattern as
+//  g_dword_1DB1160 / g_dword_1DB11A8 / 0x1DB116C above.
+static DWORD g_dword_1DB116C[7] = { 0 };
+
+// The emitter family's container-pointer slot IS 0x1DB1184 -- the same global
+// g_dword_1DB1184 above (dword_1DB116C + 0x18), which OwnerListValidate reads
+// as the head of the owner-list walk.  It is reused here, not redeclared.
+
+// the emitter-family validation container: the 28-byte self-referencing block
+// (the original LHAlloc(28)s it at startup; static here, exactly like
+// g_validationContainer -- the wide-load flow is dormant in this build).
+static DWORD g_emitterValidationContainer[7] = { 0 };
+
+// EnsureWideElementValidation -- build the emitter-family marker block, the
+// marker variable and the validation container.  The original runs this at
+// process startup; here it runs lazily from the factory (idempotent, so the
+// dormant flow sees the same state).
+static int g_wideElementValidationReady = 0;
+static void EnsureWideElementValidation(void)
 {
-    (void)word;
-    *outPair = 0;                                                  // the built block (a1[0])
-    outPair[1] = 0;                                                // the lpAddend (a1[1])
+    if (g_wideElementValidationReady != 0)
+        return;
+    g_wideElementValidationReady = 1;
+    g_dword_1DB1168[0] = (DWORD)&g_dword_1DB116C[0];              // the marker block's [0] = &marker var
+    g_dword_1DB116C[0] = (DWORD)g_dword_1DB1168;                   // the marker variable = the marker block pointer
+    g_emitterValidationContainer[0] = (DWORD)g_emitterValidationContainer;
+    g_emitterValidationContainer[1] = (DWORD)g_emitterValidationContainer;
+    g_emitterValidationContainer[2] = (DWORD)g_emitterValidationContainer;
+    g_emitterValidationContainer[6] = 1;                            // the head slot
+    *(BYTE *)((BYTE *)g_emitterValidationContainer + 25) = 1;      // the 0x19 sentinel flag (stops the walk)
+    g_dword_1DB1184[0] = (DWORD)g_emitterValidationContainer;       // the emitter-family +0x18 slot
+}
+
+// the float constants the block inits store (the original loads them from the
+// 0x1BDxxxx data table: 0x1BD2A1C = 1.0f, 0x1BD9D5C = 0.1f, 0x1BD7A00 = 32.0f,
+// 0x1BDB464 = 25.0f, 0x1BD440C = 0.8f, 0x1BD4A64 = 0.01f).
+static const DWORD kFloat_One   = 0x3F800000;                      // 1.0f
+static const DWORD kFloat_OneTenth = 0x3DCCCCCD;                   // 0.1f
+static const DWORD kFloat_Eight = 0x42000000;                      // 32.0f (the entity's +0xB0 slot)
+
+// the vftable markers the block inits store.  The original stores the real
+// NParticleSystem vftable VAs; the vftables themselves are not modeled in this
+// build, so these carry the original VA for traceability (the two older
+// g_vftable_CMaterialTimeline / g_vftable_CDeltaMaterial placeholders above
+// predate this and stay at 0).
+static const DWORD g_vftable_CParticleSystemEntityType = 0x1BE6A18;
+static const DWORD g_vftable_CParticleEmitterType      = 0x1BE6D10;
+static const DWORD g_vftable_CPointEmitterShape        = 0x1BE6A4C;
+static const DWORD g_vftable_CSphereEmitterShape       = 0x1BE6A94;
+static const DWORD g_vftable_CDiscEmitterShape         = 0x1BE6ADC;
+static const DWORD g_vftable_CMeshEmitterShape         = 0x1BE6B24;
+static const DWORD g_vftable_CSplineParticleEmitter    = 0x1BE6EF4;
+static const DWORD g_vftable_COrbitalEntityType        = 0x1BE6F64;
+static const DWORD g_vftable_CParticleAttractorType    = 0x1BE6DA4;
+static const DWORD g_vftable_CSplineEntityType         = 0x1BE6F34;
+static const DWORD g_vftable_CSplineObject             = 0x1BE7210;
+static const DWORD g_vftable_CPointLightEntityType     = 0x1BE6F94;
+static const DWORD g_vftable_CSpotLightEntityType      = 0x1BE6FC4;
+
+// the 12-byte lpAddend destructor slots stored by the per-kind pair builds
+// (sub_53F980 / sub_53F9A0 / sub_53F9C0 / sub_53F9E0 / sub_552C20 /
+// sub_5487B0 / sub_552AE0 / sub_52EFE0 / sub_552D40 / sub_552E60 /
+// sub_552970).  The destructor bodies are not modeled in this build, so these
+// keep the original code VAs.
+static const DWORD kRefDestructor_PointEmitter = 0x53F980;
+static const DWORD kRefDestructor_SphereEmitter = 0x53F9A0;
+static const DWORD kRefDestructor_DiscEmitter  = 0x53F9C0;
+static const DWORD kRefDestructor_MeshEmitter  = 0x53F9E0;
+static const DWORD kRefDestructor_Orbital      = 0x552C20;
+static const DWORD kRefDestructor_Attractor    = 0x5487B0;
+static const DWORD kRefDestructor_SplineEntity = 0x552AE0;
+static const DWORD kRefDestructor_ParticleSys  = 0x52EFE0;
+static const DWORD kRefDestructor_PointLight   = 0x552D40;
+static const DWORD kRefDestructor_SpotLight    = 0x552E60;
+static const DWORD kRefDestructor_SplineEmitter = 0x552970;
+
+//  RefPairAssign  (sub_53C190 and its ten same-shaped siblings at sub_53C720 /
+//  sub_53CCB0 / sub_53D2D0 / sub_53D300 / sub_53D330 / sub_53D360 /
+//  sub_53D390 / sub_52E510 / sub_53D3C0 / sub_53D3F0) -- the 42-byte pair
+//  assign: when the destination's lpAddend differs from the source's, release
+//  the destination pair (BlockRefRelease, which also clears both slots), then
+//  copy both slots and take a reference on the source's lpAddend.  Returns the
+//  destination pair.  The original is __usercall (the source pair in EAX, the
+//  destination in ECX); here it is a plain static helper.
+//  [NOT byte-identical] placement-dependent (the E8 BlockRefRelease call + the
+//  InterlockedIncrement IAT slot).
+static DWORD *RefPairAssign(DWORD *dst, DWORD *src)
+{
+    DWORD block = src[0];
+    DWORD lpAddend = src[1];
+    if (dst[1] != lpAddend)
+        BlockRefRelease(dst);
+    dst[0] = block;
+    dst[1] = lpAddend;
+    if (lpAddend != 0)
+        InterlockedIncrement((volatile LONG *)lpAddend);
+    return dst;
+}
+
+//  RefPairBuildWithDestructor  (sub_53EAF0 and its ten same-shaped siblings --
+//  sub_53EC40 / sub_53ED90 / sub_53EEB0 / sub_548740 / sub_552A70 /
+//  sub_552BB0 / sub_53A6E0 / sub_552CD0 / sub_552DF0 / sub_552900) -- the
+//  103-byte pair build: release the pair's old lpAddend, clear the lpAddend
+//  slot, point the block slot at `block`, then -- when the block is non-null --
+//  build the 12-byte lpAddend block (refcount 1, `destructorFn`, payload = the
+//  block) and store it in the lpAddend slot.  Same shape as WideBlockRefBuild,
+//  generalised over the destructor.  The original is __usercall (the block in
+//  EDI, the pair in ESI); here it is a plain static helper.
+//  [NOT byte-identical] placement-dependent (the E8 LHAlloc / LHFree calls +
+//  the InterlockedDecrement IAT slot).
+static void RefPairBuildWithDestructor(DWORD block, DWORD *pair, DWORD destructorFn)
+{
+    DWORD oldAddend = pair[1];
+    if (oldAddend != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)oldAddend) == 0)
+        {
+            void (*destructor)(DWORD) = (void (*)(DWORD))*(DWORD *)((BYTE *)oldAddend + 4);
+            destructor(*(DWORD *)((BYTE *)oldAddend + 8));
+            LHFree((void *)oldAddend);
+        }
+    }
+    pair[1] = 0;
+    pair[0] = block;
+    if (block != 0)
+    {
+        DWORD result = (DWORD)LHAlloc(12);
+        if (result != 0)
+        {
+            ((DWORD *)result)[0] = 1;
+            ((DWORD *)result)[1] = destructorFn;
+            ((DWORD *)result)[2] = block;
+            pair[1] = result;
+        }
+        else
+        {
+            pair[1] = 0;
+        }
+    }
+}
+
+//  ParticleSystemSubObjectInit  (sub_417D30 / 0x417D40)  [remaining stub, deep
+//  chain out of scope] -- the +0x20 sub-object init of the particle-system
+//  entity base init.  Its return value is OR-ed with -1 by the caller (so the
+//  result is unobservable) and the body is not modeled in this build.
+static DWORD ParticleSystemSubObjectInit(void *obj)
+{
+    (void)obj;
+    return 0;
+}
+
+//  ParticleSystemEntityInit  (sub_190EA50, 0x190EA50 - 0x190EB1B) -- the
+//  particle-system entity base init over a freshly LHAlloc'd block: the
+//  CParticleSystemEntityType vftable at +0, the payload word at +4, the zero at
+//  +8, the {0, 1.0f, 0, 1.0f} vector at +0x10 (the andps over the 0x1BD16A0
+//  mask followed by shufps 0x15), the +0x20 sub-object init, and the zero /
+//  -1 / 32.0f field tail (the -1 stores come from the caller's
+//  `or eax, 0FFFFFFFFh`, so they are unconditionally -1).
+//  The original is __userpurge + retn 4 (the block in ESI, the word on the
+//  stack, the callee cleans).
+//  [NOT byte-identical] placement-dependent (the E8 ParticleSystemSubObjectInit
+//  call + the 0x1BD16A0 / 0x1BD2A1C / 0x1BD7A00 data refs).
+static DWORD *ParticleSystemEntityInit(DWORD *block, DWORD word)
+{
+    block[0] = g_vftable_CParticleSystemEntityType;               // the CParticleSystemEntityType vftable
+    block[1] = word;                                              // +4: the payload word
+    block[2] = 0;                                                 // +8
+
+    // +0x10..+0x1F: andps({1.0f,0,0,0}, {0xFFFFFFFF,0,0,0}) then shufps 0x15
+    // -> {0, 1.0f, 0, 1.0f}.
+    block[4]  = 0;
+    block[5]  = kFloat_One;
+    block[6]  = 0;
+    block[7]  = kFloat_Eight;                                     // 32.0f
+
+    (void)ParticleSystemSubObjectInit((void *)(block + 8));        // sub_417D40 [remaining stub]
+
+    // the zero tail
+    block[26] = 0;                                                // +0x68
+    block[27] = 0;                                                // +0x6C
+    block[28] = 0;                                                // +0x70
+    block[38] = 0;                                                // +0x98
+    block[39] = 0;                                                // +0x9C
+    block[40] = 0;                                                // +0xA0
+    *(BYTE *)((BYTE *)block + 168) = 0;                           // +0xA8 (a byte)
+    block[43] = 0;                                                // +0xAC
+
+    // the 32.0f slot
+    block[44] = kFloat_Eight;                                     // +0xB0
+
+    // the -1 tail (the `or eax, -1` result)
+    block[29] = (DWORD)-1;                                        // +0x74
+    block[30] = (DWORD)-1;                                        // +0x78
+    block[31] = (DWORD)-1;                                        // +0x7C
+    block[32] = (DWORD)-1;                                        // +0x80
+    block[33] = (DWORD)-1;                                        // +0x84
+    block[34] = (DWORD)-1;                                        // +0x88
+    block[35] = (DWORD)-1;                                        // +0x8C
+    block[41] = (DWORD)-1;                                        // +0xA4
+    block[45] = (DWORD)-1;                                        // +0xB4
+    block[46] = (DWORD)-1;                                        // +0xB8
+
+    return block;
+}
+
+//  ParticleEmitterInit  (sub_1A273A0, 0x1A273A0 - 0x1A27440) -- the particle
+//  emitter base init over a freshly LHAlloc'd block: the entity base init
+//  (ParticleSystemEntityInit) with the payload word, then the CParticleEmitterType
+//  vftable, the +0xC4 = -1 slot, the 1.0f / 25.0f / 32.0f / 0.8f float slots
+//  and the zero / 1 flag tail.
+//  The original is thiscall + retn (the block in ECX, the word in EAX).
+//  [NOT byte-identical] placement-dependent (the E8 ParticleSystemEntityInit /
+//  ParticleSystemSubObjectInit calls + the 0x1BD2A1C / 0x1BD440C / 0x1BDB464 /
+//  0x1BD7A00 data refs).
+static DWORD *ParticleEmitterInit(DWORD *block, DWORD word)
+{
+    ParticleSystemEntityInit(block, word);                        // sub_190EA50
+
+    *(BYTE *)((BYTE *)block + 192) = 0;                           // +0xC0 (a byte)
+    *(BYTE *)((BYTE *)block + 225) = 0;                           // +0xE1
+    *(BYTE *)((BYTE *)block + 226) = 0;                           // +0xE2
+    *(BYTE *)((BYTE *)block + 227) = 0;                           // +0xE3
+    *(DWORD *)((BYTE *)block + 196) = (DWORD)-1;                  // +0xC4 = -1
+    *(DWORD *)((BYTE *)block + 200) = kFloat_One;                 // +0xC8 = 1.0f
+    *(DWORD *)((BYTE *)block + 204) = 0x3F4CCCCD;                 // +0xCC = 0.8f
+    *(DWORD *)((BYTE *)block + 208) = kFloat_One;                 // +0xD0 = 1.0f
+    *(DWORD *)((BYTE *)block + 212) = 0x41C80000;                 // +0xD4 = 25.0f
+    *(DWORD *)((BYTE *)block + 216) = kFloat_Eight;               // +0xD8 = 32.0f
+    *(DWORD *)((BYTE *)block + 220) = 0;                          // +0xDC = 0.0f (xorps)
+    *(BYTE *)((BYTE *)block + 224) = 1;                           // +0xE0 = 1 (a byte)
+    block[0] = g_vftable_CParticleEmitterType;                    // the CParticleEmitterType vftable
+
+    return block;
+}
+
+//  WideStringHashOf  (sub_180B2F0 / 0x180B300) -- build the 36-byte F3WString
+//  from the ANSI literal, hash it (GetWideStringHash) and free the heap buffer
+//  when the string is heap-allocated (cap >= 8).  The same idiom the luavm
+//  module's KorePushString models.
+//  [NOT byte-identical] placement-dependent (the E8 F3WStringFromAnsi /
+//  GetWideStringHash / LHFree calls).
+static DWORD WideStringHashOf(const char *s)
+{
+    F3WString temp;
+    F3WStringFromAnsi(&temp, s);                                  // sub_4358A0
+    int hash = GetWideStringHash(&temp);                          // sub_18A9880
+    if (temp.cap >= 8)
+        LHFree((void *)temp.u.ptr);
+    return (DWORD)hash;
+}
+
+// the three empty ANSI literals the light block inits hash (0x1BCE647 /
+// 0x1BCE64E / 0x1BCE65A -- each points at the NUL that terminates the
+// preceding month-name table entry, so all three hash the empty string).
+static const char kWideElementEmptyName[1] = { 0 };
+
+// --- the per-kind block inits -------------------------------------------------
+
+//  PointEmitterBlockInit  (the init inlined in sub_53BC60) -- the 272-byte
+//  CShapedStandardParticleEmitterType<CPointEmitterShape> block.
+static void PointEmitterBlockInit(DWORD *block, DWORD value)
+{
+    ParticleEmitterInit(block, value);                            // sub_1A273A0
+    *(BYTE *)((BYTE *)block + 240) = 0;                           // +0xF0
+    *(BYTE *)((BYTE *)block + 241) = 0;                           // +0xF1
+    *(DWORD *)((BYTE *)block + 244) = kFloat_One;                 // +0xF4 = 1.0f
+    block[0] = g_vftable_CPointEmitterShape;
+}
+
+//  ShapedEmitterBlockInit  (sub_53EB50 / sub_53ECB0 -- the two 76-byte
+//  siblings) -- the CShapedStandardParticleEmitterType<CSphereEmitterShape> /
+//  <CDiscEmitterShape> block: the emitter base init, the +0xF0/+0xF1 zeroes,
+//  the +0xF4 = 1.0f slot, the shape vftable, the +0x104/+0x105 zeroes and the
+//  +0x100 = 0.1f slot.
+//  [NOT byte-identical] placement-dependent (the E8 ParticleEmitterInit call +
+//  the 0x1BD2A1C / 0x1BD9D5C data refs).
+static void ShapedEmitterBlockInit(DWORD *block, DWORD value, DWORD shapeVftable)
+{
+    ParticleEmitterInit(block, value);                            // sub_1A273A0
+    *(BYTE *)((BYTE *)block + 240) = 0;                           // +0xF0
+    *(BYTE *)((BYTE *)block + 241) = 0;                           // +0xF1
+    *(DWORD *)((BYTE *)block + 244) = kFloat_One;                 // +0xF4 = 1.0f
+    block[0] = shapeVftable;
+    *(BYTE *)((BYTE *)block + 260) = 0;                           // +0x104
+    *(BYTE *)((BYTE *)block + 261) = 0;                           // +0x105
+    *(DWORD *)((BYTE *)block + 256) = kFloat_OneTenth;            // +0x100 = 0.1f
+}
+
+//  MeshEmitterBlockInit  (the init inlined in sub_53CCE0) -- the 272-byte
+//  CShapedStandardParticleEmitterType<CMeshEmitterShape> block.
+static void MeshEmitterBlockInit(DWORD *block, DWORD value)
+{
+    ParticleEmitterInit(block, value);                            // sub_1A273A0
+    *(BYTE *)((BYTE *)block + 240) = 0;                           // +0xF0
+    *(BYTE *)((BYTE *)block + 241) = 0;                           // +0xF1
+    *(DWORD *)((BYTE *)block + 244) = kFloat_One;                 // +0xF4 = 1.0f
+    block[0] = g_vftable_CMeshEmitterShape;
+    *(BYTE *)((BYTE *)block + 256) = 0;                           // +0x100
+}
+
+//  SplineParticleEmitterBlockInit  (sub_1A250A0 / 0x1A250B0) -- the 304-byte
+//  CSplineParticleEmitterType block over the emitter base init.
+//  [NOT byte-identical] placement-dependent (the E8 ParticleEmitterInit /
+//  sub_1A06B80 calls + the 0x1BD2A1C data ref).
+static void SplineParticleEmitterBlockInit(DWORD *block, DWORD value)
+{
+    ParticleEmitterInit(block, value);                            // sub_1A273A0
+    *(DWORD *)((BYTE *)block + 248) = 0x3F000000;                 // +0xF8 = 0.5f
+    block[0] = g_vftable_CSplineParticleEmitter;
+    *(DWORD *)((BYTE *)block + 240) = 0;                          // +0xF0
+    *(DWORD *)((BYTE *)block + 244) = 1;                          // +0xF4 = 1
+    *(DWORD *)((BYTE *)block + 252) = 0;                          // +0xFC
+    *(DWORD *)((BYTE *)block + 256) = 0;                          // +0x100
+    *(BYTE *)((BYTE *)block + 260) = 0;                           // +0x104
+    *(BYTE *)((BYTE *)block + 261) = 0;                           // +0x105
+    // sub_1A06B80 [remaining stub, deep chain out of scope]
+    *(BYTE *)((BYTE *)block + 296) = 0;                           // +0x128
+    *(BYTE *)((BYTE *)block + 289) = 0;                           // +0x121
+    *(BYTE *)((BYTE *)block + 288) = 1;                           // +0x120
+    *(BYTE *)((BYTE *)block + 297) = 1;                           // +0x129
+    *(BYTE *)((BYTE *)block + 298) = 1;                           // +0x12A
+}
+
+//  OrbitalEntityBlockInit  (the init inlined in sub_1A235D0) -- the 208-byte
+//  COrbitalEntityType block.
+static void OrbitalEntityBlockInit(DWORD *block, DWORD value)
+{
+    ParticleSystemEntityInit(block, value);                       // sub_190EA50
+    block[0] = g_vftable_COrbitalEntityType;
+    *(BYTE *)((BYTE *)block + 192) = 0;                           // +0xC0
+    *(DWORD *)((BYTE *)block + 196) = 0;                          // +0xC4
+}
+
+//  ParticleAttractorBlockInit  (the init inlined in sub_1A25F00) -- the
+//  208-byte CParticleAttractorType block.
+static void ParticleAttractorBlockInit(DWORD *block, DWORD value)
+{
+    ParticleSystemEntityInit(block, value);                       // sub_190EA50
+    block[0] = g_vftable_CParticleAttractorType;
+    *(BYTE *)((BYTE *)block + 192) = 0;                           // +0xC0
+    *(BYTE *)((BYTE *)block + 193) = 0;                           // +0xC1
+}
+
+//  SplinePointPush  (sub_5360E0 / 0x5360F0)  [remaining stub, deep chain out of
+//  scope] -- the CSplineObject point-vector push_back (the +8 begin / +12 end /
+//  +16 capacity walk with the sub_536330 grow path).  Not modeled in this
+//  build; the spline block's point vector stays empty.
+static void SplinePointPush(void *vector, const void *point)
+{
+    (void)vector;
+    (void)point;
+}
+
+//  SplineEntityBlockInit  (the init inlined in sub_1A24640) -- the 240-byte
+//  CSplineEntityType block: the entity base init, the CSplineEntityType vftable,
+//  the +0xC0 zero, the +0xC4 CSplineObject vftable, the empty +0xC8 point
+//  vector (two SplinePointPush calls over zeroed temps), the +0xDC/+0xDD
+//  zeroes, the +0xE0 = 0.01f slot and the +0xE4..+0xE7 zeroes.
+//  [NOT byte-identical] placement-dependent (the E8 ParticleSystemEntityInit /
+//  SplinePointPush calls + the 0x1BD4A64 data ref).
+static void SplineEntityBlockInit(DWORD *block, DWORD value)
+{
+    DWORD zeroTemp[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };               // the two zeroed push_back temps
+
+    ParticleSystemEntityInit(block, value);                       // sub_190EA50
+    block[0] = g_vftable_CSplineEntityType;
+    *(BYTE *)((BYTE *)block + 192) = 0;                           // +0xC0
+
+    DWORD *points = (DWORD *)((BYTE *)block + 200);               // +0xC8: the CSplineObject sub-object
+    *(DWORD *)((BYTE *)block + 196) = g_vftable_CSplineObject;    // +0xC4
+    points[2] = 0;                                                // +0xD0
+    points[3] = 0;                                                // +0xD4
+    points[4] = 0;                                                // +0xD8
+
+    SplinePointPush((void *)points, (const void *)zeroTemp);      // sub_5360E0 (push_back #1)
+
+    *(BYTE *)((BYTE *)block + 220) = 0;                           // +0xDC
+    *(BYTE *)((BYTE *)block + 221) = 0;                           // +0xDD
+    *(DWORD *)((BYTE *)block + 224) = 0x3C23D70A;                 // +0xE0 = 0.01f
+    *(DWORD *)((BYTE *)block + 228) = 0;                          // +0xE4
+    *(BYTE *)((BYTE *)block + 229) = 0;                           // +0xE5
+    *(BYTE *)((BYTE *)block + 230) = 0;                           // +0xE6
+    *(BYTE *)((BYTE *)block + 231) = 0;                           // +0xE7
+
+    SplinePointPush((void *)points, (const void *)zeroTemp);      // sub_5360E0 (push_back #2)
+}
+
+//  PointLightEntityBlockInit  (the init inlined in sub_1903CF0) -- the
+//  208-byte CPointLightEntityType block.
+static void PointLightEntityBlockInit(DWORD *block, DWORD value)
+{
+    ParticleSystemEntityInit(block, value);                       // sub_190EA50
+    block[0] = g_vftable_CPointLightEntityType;
+    *(BYTE *)((BYTE *)block + 192) = 0;                           // +0xC0
+    *(DWORD *)((BYTE *)block + 196) = WideStringHashOf(kWideElementEmptyName);
+}
+
+//  SpotLightEntityBlockInit  (sub_1903150 / 0x1903160) -- the 208-byte
+//  CSpotLightEntityType block.
+//  [NOT byte-identical] placement-dependent (the E8 ParticleSystemEntityInit /
+//  WideStringHashOf calls).
+static void SpotLightEntityBlockInit(DWORD *block, DWORD value)
+{
+    ParticleSystemEntityInit(block, value);                       // sub_190EA50
+    block[0] = g_vftable_CSpotLightEntityType;
+    *(BYTE *)((BYTE *)block + 192) = 0;                           // +0xC0
+    *(DWORD *)((BYTE *)block + 196) = WideStringHashOf(kWideElementEmptyName);
+    *(DWORD *)((BYTE *)block + 200) = WideStringHashOf(kWideElementEmptyName);
+    *(BYTE *)((BYTE *)block + 204) = 0;                           // +0xCC
+}
+
+//  WideElementPublishAndStore  -- the shared builder tail used by the ten kinds
+//  that take it: copy the internal pair into a temp, take a reference on its
+//  lpAddend, publish the temp (WideLoadElementPublish / sub_1912B10), release
+//  the temp (sub_51D4C0), then store the internal pair into the out slot and
+//  take a fresh reference on its lpAddend.
+//  [NOT byte-identical] placement-dependent (the E8 WideLoadElementPublish /
+//  BlockRefRelease calls + the InterlockedIncrement IAT slot).
+static void WideElementPublishAndStore(DWORD *internal, DWORD *outPair)
+{
+    DWORD temp[2];
+    temp[0] = internal[0];
+    temp[1] = internal[1];
+    if (temp[1] != 0)
+        InterlockedIncrement((volatile LONG *)temp[1]);
+    WideLoadElementPublish(temp);                                 // sub_1912B10
+    BlockRefRelease(temp);                                        // sub_51D4C0
+
+    outPair[0] = internal[0];
+    outPair[1] = internal[1];
+    if (outPair[1] != 0)
+        InterlockedIncrement((volatile LONG *)outPair[1]);
+}
+
+// --- the eleven per-kind builders ---------------------------------------------
+//
+//  Every builder shares one shape (the sub_53BC60 template): snapshot the
+//  marker + the container pointer, walk the owner list (OwnerListValidate),
+//  trap on a marker mismatch, and -- when the walk lands on the container --
+//  LHAlloc the kind's block, run the kind's block init, build the 12-byte
+//  lpAddend pair over the block, publish + store, and finally release the
+//  internal pair.  When the walk lands elsewhere the out pair stays {0, 0}.
+//  [NOT byte-identical] for all eleven (placement-dependent: the E8 calls to
+//  OwnerListValidate / LHAlloc / the block init / RefPairBuildWithDestructor /
+//  WideElementPublishAndStore / BlockRefRelease + the InterlockedIncrement IAT
+//  slot + the high-VA globals g_dword_1DB116C / g_dword_1DB1184).
+
+//  WideElementBuildPointEmitter  (sub_53BC50 / 0x53BC60, 298 bytes) -- the
+//  (kind 0, sub-kind 0) builder: the 272-byte point-emitter block.
+static void WideElementBuildPointEmitter(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(272);
+        if (block != 0)
+            PointEmitterBlockInit((DWORD *)block, value);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_PointEmitter);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52E6A0
+}
+
+//  WideElementBuildSphereEmitter  (sub_53C1B0 / 0x53C1C0, 255 bytes) -- the
+//  (kind 0, sub-kind 1) builder: the 272-byte sphere-emitter block.
+static void WideElementBuildSphereEmitter(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(272);
+        if (block != 0)
+            ShapedEmitterBlockInit((DWORD *)block, value, g_vftable_CSphereEmitterShape);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_SphereEmitter);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52E730
+}
+
+//  WideElementBuildDiscEmitter  (sub_53C740 / 0x53C750, 255 bytes) -- the
+//  (kind 0, sub-kind 2) builder: the 272-byte disc-emitter block.
+static void WideElementBuildDiscEmitter(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(272);
+        if (block != 0)
+            ShapedEmitterBlockInit((DWORD *)block, value, g_vftable_CDiscEmitterShape);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_DiscEmitter);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52E7C0
+}
+
+//  WideElementBuildMeshEmitter  (sub_53CCD0 / 0x53CCE0, 304 bytes) -- the
+//  (kind 0, sub-kind 3) builder: the 272-byte mesh-emitter block.
+static void WideElementBuildMeshEmitter(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(272);
+        if (block != 0)
+            MeshEmitterBlockInit((DWORD *)block, value);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_MeshEmitter);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52E850
+}
+
+//  WideElementBuildOrbitalEntity  (sub_1A235C0 / 0x1A235D0, 285 bytes) -- the
+//  kind-3 builder: the 208-byte orbital-entity block.
+static void WideElementBuildOrbitalEntity(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(208);
+        if (block != 0)
+            OrbitalEntityBlockInit((DWORD *)block, value);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_Orbital);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52E970
+}
+
+//  WideElementBuildParticleAttractor  (sub_1A25EF0 / 0x1A25F00, 281 bytes) --
+//  the kind-4 builder: the 208-byte particle-attractor block.
+static void WideElementBuildParticleAttractor(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(208);
+        if (block != 0)
+            ParticleAttractorBlockInit((DWORD *)block, value);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_Attractor);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52E9F0
+}
+
+//  WideElementBuildSplineEntity  (sub_1A24630 / 0x1A24640, 400 bytes) -- the
+//  kind-5 builder: the 240-byte spline-entity block.
+static void WideElementBuildSplineEntity(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(240);
+        if (block != 0)
+            SplineEntityBlockInit((DWORD *)block, value);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_SplineEntity);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52EA90
+}
+
+//  WideElementBuildParticleSystem  (sub_190EF60 / 0x190EF70, 226 bytes) -- the
+//  kind-6 builder: the 192-byte particle-system block.  The odd one out -- it
+//  publishes the internal pair directly (no temp copy, no extra reference) and
+//  releases the internal pair through sub_51D4C0.
+static void WideElementBuildParticleSystem(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(192);
+        if (block != 0)
+            ParticleSystemEntityInit((DWORD *)block, value);      // sub_190EA50 (no vftable override)
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_ParticleSys);
+
+        WideLoadElementPublish(internal);                         // sub_1912B10 (direct)
+        outPair[0] = internal[0];
+        outPair[1] = internal[1];
+        if (outPair[1] != 0)
+            InterlockedIncrement((volatile LONG *)outPair[1]);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_51D4D0
+}
+
+//  WideElementBuildPointLight  (sub_1903CE0 / 0x1903CF0, 293 bytes) -- the
+//  kind-7 builder: the 208-byte point-light block.
+static void WideElementBuildPointLight(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(208);
+        if (block != 0)
+            PointLightEntityBlockInit((DWORD *)block, value);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_PointLight);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52EB20
+}
+
+//  WideElementBuildSpotLight  (sub_19031A0 / 0x19031B0, 255 bytes) -- the
+//  kind-8 builder: the 208-byte spot-light block.
+static void WideElementBuildSpotLight(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(208);
+        if (block != 0)
+            SpotLightEntityBlockInit((DWORD *)block, value);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_SpotLight);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52EBA0
+}
+
+//  WideElementBuildSplineEmitter  (sub_1A254D0 / 0x1A254E0, 255 bytes) -- the
+//  kind-9 builder: the 304-byte spline-particle-emitter block.
+static void WideElementBuildSplineEmitter(DWORD value, DWORD *outPair)
+{
+    EnsureWideElementValidation();
+    DWORD marker = g_dword_1DB116C[0];
+    DWORD container = g_dword_1DB1184[0];
+    DWORD internal[2] = { 0, 0 };
+    DWORD wordSlot = value;
+    DWORD validationPair[2] = { 0, 0 };
+
+    OwnerListValidate(&g_dword_1DB116C[0], validationPair, &wordSlot);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(304);
+        if (block != 0)
+            SplineParticleEmitterBlockInit((DWORD *)block, value);
+        RefPairBuildWithDestructor(block, internal, kRefDestructor_SplineEmitter);
+        WideElementPublishAndStore(internal, outPair);
+    }
+    else
+    {
+        outPair[0] = 0;
+        outPair[1] = 0;
+    }
+
+    BlockRefRelease(internal);                                    // sub_52E8D0
+}
+
+//  WideLoadElementFactory  (sub_190F9D0, 0x190F9D0 - 0x190FB9B, 460 bytes) --
+//  the shared per-element build factory of the wide-load dispatch chain.  The
+//  three callers (sub_1912C30 / sub_1912D10 / WideLoadElementDispatch4 at
+//  0x1912E10) all feed it the three words of the triple-consume
+//  (WideLoadElementTripleConsume / sub_190E200): word 0 = the kind (the
+//  primary switch), word 2 = the emitter sub-kind (the secondary switch, read
+//  only for kind 0) and word 1 = the payload word.  It zero-initialises the
+//  out pair, dispatches the per-kind builder and returns the out pair.
+//
+//  Calling convention: __usercall + retn -- ECX = the kind, EDX = the emitter
+//  sub-kind, the payload word as the single stack argument, EDI = the 2-DWORD
+//  out pair; EAX (the result) is the out pair itself.
+//  [NOT byte-identical] placement-dependent (the E8 calls to the eleven
+//  per-kind builders + the high-VA switch jump tables).
+static DWORD *WideLoadElementFactory(int kind, int subKind, DWORD value, DWORD *outPair)
+{
+    outPair[0] = 0;                                               // the built block (a1[0])
+    outPair[1] = 0;                                               // the lpAddend (a1[1])
+
+    switch (kind)
+    {
+    case 0:                                                       // the emitter family -- the secondary switch
+        switch (subKind)
+        {
+        case 0: WideElementBuildPointEmitter(value, outPair); break;
+        case 1: WideElementBuildSphereEmitter(value, outPair); break;
+        case 2: WideElementBuildDiscEmitter(value, outPair); break;
+        case 3: WideElementBuildMeshEmitter(value, outPair); break;
+        default: break;                                           // subKind > 3 -> the empty default path
+        }
+        break;
+    case 3:  WideElementBuildOrbitalEntity(value, outPair); break;
+    case 4:  WideElementBuildParticleAttractor(value, outPair); break;
+    case 5:  WideElementBuildSplineEntity(value, outPair); break;
+    case 6:  WideElementBuildParticleSystem(value, outPair); break;
+    case 7:  WideElementBuildPointLight(value, outPair); break;
+    case 8:  WideElementBuildSpotLight(value, outPair); break;
+    case 9:  WideElementBuildSplineEmitter(value, outPair); break;
+    default: break;                                               // kinds 1, 2 and > 9 -> the empty default path
+    }
+
+    return outPair;
 }
 
 //  WideLoadElementDispatch4  (sub_1912E10, 0x1912E10 - 0x1912F63)  -- the wide-
@@ -15164,8 +16480,9 @@ static void sub_190F9D0(DWORD *outPair, DWORD word)
 //  NFile::CFileDataInputStream object (the fourth element-dispatcher sibling of
 //  WideLoadElementDispatch / WideLoadElementDispatch2 / WideLoadElementDispatch3,
 //  with its own owner-list container 0x1DB1184, its own triple-consume helper
-//  (WideLoadElementTripleConsume / sub_190E200) and its own per-element build
-//  helper (sub_190F9D0) and the +0x1C vtable slot): the owner-list cleanup pass
+//  (WideLoadElementTripleConsume / sub_190E200) and the shared per-element
+//  build factory (WideLoadElementFactory / sub_190F9D0) and the +0x1C vtable
+//  slot): the owner-list cleanup pass
 //  (the OwnerListDestroy destroyer), the self-referencing container re-arm
 //  (0x1DB1184 +4/+0/+8 -> &container, the flag at 0x1DB1188 = 0), the 4-byte
 //  element consumption (the +0x14 count / +0x0C data pointer / +0x04 counter
@@ -15173,15 +16490,16 @@ static void sub_190F9D0(DWORD *outPair, DWORD word)
 //  bytes; the first consumed word is discarded and the second word drives the
 //  loop counter), the byte-swapped word on the +0x18 flag (a full bswap), and
 //  the per-element build-and-dispatch loop (the WideLoadElementTripleConsume
-//  triple-consume + the sub_190F9D0 build -- [remaining stub; its deep chain is
-//  not modeled, so the built block and the lpAddend both stay null and the
-//  vtable slot +0x1C dispatch at (this, 1, 1) is unreachable) + the lpAddend
-//  refcount release: InterlockedDecrement, the destructor call and the
-//  heap-table free on zero).  The original is __thiscall + retn with the
-//  __security_cookie prologue (this in ECX, result in EAX).
+//  triple-consume + the WideLoadElementFactory build -- implemented over the
+//  eleven per-kind builder chain, so the kind's block is LHAlloc'd and the
+//  12-byte lpAddend is built and published; the vtable slot +0x1C dispatch at
+//  (this, 1, 1) runs on the built block) + the lpAddend refcount release:
+//  InterlockedDecrement, the destructor call and the heap-table free on zero).
+//  The original is __thiscall + retn with the __security_cookie prologue
+//  (this in ECX, result in EAX).
 //  [NOT byte-identical] placement-dependent (the E8 calls to OwnerListDestroy /
-//  StreamBufferRead / WideLoadElementTripleConsume / sub_190F9D0 + the
-//  InterlockedDecrement IAT slot + the high-VA globals g_dword_1DB1184 /
+//  StreamBufferRead / WideLoadElementTripleConsume / WideLoadElementFactory +
+//  the InterlockedDecrement IAT slot + the high-VA globals g_dword_1DB1184 /
 //  g_dword_1DB1188).
 static LONG WideLoadElementDispatch4(void *this_)
 {
@@ -15244,23 +16562,23 @@ static LONG WideLoadElementDispatch4(void *this_)
             DWORD v12[3];                                         // the three consumed words
             WideLoadElementTripleConsume(o, v12);
 
-            // --- the per-element build (sub_190F9D0 -- [remaining stub]) ---
-            // The build chain (sub_53BC60 / sub_1A235D0 / sub_53D330 / sub_53C190 /
-            // sub_53C720 / ... / sub_52E6A0 / sub_52E970 / ...) is not modeled in
-            // this build, so the built block and the lpAddend both stay null and
-            // the vtable slot +0x1C dispatch is unreachable.
+            // --- the per-element build (WideLoadElementFactory / sub_190F9D0) ---
+            // The three consumed words drive the factory: v12[0] = the kind, the
+            // payload word is v12[1] and v12[2] = the emitter sub-kind (read only
+            // for kind 0).  The factory LHAlloc's and publishes the kind's block;
+            // the vtable slot +0x1C dispatch below runs only when it built one.
             DWORD outPair[2] = { 0, 0 };                          // a1[0] = the block ptr, a1[1] = the lpAddend
-            sub_190F9D0(outPair, v12[1]);                          // [remaining stub]
+            WideLoadElementFactory((int)v12[0], (int)v12[2], v12[1], outPair);
 
             DWORD lpAddend = outPair[1];                           // a1[1]
 
             if (lpAddend != 0)
             {
                 // --- the vtable dispatch at slot +0x1C (this, 1, 1) ---
-                // [remaining stub] -- only reachable when sub_190F9D0 builds a
-                // block whose +0x1C slot is armed (the build chain is
-                // [remaining stub], so the block's vtable slot stays 0 and the
-                // dispatch is unreachable in this build).
+                // [remaining stub] -- the factory now builds the kind's block and
+                // its 12-byte lpAddend, so the dispatch is reachable whenever the
+                // walk lands on the emitter-family validation container; the slot
+                // body itself (the built block's vt[7]) is still unmodelled.
 
                 // --- the lpAddend release (the InterlockedDecrement-to-zero ->
                 // destructor + heap-table free idiom) ---

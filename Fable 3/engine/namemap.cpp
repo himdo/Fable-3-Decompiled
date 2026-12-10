@@ -868,7 +868,11 @@ static void *NameMapInsertKeyValue(void *obj, void *out, void *value)
 {
     char *m    = (char *)obj;
     char *sent = *(char **)(m + 0x18);
-    DWORD *op  = (DWORD *)out;
+    // `out` is the original's 12-byte result block: a {tag dword, node dword}
+    // iterator pair at +0 / +4 plus the inserted flag BYTE at +8
+    // (`*(_DWORD*)(a2+0)`, `*(_DWORD*)(a2+4)`, `*(_BYTE*)(a2+8)`).
+    DWORD  *opIt = (DWORD *)out;
+    BYTE   *opIn = (BYTE *)((char *)out + 8);
     void *head = *(void **)m;
     unsigned int key = *(unsigned int *)value;
 
@@ -897,31 +901,31 @@ static void *NameMapInsertKeyValue(void *obj, void *out, void *value)
         if (hint == *(char **)sent)                     // the parent is the leftmost
         {
             NameMapInsertNode(obj, it, 1, hint, value);
-            op[0] = *(DWORD *)it;
-            op[4] = *(DWORD *)((char *)it + 4);
-            op[8] = 1;
+            opIt[0] = *(DWORD *)it;
+            opIt[1] = *(DWORD *)((char *)it + 4);
+            *opIn   = 1;
             return out;
         }
         NameMapIterPrev(it);                            // step back to the predecessor
         if (*(unsigned int *)((char *)it[1] + 0x0C) >= key)
         {
-            op[0] = *(DWORD *)it;
-            op[4] = *(DWORD *)((char *)it + 4);
-            op[8] = 0;
+            opIt[0] = *(DWORD *)it;
+            opIt[1] = *(DWORD *)((char *)it + 4);
+            *opIn   = 0;
             return out;
         }
         NameMapInsertNode(obj, it, leftHint, hint, value);
-        op[0] = *(DWORD *)it;
-        op[4] = *(DWORD *)((char *)it + 4);
-        op[8] = 1;
+        opIt[0] = *(DWORD *)it;
+        opIt[1] = *(DWORD *)((char *)it + 4);
+        *opIn   = 1;
         return out;
     }
 
     if (*(unsigned int *)(hint + 0x0C) >= key)          // the parent already covers the key
     {
-        op[0] = (DWORD)head;
-        op[4] = (DWORD)hint;
-        op[8] = 0;
+        opIt[0] = (DWORD)head;
+        opIt[1] = (DWORD)hint;
+        *opIn   = 0;
         return out;
     }
     {
@@ -929,9 +933,9 @@ static void *NameMapInsertKeyValue(void *obj, void *out, void *value)
         it[0] = head;
         it[1] = hint;
         NameMapInsertNode(obj, it, leftHint, hint, value);
-        op[0] = *(DWORD *)it;
-        op[4] = *(DWORD *)((char *)it + 4);
-        op[8] = 1;
+        opIt[0] = *(DWORD *)it;
+        opIt[1] = *(DWORD *)((char *)it + 4);
+        *opIn   = 1;
         return out;
     }
 }
@@ -988,7 +992,11 @@ void *NameMapInsertHinted(void *obj, void *out, void *tag, void *node, void *val
 {
     char *m    = (char *)obj;
     char *sent = *(char **)(m + 0x18);
-    DWORD *op  = (DWORD *)out;
+    // `out` is the original's 12-byte result block: a {tag dword, node dword}
+    // iterator pair at +0 / +4 plus the inserted flag BYTE at +8
+    // (`*(_DWORD*)(a2+0)`, `*(_DWORD*)(a2+4)`, `*(_BYTE*)(a2+8)`).
+    DWORD  *opIt = (DWORD *)out;
+    BYTE   *opIn = (BYTE *)((char *)out + 8);
     char *np   = (char *)node;
     void *head = *(void **)m;
     unsigned int key = *(unsigned int *)value;
@@ -1047,8 +1055,134 @@ void *NameMapInsertHinted(void *obj, void *out, void *tag, void *node, void *val
     {
         void *pair[3];
         void *r = NameMapInsertKeyValue(obj, pair, value);
-        op[0] = *(DWORD *)r;
-        op[4] = *(DWORD *)((char *)r + 4);
+        opIt[0] = *(DWORD *)r;
+        opIt[1] = *(DWORD *)((char *)r + 4);
         return out;
     }
+}
+
+
+// ============================================================
+//  NameMapTreeHintSearch  (sub_5AAB20 - 0x5AAB56)  -- the name-map
+//  hint (insert-parent) search
+//  [NOT byte-identical] placement-dependent (no E8 calls, but the
+//  function body cannot be inlined at the original address range).
+//
+//  void NameMapTreeHintSearch(void *obj, void *out, unsigned int key)
+//  -- thiscall + `retn 4` in the original (the tree object in ECX, the
+//  key pointer on the stack), declared object-first per the project
+//  convention.  `out` is the 2-dword {tag, node} scratch the original
+//  writes into.
+//
+//  Descends from the root (the sentinel's +0x04 parent) while the
+//  current node is a real node (sentinel flag +0x2D clear): when the
+//  node's key (+0x0C) is >= the search key it remembers the node and
+//  follows its left child (+0x00), otherwise it follows the right
+//  child (+0x08).  The last remembered node is the insert parent (the
+//  sentinel when the tree is empty or the key is a new maximum).
+//  Writes {the tree's +0x00 head word, the parent} into `out`.
+// ============================================================
+static void NameMapTreeHintSearch(void *obj, void *out, unsigned int key)
+{
+    char *m    = (char *)obj;
+    char *par  = *(char **)(m + 0x18);        // the sentinel
+    char *node = *(char **)(par + 4);         // the root
+
+    while (*(BYTE *)(node + 0x2D) == 0)       // a real node
+    {
+        if (*(DWORD *)(node + 0x0C) >= key)   // node->key >= key: go left
+        {
+            par  = node;
+            node = *(char **)node;
+        }
+        else
+            node = *(char **)(node + 8);      // go right
+    }
+
+    ((DWORD *)out)[0] = (DWORD)*(void **)m;   // the head tag word
+    ((DWORD *)out)[1] = (DWORD)par;           // the insert parent
+}
+
+
+// The {key, wide string} pair NameMapInsertHinted / NameMapNodeConstruct
+// consume: +0x00 the u32 key, +0x04 the source F3WString.  File-local -- the
+// public find-or-insert below takes the bare key and builds the pair itself.
+typedef struct NameMapValuePair
+{
+    DWORD     key;
+    F3WString value;
+} NameMapValuePair;
+
+
+// ============================================================
+//  NameMapTreeFindOrInsert  (sub_5AA1A0 - 0x5AA2D6)  -- the name-map
+//  find-or-insert (the MSVC debug std::map<u32, wstring>::operator[] )
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapTreeHintSearch / SpeechBankWideAssign / NameMapInsertHinted /
+//  F3InvalidParam + the __security_cookie prologue / epilogue).
+//
+//  void *NameMapTreeFindOrInsert(void *obj, unsigned int key)
+//  -- thiscall + `retn 4` in the original (the tree object in ECX, the
+//  key pointer on the stack), declared object-first per the project
+//  convention.  Returns the wide-string payload of the node for `key`
+//  (node + 0x10), inserting a default-constructed (empty) entry when
+//  the key is absent.
+//
+//  The hint search (NameMapTreeHintSearch) supplies the {tag, node}
+//  insert parent; the tag is validated against the tree's +0x00 head
+//  word (F3InvalidParam on a null / foreign tag).  When the parent is
+//  the sentinel or the parent's key is larger than `key`, the entry is
+//  missing: the original default-constructs the {key, empty wide
+//  string} pair (cap 7 / len 0 / SSO NUL), runs it through
+//  SpeechBankWideAssign (offset 0 / count -1) into itself -- the
+//  redundant self-assign the MSVC `_Value_traits` value-init does --
+//  then inserts it through NameMapInsertHinted and adopts the returned
+//  {head, node} iterator.  (Both temporaries stay empty SSO, so the
+//  original's post-insert destroys are no-ops and are not replayed.)
+//  Finally the tag word is dereferenced back to the tree object and the
+//  node is rejected when it is the sentinel; the payload pointer
+//  (node + 0x10) is returned.
+// ============================================================
+void *NameMapTreeFindOrInsert(void *obj, unsigned int key)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    DWORD hintIt[2];
+
+    NameMapTreeHintSearch(obj, hintIt, key);
+    char *tag  = (char *)hintIt[0];
+    char *node = (char *)hintIt[1];
+
+    if (tag == 0 || tag != (char *)*(void **)m)
+        F3InvalidParam();
+
+    if (node == sent || key < *(DWORD *)(node + 0x0C))
+    {
+        // the {key, wide string} pair the insert consumes (value + 0x00
+        // the u32 key, value + 0x04 the source wide string).
+        NameMapValuePair pair;
+        pair.key = key;
+        pair.value.d0        = 0;
+        pair.value.cap       = 7;             // the empty-SSO sentinel
+        pair.value.len       = 0;
+        pair.value.u.buf[0]  = 0;
+
+        SpeechBankWideAssign(&pair.value, &pair.value, 0, 0xFFFFFFFFu);
+
+        DWORD outIt[2];
+        void *r = NameMapInsertHinted(obj, outIt, tag, node, &pair);
+        tag  = (char *)outIt[0];
+        node = (char *)outIt[1];
+        (void)r;
+    }
+
+    if (tag == 0)
+        F3InvalidParam();
+    else
+        tag = *(char **)tag;                  // the head block stores the tree object
+
+    if (node == *(char **)(tag + 0x18))       // the sentinel: not a real node
+        F3InvalidParam();
+
+    return node + 0x10;                       // the wide-string payload
 }

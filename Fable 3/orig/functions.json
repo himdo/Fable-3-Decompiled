@@ -384,12 +384,6 @@
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_190F9D0@@YAXPAKK@Z",
-"rva": 22084048,
-"size": 460,
-"source": "gamemain_gui"
-},
-{
 "name": "?sub_1912350@@YAXPAKK0@Z",
 "rva": 22094672,
 "size": 204,
@@ -495,6 +489,18 @@
 "name": "?sub_19C0400@@YAHHN@Z",
 "rva": 22807552,
 "size": 271,
+"source": "luavm"
+},
+{
+"name": "?sub_1980490@@YAHHHH@Z",
+"rva": 22545552,
+"size": 173,
+"source": "luavm"
+},
+{
+"name": "?sub_431FF0@@YAHHHPAM@Z",
+"rva": 204784,
+"size": 209,
 "source": "luavm"
 },
 {

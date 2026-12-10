@@ -93,4 +93,21 @@ void NameMapFreeSubtree(void *obj, void *node);
 // implemented as statics in engine/namemap.cpp.
 void *NameMapInsertHinted(void *obj, void *out, void *tag, void *node, void *value);
 
+
+// sub_5AA1A0 (0x5AA1A0 - 0x5AA2D6) -- the name-map tree find-or-insert (the
+// MSVC debug std::map<u32, wstring>::operator[]).  thiscall + `retn 4`
+// (the tree object in ECX, the key pointer on the stack), declared
+// object-first.  Hint-searches the insert parent (the internal
+// sub_5AAB20 descent), validates the tag against the tree's +0x00 head
+// word (F3InvalidParam), and when the parent is the sentinel or its key
+// is larger than `key` default-constructs the {key, empty wide string}
+// pair and inserts it through NameMapInsertHinted, adopting the returned
+// {head, node} iterator.  Returns the wide-string payload of the node for
+// `key` (node + 0x10).  Two callers: the CWin32Device status-name table
+// fill (Win32DeviceFillStatusNames, 0x18B17E0 -- one call per status code)
+// and the bank-container +0x94 member replay (SyncNameMapCollection,
+// 0x720010), whose NameMapTreeSyncFindOrInsert stub in gamemain_gui.cpp now
+// forwards here.
+void *NameMapTreeFindOrInsert(void *obj, unsigned int key);
+
 #endif  // F3_NAMEMAP_H

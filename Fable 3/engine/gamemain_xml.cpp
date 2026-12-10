@@ -797,6 +797,32 @@ extern void XmlReadAttrValue64(F3XmlStream *obj, DWORD *out)
 }
 
 
+// sub_17DC1C0 (0x17DC1C0 - 0x17DC22D): intern the current element's value
+// string (trimmed) into the caller's out handle and hand the out-slot back
+// (the original is thiscall + retn 4: the stream in ECX, the out-slot on the
+// stack with the callee cleanup, and the out-slot doubles as the return
+// value). It resolves the current node's +0x0C value string, copies it into
+// the thread-shared scratch buffer under the lock, trims it (whitespace /
+// enclosing quotes), and interns the trimmed result. [NOT byte-identical]
+// placement-dependent (relative calls down the scratch chain). No element is
+// ever current in this build, so the value is always "" -- the same
+// [remaining stub] behavior as every value reader here.
+extern DWORD *XmlInternElementValue(F3XmlStream *obj, DWORD *outHandle)
+{
+    DWORD section = obj->section;
+    const char *value = ResolveXmlString((DWORD *)(section + 0xC));
+    XmlScratchLockEnter();
+    unsigned int len = (unsigned int)strlen(value);
+    XmlScratchEnsure(len + 1);
+    char *buf = (char *)XmlScratchGet();
+    strcpy_s(buf, len + 1, value);
+    XmlTrimValueString(buf);
+    InternXmlString(outHandle, buf);
+    XmlScratchLockLeave();
+    return outHandle;
+}
+
+
 // sub_17DBC50 + sub_17E63A0 + sub_17DC020 / sub_17DBE10 (the value readers'
 // shared chain): the read-stream int/bool value readers.
 //
@@ -1250,11 +1276,246 @@ int CXMLWriteStreamDtor(F3XmlStream *obj)
 }
 
 
+// =============================================================
+//  The LHXML tree serializer (XmlSerializeTree, sub_17E6660) and
+//  its helper chain.
+// =============================================================
+
+
+// sub_17E4850 (0x17E4850 - 0x17E48AB): grow a { data, capacity, length }
+// string-builder buffer to at least `size` bytes (doubling from 1 when
+// empty; copying the current `length` bytes), then set length = size.
+static unsigned int XmlStringBuilderEnsure(DWORD *builder, unsigned int size)
+{
+    unsigned int result = size;
+    unsigned int capacity = builder[1];
+    unsigned int grown = capacity;
+    if (capacity < size)
+    {
+        if (capacity == 0)
+            grown = 1;
+        for (; grown < size; grown *= 2)
+            ;
+    }
+    if (grown > capacity)
+    {
+        void *newData = XmlHeapAlloc(grown);
+        memcpy_s(newData, grown, (const void *)builder[0], builder[2]);
+        XmlHeapFree((void *)builder[0]);
+        result = size;
+        builder[0] = (DWORD)newData;
+        builder[1] = grown;
+    }
+    builder[2] = result;
+    return result;
+}
+
+
+// sub_17E5F10 (0x17E5F10 - 0x17E5FB4): append printf-formatted text to a
+// CMemFile's inner string (the 8-byte { vtable, { data, capacity, length } }
+// memfile object).  The text is formatted into the shared scratch buffer
+// under the scratch lock (the buffer doubles from 1024 bytes until
+// _vsnprintf_s fits), then appended over the string's NUL terminator and
+// re-terminated.  [NOT byte-identical] placement-dependent (relative calls
+// to XmlScratchLockEnter / XmlScratchEnsure / XmlScratchGet /
+// XmlStringBuilderEnsure / __vsnprintf_s / _memcpy_s).
+static void XmlMemFileAppendFormatted(DWORD *memFile, const char *format, ...)
+{
+    XmlScratchLockEnter();
+
+    unsigned int size = 1024;
+    XmlScratchEnsure(size);
+    char *buf = 0;
+    va_list args;
+    va_start(args, format);
+    for (;;)
+    {
+        buf = (char *)XmlScratchGet();
+        if (_vsnprintf_s(buf, size, _TRUNCATE, format, args) != -1)
+            break;
+        size *= 2;
+        XmlScratchEnsure(size);
+    }
+    va_end(args);
+    unsigned int len = (unsigned int)strlen(buf);
+
+    DWORD *builder = (DWORD *)memFile[1];   /* { data, capacity, length } */
+    unsigned int at = builder[2] - 1;       /* append over the NUL */
+    XmlStringBuilderEnsure(builder, len + at);
+    memcpy_s((void *)(builder[0] + at), len, (const void *)buf, len);
+    XmlStringBuilderEnsure(builder, builder[2] + 1);
+    ((char *)builder[0])[builder[2]] = 0;   /* re-terminate */
+
+    XmlScratchLockLeave();
+}
+
+
+// sub_17E6C10 (0x17E6C10 - 0x17E6C7B): grow a { data, capacity, count }
+// dword vector so it holds `count` entries (doubling from 1 when empty;
+// copying the current `count` entries), then set count = count.
+static unsigned int XmlDwordVectorEnsure(DWORD *vec, unsigned int count)
+{
+    unsigned int result = count;
+    unsigned int capacity = vec[1];
+    unsigned int grown = capacity;
+    if (capacity < count)
+    {
+        if (capacity == 0)
+            grown = 1;
+        for (; grown < count; grown *= 2)
+            ;
+    }
+    if (grown > capacity)
+    {
+        void *newArray = XmlHeapAlloc(4u * grown);
+        memcpy_s(newArray, 4u * grown, (const void *)vec[0], 4u * vec[2]);
+        XmlHeapFree((void *)vec[0]);
+        result = count;
+        vec[0] = (DWORD)newArray;
+        vec[1] = grown;
+    }
+    vec[2] = result;
+    return result;
+}
+
+
+// sub_17E6E30 (0x17E6E30 - 0x17E6E34): the element node's child count --
+// the +0x1C word the insert path (XmlInsertNodeIntoSection) maintains.
+static unsigned int XmlNodeChildCount(const DWORD *node)
+{
+    return node[7];
+}
+
+
+// sub_17E6F40 (0x17E6F40 - 0x17E6F5F): the node's `index`-th attribute node
+// -- walks the +0x20 attribute chain through each entry's +4 next link
+// (returns 0 when the chain ends before the index).
+static DWORD *XmlGetAttributeNode(const DWORD *node, unsigned int index)
+{
+    DWORD *attr = (DWORD *)node[8];
+    for (unsigned int i = 0; i < index; i++)
+    {
+        if (attr == 0)
+            break;
+        attr = (DWORD *)attr[1];
+    }
+    return attr;
+}
+
+
+//  XmlSerializeTree  (0x17E6660 - 0x17E6867)  -- serialize the LHXML element
+//  tree into a CMemFile, tab-indented.
+//
+//  int XmlSerializeTree(DWORD *holder, DWORD *memFile)
+//
+//  `holder` is the 8-byte file block whose [0] word holds the tree root
+//  (the CMemFile at `memFile` receives the document text through
+//  XmlMemFileAppendFormatted).  An iterative depth-first walk with an
+//  explicit open-ancestor stack (the local { data, capacity, count } vector
+//  of XmlDwordVectorEnsure): each node emits its indent (one tab per open
+//  ancestor), "<name", the " attr=\"value\"" pairs, then either "/>" (no text
+//  and no children), ">" + text + "\r\n" (children present), or ">" + text;
+//  a node with a first child is pushed and the walk descends, otherwise the
+//  closing "</name>\r\n" is emitted (re-indented depth-1 tabs when the node
+//  had children) and the walk continues at the next sibling, popping and
+//  closing ancestors as the sibling chains run out.  [NOT byte-identical]
+//  placement-dependent (relative calls to XmlMemFileAppendFormatted /
+//  ResolveXmlString / XmlDwordVectorEnsure / XmlHeapFree throughout); the
+//  original returns the XmlHeapFree result of the ancestor stack (the stack
+//  pointer when null, else the LHFree result) -- both callers ignore it, so
+//  0 is returned here.
+extern int XmlSerializeTree(DWORD *holder, DWORD *memFile)
+{
+    XmlMemFileAppendFormatted(memFile, "<?xml version=\"1.0\"?>\r\n");
+
+    DWORD *node = (DWORD *)holder[0];
+    DWORD stack[3] = { 0u, 0u, 0u };   /* { data, capacity, count }: open ancestors */
+
+    while (node != 0)
+    {
+        const char *name = ResolveXmlString(&node[2]);
+
+        /* one tab per open ancestor */
+        for (unsigned int depth = stack[2]; depth > 0; depth--)
+            XmlMemFileAppendFormatted(memFile, "\t");
+
+        XmlMemFileAppendFormatted(memFile, "<%s", name);
+
+        unsigned int attrCount = node[10];
+        for (unsigned int i = 0; i < attrCount; i++)
+        {
+            DWORD *attr = XmlGetAttributeNode(node, i);
+            XmlMemFileAppendFormatted(memFile, " %s=\"%s\"",
+                ResolveXmlString(&attr[2]),
+                ResolveXmlString(&attr[3]));
+        }
+
+        const char *text = ResolveXmlString(&node[3]);
+        unsigned int childCount = XmlNodeChildCount(node);
+        if (text != 0 || childCount != 0)
+        {
+            XmlMemFileAppendFormatted(memFile, ">");
+            if (text != 0 && text[0] != 0)
+                XmlMemFileAppendFormatted(memFile, "%s", text);
+            if (childCount != 0)
+                XmlMemFileAppendFormatted(memFile, "\r\n");
+        }
+        else
+        {
+            XmlMemFileAppendFormatted(memFile, "/>" );
+        }
+
+        DWORD *child = (DWORD *)node[5];
+        if (child != 0)
+        {
+            /* descend into the first child: push the current node */
+            unsigned int depth = stack[2];
+            XmlDwordVectorEnsure(stack, depth + 1);
+            ((DWORD *)stack[0])[depth] = (DWORD)node;
+            node = child;
+            continue;
+        }
+
+        /* the subtree is done: close the node (the binary re-indents with
+           depth-1 tabs when the node had children) */
+        if (childCount != 0)
+        {
+            int tabs = (int)stack[2] - 1;
+            for (; tabs > 0; tabs--)
+                XmlMemFileAppendFormatted(memFile, "\t");
+        }
+        XmlMemFileAppendFormatted(memFile, "</%s>\r\n", name);
+        node = (DWORD *)node[1];   /* the next sibling */
+
+        /* no sibling: pop the ancestor stack, closing each popped element
+           (indented at the new depth), and continue at its sibling */
+        while (node == 0)
+        {
+            unsigned int depth = stack[2];
+            if (depth == 0)
+                break;
+            DWORD *popped = (DWORD *)((DWORD *)stack[0])[depth - 1];
+            XmlDwordVectorEnsure(stack, depth - 1);
+            node = (DWORD *)popped[1];
+            for (unsigned int d = stack[2]; d > 0; d--)
+                XmlMemFileAppendFormatted(memFile, "\t");
+            XmlMemFileAppendFormatted(memFile, "</%s>\r\n", ResolveXmlString(&popped[2]));
+            if (node != 0)
+                break;
+        }
+    }
+
+    XmlHeapFree((void *)stack[0]);
+    return 0;
+}
+
+
 // sub_17DB2C0 + sub_17E6870 (0x17DB2C0 - 0x17E68A9): serialize the (write)
-// stream's XML tree to a file.  [NOT byte-identical] the LHXML tree serializer
-// (sub_17E6660) is a remaining stub; for the empty tree this build produces the
-// original writes only the constant prologue, so we write the same bytes here
-// (sub_17E5B70: fopen "wb" + fwrite + fclose).
+// stream's XML tree to a file.  [NOT byte-identical] the CMemFile wrapper
+// (sub_17E5EA0 / sub_17E5B70 / sub_17E6160) is a remaining stub; the tree
+// serializer (XmlSerializeTree, sub_17E6660) is implemented above, but for
+// the empty tree it produces only the constant prologue -- exactly the bytes
+// written here (sub_17E5B70: fopen "wb" + fwrite + fclose).
 void WriteXmlStreamToFile(F3XmlStream *obj, const char *fileName)
 {
     (void)obj;   // the empty-tree serializer writes only the prologue

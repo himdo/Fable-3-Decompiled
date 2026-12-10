@@ -51,7 +51,7 @@ static void *SoundByteCtor(void *obj) { return obj; }
 
 // CreateMusicManager  (0x18F93E0 - 0x18F94F7)  -- the 552-byte (0x228)
 //  NSound music manager ctor (usercall EDI): +0x1C count 7, the 72-byte
-//  7-entry controller table (sub_401620), the CFMVMusicController /
+//  7-entry controller table (ElementDtorLoop, sub_401620), the CFMVMusicController /
 //  CGuideMusicController slots, and the five 116-byte music controllers.
 //  Remaining stub: the NSound controller objects are not implemented in
 //  this build, so the record is zeroed and obj is returned (the original

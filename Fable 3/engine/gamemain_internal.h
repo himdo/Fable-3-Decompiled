@@ -308,6 +308,10 @@ extern char XmlReadBoolAttr(F3XmlStream *obj, void *name, BYTE *out);
 
 extern void XmlReadAttrValue64(F3XmlStream *obj, DWORD *out);
 
+// sub_17DC1C0: intern the trimmed current element's value string into the
+// caller's out handle (returns the out handle)
+extern DWORD *XmlInternElementValue(F3XmlStream *obj, DWORD *outHandle);
+
 extern void XmlReadBool(void);
 
 extern void XmlReadInt(F3XmlStream *obj, int *out);
@@ -359,6 +363,11 @@ extern int XmlReportNoop(char *message);
 extern void *XmlHeapAlloc(unsigned int size);
 
 extern void  XmlHeapFree(void *p);
+
+// sub_17E6660 -- serialize the element tree held in the 8-byte file block
+// (block[0] = the root node) into the CMemFile at `memFile`, tab-indented
+// (defined in gamemain_xml.cpp).
+extern int XmlSerializeTree(DWORD *holder, DWORD *memFile);
 
 extern DWORD *InitXmlFileBlock(DWORD *block);
 
@@ -420,7 +429,15 @@ extern int FileSubsysEntrySearch(void *fileSubsystem, void *entry);
 
 extern void *VfsEntryLoad(void *collection, void **out, int a2, F3WString *path);
 
-extern void *LookupBnk(void *out, void *cwdSlot, void *nameBuf, int flags);
+//  LookupBnk (sub_1806060, engine/gamemain_filesys.cpp) -- the bank lookup:
+//  opens `nameBuf` through the query object's vt[4] (the file-system open,
+//  thiscall + retn 0Ch), drives the bank open chain (BankFileSystemOpen /
+//  sub_1805950, implemented -- only its CBankFileSystem clone ctor sub_1804D40
+//  stays a [STUB]) over the entry it yields with the empty
+//  wide string as the key, releases the entry and returns the OUT SLOT (the
+//  callers read the handle back through it).  Defined in
+//  engine/gamemain_filesys.cpp.
+extern void *LookupBnk(void *out, void *queryObj, void *nameBuf, int flags);
 
 extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 
@@ -465,6 +482,38 @@ extern int VfsAllocCacheFinalize(void *cache);
 extern void *EventObjCtor(void *obj, int manualReset, int initialState);
 
 extern int WaitForEvent(void *obj, int dwMilliseconds, int bAlertable);
+
+// OpenMemoryFile (engine/gamemain_filesys.cpp, 0x18A9770) -- open a CMemoryFile
+// over a source file: when src is null, null the out slot; otherwise LHAlloc(76),
+// build the CMemoryFile from the source (MemoryFileReadFromSource, with a null
+// out slot), store the object in the out slot and take a reference.  Returns
+// the out slot.  Exposed for the audio-pack chain (engine/gamemain_banks.cpp --
+// AudioPackMountRegister, 0x145E6A0).
+extern void *OpenMemoryFile(void **out, void *src, int flag);
+
+// The three LHVFS self-ref / object-flag helpers (engine/gamemain_gui.cpp)
+// that the bank open chain (BankFileSystemOpen, sub_1805950) drives over the
+// decoded 32-byte CBasicUncachedStream header block:
+//   ObjectFlagCodec          (0x4C5CF0) -- the object-flag codec: reads the
+//       flag byte at [object + 5], dispatches object[0]'s vt[3] and returns
+//       the (result == 0) bool; callers store it at [object + 4].
+//   SelfWrapperInit          (0x4C7540) -- build the 4-byte self-wrapper +
+//       the 24-byte self-ref block init over the 32-byte block.
+//   SelfRefCollectionIterate (0x4C8020) -- the self-ref collection release
+//       walk over the 32-byte self-ref block.
+extern int   ObjectFlagCodec(DWORD *object, int *buffer);
+extern DWORD *SelfWrapperInit(DWORD *block);
+extern int   SelfRefCollectionIterate(DWORD *block);
+
+// SetSlotWide (engine/gamemain_gui.cpp, 0x1A00310) -- the wide (WCHAR)
+// shared-slot setter: nulls the slot, bumps the wide live-slot count
+// (g_WideSlotCount), builds a fresh counted wide buffer from (src, size) when
+// src is a non-empty buffer, releases whatever the slot still held and stores
+// the new block.  thiscall in the original (the slot in ECX, src/size on the
+// stack, callee cleans via retn 8); declared as a plain free function here.
+// Exposed for the audio-document chain (engine/gamemain_banks.cpp --
+// AudioDocumentRegister, 0x145E440).
+extern void SetSlotWide(F3SharedBuffer **obj, const WCHAR *src, int size);
 
 extern void MountPermanentBanks(void *p);
 

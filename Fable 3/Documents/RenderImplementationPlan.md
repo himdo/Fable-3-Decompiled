@@ -58,8 +58,12 @@ entire run**, every one with a *relative* path that failed — `build_version.tx
       (0x5AB0B0) + the COM base (`Win32DeviceQueryInterface` 0x5A9F40 /
       `Win32DeviceAddRef` 0x5A9EA0 / `Win32DeviceRelease` 0x5A9EE0 /
       `Win32DeviceDeletingDtor` 0x5A9D50). The 75858-byte status-name fill
-      sub_18B17E0 and the sub_5A9FE0 find-or-insert chain stay stubs, so the
-      device's two maps are empty in this build.
+      sub_18B17E0 is now implemented as `Win32DeviceFillStatusNames` (a
+      1204-entry `g_Win32DeviceStatusNames` table loop) over the new name-map
+      `NameMapTreeFindOrInsert` (sub_5AA1A0) + `NameMapTreeHintSearch`
+      (sub_5AAB20), so the device's +0x44 status map is filled; only the
+      sub_5A9FE0 find-or-insert chain (sub_5AA660) behind the +0x24 handler
+      map stays a stub.
 - [x] **`sub_18A4670`** — 0x18A4670, 194 B — the 304-byte `CFileSystem` singleton
       (`dword_20B5FB4`) behind critical section `stru_2122E08`; calls
       `VfsWorkerSpawnThread` and returns its +0x14 COM base sub-object. **implemented**
@@ -145,9 +149,17 @@ what the engine asks for and what is on disk: `data/startup.vfsconfig` requests
 - [ ] **`sub_1803F80`** — 0x1803F80, 175 B — grow the file-subsystem dir-handle
       vector and append the new handle. Only reachable once the archive framework
       lands. Reconstruction name `FileSubsysVecGrow`, no-op. **stub**
-- [ ] **`sub_1806060`** — 0x1806060, 171 B — look up / register the Bink bank named
+- [x] **`sub_1806060`** — 0x1806060, 171 B — look up / register the Bink bank named
       by the `levels.bnk` / `streaming.bnk` rdata wide string. Reconstruction name
-      `LookupBnk`, returns 0. **stub**
+      `LookupBnk` — **implemented** in `engine/gamemain_filesys.cpp`: the vt[4]
+      (file-system open) dispatch over the query object — with the original's
+      "the out slot is my own a2 argument slot" idiom — then the key wide string
+      built from the empty literal at `word_1BDFD50`, the bank open chain,
+      the cap >= 8 key free + SSO reset, the entry release (vt[2]) and the
+      out-slot return. Its callee `sub_1805950` is reconstructed as
+      `BankFileSystemOpen` (IDA-renamed) and stays a `[remaining stub]` (its
+      1.8 KB body + sub_1804D50's 1.6 KB + ~15 leaves), so `*out` is still 0.
+      **done** (chain stubbed)
 - [ ] **`sub_180F350`** — 0x180F350, 116 B — initialise the 0x20-byte
       VFS archive-collection object's 44-byte red-black-tree sentinel.
       Reconstruction name `VfsCollectionTreeInit` — **partial**: the sentinel is
@@ -155,9 +167,19 @@ what the engine asks for and what is on disk: `data/startup.vfsconfig` requests
 - [ ] **`sub_180F3D0`** — 0x180F3D0, 116 B — the vector sibling (24-byte sentinel,
       20/21 flag bytes). Reconstruction name `VfsCollectionVecInit` — **partial**,
       same reason.
-- [ ] **`sub_18A9970`** — 0x18A9970, 48 B — the 84-byte streaming manager
-      (`LHAlloc` + `VirtualFileSystemCtor` 0x18A98F0). Reconstruction name
-      `CreateStreamingManager` — **partial** (allocates 0x300 and zeroes it).
+      Its two remaining callers were the orphan blocks at 0x180D970 / 0x1810F30,
+      now reconstructed as `VfsArchiveCollectionInitHandle` (the pair-init +
+      handle-adopt helper: tree at +0x00, vector at +0x20, handle to +0x40 with a
+      vtable-slot-1 AddRef) and `VfsArchiveCollectionTreeReinit` (tree only).
+      Both have no xref and no vtable slot in the binary, so they stay dead code;
+      the "nothing ever inserts a node" gap is the archive framework, not these.
+- [x] **`sub_18A9970`** — 0x18A9970, 48 B — the 84-byte streaming manager
+      (`LHAlloc(0x54)` + `VirtualFileSystemCtor` 0x18A98F0 + the vt[1] AddRef).
+      Reconstruction name `CreateStreamingManager84` in
+      `engine/gamemain_filesys.cpp`; the `InitFrontendData` path keeps a
+      page-sized `CreateStreamingManager` wrapper (LHAlloc(0x300) + memset +
+      the real ctor + the vt[1] AddRef) so the original's `manager+0x161`
+      flag write stays inside the allocation.
 - [x] **`VirtualFileSystemAddArchive`** — 0x18AA190, 318 B — the streaming
       manager's vtable slot 10 (offset 0x28), the `LHVFS::CVirtualFileSystem`
       "add archive" method. Nine parameters was over-guessed: the original is a
@@ -367,14 +389,22 @@ became `InteractionMenuClose`, `sub_D7A690` became `GamerpicCacheUpdate`,
 `XContentEnumeratePackageCollections` (`sub_762EB0`, 257 B) is implemented; the
 deep chains below are not.
 
-- [ ] **`sub_EECE70`** — 0xEECE70, 1,251 B — the deep parse validator. Currently
-      assumed to succeed. **absent**
+- [x] **`sub_EECE70`** — 0xEECE70, 1,251 B — the deep parse validator. Implemented
+      as `CPackageDataParseCollectionXml` (gamemain_package.cpp; its helper
+      sub_17DC1C0 as `XmlInternElementValue`, gamemain_xml.cpp), with the nested
+      sub_EECA60 "package" parser left as a documented stub.
 - [ ] **`sub_76DEF0`** — 0x76DEF0, 856 B — the list erase-range helper used by the
       `SortedMapEraseRange` / `PackageEntryAdvance` walk. **absent**
 - [ ] **`sub_76E8A0`** — 0x76E8A0, 216 B — `PackageEntryAdvance`, the tree walk.
       **absent**
-- [ ] **`sub_EEC9F0`** — 0xEEC9F0, 111 B — the deep sub-object destructor.
-      Degrades to a no-op. **absent**
+- [x] **`sub_EEC9F0`** — 0xEEC9F0, 111 B — the deep sub-object destructor. Implemented
+      as `CPackageDataSubObjectDtor` (gamemain_package.cpp): folds the `+0x18`
+      `F3ListTree28` work list back together (`F3ListRangeMovePair`) and frees its
+      head + node, releases the `+0x14` entry through its vtable slot 2, then drops the
+      three shared slots (`+0x08` / `+0x04` / `+0x00`). `CPackageDataSubObjectRelease`
+      (sub_7692F0) now calls it before LHFreed the 60-byte block, so the previous
+      no-op stand-in is gone. [NOT byte-identical] placement-dependent (relative `E8`
+      calls).
 
 Group total: **2,434 B / 4 functions**.
 

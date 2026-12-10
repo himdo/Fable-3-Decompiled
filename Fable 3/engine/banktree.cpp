@@ -398,7 +398,7 @@ rebalance:
             *(BYTE *)(eax + 0x14) = 0;            // both children black
             goto advance;
         }
-        if (*(BYTE *)(left + 0x14) != 1) {        // left red (right black)
+        if (*(BYTE *)(right + 0x14) == 1) {       // far nephew black: swap
             *(BYTE *)(left + 0x14) = 1;
             *(BYTE *)(eax + 0x14) = 0;
             BankTreeRotateRight(obj, eax);

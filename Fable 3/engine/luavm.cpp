@@ -555,14 +555,176 @@ static int KoreLibMath(void)    { return 1; }      // sub_5FFD10 (math library)
 static int KoreLibPackage(void) { return 1; }      // sub_5FFF00 (package library)
 static int KoreLibDebug(void)   { return 1; }      // sub_5FED80 (debug library)
 
+// ---- the script-object memory report (the KoreLuaAlloc OOM expand path's
+//      stats dump; the OOM path itself is still a stub -- see KoreLuaAlloc
+//      below) ----
+
+// The live-object counters the report reads (all zero in this build -- the
+// constructors / GC handlers that bump them, CI32Vector2Constructor 0x62B7C0 /
+// Vector3Constructor 0x62B840 / Box2DConstructor 0x62BA70 and their GC
+// siblings, are no-op stubs), and the CScriptSearchHandle registry the
+// memory total walks:
+static int g_dword_1DBDBA4 = 0;    // 0x1DBDBA4: live CLuaI32Vector2Wrapper count
+static int g_dword_1DBDBA8 = 0;    // 0x1DBDBA8: live CLuaVector3Wrapper count
+static int g_dword_1DBDBB0 = 0;    // 0x1DBDBB0: live CLua2DBoxIWrapper count
+static int g_dword_1DC265C = 0;    // 0x1DC265C: live CEntityScriptHandle count
+static int g_dword_1DC4AFC = 0;    // 0x1DC4AFC: search-handle registry handle count
+static int g_dword_1DC4B00 = 0;    // 0x1DC4B00: search-handle registry object
+static int g_dword_1DC4B14 = 0;    // 0x1DC4B14: search-handle registry list sentinel
+
+// SharedSlotAppendSlot (0x1A01940) -- module-local extern: the gamemain.cpp
+// split's private API (declared in gamemain_internal.h, which this module does
+// not include).  thiscall in the original (the dst slot in ECX): detach +
+// append the src string onto dst, or adopt the src block when dst is null.
+extern F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffer **src);
+
+// SharedSlotFormat (0x1A01670) -- the module-private copy defined further down
+// this file (forward decl for the report builder below).
+static F3SharedBuffer **SharedSlotFormat(F3SharedBuffer **out, const char *fmt, ...);
+
+// sub_777D60 (0x777D60 - 0x777DFD) -- CalcScriptSearchHandleMemory: total bytes
+//  charged by the CScriptSearchHandle registry
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT calls + the __security_check_cookie prologue) and refs the high-VA
+//  registry globals at their original VAs.
+//
+//  int (void) -- cdecl, no arguments.  Sole caller: FormatScriptObjectMemoryStats
+//  (0x627A7E).
+//
+//  total = 8 * g_dword_1DC4AFC (the registry's per-handle base charge), then
+//  per node of the registry list (sentinel at g_dword_1DC4B14, nodes linked
+//  through node[0], the handle value at node[2]): total += 8 * *(value+0x18)
+//  + 56.  The original's __invalid_parameter_noinfo calls are iterator-verify
+//  no-ops (the registry global is compared against itself / null) and are not
+//  reproduced.
+static int CalcScriptSearchHandleMemory(void)
+{
+    int total = 8 * g_dword_1DC4AFC;
+    int node  = g_dword_1DC4B14;                    // the sentinel's first node
+    while (node != g_dword_1DC4B14)
+    {
+        int value = *((int *)node + 2);             // node[2]: the handle value
+        total += 8 * *(int *)(value + 24) + 56;
+        node = *(int *)node;                        // node[0]: the next node
+    }
+    return total;
+}
+
+// sub_627A30 (0x627A30 - 0x627E07) -- FormatScriptObjectMemoryStats: the
+//  engine's script-object memory report (built by the KoreLuaAlloc OOM expand
+//  path before its DebugBreak)
+//  [NOT byte-identical] placement-dependent (the relative E8 calls into the
+//  shared-slot helpers / CalcScriptSearchHandleMemory + the
+//  __security_check_cookie prologue) and refs the high-VA counter globals and
+//  .rdata literals at their original VAs.
+//
+//  long (void) -- cdecl, no arguments.  Sole caller: KoreLuaAlloc's OOM
+//  expand path (0x628E25, which discards the result).
+//
+//  Builds (into a local shared-slot accumulator, released at the end and
+//  returned) the five-line report over the live-object counters read up front
+//  (the original pre-computes 8x / 16x / 24x the counts and calls
+//  CalcScriptSearchHandleMemory before the first InitSharedSlot):
+//    "CLuaI32Vector2Wrapper: Number: %d\tMemory usage: %d\n"   (8 bytes each)
+//    "CLuaVector3Wrapper: Number: %d\tMemory usage: %d\n"      (16 bytes each)
+//    "CLua2DBoxIWrapper: Number: %d\tMemory usage: %d\n"       (16 bytes each)
+//    "CEntityScriptHandle: Number: %d\tMemory usage: %d\n"     (24 bytes each)
+//    "CScriptSearchHandle: Memory usage: %d\n"                 (the registry total)
+//  Each "Number" line is SharedSlotConcatLiteral(lit, formatted count) appended
+//  to the report; each "Memory usage" line is the same with the pre-multiplied
+//  byte count, then MakeSettingsFilePath(base, "\n") appends the newline
+//  before the append.  The scratch-slot reuse pattern of the original (its
+//  line slots rotate through four stack cells, some released without ever
+//  being Init'd) is functionally collapsed to one num / line / line2 scratch
+//  trio -- the built string and the release balance per block are identical.
+static long FormatScriptObjectMemoryStats(void)
+{
+    // Read the counters up front, as the original does (its setup block runs
+    // before the first InitSharedSlot).
+    int countI32V2 = g_dword_1DBDBA4;
+    int countV3    = g_dword_1DBDBA8;
+    int countBox2D = g_dword_1DBDBB0;
+    int countEnt   = g_dword_1DC265C;
+    int searchMem  = CalcScriptSearchHandleMemory();
+
+    F3SharedBuffer *report = 0;                     // the accumulator (var_8)
+    F3SharedBuffer *num    = 0;                     // the "%d" scratch (var_24)
+    F3SharedBuffer *line   = 0;                     // the concat scratch
+    F3SharedBuffer *line2  = 0;                     // the +"\n" final line
+    InitSharedSlot(&report);
+
+    // CLuaI32Vector2Wrapper (8 bytes each)
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", countI32V2);
+    SharedSlotAppendSlot(&report, SharedSlotConcatLiteral(&line, "CLuaI32Vector2Wrapper: Number: ", &num));
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", 8 * countI32V2);
+    SharedSlotAppendSlot(&report, MakeSettingsFilePath(&line2, SharedSlotConcatLiteral(&line, "\tMemory usage: ", &num), "\n"));
+    ReleaseSharedSlot(&line2);
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+
+    // CLuaVector3Wrapper (16 bytes each)
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", countV3);
+    SharedSlotAppendSlot(&report, SharedSlotConcatLiteral(&line, "CLuaVector3Wrapper: Number: ", &num));
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", 16 * countV3);
+    SharedSlotAppendSlot(&report, MakeSettingsFilePath(&line2, SharedSlotConcatLiteral(&line, "\tMemory usage: ", &num), "\n"));
+    ReleaseSharedSlot(&line2);
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+
+    // CLua2DBoxIWrapper (16 bytes each)
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", countBox2D);
+    SharedSlotAppendSlot(&report, SharedSlotConcatLiteral(&line, "CLua2DBoxIWrapper: Number: ", &num));
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", 16 * countBox2D);
+    SharedSlotAppendSlot(&report, MakeSettingsFilePath(&line2, SharedSlotConcatLiteral(&line, "\tMemory usage: ", &num), "\n"));
+    ReleaseSharedSlot(&line2);
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+
+    // CEntityScriptHandle (24 bytes each)
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", countEnt);
+    SharedSlotAppendSlot(&report, SharedSlotConcatLiteral(&line, "CEntityScriptHandle: Number: ", &num));
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", 24 * countEnt);
+    SharedSlotAppendSlot(&report, MakeSettingsFilePath(&line2, SharedSlotConcatLiteral(&line, "\tMemory usage: ", &num), "\n"));
+    ReleaseSharedSlot(&line2);
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+
+    // CScriptSearchHandle (memory only -- no count line)
+    InitSharedSlot(&num);
+    SharedSlotFormat(&num, "%d", searchMem);
+    SharedSlotAppendSlot(&report, MakeSettingsFilePath(&line2, SharedSlotConcatLiteral(&line, "CScriptSearchHandle: Memory usage: ", &num), "\n"));
+    ReleaseSharedSlot(&line2);
+    ReleaseSharedSlot(&line);
+    ReleaseSharedSlot(&num);
+
+    return ReleaseSharedSlot(&report);
+}
+
 // ---- the module host's config-referenced code words (addressable stubs) ----
 // sub_628DB0 (0x628DB0 - 0x628E49) -- KoreLuaAlloc: the module host's allocator
 // (the config a1[4] slot, called as alloc(ctx, src, size, dstSize)).  It routes
 // through the game heap (sub_717960 in the original); a (src==0 && dstSize==0)
 // request is a no-op (returns 0), otherwise it allocates dstSize bytes.  The
 // OOM expand path (sub_673C50 / sub_673F30 / sub_6F0070 / KoreModulePacing re-alloc,
-// then a sub_627A30() + DebugBreak on a second miss) is a remaining stub: the
-// game heap is not under pressure in this build.
+// then a FormatScriptObjectMemoryStats() (sub_627A30, now implemented above) +
+// DebugBreak on a second miss) is a remaining stub: the game heap is not under
+// pressure in this build.
 static int KoreLuaAlloc(int a1, void *src, size_t srcSize, size_t dstSize)
 {
     if (src == 0 && dstSize == 0)
@@ -14741,6 +14903,355 @@ done:
     }
     EnterCriticalSection(&g_cs_20B68B0);
 }
+// ============================================================
+//  The resource-context / CResourceInfoMesh cluster -- the deep VM callee
+//  chain behind ResourceInfoMeshAcquire (0x19C1690).  The context manager
+//  keeps a keyed tree of resource contexts (the std::map-style head at
+//  0x20B7548 and the current-node global at 0x20B74F0); the acquire step
+//  resolves the key's context and either builds a fresh
+//  NEngine::CResourceInfoMesh (224 bytes, vftable 0x1BE52EC) for the
+//  current context or reuses the context's cached current mesh
+//  (the +0x10 refcounted slot).  The tree-builder side (the 0x449100 /
+//  0x44B6F0 leaf-reset family) is not implemented in this build, so both
+//  globals stay null and the tree walk is dormant here.
+// ============================================================
+
+// 0x20B74F0 -- the resource-context "current node" global: every tree-find
+// result carries it as the pair's +0 word, and the acquire paths assert the
+// selected pair's +0 equals it.  Written only by the (unimplemented) tree
+// builder, so it stays null in this build.
+static int *g_dword_20B74F0 = 0;
+
+// 0x20B7548 -- the resource-context tree head (the std::map-style sentinel:
+// head+4 is the root / first node; the leaf flag lives at node+0x15 and the
+// node's key at node+0xC).  Written only by the (unimplemented) tree
+// builder, so it stays null in this build.
+static int *g_dword_20B7548 = 0;
+
+//  ElementDtorLoop  (0x401620 - 0x401652)  -- run a thiscall element
+//  destructor over `count` slots at `stride` bytes apart, starting at `p`
+//  (the vector-cleanup init helper -- 182 call sites; the two mesh-vector
+//  inits pass (buf, 4, 3, dtor)).  count == 0 skips the loop.
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no 0F 8x long conditional /
+//  no global refs -- the count-down loop with the indirect `call ebx`
+//  (FF D3) and the stdcall `retn 10h` cleanup, emitted in MASM
+//  (engine/luavm_asm.asm, _ElementDtorLoop@10) so the bytes match the
+//  original exactly -- including the 7-byte `lea esp,[esp+0]` frame-align
+//  nop (raw bytes; ml normalizes the zero-displacement lea otherwise).
+extern "C" void __stdcall ElementDtorLoop(void *p, int stride, int count,
+                                          void (__thiscall *dtor)(void *));
+
+//  CountedPointeeBaseInit  (0x4EB840 - 0x4EB886)  -- the counted-pointee base
+//  init shared by the 0x19xxxxx resource objects (9 call sites): installs the
+//  NTools::CIVCountedPointeeBase vftable (0x1B07D9C) with refcount = 1, then
+//  overwrites it with the NEngine::CPrimitiveInstanceRegistry vftable
+//  (0x1BE5A98), allocates the 4-byte self-box (LHAlloc(4); the box's +0
+//  points back at obj+8) and stores it at obj+8, and zeroes obj+0x14 /
+//  +0x18 / +0x1C, sets the obj+0x20 word to 0xFFFF and zeroes obj+0x24.
+//  Returns obj.  [NOT byte-identical] placement-dependent (the relative E8
+//  call to LHAlloc).
+static void *CountedPointeeBaseInit(void *obj)
+{
+    char *o = (char *)obj;
+    *(void **)o = (void *)0x1B07D9C;              // CIVCountedPointeeBase vftable
+    *(int *)(o + 4) = 1;                          // refcount = 1
+    *(void **)o = (void *)0x1BE5A98;              // CPrimitiveInstanceRegistry vftable
+    void *box = LHAlloc(4);
+    if (box != 0)
+        *(void **)box = o + 8;                    // the self-box points back
+    *(void **)(o + 8) = box;
+    *(int *)(o + 0x14) = 0;
+    *(int *)(o + 0x18) = 0;
+    *(int *)(o + 0x1C) = 0;
+    *(unsigned short *)(o + 0x20) = 0xFFFF;
+    *(int *)(o + 0x24) = 0;
+    return obj;
+}
+
+//  ResourceBoundsInitFull  (0x1A15DD0 - 0x1A15E6F)  -- the full 0x78-byte
+//  resource-bounds init (the SSE zero/blend chain reduces to plain stores:
+//  zero the whole 0x78 bytes, then the +0x70 flag byte = 1 and the +0x74
+//  float = flt_3_1BD15EC (0x02000020 = 2.3877319e-38)).  2 call sites
+//  (ResourceBoundsInit + the sub_19285E0 caller of the acquire chain).
+//  [NOT byte-identical] placement-dependent (the SSE movaps/movss stores +
+//  the CRT stack-cookie prologue collapse to plain C stores).
+static void ResourceBoundsInitFull(void *m)
+{
+    char *b = (char *)m;
+    memset(b, 0, 0x78);
+    b[0x70] = 1;
+    *(float *)(b + 0x74) = 2.387731868417943e-38f;    // flt_3_1BD15EC
+}
+
+//  ResourceBoundsInit  (0x1A16010 - 0x1A1607C)  -- the partial resource-bounds
+//  init used by the mesh ctors (3 call sites): zeroes the +0x00..+0x0B dwords,
+//  the +0x10..+0x1F xmm row, the +0x60..+0x6F floats, the +0x54/+0x58 dwords
+//  and the +0x5C..+0x5F bytes, sets the +0x70 flag byte = 1 and the +0x74
+//  float, then tail-calls ResourceBoundsInitFull over the same buffer (which
+//  re-does every store, so the net effect is the full init).  [NOT
+//  byte-identical] placement-dependent (the E8 call + the SSE stores).
+static void ResourceBoundsInit(void *m)
+{
+    char *b = (char *)m;
+    int *d = (int *)b;
+    d[0] = 0; d[1] = 0; d[2] = 0;                    // +0x00..+0x0B
+    d[4] = 0; d[5] = 0; d[6] = 0; d[7] = 0;          // +0x10..+0x1F
+    *(float *)(b + 0x60) = 0; *(float *)(b + 0x64) = 0;
+    *(float *)(b + 0x68) = 0; *(float *)(b + 0x6C) = 0;
+    d[0x15] = 0; d[0x16] = 0;                        // +0x54, +0x58
+    b[0x5C] = 0; b[0x5D] = 0; b[0x5E] = 0; b[0x5F] = 0;
+    b[0x70] = 1;
+    *(float *)(b + 0x74) = 2.387731868417943e-38f;   // flt_3_1BD15EC
+    ResourceBoundsInitFull(m);
+}
+
+//  ResourceInfoMeshLoadData  (0x197FB30 - 0x197FC1B)  -- the mesh-data load
+//  step at the tail of the mesh ctor (the sub_180AE00 stream open + the
+//  CMemoryDataInputStream build + the sub_197F540 decode).  [remaining stub]
+//  the deep chain is not implemented in this build, so the load is a
+//  documented no-op and the ctor leaves the mesh at its zeroed init state.
+static int ResourceInfoMeshLoadData(void *obj) { (void)obj; return 0; }
+
+//  ResourceInfoMeshCtor  (0x197FE10 - 0x197FE91)  -- the
+//  NEngine::CResourceInfoMesh ctor (1 call site: the acquire path).
+//  __userpurge in the original (the object in EAX, the key pointer on the
+//  stack, `retn 4`): runs CountedPointeeBaseInit, installs the
+//  CResourceInfoMesh vftable (0x1BE52EC), stores the key at +0x28, inits the
+//  +0x30 bounds block (ResourceBoundsInit), zeroes +0xB0/+0xB4, runs the two
+//  3-element vector-dtor-loop inits over +0xB8 / +0xC4 (stride 4, element
+//  dtors 0x486E00 / 0x4602F0), zeroes +0xD0/+0xD4, sets +0xD8 = -1 and the
+//  +0xDC byte = 0, then tail-calls ResourceInfoMeshLoadData.  Returns obj.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void *ResourceInfoMeshCtor(void *obj, int *keyPtr)
+{
+    char *o = (char *)obj;
+    CountedPointeeBaseInit(o);
+    *(void **)o = (void *)0x1BE52EC;                 // CResourceInfoMesh vftable
+    *(int *)(o + 0x28) = *keyPtr;
+    ResourceBoundsInit(o + 0x30);
+    *(int *)(o + 0xB0) = 0;
+    *(int *)(o + 0xB4) = 0;
+    ElementDtorLoop(o + 0xB8, 4, 3, (void (__thiscall *)(void *))0x486E00);
+    ElementDtorLoop(o + 0xC4, 4, 3, (void (__thiscall *)(void *))0x4602F0);
+    *(int *)(o + 0xD0) = 0;
+    *(int *)(o + 0xD4) = 0;
+    *(int *)(o + 0xD8) = -1;
+    *(char *)(o + 0xDC) = 0;
+    ResourceInfoMeshLoadData(o);
+    return obj;
+}
+
+//  RefSlotRelease4  (0x449DB0 - 0x449E02)  -- release the refcounted pointer
+//  stored at slot+4 (5 call sites in the 0x44xxxx context cluster): the
+//  _InterlockedDecrement(slot[1]+4) idiom -- on 0 the thiscall vtable[1]
+//  release runs -- then nulls the slot.  [NOT byte-identical]
+//  placement-dependent (the InterlockedDecrement IAT call + the indirect
+//  vtable dispatch).
+static void RefSlotRelease4(void **slot)
+{
+    void *p = slot[1];
+    if (p != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)((char *)p + 4)) == 0)
+            (*(void (__thiscall **)(void *))*(void **)p)(p);
+        slot[1] = 0;
+    }
+}
+
+//  ResourceContextMapReselect  (0x44A2C0 - 0x44A442)  -- the context-map
+//  re-selection behind ResourceContextMeshSlot (1 call site): the std::map
+//  find-or-insert over the 0x20B7548 tree (the sub_44B730 insert chain with
+//  its "map/set<T> too long" bound, the sub_44B530 / sub_44C4C0 / sub_44D110
+//  / sub_44ACF0 rebalance helpers); a1 = the 8-byte out buffer, a2 = the
+//  {key, 0} pair in/out, a3/a4 = the incoming pair words; stdcall `retn 10h`,
+//  returning a1.  [remaining stub] the map-insert chain is not implemented in
+//  this build, so the stub returns the (zeroed) out buffer unchanged and the
+//  caller degrades to the null-pair assert path.
+static int **ResourceContextMapReselect(int **outBuf, int **pairInOut,
+                                        int *px, int *py)
+{
+    (void)pairInOut; (void)px; (void)py;
+    return outBuf;
+}
+
+//  ResourceContextTreeFind  (0x44A450 - 0x44A489)  -- descend the
+//  resource-context tree for `keyPtr`: node = *(head+4), and while the node
+//  is not a leaf (node+0x15 == 0) it steps left (node+0) when node+0xC >=
+//  *keyPtr (remembering the node as `last`) or right (node+8) otherwise.
+//  Writes {g_dword_20B74F0, last} to the out pair.  __userpurge in the
+//  original (the out pair in EAX, the key pointer on the stack, `retn 4`);
+//  2 call sites.  [NOT byte-identical] placement-dependent (the high-VA
+//  0x20B74F0 / 0x20B7548 global refs and the original's per-iteration
+//  `push esi` argument re-read).
+static void ResourceContextTreeFind(int *keyPtr, int **outNode, int **outLast)
+{
+    int *head = g_dword_20B7548;
+    int *node = *(int **)((char *)head + 4);
+    int *last = head;
+    unsigned int key = (unsigned int)*keyPtr;
+    while (*(unsigned char *)((char *)node + 0x15) == 0)
+    {
+        if ((unsigned int)*(int *)((char *)node + 0xC) >= key)
+        {
+            last = node;
+            node = *(int **)node;                    // left
+        }
+        else
+            node = *(int **)((char *)node + 8);      // right
+    }
+    *outNode = g_dword_20B74F0;
+    *outLast = last;
+}
+
+//  ResourceContextPairSelect  (0x449140 - 0x4491BC)  -- select the
+//  {node, context} pair for `keyPtr`: run ResourceContextTreeFind, assert
+//  the pair's +0 word (non-null and == g_dword_20B74F0, F3InvalidParam
+//  otherwise), then fall back to the global pair {g_dword_20B74F0,
+//  g_dword_20B7548} when the found context is the current one
+//  (pair+4 == g_dword_20B7548) or when *keyPtr < (pair+4)->+0xC; otherwise
+//  keep the found pair.  Writes the selected pair to the out words.
+//  6 call sites in the 0x19C1xxx cluster.  [NOT byte-identical]
+//  placement-dependent (the E8 calls + the F3InvalidParam no-op).
+static void ResourceContextPairSelect(int *keyPtr, int **outX, int **outY)
+{
+    int *px;
+    int *py;
+    ResourceContextTreeFind(keyPtr, &px, &py);
+    if (px == 0 || px != g_dword_20B74F0)
+        F3InvalidParam();
+    if (py == g_dword_20B7548 ||
+        (unsigned int)*keyPtr < (unsigned int)*(int *)((char *)py + 0xC))
+    {
+        px = g_dword_20B74F0;
+        py = g_dword_20B7548;
+    }
+    *outX = px;
+    *outY = py;
+}
+
+//  ResourceContextMeshSlot  (0x448C50 - 0x448CF2)  -- the per-key current-mesh
+//  slot getter (6 call sites in the 0x19C1xxx cluster): thiscall (the key
+//  pointer in ECX).  Selects the context pair like ResourceContextPairSelect,
+//  but when the global fallback applies it instead runs the deep
+//  ResourceContextMapReselect over the {key, 0} pair (releasing the old pair
+//  +4 slot via RefSlotRelease4), asserts the resulting +0 word (deref + the
+//  +0x18 comparison, F3InvalidParam paths) and returns (pair+4) + 0x10 -- the
+//  context's current-mesh slot.  [NOT byte-identical] placement-dependent
+//  (the E8 calls; the deep reselect is a [remaining stub]).
+static void *ResourceContextMeshSlot(int *keyPtr)
+{
+    int *px;
+    int *py;
+    ResourceContextTreeFind(keyPtr, &px, &py);
+    if (px == 0 || px != g_dword_20B74F0)
+        F3InvalidParam();
+    if (py == g_dword_20B7548 ||
+        (unsigned int)*keyPtr < (unsigned int)*(int *)((char *)py + 0xC))
+    {
+        int *outBuf[2];
+        outBuf[0] = 0;                               // the stub leaves it zeroed
+        outBuf[1] = 0;
+        int *pairBuf[2];
+        pairBuf[0] = (int *)*keyPtr;                 // the pair becomes {key, 0}
+        pairBuf[1] = 0;
+        int **r = ResourceContextMapReselect(outBuf, pairBuf, px, py);
+        px = r[0];
+        py = r[1];
+        RefSlotRelease4((void **)pairBuf);
+    }
+    int *chk;
+    if (px == 0) { F3InvalidParam(); chk = 0; }
+    else chk = *(int **)px;
+    if (py == (int *)(*(int *)((char *)chk + 0x18)))
+        F3InvalidParam();
+    return (char *)py + 0x10;
+}
+
+//  ResourceInfoMeshAcquire  (0x19C1690 - 0x19C1854)  -- the acquire step of
+//  the VM material-callee chain (the target of this port; formerly sub_19C1690).
+//  thiscall: the key pointer in ECX, the int** out slot on the stack; returns
+//  the out slot.  The body: null the out slot; select the context pair
+//  (ResourceContextPairSelect) and assert its +0 word; then --
+//   * the key's context is the current one (pair+4 == g_dword_20B7548):
+//     build a fresh CResourceInfoMesh -- LHAlloc(0xE0) and, on success,
+//     ResourceInfoMeshCtor over it (the alloc result is the ctor's EAX
+//     object, the key the stack argument); release the old out slot (the
+//     _InterlockedDecrement(+4) / vtable[1] idiom; always null here since the
+//     slot was just zeroed) and store the new mesh;
+//     then update the context's current-mesh slot (ResourceContextMeshSlot):
+//     release the old slot pointer on mismatch (same idiom, nulling the slot),
+//     store the mesh and _InterlockedIncrement its +4 refcount;
+//   * otherwise (a different context): assert through the pair's +0 deref
+//     (the +0x18 comparison), then swap the out slot to the context's cached
+//     current mesh (*(pair+4 + 0x10)) with the same release / AddRef idiom.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls into the
+//  cluster + the F3InvalidParam no-op + the lock-prefixed refcount idiom).
+//  IDA renamed sub_19C1690 -> ResourceInfoMeshAcquire.
+static int **ResourceInfoMeshAcquire(int *keyPtr, int **outSlot)
+{
+    *outSlot = 0;
+    int *px;
+    int *py;
+    ResourceContextPairSelect(keyPtr, &px, &py);
+    int *cur = g_dword_20B7548;
+    if (px == 0 || px != g_dword_20B74F0)
+        F3InvalidParam();
+    if (py == cur)
+    {
+        // the current context: build a fresh mesh and make it current
+        void *mesh = 0;
+        void *p = LHAlloc(0xE0);
+        if (p != 0)
+            mesh = ResourceInfoMeshCtor(p, keyPtr);
+        void *old = *outSlot;                        // (always null here)
+        if (old != 0)
+        {
+            if (InterlockedDecrement((volatile LONG *)((char *)old + 4)) == 0)
+                (*(void (__thiscall **)(void *))*(void **)old)(old);
+            *outSlot = 0;
+        }
+        *outSlot = (int *)mesh;
+        int **slot = (int **)ResourceContextMeshSlot(keyPtr);
+        int *curMesh = *slot;
+        if (curMesh != *outSlot)
+        {
+            if (curMesh != 0)
+            {
+                if (InterlockedDecrement((volatile LONG *)((char *)curMesh + 4)) == 0)
+                    (*(void (__thiscall **)(void *))*(void **)curMesh)(curMesh);
+                *slot = 0;
+            }
+            *slot = (int *)mesh;
+            if (mesh != 0)
+                InterlockedIncrement((volatile LONG *)((char *)mesh + 4));
+        }
+    }
+    else
+    {
+        // a different context: reuse its cached current mesh
+        int *chk;
+        if (px == 0) { F3InvalidParam(); chk = 0; }
+        else chk = *(int **)px;
+        if (py == (int *)(*(int *)((char *)chk + 0x18)))
+            F3InvalidParam();
+        int *curMesh = *outSlot;
+        int *want = *(int **)((char *)py + 0x10);
+        if (curMesh != want)
+        {
+            if (curMesh != 0)
+            {
+                if (InterlockedDecrement((volatile LONG *)((char *)curMesh + 4)) == 0)
+                    (*(void (__thiscall **)(void *))*(void **)curMesh)(curMesh);
+                *outSlot = 0;
+            }
+            *outSlot = want;
+            if (want != 0)
+                InterlockedIncrement((volatile LONG *)((char *)want + 4));
+        }
+    }
+    return outSlot;
+}
+
 // KoreMaterialFloatStore  (0x19D1CB0 - 0x19D1D54)  -- the a5<=0 path's
 // variadic material-FLOAT store.  cdecl, variadic: (char a1, int a2, int a3,
 // ...).  The body: va_start(va, a3); v6[1] = a3; sub_19C1690(&v6) (the
@@ -14750,14 +15261,43 @@ done:
 // held result (v6[0]) gets the _InterlockedDecrement refcount idiom (on 0,
 // thiscall vtable[1](v6[0])); then if (v3 != 0) return sub_431FF0(a2=a2,
 // a2=va) (the string path: RefSharedSlot + SharedSlotCrc32 + sub_433360 /
-// sub_433300 + the float-into-slot write) else return the result.  [remaining
-// stub] the deep chain (sub_19C1690 / sub_1980490 / sub_431FF0) is not
-// implemented in this build, so the result is always 0 and every callee is a
-// documented no-op.  [NOT byte-identical] placement-dependent (relative E8
+// sub_433300 + the float-into-slot write) else return the result.
+// The body is now wired to the real chain: sub_19C1690 is implemented as
+// ResourceInfoMeshAcquire (above, thiscall with the key pointer in ECX) and
+// the rest of the deep chain (sub_1980490 / sub_431FF0, both [remaining
+// stubs] below) still degrades the result to 0.
+// [NOT byte-identical] placement-dependent (relative E8
 // calls into the VM callee chain) and the variadic tail.
+// sub_1980490  (0x1980490 - 0x198053D)  -- the mesh-slot query over the
+//  4-wide array at mesh+0xB8 (the second call of the material-store chain).
+//  [remaining stub] the deep chain is not implemented in this build, so the
+//  query returns 0 and the caller degrades to the no-string-store path.
+static int sub_1980490(int a1, int a2, int a3)
+{ (void)a1; (void)a2; (void)a3; return 0; }
+// sub_431FF0  (0x431FF0 - 0x4320C1)  -- the string-path float store tail
+//  (RefSharedSlot + SharedSlotCrc32 + sub_433360 / sub_433300 + the
+//  float-into-slot write).
+//  [remaining stub] the deep chain is not implemented in this build, so the
+//  store returns 0.
+static int sub_431FF0(int a1, int a2, float *a3)
+{ (void)a1; (void)a2; (void)a3; return 0; }
+
 static int KoreMaterialFloatStore(int a1, int a2, int a3, float a4)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4;
+    int *v6[2];
+    v6[0] = 0;
+    v6[1] = (int *)a3;                       // the original pre-stores a3 in the slot's +4
+    int **r = ResourceInfoMeshAcquire(&a1, v6);   // thiscall: the key pointer in ECX
+    int *mesh = r[0];
+    int v3 = sub_1980490(0, (int)mesh, 0);
+    if (mesh != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)((char *)mesh + 4)) == 0)
+            (*(void (__thiscall **)(void *))*(void **)mesh)(mesh);
+        v6[0] = 0;
+    }
+    if (v3 != 0)
+        return sub_431FF0(v3, a2, &a4);
     return 0;
 }
 // WorkerCommit  (0x19D0DC0 - 0x19D0E27) -- the a5<=0 path's commit (LeaveCriticalSection
@@ -14839,8 +15379,9 @@ static int sub_19D0FC0(int a1, int a2, int a3, int a4, int a5)
 { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 // sub_19D1C00 (0x19D1C00 - 0x19D1CA9) -- the a5<=0 path's material-VEC4 store
 // (char a1, int a2, int a3; the implicit ECX arg (a4/slot4) read from a frame
-// slot).  [remaining stub] the deep chain (sub_19C1690 / sub_1980490 /
-// sub_4320D0) is not implemented in this build.
+// slot).  [remaining stub] the deep chain (sub_1980490 /
+// sub_4320D0) is not implemented in this build (sub_19C1690 ->
+// ResourceInfoMeshAcquire is implemented above).
 static int sub_19D1C00(int a1, int a2, int a3)
 { (void)a1; (void)a2; (void)a3; return 0; }
 // sub_19E2370 (0x19E2370 - 0x19E23C1) -- the VM material-parameter-VEC4 update op
@@ -14849,8 +15390,9 @@ static int sub_19D1C00(int a1, int a2, int a3)
 // a5 > 0: esi = a2, the stack args (a1, a3, a4, a5) -- the sub_19D0FC0
 // material-VEC4 path.  a5 <= 0: WorkerWaitAndFlush() (the wait/flush step),
 // sub_19D1C00(a1, a2, a3) (the store path), then WorkerCommit() (the commit).
-// [remaining stub] the deep chain (sub_19C0350 / sub_19C1690 / sub_1980490 /
-// byte_1E2E7B8) is not implemented in this build (the ring allocator /
+// [remaining stub] the deep chain (sub_19C0350 / sub_1980490 /
+// byte_1E2E7B8) is not implemented in this build (sub_19C1690 ->
+// ResourceInfoMeshAcquire is implemented above; the ring allocator /
 // WorkerChannelAlloc and the dword_20B6BB8 channel table are).
 // [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
 // chain).
