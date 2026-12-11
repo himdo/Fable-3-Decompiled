@@ -1462,6 +1462,23 @@ static long __stdcall F3VfsStub3(void *self, void *a1, void *a2, void *a3)
     return 0;
 }
 
+//  The arity-matched placeholder for the vt[7] size-accessor slot.  Every
+//  vt[7] dispatch in the build (BankEntrySize and the BankFileSystemOpen / Bink
+//  stream-length guards) pushes the object as a single stdcall argument and
+//  expects the callee to clean 4, so a zero-argument F3VfsStub here would
+//  leave those 4 bytes on the stack and shift every later frame read -- the
+//  same trap F3VfsStub3 documents for the 3-argument slots.  Concretely the
+//  BankFileSystemOpen guard re-reads its cached out slot from [esp+2Ch] right
+//  after the vt[7] call; with the 4-byte drift that load picks up the adjacent
+//  zeroed frame slot instead and the `*out = 0` store faults on a null pointer.
+//  Reached with the streaming manager as the bank-open entry on the
+//  AnimsBankMount / SpeechCallback path (crash #38).
+static long __stdcall F3VfsStub1(void *self)
+{
+    (void)self;
+    return 0;
+}
+
 static void F3VfsDeletingDtor(void *self, int flag)
 {
     (void)self; (void)flag;
@@ -1472,10 +1489,20 @@ static const void *F3VirtualFileSystemVtable[] = {
     (const void *)F3VfsAddRef,      //  1 -- AddRef (sub_5B23D0)
     (const void *)F3VfsRelease,     //  2 -- Release (sub_5B2410)
     (const void *)F3VfsStub,        //  3 -- sub_18AA6C0 [STUB]
-    (const void *)F3VfsStub,        //  4 -- sub_18AA930 [STUB]
+    // 4 -- sub_18AA930 (the VFS "open"): arity-matched via F3VfsStub3 -- the
+    // VfsReloadFileEntry / CLegacyFileOpen-style vt[4] dispatches push three
+    // stack arguments (out / key / flag), so a zero-argument stub would leave
+    // 12 bytes on the stack and drift every later frame read (the F3VfsStub3
+    // trap).  Reached with the streaming manager as the entry once the dir
+    // handle reassignment (the InitFrontendData v38 = v19 step) landed.
+    (const void *)F3VfsStub3,       //  4 -- sub_18AA930 [STUB] (3 stack args)
     (const void *)F3VfsStub,        //  5 -- sub_18AA770 [STUB]
     (const void *)F3VfsStub3,       //  6 -- sub_18AA4C0 [STUB] (3 stack args)
-    (const void *)F3VfsStub,        //  7 -- sub_18A9870 [STUB]
+    // 7 -- sub_18A9870 (the VFS size accessor): arity-matched via F3VfsStub1
+    // because the BankEntrySize / BankFileSystemOpen-guard vt[7] dispatches
+    // push the object (one stdcall argument, retn 4); a zero-argument stub
+    // would drift the guard's later frame reads (the F3VfsStub3 trap).
+    (const void *)F3VfsStub1,       //  7 -- sub_18A9870 [STUB] (1 stack arg)
     (const void *)F3VfsStub,        //  8 -- sub_5B2190  [STUB]
     (const void *)F3VfsStub,        //  9 -- sub_5AF450  [STUB]
     (const void *)VirtualFileSystemAddArchive,  // 10 -- AddArchive (sub_18AA190)

@@ -1578,3 +1578,150 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   only.  Next step for whoever picks it up: rebuild with a fresh PDB (or trace
   it in the debug build with a forced release-like heap layout) to name the
   global at file `0x6b0184` and the object whose `+0` is a text pointer.
+
+## Crash #33 -- InitFrontendData double-released the stale data handle: the CWin32Device singleton freed before its atexit release (2026-12-11)
+- **Symptom:** first- then second-chance `c0000005` executing `005f0053`
+  (non-executable, a reused heap block) on the GameThread at CRT shutdown:
+  `exit -> doexit -> ReleaseLegacyFileSystem -> Win32FileSystemRelease ->
+  Win32FileSystemDtor -> Win32DeviceRelease -> Win32DeviceDeletingDtor` --
+  the device freed THERE -- and then `ReleaseWin32DeviceSingleton` (registered
+  with atexit earlier, so it runs LAST under LIFO) dispatched `vt[2]` on the
+  freed, reused block: `obj[0]` was a heap pointer and `[heap+8] = 0x005f0053`.
+- **Root cause:** the rebuild's `InitFrontendData` step-8 tail released the
+  data-handle slot twice.  The original `sub_61B090` reassigns the slot to the
+  streaming manager at `0x61B53B` (`var_2C = var_24`, i.e.
+  `dataHandle := streamMgr`) between the release of the old handle and the
+  release of `streamMgr`; the rebuild had dropped the reassignment, so the
+  already-freed 48-byte wrapper was released a second time.  Net effect on
+  `streamMgr`: the original destroys it (-1), the rebuild left it at 0 -- one
+  device reference short, so at atexit time `ReleaseLegacyFileSystem` took the
+  CWin32Device refcount to 0 and freed the singleton while
+  `ReleaseWin32DeviceSingleton` still owed it a release.
+- **Fix:** `engine/gamemain_filesys.cpp` -- insert
+  `dataHandle = (F3SharedBuffer *)streamMgr;` immediately after the data-handle
+  release in the step-8 tail block, replicating `0x61B53B` (the explicit cast
+  is required; VS2008 rejects the plain `void*` assignment with C2440).
+- **Verification:** the exit-path AV is gone and the game now progresses far
+  past the old failure point (into `RunFrontEnd`); the remaining crashes #34-
+  #37 all sit downstream of this one.  The full atexit sequence
+  (`ReleaseWin32DeviceSingleton` -> `Win32DeviceDeletingDtor` through it, no AV)
+  is confirmed by the clean exit-path watch passes.
+
+## Crash #34 -- ManifestFileSystemCtor stored the unmapped original-VA vtable tag 0x1BC8268 (2026-12-11)
+- **Symptom:** first- then second-chance `c0000005` reading `ds:01bc826c`
+  (`mov edx,[ecx+4]` with `ecx = 0x01BC8268`) at
+  `Fable3!ResolveDirManifest+0x205`, immediately after the
+  `call ManifestFileSystemCtor`.  The device global was alive at the crash.
+- **Root cause:** `ManifestFileSystemCtor`
+  (`engine/gamemain_filesys.cpp`) stored the raw original-image VA
+  `0x1BC8268` (`??_7CManifestFileSystem@LHVFS@@6B@`) as the object's vtable
+  pointer under a comment claiming stored original VAs are only ever stored and
+  never dispatched through -- but `ResolveDirManifest` dispatches `vt[1]`
+  (AddRef) through it: `mov ecx,[eax]; mov edx,[ecx+4]; call edx`.  The tag
+  lives outside the rebuilt image (0x50000-0x55a000), so the read faulted.
+  The bug stayed latent because `ResolveDirManifest` (sole caller
+  `InitFrontendData` at `0x61B24A`) is only reached on the step-4 branch where
+  `DataStreamingBnkExists` is nonzero and `fakeDVD` is false -- the pre-fix
+  multi-minute runs never executed that branch.
+- **Fix:** an 11-slot local `g_ManifestFileSystemVtable` (QueryInterface /
+  AddRef / Release / HashResolve / Open / GetNull3 / GetManifest / GetNull2 /
+  ResetName / AlwaysOne / DeletingDtor, all arity-matched to the originals)
+  wired into `ManifestFileSystemCtor` in place of the raw tag.
+- **Verification:** the fault is gone; startup proceeds past `InitFrontendData`
+  into `RunFrontEnd`.
+
+## Crash #35 -- F3VirtualFileSystemVtable slot 4 arity drift: the long-standing heap-nop AV (2026-12-11)
+- **Symptom:** first- then second-chance `c0000005` executing a heap `nop`
+  block (first word `75ee3690 KERNEL32!GetProcessHeap`) -- the mystery AV that
+  had appeared in three earlier passes.  A `dps` stack walk identified the
+  true chain: `RunFrontEnd+0xb28 -> FileSubsysLoadVfsConfig+0x28 ->
+  FileSubsysLoadVfsConfigFile+0x35 -> VfsReloadFileEntry -> entry->vt[4]`
+  dispatch -> jump into the freed block (`eip = 0x037ddaf0`).
+- **Root cause:** after crash #33's fix the collection entry is the streaming
+  manager (the VFS object), and `VfsReloadFileEntry` dispatches its `vt[4]`
+  with three stack arguments (`out`, `key`, `1` -- four pushes, the callee
+  expected to clean 16).  Slot 4 of `F3VirtualFileSystemVtable` was the
+  zero-argument `F3VfsStub` (`retn 0`), so 12 bytes stayed on the stack, every
+  later frame read drifted, and control jumped into a freed heap block.  This
+  is exactly the arity trap the `F3VfsStub3` comment in
+  `engine/gamemain_vfs.cpp` documents.
+- **Fix:** `engine/gamemain_vfs.cpp` -- slot 4 now routes through
+  `F3VfsStub3` (the object-first 4-param stub, `retn 16`).
+- **Verification:** the heap-nop fault is gone; the run progresses into
+  `VirtualFileSystemAddArchive` (crash #36).
+
+## Crash #36 -- manifest FS slot 6 arity drift in VirtualFileSystemReindexArchives (2026-12-11)
+- **Symptom:** `c0000005` executing `enter 2495h,10h` at `0x1044e318` --
+  inside a freed `0xABABABAB`-filled heap block -- with the chain
+  `InitFrontendData+0x474 -> VirtualFileSystemAddArchive(streamMgr,
+  dataHandle, ...) -> reindex -> archive->vt[6] -> jump into the freed block`.
+- **Root cause:** the original manifest `vt[6]` (`sub_180A020`) is thiscall +
+  `retn 0Ch` (three stack arguments); the rebuilt
+  `ManifestFileSystemGetManifest` was declared with only two parameters
+  (`obj`, `out` -> `retn 8`).  `VirtualFileSystemReindexArchives` pushes 16
+  bytes for the dispatch, the stub cleaned 8, and the 8 leftover bytes drifted
+  every later frame read into the freed block.
+- **Fix:** `engine/gamemain_filesys.cpp` -- `ManifestFileSystemGetManifest`
+  takes the two extra (unused) parameters so the object-first form cleans the
+  same 16 bytes as the original thiscall.
+- **Verification:** the heap-jump fault is gone; the run progresses into
+  `FileSubsysLoadVfsConfig`'s XML root check (crash #37).
+
+## Crash #37 -- VfsLoadConfigRoot thiscall casts on the cdecl Xml slots: the "VFSConfig" string dereferenced as the stream (2026-12-11)
+- **Symptom:** first- then second-chance `c0000005` reading `[0x6e756f55]`
+  (`mov ecx,[eax]`, `eax = 0x6e756f55`) at `Fable3!ResolveXmlString+0x2b`.
+  Chain: `RunFrontEnd+0xb28 -> FileSubsysLoadVfsConfig ->
+  FileSubsysLoadVfsConfigFile+0x9c -> VfsLoadConfigRoot+0x1e ->
+  XmlCheckRootSection+0x6e -> ResolveXmlString`.  At the fault `ebx =
+  esi = 0x6e756f4d` -- the bytes `"Moun"`.
+- **Root cause:** `VfsLoadConfigRoot` dispatched the stream's `vt[2]` /
+  `vt[10]` through `__thiscall` casts (object in ECX), but
+  `XmlCheckRootSection` / `XmlReadBoolAttr` are plain cdecl declarations (the
+  object is the first STACK argument).  The callee read the pushed
+  `"VFSConfig"` string pointer as its stream object: `["VFSConfig"+0xC]` =
+  `"Auto"` (nonzero -> the sectionInfo walk) and `["VFSConfig"+0x10]` =
+  `0x6E756F4D` = `"Moun"` -- the adjacent `"AutoMount"` .rdata bytes -- which
+  flowed on as `sectionInfo`; `ResolveXmlString(0x6e756f55)` then faulted on
+  the unmapped page.  (The vtable's convention is per-slot and documented at
+  `XmlAdvance`: the naked `XmlAdvance` / `XmlReadBool` slots are thiscall,
+  the C slots are cdecl; the `__thiscall` casts on those two are correct and
+  were left alone.)
+- **Fix:** `engine/gamemain_filesys.cpp` -- the `vt[2]` / `vt[10]` casts in
+  `VfsLoadConfigRoot` become plain cdecl function pointers, matching the
+  functions' declarations and the direct-call sites
+  (`CPackageDataLoadOfferData`, the accessibility / video-options readers).
+- **Verification:** the `ResolveXmlString` fault is gone; the run proceeds past
+  the `startup.vfsconfig` root check into the bank-mount path
+  (`AnimsBankMount` -> `LookupBnk` -> `BankFileSystemOpen`, crash #38).
+
+## Crash #38 -- F3VirtualFileSystemVtable slot 7 arity drift: the bank-open guard's `*out = 0` through a null out (2026-12-11)
+- **Symptom:** first- then second-chance `c0000005` at
+  `Fable3!BankFileSystemOpen+0x9d` (`mov dword ptr [eax],ebx`, `eax = 0`) --
+  the vt[7] size guard's `*out = 0` store through a null out pointer.  Chain:
+  `MountPermanentBanks -> MountAnimsBank -> FileSubsysMountCollection ->
+  AnimsBankMount -> LookupBnk -> BankFileSystemOpen` (and the
+  `SpeechBankMountCallback` variant), with the VFS streaming manager as the
+  bank-open entry (`ecx = esi =` the `CVirtualFileSystem` object).
+- **Root cause:** the guard (`BankEntrySize(entry) < 0xC`) dispatches the
+  entry's `vt[7]` size accessor by pushing the object as a single stdcall
+  argument and expecting the callee to clean 4 (`retn 4`).  Slot 7 of
+  `F3VirtualFileSystemVtable` was the zero-argument `F3VfsStub` (`retn 0`), so
+  those 4 bytes stayed on the stack and the guard's next instruction --
+  `mov eax,[esp+2Ch]`, re-reading its cached out pointer -- picked up the
+  adjacent zeroed frame slot (`v51`) instead of the out pointer, and the
+  `*out = 0` store faulted on address 0.  This is the same arity trap the
+  `F3VfsStub3` comment in `engine/gamemain_vfs.cpp` documents (crashes #35/#36).
+  The three `__thiscall` vt[7] dispatches (`gamemain_banks.cpp` CLegacyMemoryFile,
+  `gamemain_filesys.cpp` the CWin32File scatter sub-object,
+  `gamemain_gui.cpp` the bank-container entry) target their own vtables, not the
+  VFS vtable, so a VFS-only slot-7 stub does not disturb them.
+- **Fix:** `engine/gamemain_vfs.cpp` -- slot 7 now routes through a new
+  `F3VfsStub1` (the object-first 1-parameter stub, `retn 4`), matching the
+  one-push stdcall vt[7] dispatch convention `BankEntrySize` and the guard use.
+- **Verification:** the `BankFileSystemOpen+0x9d` fault is gone; entry
+  breakpoints on the `MountAnimsBank` / `SpeechBankMountCallback` paths show
+  `BankFileSystemOpen` entered with a valid out slot (EDX) and the VFS as the
+  entry, the guard's `*out = 0` store completing.  (A separate, heap-layout
+  dependent `c0000005` executing a heap block -- `eip` in the `0e57xxxx` range --
+  was seen once in an earlier pass and not in the confirming pass; it is not the
+  slot-7 fault and remains to be re-observed.)

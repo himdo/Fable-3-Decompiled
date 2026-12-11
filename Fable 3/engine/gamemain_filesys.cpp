@@ -6543,9 +6543,298 @@ static void *NewBasicStream(void **out, void *entry, int a3, int a4,
     return out;
 }
 
+// ============================================================
+//  LHVFS::CManifestFileSystem vtable (original
+//  `??_7CManifestFileSystem@LHVFS@@6B@` at 0x1BC8268, 11 slots) -- the
+//  manifest-backed file-system facade installed by ManifestFileSystemCtor.
+//  The rebuild used to store the bare 0x1BC8268 original-VA tag, which is
+//  only dispatchable when the tag happens to be mapped: ResolveDirManifest's
+//  post-ctor AddRef (the vt[1] dispatch at sub_180A240+0x205) faulted on
+//  [0x1BC826C] -- unmapped.  The local array below backs the same slots.
+// ============================================================
+
+// 0x1BF76EC: the IFileSystem IID (the CManifestFileSystem QI's second
+// accepted IID; the first is the IUnknown IID g_riid_1BF7604).
+static const IID g_riid_1BF76EC = { 0xE924CF78, 0x42EB, 0x487B,
+    { 0x9F, 0xDC, 0xE9, 0xC4, 0x8A, 0x95, 0xEF, 0xA6 } };
+
+//  ManifestFileSystemQueryInterface  (sub_5AFC10) -- the vt[0] QI: the
+//  IUnknown / IFileSystem IIDs, the AddRef-on-match idiom.  stdcall, 3
+//  stack args, retn 0Ch.
+static long __stdcall ManifestFileSystemQueryInterface(void *obj, const void *riid,
+                                                       void **ppv)
+{
+    if (memcmp(riid, &g_riid_1BF7604, sizeof(IID)) != 0 &&
+        memcmp(riid, &g_riid_1BF76EC, sizeof(IID)) != 0)
+    {
+        *ppv = 0;
+        return (long)0x80004002;   // E_NOINTERFACE
+    }
+    *ppv = obj;
+    ((void (WINAPI *)(void *))F3_VT(obj)[1])(obj);   // AddRef
+    return 0;
+}
+
+//  ManifestFileSystemAddRef  (sub_5AFB70) -- the vt[1]: the +0x04 refcount.
+static long WINAPI ManifestFileSystemAddRef(void *obj)
+{
+    return InterlockedIncrement((volatile LONG *)((char *)obj + 4));
+}
+
+// forward decls (the vtable below wires them into vt[2] / vt[10]).
+static long WINAPI ManifestFileSystemRelease(void *obj);
+static void *WINAPI ManifestFileSystemDeletingDtor(void *obj, int freeFlag);
+
+//  ManifestFileSystemDeletingDtor  (sub_180A710) -- the vt[10]: release the
+//  +0xC manifest then the +8 file system through their vt[2], swap the vtable
+//  back to the CAddRelQueryImp<IFileSystem,...> base tag (0x1BC814C), and
+//  LHFree the block on the free flag.  thiscall + the flag on the stack, the
+//  callee cleaning it; declared stdcall object-first here.
+static void *WINAPI ManifestFileSystemDeletingDtor(void *obj, int freeFlag)
+{
+    DWORD *o = (DWORD *)obj;
+    if (o[3] != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)o[3])[2])((void *)o[3]);
+    if (o[2] != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)o[2])[2])((void *)o[2]);
+    o[0] = 0x1BC814C;               // the CAddRelQueryImp<IFileSystem,...> tag
+    if ((freeFlag & 1) != 0)
+        LHFree(obj);
+    return obj;
+}
+
+//  ManifestFileSystemRelease  (sub_5AFBB0) -- the vt[2]: the +0x04 refcount;
+//  at zero the vt[10] deleting dtor runs with the free flag 1.
+static long WINAPI ManifestFileSystemRelease(void *obj)
+{
+    LONG n = InterlockedDecrement((volatile LONG *)((char *)obj + 4));
+    if (n == 0 && obj != 0)
+        ((void *(WINAPI *)(void *, int))F3_VT(obj)[10])(obj, 1);
+    return n;
+}
+
+//  ManifestFileSystemHashResolve  (sub_180A160) -- the vt[3]: the manifest
+//  hash resolve.  When (index - 1) is within the record count the manifest's
+//  position is advanced by 36 bytes per index step (the sub_5AF880 idiom --
+//  the same bounds walk Win32FileSystemHashResolve reproduces inline) and the
+//  +8 file system's vt[4] open runs over the advanced position; otherwise the
+//  out slot is nulled.  [NOT byte-identical] placement-dependent.
+static void *WINAPI ManifestFileSystemHashResolve(void *obj, void **out,
+                                                  int index, int mode)
+{
+    DWORD *o = (DWORD *)obj;
+    DWORD manifest = o[3];              // +0xC
+    if (manifest == 0)
+    {
+        F3InvalidParam();
+        return out;
+    }
+    DWORD *m = (DWORD *)(manifest + 8); /* T = the manifest + 8 */
+    int range = (int)m[4] - (int)m[3];
+    if ((unsigned)(index - 1) >= (unsigned)(range / 36))
+    {
+        *out = 0;
+        return out;
+    }
+
+    // sub_5AF880: the bounds-checked position advance.
+    int pos = (int)m[3] + 36 * (index - 1);
+    if ((int)m[3] > (int)m[4])
+    {
+        F3InvalidParam();
+        return out;
+    }
+    DWORD m0 = m[0];                    /* manifest[2]: the self-tag block */
+    if (m0 != 0)
+    {
+        DWORD v4 = *(DWORD *)m0;
+        DWORD upper = *(DWORD *)(v4 + 16);
+        DWORD lower = *(DWORD *)(v4 + 12);
+        if ((DWORD)pos > upper || (DWORD)pos < lower || (DWORD)pos >= upper)
+        {
+            F3InvalidParam();
+            return out;
+        }
+    }
+
+    // the +8 file system's vt[4] over the resolved position.
+    if (o[2] != 0)
+        ((void (WINAPI *)(void *, void **, void *, int))F3_VT((void *)o[2])[4])(
+            (void *)o[2], out, (void *)pos, mode);
+    else
+        *out = 0;
+    return out;
+}
+
+//  ManifestRecordFind  (sub_180A7C0) -- the 36-byte-record linear search:
+//  each record's +4 F3WString28 name (cap at +0x18 within the record, the
+//  length at +0x14) compared against the key's name with the min-length
+//  prefix walk then the length tie-break.  Returns the first matching record
+//  or `end`.
+static void *ManifestRecordFind(void *begin, void *end, void *key)
+{
+    char *r = (char *)begin;
+    char *k = (char *)key;
+    unsigned keyLen = *(unsigned *)(k + 0x14);
+    unsigned keyCap = *(unsigned *)(k + 0x18);
+    char *kd = (keyCap < 8) ? (k + 4) : *(char **)(k + 4);
+
+    while (r != (char *)end)
+    {
+        unsigned recLen = *(unsigned *)(r + 0x14);
+        unsigned recCap = *(unsigned *)(r + 0x18);
+        char *rd = (recCap < 8) ? (r + 4) : *(char **)(r + 4);
+        unsigned n = (recLen < keyLen) ? recLen : keyLen;
+        int cmp = 0;
+        unsigned i;
+
+        if (n != 0)
+        {
+            for (i = 0; i < n; i++)
+            {
+                unsigned short a = *(unsigned short *)(rd + i * 2);
+                unsigned short b = *(unsigned short *)(kd + i * 2);
+                if (a != b)
+                {
+                    cmp = (a < b) ? -1 : 1;
+                    break;
+                }
+            }
+        }
+        else
+        {
+            if (recLen < keyLen)
+            {
+                r += 36;
+                continue;
+            }
+            cmp = (recLen != keyLen);
+        }
+        if (cmp == 0)
+            return (void *)r;
+        r += 36;
+    }
+    return end;
+}
+
+//  ManifestFileSystemOpen  (sub_180A0B0) -- the vt[4]: the manifest-backed
+//  open.  The record search (sub_180A7C0 over the +0xC manifest's record
+//  vector) finds the named record; a miss nulls the out slot, a hit delegates
+//  to the +8 file system's vt[4] with the same arguments.  The original's
+//  MSVC debug-iterator bound checks are F3InvalidParam stand-ins (noreturn in
+//  the original).  [NOT byte-identical] placement-dependent.
+static void *WINAPI ManifestFileSystemOpen(void *obj, void **out, void *key,
+                                           int mode)
+{
+    DWORD *o = (DWORD *)obj;
+    DWORD manifest = o[3];              // +0xC
+    if (manifest == 0)
+    {
+        F3InvalidParam();
+        *out = 0;
+        return out;
+    }
+    DWORD *m = (DWORD *)(manifest + 8);
+    if ((int)m[3] > (int)m[4])
+        F3InvalidParam();
+
+    void *found = ManifestRecordFind((void *)m[3], (void *)m[4], key);
+    if (found == (void *)m[4])
+    {
+        *out = 0;
+    }
+    else if (o[2] != 0)
+    {
+        ((void (WINAPI *)(void *, void **, void *, int))F3_VT((void *)o[2])[4])(
+            (void *)o[2], out, key, mode);
+    }
+    else
+    {
+        *out = 0;
+    }
+    return out;
+}
+
+//  ManifestFileSystemGetNull3 / GetNull2  (sub_180A010 / sub_180A040) -- the
+//  vt[5] / vt[7] null-out accessors: *out = 0, the out slot returned (the
+//  original's retn 0Ch / retn 8 over the stack args; declared object-first
+//  here with the same arity minus the this).
+static void *WINAPI ManifestFileSystemGetNull3(void *obj, void **out,
+                                               int a2, int a3)
+{
+    (void)obj; (void)a2; (void)a3;
+    *out = 0;
+    return out;
+}
+
+static void *WINAPI ManifestFileSystemGetNull2(void *obj, void **out, int a2)
+{
+    (void)obj; (void)a2;
+    *out = 0;
+    return out;
+}
+
+//  ManifestFileSystemGetManifest  (sub_180A020) -- the vt[6]: the +0xC
+//  manifest into the out slot with a vt[1] reference, and the +16 flag byte
+//  set to 1.  Arity-matched: the original is thiscall + `retn 0Ch` (three
+//  stack args), so the object-first form takes two extra params -- the
+//  VirtualFileSystemReindexArchives vt[6] dispatch pushes 16 bytes and a
+//  two-param stub would leave 8 behind, drifting every later frame read.
+//  [NOT byte-identical] placement-dependent.
+static void *WINAPI ManifestFileSystemGetManifest(void *obj, void **out,
+                                                  int a2, int a3)
+{
+    (void)a2; (void)a3;
+    DWORD *o = (DWORD *)obj;
+    ((BYTE *)o)[16] = 1;
+    *out = (void *)o[3];
+    if (o[3] != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)o[3])[1])((void *)o[3]);
+    return out;
+}
+
+//  ManifestFileSystemResetName  (sub_180A8A0) -- the vt[8]: the +0x14 / +0x18
+//  word reset (0 / 7 -- past the 20-byte block, the original's heap-slop idiom)
+//  and the +4 low-word zero, then the discarded sub_435C10(L"MANIFEST", 8)
+//  wide build.  [remaining stub] the sub_435C10 call is not modelled.
+static void *WINAPI ManifestFileSystemResetName(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    o[6] = 7;                           // +0x18
+    o[5] = 0;                           // +0x14
+    *(WORD *)((char *)obj + 4) = 0;
+    return obj;
+}
+
+//  ManifestFileSystemAlwaysOne  (sub_5AF450) -- the vt[9]: the constant-1
+//  query (the original is a no-argument `mov al,1; retn`; declared
+//  object-first per the build convention).
+static unsigned WINAPI ManifestFileSystemAlwaysOne(void *obj)
+{
+    (void)obj;
+    return 1;
+}
+
+static void *g_ManifestFileSystemVtable[11] =
+{
+    (void *)ManifestFileSystemQueryInterface,  // [0]  sub_5AFC10
+    (void *)ManifestFileSystemAddRef,          // [1]  sub_5AFB70
+    (void *)ManifestFileSystemRelease,         // [2]  sub_5AFBB0
+    (void *)ManifestFileSystemHashResolve,     // [3]  sub_180A160
+    (void *)ManifestFileSystemOpen,            // [4]  sub_180A0B0
+    (void *)ManifestFileSystemGetNull3,        // [5]  sub_180A010
+    (void *)ManifestFileSystemGetManifest,     // [6]  sub_180A020
+    (void *)ManifestFileSystemGetNull2,        // [7]  sub_180A040
+    (void *)ManifestFileSystemResetName,       // [8]  sub_180A8A0
+    (void *)ManifestFileSystemAlwaysOne,       // [9]  sub_5AF450
+    (void *)ManifestFileSystemDeletingDtor     // [10] sub_180A710
+};
+
+
 //  ManifestFileSystemCtor  (sub_180A050, 0x180A050 - 0x180A0A9) -- build the
 //  20-byte LHVFS::CManifestFileSystem block: the CManifestFileSystem vtable
-//  (0x1BC8268, `??_7CManifestFileSystem@LHVFS@@6B@`; the original's first
+//  (the local g_ManifestFileSystemVtable standing in for the original's
+//  0x1BC8268 `??_7CManifestFileSystem@LHVFS@@6B@`; the original's first
 //  base CAddRelQueryImp<IFileSystem,...> vtable store (0x1BC814C) is
 //  immediately overwritten -- folded), the +4 refcount 0, +8 = the file
 //  system (AddRef'd through vt[1]), +0xC = the manifest (the AddRef-then-
@@ -6557,7 +6846,7 @@ static void *ManifestFileSystemCtor(void *obj, void *fileSystem, void *manifest,
                                     int flag)
 {
     DWORD *o = (DWORD *)obj;
-    o[0] = 0x1BC8268;               // LHVFS::CManifestFileSystem::`vftable'
+    o[0] = (DWORD)g_ManifestFileSystemVtable;  // LHVFS::CManifestFileSystem::`vftable'
     o[1] = 0;                       // the refcount
     o[2] = (DWORD)fileSystem;
     if (fileSystem != 0)
@@ -8650,13 +8939,22 @@ static void RegisterVfsConfig(void *node)
 static int VfsLoadConfigRoot(void *fs, void *entry, F3XmlStream *stream)
 {
     void **vt = (void **)*(void **)stream;
-    if (((char(__thiscall *)(void *, const char *))vt[2])(stream, "VFSConfig") != 0)
+    //  [convention] vt[2] / vt[10] are the plain-declaration C slots
+    //  (XmlCheckRootSection / XmlReadBoolAttr -- the object is the first STACK
+    //  argument), so the casts here are plain cdecl pointers, not __thiscall:
+    //  a thiscall cast hands the object in ECX and the callee reads the NAME
+    //  slot as its object -- the "VFSConfig" string then gets dereferenced as
+    //  the stream and ["VFSConfig"+0x10] (the adjacent "AutoMount" .rdata
+    //  bytes, 0x6E756F4D = "Moun") flows on as sectionInfo (crash #36).
+    //  vt[3] (XmlAdvance) / vt[5] (XmlReadBool) are the naked thiscall slots
+    //  and keep their __thiscall casts below / at their own call sites.
+    if (((char (*)(void *, const char *))vt[2])(stream, "VFSConfig") != 0)
     {
         F3AString autoMount;
         F3AStringReset(&autoMount);
         F3AStringAssign(&autoMount, "AutoMount", 9);      // sub_402F00
         BYTE autoMountVal = 1;
-        if (((char(__thiscall *)(void *, void *, BYTE *))vt[10])
+        if (((char (*)(void *, void *, BYTE *))vt[10])
                     (stream, &autoMount, &autoMountVal) == 0)
             autoMountVal = 1;
         DWORD pair[2] = { (DWORD)entry, (DWORD)stream };
@@ -9519,11 +9817,19 @@ afterArchive:
     if (streamMgr != 0 && !bookPtrWasSet)
         ((char *)streamMgr)[0x161] = 0;
 
-    // The manager / handle releases (the original's order).
+    // The manager / handle releases (the original's order, 0x61B509-0x61B559).
     if (streamMgr != 0 && F3_VT(streamMgr) != 0)
         ((void (WINAPI *)(void *))F3_VT(streamMgr)[1])(streamMgr);
     if (dataHandle != 0 && F3_VT(dataHandle) != 0)
         ((void (WINAPI *)(void *))F3_VT(dataHandle)[2])(dataHandle);
+    // The original's 0x61B53B reassignment (v38 = v19 = v40): the data-handle
+    // slot takes the streaming manager, so the step-10 release below (and the
+    // GetFileSubsystem call at dataSubsys) act on the manager, NOT on the
+    // already-released data handle.  Without it the freed data-handle block
+    // is released a second time, eating one extra CWin32Device reference --
+    // the singleton then dies inside ReleaseLegacyFileSystem's atexit step
+    // and ReleaseWin32DeviceSingleton dispatches through the reused block.
+    dataHandle = (F3SharedBuffer *)streamMgr;
     if (fileBlock[0] != 0 && F3_VT((void *)fileBlock[0]) != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)fileBlock[0])[2])((void *)fileBlock[0]);
     if (streamMgr != 0 && F3_VT(streamMgr) != 0)
