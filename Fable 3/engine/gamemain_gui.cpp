@@ -328,7 +328,10 @@ static void CGuiSlotBlockFree(DWORD *slot);
 
 //  CGuiRelease  (sub_6B6970, 0x6B6970 - 0x6B698C) -- slot 0, the release
 //  dispatcher (thiscall: the teardown helper, then LHFree(obj) when free-it
-//  & 1).  Returns the this object.
+//  & 1).  Returns the this object.  cdecl + cdecl dispatch cast (crash #27):
+//  the original is thiscall, but MSVC 2008 rejects __thiscall on free
+//  functions, so RebuildGuiObject dispatches every slot through a plain
+//  cdecl cast (the object pushed as the first argument) to match these bodies.
 static void *CGuiRelease(void *obj, int freeIt)
 {
     CGuiTeardown(obj);
@@ -1042,6 +1045,11 @@ static void *CGuiPacketManager(void *nm)
 //  registrations run over the 8-byte _ReaderWriterLock, returning the third
 //  registration's result.
 //  [NOT byte-identical] placement-dependent (the E8 calls + the LHHeap addrs).
+//  cdecl + cdecl dispatch cast (crash #27): the original is thiscall, but the
+//  thiscall dispatch cast fed this cdecl body the caller's stack slot instead
+//  of the object (a .text address, 0x44AE0F, whose +0x96 write faulted on
+//  read-only .text); RebuildGuiObject now pushes the object per the project
+//  convention (plain free function + matching cdecl cast).
 static int *CGuiActivate(void *obj)
 {
     char *o = (char *)obj;
@@ -7922,6 +7930,8 @@ static void FrameUpdateTail(char *o)
 //  tail (nullsub_3628 [remaining stub] + GamerpicCacheUpdate (sub_D7A690)
 //  [implemented] + GetEngineTime -> [this+0xA8]).
 //  [NOT byte-identical] placement-dependent (the E8 calls + the LHHeap addrs).
+//  cdecl + cdecl dispatch cast (crash #27): see CGuiActivate -- the original
+//  slot is thiscall; the rebuild dispatches through a plain cdecl cast.
 static void CGuiFrameUpdate(void *obj)
 {
     char *o = (char *)obj;
@@ -8157,6 +8167,9 @@ static void CGuiFrameUpdate(void *obj)
 //  VMStateByte-gated chain ([remaining stubs] + the trivial gated flags
 //  implemented), and the +0xE4 container walk tail (sub_6ADDF0, implemented).
 //  [NOT byte-identical] placement-dependent (the E8 calls + the LHHeap addrs).
+//  cdecl + cdecl dispatch cast (crash #27): see CGuiActivate -- the original
+//  slot is thiscall (a2 on the stack); the rebuild passes the object as the
+//  first cdecl argument.
 static int CGuiTick(void *obj, double a2)
 {
     char *o = (char *)obj;
@@ -8253,6 +8266,9 @@ static int CGuiTick(void *obj, double a2)
 //  documented; the sub_D9AFA0 step is CGuiMaybeReleaseHandle (implemented).
 //  The direct LHFree/InterlockedDecrement/dispatch steps are faithful.
 //  [NOT byte-identical] placement-dependent (the E8 calls + the LHHeap addrs).
+//  cdecl + cdecl dispatch cast (crash #27): see CGuiActivate -- the original
+//  slot is thiscall; RebuildGuiObject now pushes the object per the project
+//  convention (plain free function + matching cdecl cast).
 static int CGuiShutdown(void *obj)
 {
     char *o = (char *)obj;
@@ -9111,19 +9127,19 @@ extern int RebuildGuiObject(void *obj)
     if (cur != 0)
     {
         void **vt = (void **)(*(void **)cur);
-        ((void(__thiscall *)(void *))vt[4])(cur);
+        ((void (__cdecl *)(void *))vt[4])(cur);
         if (*(void **)cur != 0)
-            ((void(__thiscall *)(void *, int))(void *)((void **)(*(void **)cur))[0])(cur, 1);
+            ((void (__cdecl *)(void *, int))(void *)((void **)(*(void **)cur))[0])(cur, 1);
         *(void **)(o + 0xB8) = 0;
     }
     void *buf = LHAlloc(0x190);
     void *fresh = (buf != 0) ? InitGuiObject(buf) : 0;
     void *cur2 = *(void **)(o + 0xB8);
     if (cur2 != 0)
-        ((void(__thiscall *)(void *, int))(void *)((void **)(*(void **)cur2))[0])(cur2, 1);
+        ((void (__cdecl *)(void *, int))(void *)((void **)(*(void **)cur2))[0])(cur2, 1);
     *(void **)(o + 0xB8) = fresh;
     void **vt2 = (void **)(*(void **)fresh);
-    return (int)((int(__thiscall *)(void *))vt2[1])(fresh);
+    return (int)((int (__cdecl *)(void *))vt2[1])(fresh);
 }
 
 
@@ -14501,8 +14517,12 @@ static DWORD g_dword_1DB1114 = 0;
 
 // 0x1DB113C (dword_1DB113C): the owner-list container -- self-referencing:
 // +0 = &container, +4 = the head node (cleared to the container itself after
-// the OwnerListDestroy pass), +8 = &container.
-static DWORD g_dword_1DB113C[3] = { 0 };
+// the OwnerListDestroy pass), +8 = &container.  28 bytes with the +0x18/+0x19
+// flag bytes set like the original's LHAlloc(28) container blocks (0x1A57CB0):
+// OwnerListDestroy stops at the +0x19 (byte 25) sentinel, so without it the
+// self-referencing +8 child made the destroy walk recurse into itself forever
+// (crash #25: stack overflow c00000fd on the Permanent Bank Mounter).
+static DWORD g_dword_1DB113C[7] = { 0, 0, 0, 0, 0, 0, 0x0101 };
 
 // 0x1DB1140 (dword_1DB1140): the wide-load flag -- 0 while the container is
 // armed, written 0 by WideLoadStream.
@@ -14559,7 +14579,9 @@ static void InitWideLoadValidation(void)
 // passes [container+4] (the head node) as OwnerListDestroy's stack arg and the
 // 0x1DB1190 global's address in ecx -- the ecx owner is propagated to the
 // recursion but never read inside the body, so it is unrepresented here.
-static DWORD g_dword_1DB11A8[3] = { 0 };
+// 28 bytes with the +0x18/+0x19 flag bytes set (crash #25: the +0x19 sentinel
+// stops the OwnerListDestroy walk at the self-referencing container).
+static DWORD g_dword_1DB11A8[7] = { 0, 0, 0, 0, 0, 0, 0x0101 };
 
 // 0x1DB116C (dword_1DB116C): the WideLoadElementDispatch4 owner slot -- the
 // address passed in ecx as the `this` owner to OwnerListDestroy.  The ecx owner
@@ -14572,8 +14594,10 @@ static DWORD g_dword_1DB11A8[3] = { 0 };
 // 0x1DB1184 (dword_1DB1184): the owner-list container for
 // WideLoadElementDispatch4 -- self-referencing: +0 = &container, +4 = the head
 // node (cleared to the container itself after the OwnerListDestroy pass), +8 =
-// &container.
-static DWORD g_dword_1DB1184[3] = { 0 };
+// &container.  28 bytes with the +0x18/+0x19 flag bytes set (crash #25: the
+// +0x19 sentinel stops the OwnerListDestroy walk at the self-referencing
+// container).
+static DWORD g_dword_1DB1184[7] = { 0, 0, 0, 0, 0, 0, 0x0101 };
 
 // 0x1DB1188 (dword_1DB1188): the wide-load flag for WideLoadElementDispatch4
 // -- 0 while the container is armed, written 0 by WideLoadElementDispatch4.
@@ -14729,25 +14753,26 @@ static int StreamBufferRead(void *this_, void *a2, int a3)
                 if ((int)o[5] >= v7)
                     v10 = &a3;
                 int v11 = *v10;                              // the bytes to consume
-                // if (v11 <= 0)
-                // {
-                //     // [deviation] The original spins here forever when a refill
-                //     // yields nothing: v10 is &o[5], the refill put 0 bytes in the
-                //     // window, so v11 == 0, `result = a3 - 0` stays positive and the
-                //     // loop re-refills the same empty window for ever.  That happens
-                //     // whenever the backing file has no content -- +0x08 (the length
-                //     // CLegacyMemoryFileGetLength reports) is 0, so
-                //     // FileDataInputStreamRefill clamps to 0 and ReadChunk reads 0.
-                //     // Harmless in the original binary, where the Permanent Bank
-                //     // Mounter is fire-and-forget and the game does not wait for it;
-                //     // once GameThread joins that thread (crash #9) the spin became
-                //     // a hang -- the mounter never finished, so the join never
-                //     // returned and the whole engine sat frozen with the window up.
-                //     // Nothing can be consumed, so stop.
-                //     o[4] = o[1];                             // +0x10 = +0x04
-                //     result = a3;
-                //     break;
-                // }
+                if (v11 <= 0)
+                {
+                    // [deviation] The original spins here forever when a refill
+                    // yields nothing: v10 is &o[5], the refill put 0 bytes in the
+                    // window, so v11 == 0, `result = a3 - 0` stays positive and the
+                    // loop re-refills the same empty window for ever.  That happens
+                    // whenever the backing file has no content -- +0x08 (the length
+                    // CLegacyMemoryFileGetLength reports) is 0, so
+                    // FileDataInputStreamRefill clamps to 0 and ReadChunk reads 0.
+                    // Harmless in the original binary, where the Permanent Bank
+                    // Mounter is fire-and-forget and the game does not wait for it;
+                    // once GameThread joins that thread (crash #9) the spin became
+                    // a hang -- the mounter never finished, so the join never
+                    // returned and the whole engine sat frozen with the window up
+                    // (crash #22: the window never pumped -> not responding, black
+                    // screen).  Nothing can be consumed, so stop.
+                    o[4] = o[1];                             // +0x10 = +0x04
+                    result = a3;
+                    break;
+                }
                 if (*v10 > (int)o[5])
                 {
                     // the recursive consume (dead path: *v10 > o[5] is never
@@ -14809,7 +14834,15 @@ static int ReadMarkerFloat(void *obj)
     DWORD *o = (DWORD *)obj;
     void **vt = F3_VT(obj);
 
-    int v1 = (int)((int (__thiscall *)(void *))vt[2])(obj);    // vt[2] (the +0x08 slot)
+    // NOTE: stdcall casts, not the original's __thiscall -- this build's
+    // CFileDataInputStream vtable slots are all stdcall (the object goes on
+    // the stack; see the g_CFileDataInputStreamVtable convention note).  The
+    // original's slot 2 is a 4-byte thiscall (`mov eax,[ecx+4]; retn`), but
+    // FileDataInputStreamCounter here is `mov eax,[esp+4]; mov eax,[eax+4];
+    // retn 4`: a thiscall dispatch left ECX holding the object and the stack
+    // empty, so the callee read the caller's saved-EDI slot (0) and faulted
+    // on [0+4] (crash #23).
+    int v1 = (int)((int (__stdcall *)(void *))vt[2])(obj);    // vt[2] (the +0x08 slot)
 
     // --- the first read (element consumption) ---
     DWORD raw = 0;
@@ -14840,7 +14873,9 @@ static int ReadMarkerFloat(void *obj)
     if (swapped != 0xBAADF00DUL)
     {
         // --- the non-magic path: vt[1] (the +0x04 slot) with v1 as the stack arg ---
-        int v5 = (int)((int (__thiscall *)(void *, int))vt[1])(obj, v1);
+        // stdcall like the vt[2] dispatch above -- StreamWindowAdvance takes
+        // (stream, a2) as two stack arguments in this build.
+        int v5 = (int)((int (__stdcall *)(void *, int))vt[1])(obj, v1);
         return (int)((char)v5);
     }
 
@@ -16974,7 +17009,13 @@ extern int FileDataInputStreamDtor(void *obj)
         if ((BYTE)v10 != 0)
         {
             int v5 = (int)((int (WINAPI *)(void *))F3_VT(obj)[2])(obj);
-            result = (int)((int (WINAPI *)(void *, int))F3_VT(legacyFile)[5])(legacyFile, v5);
+            // thiscall like the original (crash #26 family): CLegacyMemoryFileSetCounter
+            // is the byte-identical thiscall + `retn 4` form (the file in ECX, one
+            // stack arg), so the stdcall cast fed it the vtable as `this` and a
+            // second argument it never cleaned -- path D of this dtor is latent in
+            // this build (the inner handle is null so vt[10] returns 0), but the
+            // dispatch matches the original now.
+            result = (int)((int (__thiscall *)(void *, int))F3_VT(legacyFile)[5])(legacyFile, v5);
         }
         else
         {

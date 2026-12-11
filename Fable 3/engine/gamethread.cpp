@@ -2038,12 +2038,20 @@ void GameThread(void *a1)
     //     Waiting here -- while the engine is still fully constructed and
     //     before CGameEngineDestroy releases its members -- removes the race
     //     without changing what the mounter itself does.
+    //
+    //     crash #31: NO CloseHandle here.  `_beginthread` hands back a thread
+    //     handle that the static CRT releases when the thread finishes, so by
+    //     the time the wait returns the handle is already out of the process
+    //     handle table: `!handle <h>` reports it as a Thread before the wait
+    //     and "Could not duplicate handle <h>, error 6" (ERROR_INVALID_HANDLE)
+    //     right after it.  Closing it therefore raised an unhandled second
+    //     chance c0000008 in ntdll!ZwClose and killed the process right after
+    //     the front end finished.  The wait alone is what the join needs.
     {
         HANDLE bankThread = (HANDLE)((DWORD *)ArgList)[0x80 / 4];
         if (bankThread != 0)
         {
             WaitForSingleObject(bankThread, INFINITE);
-            CloseHandle(bankThread);
             ((DWORD *)ArgList)[0x80 / 4] = 0;
         }
     }

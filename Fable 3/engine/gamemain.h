@@ -144,8 +144,10 @@ int CLegacyMemoryFileOpen(void *obj, F3SharedBuffer **slot, int mode, int a4);
 // CLegacyMemoryFileReleaseInnerStream (sub_17FDD60) -- the CLegacyMemoryFile
 // vtable slot 10: release the +8 inner file's stream member and return
 // whether the inner buffer-start word (+0x0C) is non-zero.  Exposed for the
-// Lua-module error report (engine/luavm.cpp -- LogScriptError).
-int CLegacyMemoryFileReleaseInnerStream(void *obj);
+// Lua-module error report (engine/luavm.cpp -- LogScriptError).  WINAPI
+// (crash #26): the FileDataInputStreamDtor vt[10] dispatch pushes the object,
+// so the body must clean the one stack argument.
+int WINAPI CLegacyMemoryFileReleaseInnerStream(void *obj);
 
 // CLegacyMemoryFileGetLength (sub_17FDD50) -- the CLegacyMemoryFile vtable
 // slot 9: tail-dispatch the +8 inner file's vtable slot 7 (the length).

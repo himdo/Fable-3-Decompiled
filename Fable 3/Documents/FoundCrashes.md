@@ -1176,3 +1176,405 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   (`release_survival_probe.bat`, `probe_timeline.log`): `SEEN=1 MISS=0` --
   Fable3.exe alive for the entire 5 m 22 s polling window, where the pre-fix
   build died within seconds (the 09:23 WER dump).
+
+## Crash #22 -- StreamBufferRead's empty-window refill spin hangs the engine (2026-12-10)
+- **Symptom:** no crash -- the release build (and the debug build) came up,
+  showed a black window, and sat **not responding**: the window never pumped
+  and nothing ever rendered.  Found after crash #21 via a thread dump of the
+  frozen process (`attach_release_hang.bat`, `cdb_session68/69/70/71.log`).
+- **Stack (the frozen threads):**
+  ```
+  Main thread:  RunGame (sub_402250) do { sub_407A30(); }
+                  while (WaitForSingleObject(GameThread, 0) == WAIT_TIMEOUT)
+                <- _WinMain@16 <- __tmainCRTStartup            (busy-spin pump)
+  GameThread:   sub_4099E0 <- WaitForSingleObject(Block[32], INFINITE)
+                <- __callthreadstart                            (join of the mounter)
+  Permanent Bank Mounter (thread 17, RUNNING -- burning CPU):
+                sub_414090 MountPermanentBanks
+                 <- sub_411A80 OpenDataStreamFile (particle_bank.bnk step)
+                 <- sub_427E10 WideLoadStream
+                 <- sub_427CD0 WideLoadStreamWork
+                 <- sub_4260E0 StreamBufferRead
+                 <- memcpy_0 / the stream vt-dispatch (sub_411900)
+  ```
+- **Root cause:** `StreamBufferRead`'s refill loop had no exit for the empty
+  window: when the backing stream has no content (this build's
+  `CLegacyMemoryFileCtor` constructs an empty `CMemoryFile`, so
+  `CLegacyMemoryFileGetLength` reports 0 and the refill clamps to 0 bytes),
+  `v11 == 0`, `result = a3 - 0` stays positive, and the loop re-refills the
+  same empty window for ever.  The original spins there too, harmlessly --
+  its mounter is fire-and-forget.  But crash #9's fix made GameThread **join**
+  the mounter, so the spin became a hang: the mounter never finished, the join
+  never returned, GameThread never exited, and RunGame's pump loop spun with
+  the framework state machine never advancing to the `WaitMessage` pump --
+  window not responding, screen black.  The escape (`if (v11 <= 0) break;`)
+  had been drafted in the source comment during the crash #9 investigation but
+  was left commented out.
+- **Fix:** `engine/gamemain_gui.cpp` -- `StreamBufferRead`: enabled the drafted
+  deviation: on a zero-byte refill (`v11 <= 0`) set `+0x10 = +0x04`,
+  `result = a3`, and break out of the refill loop.  Nothing can be consumed,
+  so stop; the mounter proceeds through the remaining steps and finishes.
+- **Verification:** pending (release rebuild + thread dump: mounter thread
+  gone, main thread pumping, window responding).
+
+## Crash #23 -- ReadMarkerFloat dispatched the stdcall vtable slots as thiscall (2026-12-10)
+- **Symptom:** after crash #22's fix let the Permanent Bank Mounter progress
+  past the empty-stream spin, the mounter thread faulted first-chance
+  `c0000005` reading `0x00000004` (pass 72, `cdb_session72.log`, thread 15
+  "Permanent Bank Mounter").  Main thread was already pumping
+  (`NtUserWaitMessage`) -- the hang was gone, this was the next bug down.
+- **Stack:**
+  ```
+  Fable3!FileDataInputStreamCounter-equivalent (sub_4118F0)
+    <- mov eax,[esp+4]  (= 0, the caller's saved-EDI slot)
+    <- mov eax,[eax+4]  <- fault at [0+4]
+   <- ReadMarkerFloat (sub_4261E0) vt[2] dispatch
+   <- WideLoadStreamWork (sub_427CD0)
+   <- WideLoadStream (sub_427E10)
+   <- OpenDataStreamFile (sub_411A80)  <- MountPermanentBanks step 3
+  ```
+- **Root cause:** calling-convention mismatch.  This build's
+  `CFileDataInputStream` vtable slots are all **stdcall** (the object goes on
+  the stack -- the documented convention; `StreamBufferRead` already dispatches
+  slots 7/8/9 through stdcall pointers).  The original's slot 2 is a 4-byte
+  **thiscall** (`mov eax,[ecx+4]; retn` at 0x502580), but the transcribed
+  `FileDataInputStreamCounter` is `mov eax,[esp+4]; mov eax,[eax+4]; retn 4`.
+  `ReadMarkerFloat` still cast vt[2]/vt[1] to `__thiscall` (the original's
+  convention): the dispatch put the object in ECX and pushed nothing, so the
+  stdcall callee read the caller's saved-EDI slot (0) and faulted on [0+4].
+- **Fix:** `engine/gamemain_gui.cpp` -- `ReadMarkerFloat`: vt[2] and vt[1]
+  dispatch casts changed from `__thiscall` to `__stdcall`, with a comment
+  tying it to the vtable convention note.
+- **Verification:** pending (rebuild + pass: mounter thread completes, no
+  first-chance AV on the mount path).
+
+## Crash #24 -- StreamWindowAdvance was cdecl behind a stdcall vtable slot: ReadMarkerFloat's vt[1] dispatch leaked 8 bytes and returned into the stack (2026-12-10)
+- **Symptom:** after crash #23's fix let the vt[2] dispatch succeed, the
+  Permanent Bank Mounter faulted again with `c0000005` **executing a stack
+  address** (passes 78/79/82/83: eip = 0f13f93c / 0ec7f9e4 / 1054f7cc /
+  0e9cf97c -- always `0000 add byte ptr [eax],al` on a zero-filled stack
+  local, with eax a small negative-or-positive junk value and
+  ebx=ecx=edi = the stream object).  The WER dump
+  `%LOCALAPPDATA%\CrashDumps\Fable3.exe.32868.dmp` confirmed
+  "Attempt to execute non-executable address" (Parameter[0]=8).
+- **Stack (pass 83, cdb_session83.log):**
+  ```
+  [stack local]  0000 add [eax],al   <- eip
+   <- ReadMarkerFloat (sub_426200) vt[1] dispatch, `retn` popped a LOCAL
+   <- WideLoadStreamWork (sub_427CF0)   (return 0x427DAE on the stack)
+   <- WideLoadStream (sub_427E30)       (return 0x427EAE)
+   <- OpenDataStreamFile (sub_411A80)   (return 0x411B55)
+   <- MountPermanentBanks (sub_414090)  <- CRT thread start
+  ```
+- **Root cause:** calling-convention mismatch, same family as crash #23.
+  `ReadMarkerFloat`'s non-magic path dispatches vt[1] as stdcall with two
+  pushed arguments (`push ebp; push esi; call eax`), but
+  `StreamWindowAdvance` (sub_4119A0, engine/gamemain_banks.cpp) was
+  transcribed **cdecl**: it reads both stack arguments yet ends in a bare
+  `retn`, so the two pushed arguments were never popped.  Its epilogue
+  (`pop edi/esi/ebp/ebx; add esp,0Ch; retn`) then ran 8 bytes low and the
+  final `retn` consumed a stack local (observed value 0e9cf97c) as the
+  return address -- jumping into the zero-filled stack and faulting on
+  `add [eax],al` with eax = the `movsx eax,al`'d callee result.  The
+  original's slot 1 (0x1891170) is thiscall with `retn 4`, i.e. balanced;
+  this build's convention note makes every slot stdcall, so the callee was
+  the odd one out.  Pass 80's single-step trace confirmed the whole chain:
+  the vt[2] dispatch (crash #23's fix) now returns cleanly, and the fault
+  happens after the vt[1] call inside ReadMarkerFloat.
+- **Fix:** `engine/gamemain_banks.cpp` -- `StreamWindowAdvance` declaration
+  and definition gain `__stdcall` (the compiled body ends `retn 8`, matching
+  the stdcall dispatch casts in `ReadMarkerFloat`; the direct call in
+  `FileDataInputStreamCtor` stays correct because the callee cleans up).
+- **Verification:** pending (rebuild + fast_attach: the mounter's execute-AV
+  must clear and the WER dumps must stop).
+
+## Crash #25 -- OwnerListDestroy recursed into the sentinel-less self-referencing container: stack overflow (2026-12-10)
+- **Symptom:** after crash #24's fix let the Permanent Bank Mounter get past
+  ReadMarkerFloat, the next first-chance exception was **stack overflow
+  c00000fd** (passes 85/86, `cdb_session85/86.log`, thread 0:016, eip = the
+  sub_427C70 entry, esp at the thread-stack floor).  No WER dump -- the
+  mounter thread simply exhausted its 0x40000 stack.
+- **Stack (pass 86):** a repeating 24-byte recursion chain of
+  `sub_427C70` frames (return 0x507C99 = the recursive `OwnerListDestroy(i[2])`
+  call site) every one of them with **the same head argument 0x009B33A8** =
+  &g_dword_1DB113C -- the container recursing into itself.
+- **Root cause:** `WideLoadStreamWork` ends with
+  `OwnerListDestroy(g_dword_1DB113C[1])`, and `WideLoadElementDispatch` had
+  just re-armed that slot to the container's own address.  The walk stops at
+  the +0x19 (byte 25) sentinel and otherwise recurses into the +8 child --
+  which the re-arm points back at the container.  The original's containers
+  are `LHAlloc(28)` blocks initialised self-referencing **with [+0x18] = 1 and
+  [+0x19] = 1** (verified at 0x1A57CB0 for the Dispatch-1 container and at
+  sub_1A57DA0 for the validation container), so the walk terminates at the
+  container itself; the rebuild had modelled them as bare 12-byte zero arrays
+  (`static DWORD g_dword_1DB113C[3]`), leaving the sentinel byte 0 and the
+  recursion infinite.
+- **Fix:** `engine/gamemain_gui.cpp` -- the three owner-list container arrays
+  (`g_dword_1DB113C`, `g_dword_1DB11A8`, `g_dword_1DB1184`) become 28-byte
+  shapes `static DWORD g_...[7] = { 0, 0, 0, 0, 0, 0, 0x0101 }`, i.e. the
+  +0x18/+0x19 flag bytes set exactly like the original's container blocks;
+  the sentinel stops `OwnerListDestroy` at the self-referencing container.
+- **Verification:** pending (rebuild + fast_attach: the c00000fd must clear).
+
+## Crash #26 -- FileDataInputStreamDtor's vt[10] dispatch leaked the pushed arg: the dtor's `retn` jumped to the caller's zeroed EBX (2026-12-10)
+- **Symptom:** after crash #25's sentinel fix let the Permanent Bank Mounter
+  past OwnerListDestroy, the next first-chance AV (passes 87-89,
+  `cdb_session87/88/89.log`) was **execute at 0x00000000** with
+  `[esp] = 0x411B68` -- the return address into OpenDataStreamFile right after
+  its `call FileDataInputStreamDtor`.
+- **Root cause:** calling-convention mismatch in the dtor family.
+  `FileDataInputStreamDtor` dispatches the legacy file's vtable slot 10
+  (offset 0x28) through a WINAPI cast that pushes the object
+  (`push edi; call ecx`), but `CLegacyMemoryFileReleaseInnerStream`
+  (sub_416C30) was a plain cdecl function ending in a bare `retn`, so the
+  pushed argument was never popped.  With the inner handle null the callee
+  returns 0 (path C), the dtor's epilogue then pops four "saved registers"
+  of which one slot was actually the leftover argument, and its final `retn`
+  consumed the caller's zeroed EBX as the return address -- jumping to 0
+  with `[esp]` exactly at the dtor's return-address slot, matching the
+  capture.  The original's slot 10 is thiscall with no stack args, so the
+  original never had the leak.
+- **Fix:** `engine/gamemain_filesys.cpp` + `engine/gamemain.h` --
+  `CLegacyMemoryFileReleaseInnerStream` becomes `WINAPI` (compiled body ends
+  `retn 4`, matching the dtor's stdcall cast; the two direct callers in
+  gamemain_videos.cpp / luavm.cpp stay correct).  Same family, latent path:
+  `engine/gamemain_gui.cpp` FileDataInputStreamDtor's vt[5] dispatch cast
+  changed from WINAPI to `__thiscall` -- `CLegacyMemoryFileSetCounter` is the
+  byte-identical thiscall + `retn 4` form (file in ECX, one stack arg), and
+  the stdcall cast had fed it the vtable as `this` plus a second argument it
+  never cleaned (path D never runs in this build because the inner handle is
+  null, but the dispatch now matches the original).
+- **Verification:** pending (rebuild + fast_attach: the execute-at-0 AV must
+  clear and the mounter must progress past the dtor).
+
+## Crash #27 -- the five CGui vtable slots were cdecl behind thiscall dispatch casts: RebuildGuiObject's slot-1 tail call fed CGuiActivate a stack slot instead of ECX (2026-12-10)
+- **Symptom:** after crash #26's fix let the mounter past the dtor, pass 90
+  (`cdb_session90.log`) broke on a new first-chance AV: write to read-only
+  .text -- `mov byte ptr [esi+96h],1` with esi = 0x44AE0F, a **.text address
+  used as the object**.  Pass 91 (`cdb_session91.log`) put the caller at IDA
+  0x4225A6/0x4225B4 = the tail of sub_422570 (RebuildGuiObject), called from
+  MountPermanentBanks at 0x41428A.
+- **Root cause:** calling-convention mismatch.  `RebuildGuiObject`
+  (engine/gamemain_gui.cpp, original 0x61A7C0) dispatches the fresh CGUI's
+  vtable slot 1 as `int(__thiscall *)(void *)` -- the object in ECX, no stack
+  args -- tail-calling it (`mov ecx,esi; jmp edx`).  But `CGuiActivate`
+  (compiled sub_41D980) was declared cdecl, reading its object from the stack:
+  it consumed the caller's stack slot (0x44AE0F, a .text code address) and
+  faulted writing the +0x96 activation flag into read-only .text.  The
+  original's CGuiActivate (0x6AE100) is `__thiscall` (mov esi, ecx) -- the
+  source comments documented "thiscall: the this-object in ECX" on all five
+  slots but the declarations were missing __thiscall.
+- **Fix:** engine/gamemain_gui.cpp -- the five slot bodies stay plain cdecl
+  free functions (MSVC 2008 rejects `__thiscall` on free functions with C3865)
+  and RebuildGuiObject's four dispatch casts change from `__thiscall` to
+  `__cdecl`, pushing the object as the first argument per the project
+  convention.  Slots 0/4 were latently mismatched the same way but never run
+  at start-up (the old +0xB8 object is null), which is why only slot 1
+  faulted.
+- **Verification:** pass 92 (`cdb_session92.log`) -- the .text-write AV is
+  gone; the mounter now gets past CGuiActivate and into the lipsync-bank
+  mount, where the next fault is the c0000374 heap critical error
+  (crash #28 below).
+
+## Crash #28 -- UpdateBankCacheEntry's second LHFree freed the hash integer instead of the node-init block: heap corruption c0000374 (2026-12-11)
+- **Symptom:** after crash #27's fix let the mounter past CGuiActivate, pass 92
+  (`cdb_session92.log`) broke on the heap's **critical error c0000374**
+  (int 3 in the ntdll heap-debug path) on the Permanent Bank Mounter, with
+  the detecting Fable3 frame at IDA 0x411D5A = the return address after the
+  second `call off_492E64` (free) inside UpdateBankCacheEntry (sub_411C30),
+  called from MountLipsyncBank (sub_412000, the two "language/lipsync/*.bnk"
+  mounts).
+- **Root cause:** in the rebuild's `UpdateBankCacheEntry`
+  (engine/gamemain_banks.cpp, original 0x626D20) the second release-idiom
+  free was `LHFree((void *)hashSlot)` with `hashSlot = (DWORD)hash` -- it
+  passed the raw 32-bit wide-string hash to LHFree as if it were a heap
+  pointer, so the heap manager read a garbage block header and flagged
+  corruption on the next heap operation.  The original's second LHFree
+  (0x626E26) frees the contents of var_2C -- the `LHAlloc(4)` self-ref block
+  that BankCacheNodeInit stored into thisBlock[0] (this = &var_2C,
+  src = &var_48 the owner wrapper) -- which the rebuild models as
+  thisBlock[0].
+- **Fix:** engine/gamemain_banks.cpp -- the free becomes
+  `LHFree((void *)thisBlock[0])` and the unused hashSlot local is removed;
+  the release sequence now matches the original's (guarded thisBlock[2]
+  release+free, the node-init block free, the guarded owner-wrapper free).
+- **Verification:** pass 93 (`cdb_session93.log`) -- c0000374 is gone; the
+  mounter now gets past UpdateBankCacheEntry into UpdateBankCacheSlot, where
+  the next fault is the AV reading a garbage vtable (crash #29 below).
+
+## Crash #29 -- the +0xC8 sentinel block's uninitialised list words: BankCacheSlotReset released heap garbage after the stubbed node build (2026-12-11)
+- **Symptom:** after crash #28's fix cleared c0000374, pass 93
+  (`cdb_session93.log`, base 00780000) broke on a first-chance AV reading an
+  unmapped odd address: `mov edx,[ecx+8]` (the vt[2] Release dispatch) with
+  the element = 0x6C2E3339 -- ASCII "93.l", string data -- in
+  BankCacheSlotReset's release loop (sub_411EB0), called from
+  UpdateBankCacheSlot (sub_411EF0) on the MountLipsyncBank path.
+- **Root cause:** CGameEngineSubCtor (engine/gameengine.cpp, original
+  0x623360) allocates the 44-byte +0xC8 sentinel block and initialises only
+  words 0/1/2 (self-links) and the +0x28/+0x29 flag bytes -- the original
+  also leaves +0xC/+0x10 uninitialised, because its node build
+  (sub_626A90) is implemented and fills real tree nodes before
+  UpdateBankCacheSlot reads them.  In the rebuild sub_626AA0 is a stub, so
+  UpdateBankCacheEntry returns sentinel+4 as the "node", and
+  UpdateBankCacheSlot's empty-source path calls BankCacheSlotReset on it --
+  whose release loop walks block+0x10..block+0x14 and hits the uninitialised
+  heap garbage (0x6C2E3339) as an element.
+- **Fix:** engine/gameengine.cpp -- CGameEngineSubCtor zeroes the sentinel's
+  +0xC/+0x10 list words (the empty-range invariant the implemented original
+  gets from its real node build), so BankCacheSlotReset sees an empty range.
+- **Verification:** pending (rebuild + fast_attach: the garbage-vtable AV must
+  clear).
+
+## Crash #30 -- BankCacheSlotReset released the sentinel block's uninitialised tail words (2026-12-11)
+- **Symptom:** first-chance `c0000005` *reading* an unmapped address at
+  `Fable3!BankCacheSlotReset+0x26` (`mov ecx,dword ptr [eax]`, eax =
+  `0x72657355` = ASCII "User"), on the "Permanent Bank Mounter" thread, in
+  `MountLipsyncBank` (the `language/lipsync/*.bnk` mounts).
+- **Stack:** (found with the **debug** build -- see the note below)
+  ```
+  Fable3!BankCacheSlotReset+0x26
+   <- Fable3!UpdateBankCacheSlot+0x3a
+   <- Fable3!MountLipsyncBank+0x144
+   <- Fable3!MountPermanentBanks+0x254
+   <- Fable3!_callthreadstart / _threadstart
+  ```
+- **Root cause:** the words `UpdateBankCacheSlot` reads through the node
+  `UpdateBankCacheEntry` returned are never initialised in this build.
+  `sub_626AA0` (the bank-cache node build) is a documented remaining stub that
+  keeps the tree-walk node as the out node, so `UpdateBankCacheEntry` returns
+  **the 44-byte sentinel block itself** at `+0x10`, and
+  `UpdateBankCacheSlot` / `BankCacheSlotReset` then read the sentinel's *own*
+  words:
+
+  ```
+  slot = sentinel + 0x10   ->   slot[0] = block+0x10
+                                slot[3] = block+0x1C   (the range start)
+                                slot[4] = block+0x20   (the range end)
+  ```
+
+  `CGameEngineSubCtor` (original 0x623360, byte-for-byte reproduced) initialises
+  only words 0/1/2 (the self-linked head), the `+0x28`/`+0x29` flag bytes and
+  crash #29's `+0x0C`/`+0x10` pair.  `LHAlloc(44)` does not zero, so words 5..9
+  are whatever the previous allocation left there.  Measured at the fault the
+  block was
+
+  ```
+  +0x00 02e11a40  +0x04 02e11a40  +0x08 02e11a40   (the self-links)
+  +0x0C 00000000  +0x10 00000000                   (crash #29's zeroing)
+  +0x14 8000015c  +0x18 ";C:\"  +0x1C "User"  +0x20 "s\Hi"  +0x24 "tzem" ...
+  ```
+
+  i.e. the tail of a `;C:\Users\Hitzeman\...` path string.  `BankCacheSlotReset`
+  took the "range is non-empty" branch (`0x72657355 != 0`) and released the
+  string bytes as an element -> fault on `[element]`.
+  The original never sees this because its node build is implemented and fills
+  real tree nodes; crash #29's fix had zeroed the *pair the doc named*
+  (`+0xC`/`+0x10`) rather than the pair the stub actually exposes
+  (`+0x1C`/`+0x20`).
+- **Fix:** `engine/gameengine.cpp`, `CGameEngineSubCtor` -- zero the whole
+  uninitialised tail (words 3..9 = bytes `0x0C`..`0x27`) so the block is a
+  defined empty state and the range reads empty; the `+0x28`/`+0x29` flag bytes
+  are past the zeroed span and stay 1.  A hardware write watchpoint
+  (`ba w 4 block+0x1C`, set right after the ctor) confirms **nothing rewrites
+  the tail** between `CGameEngineSubCtor` and the first `MountLipsyncBank`, so
+  the zeroed state holds for the whole run.
+- **Note for future passes -- use the DEBUG build for names.**  The release
+  PDB (`Release/Win32/Fable3.pdb`, Nov 20) is stale against the Dec 11 exe, so
+  in the release image this function had no symbol at all and cdb reported it as
+  `Fable3!RunFrontEnd+0xd76` (nearest-symbol resolution), with ICF-folded STL
+  names (`std::basic_string::assign`) on its caller.  `build_vs2008_debug.bat`
+  + `run_and_debug.bat` gives real names (`BankCacheSlotReset`) and a full
+  `k`.  Both configs were rebuilt for this pass.
+- **Verification:** pass 111 (`run_and_debug.bat cdb_cmds111.txt
+  cdb_session111.log`, BUILD OK) -- the `BankCacheSlotReset` fault is gone and
+  the mounter runs on to the next stop (crash #31 below).
+
+## Crash #31 -- the mounter join CloseHandle'd a handle the CRT had already released (2026-12-11)
+- **Symptom:** `Invalid handle - code c0000008 (!!! second chance !!!)` in
+  `ntdll!ZwClose`, unhandled, on the GameThread right after the front end
+  finished -- the process died at the very end of `RunFrontEnd`'s teardown,
+  which is also why earlier long idle passes never reached it.
+- **Stack:**
+  ```
+  ntdll!ZwClose+0xc
+   <- Fable3!GameThread+0x39c      (the CloseHandle of crash #9's mounter join)
+   <- Fable3!_callthreadstart / _threadstart
+  ```
+- **Root cause:** the join added for crash #9 did
+  `WaitForSingleObject(h); CloseHandle(h);` on the value `_beginthread` stored
+  at engine `+0x80`.  Measured in the same run:
+
+  ```
+  before the wait:  !handle 0x5d4  ->  Handle 5d4   Type  Thread      (valid)
+  WaitForSingleObject -> eax = 0   (WAIT_OBJECT_0, the join worked)
+  after the wait:    !handle 0x5e8 ->  Could not duplicate handle 5e8, error 6
+  ```
+
+  The static CRT releases the `_beginthread` thread handle when the thread
+  finishes, so by the time the wait returns the handle is already out of the
+  process handle table.  `CloseHandle` on it raised `c0000008`; nothing in
+  `GameThread` handles it, so it went second chance and took the process down.
+  (The first-chance form of the same exception is benign and is why pass 111's
+  run stopped there rather than dying earlier.)
+- **Fix:** `engine/gamethread.cpp`, `GameThread` step 8b -- drop the
+  `CloseHandle(bankThread)` from the join and keep the wait (plus the slot
+  clear), with a comment recording the measured handle lifetime.  No leak: the
+  CRT owns and closes the handle.
+- **Verification:** pass 120 (`run_and_debug.bat cdb_cmds114.txt
+  cdb_session120.log`, BUILD OK) -- the whole 600 s observation window ran with
+  cdb attached and the only break was the debugger-attach `int 3`: no access
+  violation, no heap error, no invalid handle.  Pass 121 confirmed the steady
+  state directly: a `PumpWorker` breakpoint hit on the main thread with
+  `PumpWorker <- RunGame+0x10d <- WinMain+0x14d <- __tmainCRTStartup`, i.e. the
+  game holds its message pump.
+
+## Crash #32 -- RELEASE only: a vtable-slot-2 release through a text-block "vtable" (open)
+- **Symptom:** first-chance `c0000005` with **eip = 0x005f0053** executing
+  `00 00` (`add byte ptr [eax],al`) -- a call into a zero-filled region -- on a
+  short-lived early thread (only five threads in the process, ~25 s in), with
+  MMDevApi on the stack.  Repeats: `g` returns to the same instruction over and
+  over, and with `sxd c0000005` the process runs the whole 600 s window, so the
+  exception is dispatched and survived rather than fatal.
+  **Not seen in the debug build at all** (passes 111 / 120 / 121 are clean).
+- **Stack** (release, `lm vm Fable3` shows the image at 0x4d0000, so file
+  address = runtime - 0xD0000):
+  ```
+  005f0053  <- call edx, edx = [vtable+8] = 0x005f0053
+   <- 00522f76  file 0x452f76: the `call edi` of the CRT-thread-init block
+   <- 0052301f  file 0x45301f: the `f(x) { return g(x, 0, 0); }` forwarder
+   <- 0051f64f  file 0x44f64f: CRT startup / TLS init region
+   <- KERNEL32!BaseThreadInitThunk
+  ```
+  The releasing helper (file 0x416a20) is the project's usual idiom
+
+  ```asm
+  mov eax, [global]        ; file 0x6b0184
+  test eax, eax
+  je   ret
+  mov  ecx, [eax]          ; the object's vtable
+  mov  edx, [ecx+8]        ; vtable slot 2 (Release)
+  push eax
+  call edx
+  ```
+
+  Measured at the fault the object was
+
+  ```
+  0350e430  0350eb60 03508db0 00000000 ...   +0x20: "e 3 Decomp Project\F"
+                                              +0x40: "se\Win32\"
+  "vtable"  0350eb60  0e43e278 0350e430 005f0053 00450052 00530051 ...
+            ^+0x00      ^+0x04     ^+0x08 = the "slot" = text pairs
+  ```
+
+  i.e. the object's `+0` word points into a block of UTF-16 text (and the object
+  itself holds path strings), so `[vtable+8]` is a text pair, not a function.
+- **Root cause:** not established.  The stale release PDB
+  (`Release/Win32/Fable3.pdb`, Nov 20, against the Dec 11 exe) leaves this
+  cluster unsymbolised -- cdb resolves it as `g_objPool+0x82153` /
+  `_adj_fdiv_r+0x46f`, and `u` cannot even disassemble the target page offline.
+  The debug build never reaches the same state, so this is a
+  layout/timing-dependent release-only defect.
+- **Status:** open.  Non-fatal (the process survives 600 s with it), release
+  only.  Next step for whoever picks it up: rebuild with a fresh PDB (or trace
+  it in the debug build with a forced release-like heap layout) to name the
+  global at file `0x6b0184` and the object whose `+0` is a text pointer.

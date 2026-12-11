@@ -122,6 +122,34 @@ static void *CGameEngineSubCtor(void *obj, void *a2, void *a3)
     *(void **)(block + 4) = block;
     *(void **)block       = block;
     *(void **)(block + 8) = block;
+    //  crash #29 / #30: the original leaves words 3..9 of the sentinel block
+    //  uninitialised because its node build (sub_626A90, implemented there)
+    //  fills the real tree nodes, and UpdateBankCacheSlot / BankCacheSlotReset
+    //  read the range through the node the build produced.  Here the node build
+    //  is a stub (sub_626AA0 keeps the tree-walk node as the out node), so
+    //  UpdateBankCacheEntry returns the SENTINEL itself (+0x10) and
+    //  UpdateBankCacheSlot reads the block's own words:
+    //
+    //      slot = sentinel + 0x10   ->   slot[0] = block+0x10, slot[3] = block+0x1C,
+    //                                     slot[4] = block+0x20
+    //
+    //  LHAlloc does not zero, so every one of those words is previous-allocation
+    //  leftovers: crash #29 saw 0x6C2E3339 (string data) in the +0xC/+0x10 pair
+    //  and crash #30 saw 0x72657355 ("User", the tail of a ";C:\Users\..." path)
+    //  in the +0x1C/+0x20 pair -- BankCacheSlotReset's release loop then walked
+    //  the string bytes as an element pointer and faulted on its vtable.
+    //  Zero the whole uninitialised tail (words 3..9 = bytes 0x0C..0x27) so the
+    //  block is a defined empty state and the range reads empty; the +0x28/+0x29
+    //  flag bytes set above are past the memset and stay 1.  A hardware write
+    //  watchpoint on block+0x1C confirms nothing rewrites the tail between the
+    //  ctor and the first MountLipsyncBank, so the zeroed state holds.
+    *(void **)(block + 12) = 0;
+    *(void **)(block + 16) = 0;
+    *(void **)(block + 20) = 0;
+    *(void **)(block + 24) = 0;
+    *(void **)(block + 28) = 0;
+    *(void **)(block + 32) = 0;
+    *(void **)(block + 36) = 0;
     *(void **)(sub + 0x1C) = 0;
     return obj;
 }

@@ -316,7 +316,11 @@ static void ReleaseBankObject(void *obj)
 extern BYTE  g_FileSystemFlags = 0;
 
 
-static unsigned int StreamWindowAdvance(void *stream, unsigned int a2);
+//  __stdcall like every other g_CFileDataInputStreamVtable slot (crash #24:
+//  the cdecl form ended in a bare `retn`, so the two pushed arguments of the
+//  ReadMarkerFloat vt[1] dispatch were never popped and the function's final
+//  `retn` consumed a stack local as the return address, jumping into the stack).
+static unsigned int __stdcall StreamWindowAdvance(void *stream, unsigned int a2);
 
 
 //  FileDataInputStreamCounter  (0x502580 - 0x502583) -- the stream object's
@@ -430,8 +434,10 @@ static void *g_NToolsCBaseClassVtable[10]    = { 0 };    // 0x1AF6E74
 //  Returns the pre-call +0x0C (the buffer pointer, or the new data pointer in
 //  the accept branch); the caller drops it.  [NOT byte-identical] (the C++
 //  body's operand order / register allocation differs from the original prologue
-//  and refs no high-VA globals beyond the object layout).
-static unsigned int StreamWindowAdvance(void *stream, unsigned int a2)
+//  and refs no high-VA globals beyond the object layout).  __stdcall: vtable
+//  slot 1 is dispatched through stdcall casts (the original is thiscall with
+//  `retn 4`; crash #24 made the cdecl form leak the two pushed arguments).
+static unsigned int __stdcall StreamWindowAdvance(void *stream, unsigned int a2)
 {
     DWORD *o = (DWORD *)stream;
     unsigned int result = o[3];                                     // +0x0C: the data pointer
@@ -757,9 +763,8 @@ static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
         // === the this block (the block BankCacheNodeInit fills; this = &thisBlock) ===
         DWORD thisBlock[6] = { 0, 0, 0, 0, 0, 0 };
 
-        // === the out-param slot (passed to sub_626AA0 as a4) + the hash slot ===
+        // === the out-param slot (passed to sub_626AA0 as a4) ===
         DWORD outParam = 0;                      // the out-param (the disasm's [esp+0x2C] slot)
-        DWORD hashSlot = (DWORD)hash;            // the hash slot (the disasm's [esp+0x30] slot)
 
         BankCacheNodeInit(thisBlock, v16);              // the node init
 
@@ -779,8 +784,12 @@ static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
         thisBlock[4] = 0;
         thisBlock[5] = 0;
 
-        // === the hash slot (the disasm's second LHFree call) ===
-        LHFree((void *)hashSlot);
+        // === the node-init block free (crash #28): the original's second
+        // LHFree frees var_2C's contents -- the LHAlloc(4) self-ref block that
+        // BankCacheNodeInit stored into thisBlock[0] -- not the hash integer
+        // (the old hashSlot free passed the raw hash to LHFree, and the next
+        // heap operation raised the c0000374 critical error).
+        LHFree((void *)thisBlock[0]);
 
         // === the owner wrapper free ===
         if (v16[0] != 0)

@@ -4749,10 +4749,14 @@ DWORD *MemoryFileReleaseStreamMember(void *obj, DWORD *buf)
 //  LHVFS::CMemoryFile); when it is non-null, run the inner file's
 //  +0x24 stream-member release (MemoryFileReleaseStreamMember) and return
 //  whether the inner buffer-start word (+0x0C) is non-zero; otherwise return
-//  0 (thiscall: obj in ECX, no stack args, plain retn, result in EAX as
-//  bool).  [NOT byte-identical] placement-dependent (the E8 call to
+//  0 (result in EAX as bool).  WINAPI (crash #26): the original is thiscall
+//  with no stack args, but this build's FileDataInputStreamDtor dispatches the
+//  slot through a stdcall cast that pushes the object -- the plain-retn cdecl
+//  form left that argument on the stack, so the dtor's epilogue popped one
+//  slot short and its final `retn` consumed the caller's zeroed EBX and jumped
+//  to 0.  [NOT byte-identical] placement-dependent (the E8 call to
 //  MemoryFileReleaseStreamMember).
-int CLegacyMemoryFileReleaseInnerStream(void *obj)
+int WINAPI CLegacyMemoryFileReleaseInnerStream(void *obj)
 {
     DWORD *o = (DWORD *)obj;
     DWORD handle = o[2];
