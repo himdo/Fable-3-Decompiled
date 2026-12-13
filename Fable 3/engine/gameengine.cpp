@@ -123,12 +123,14 @@ static void *CGameEngineSubCtor(void *obj, void *a2, void *a3)
     *(void **)block       = block;
     *(void **)(block + 8) = block;
     //  crash #29 / #30: the original leaves words 3..9 of the sentinel block
-    //  uninitialised because its node build (sub_626A90, implemented there)
-    //  fills the real tree nodes, and UpdateBankCacheSlot / BankCacheSlotReset
-    //  read the range through the node the build produced.  Here the node build
-    //  is a stub (sub_626AA0 keeps the tree-walk node as the out node), so
-    //  UpdateBankCacheEntry returns the SENTINEL itself (+0x10) and
-    //  UpdateBankCacheSlot reads the block's own words:
+    //  uninitialised because its node build (sub_626AA0) fills the real tree
+    //  nodes, and UpdateBankCacheSlot / BankCacheSlotReset read the range
+    //  through the node the build produced.  The node build is now implemented
+    //  (BankCacheTreeInsertHinted, engine/gamemain_banks.cpp -- it
+    //  links a real 44-byte tree node and fills the out-block with
+    //  {head, node}), but the zeroing below still keeps the pre-mount empty
+    //  state defined (LHAlloc does not zero), so the block reads as a defined
+    //  empty tree until the first mount fills it:
     //
     //      slot = sentinel + 0x10   ->   slot[0] = block+0x10, slot[3] = block+0x1C,
     //                                     slot[4] = block+0x20

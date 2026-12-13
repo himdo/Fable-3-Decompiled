@@ -9297,6 +9297,35 @@ static int WINAPI CBasicStreamRead(void *stream, void **desc, unsigned int chunk
     return 0;
 }
 
+//  CBasicStreamSeek  (sub_1_18A6170, 0x18A6180 - 0x18A61F7) -- the stream seek
+//  (vt[5], thiscall + retn 0Ch): the limit is max(the +0x18 word, the file's
+//  vt[7] size); whence 0 = absolute, 1 = current (+ the +0x10 64-bit
+//  position), 2 = end, anything else E_INVALIDARG; an out-of-range target is
+//  E_INVALIDARG too, otherwise the position is stored.  The CReadXMLLogicCtor
+//  (sub_14713C0) rewinds through this before reading whole XML documents.
+static int WINAPI CBasicStreamSeek(void *stream, long long offset, int whence)
+{
+    DWORD *o = (DWORD *)stream;
+    unsigned int limit = o[6];                    // +0x18
+    void *entry = (void *)o[2];                   // +0x08 the wrapped file
+    unsigned int size = (unsigned int)((int (WINAPI *)(void *))F3_VT(entry)[7])(entry);
+    if (size >= limit)
+        limit = size;
+    long long v6;
+    if (whence == 0)
+        v6 = offset;
+    else if (whence == 1)
+        v6 = *(long long *)(o + 4) + offset;      // +0x10 the position
+    else if (whence == 2)
+        v6 = (long long)limit + offset;
+    else
+        return 0x80004005;                        // E_INVALIDARG
+    if (v6 > (long long)limit)
+        return 0x80004005;                        // E_INVALIDARG past the limit
+    *(long long *)(o + 4) = v6;
+    return 0;
+}
+
 static void *g_CBasicStreamVtable[10] =
 {
     0,                                  // [0] sub_5B6210 (QueryInterface)
@@ -9304,7 +9333,7 @@ static void *g_CBasicStreamVtable[10] =
     (void *)CBasicStreamRelease,        // [2] sub_5B61B0
     (void *)CBasicStreamRead,           // [3] sub_18A64F0
     0,                                  // [4] sub_18A6370
-    0,                                  // [5] sub_18A6180
+    (void *)CBasicStreamSeek,           // [5] sub_18A6180
     0,                                  // [6] sub_18A6160
     (void *)CBasicStreamGetSize,        // [7] sub_18A6170
     0,                                  // [8] sub_18A6260

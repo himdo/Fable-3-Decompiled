@@ -23,17 +23,19 @@ void DestroyLuaModule(int luaModule);
 // CLuaManager, the +0xC4 CEntityScriptHandleManager).  obj = the CGameEngine.
 int ReinitEngineLua(void *obj, int flag);
 
-// int Sub6281C0(size_t Size, int v3, int length, F3SharedBuffer **pathSlot,
-//               F3SharedBuffer **msgSlot)   (sub_6281C0, 0x6281C0 - 0x6282E7)
-// -- the Lua-module error report emitter: takes the Lua module (Size, a size_t),
-// the inner buffer-start word, the inner file length, the path slot and the
-// message slot and reports the error (the deep Lua VM chain:
-// KoreFormatValue / KoreValueEq / KoreHashTableInsert / sub_18AFB90 /
-// sub_604CF0).  Deep VM-internal -- out of scope.  Stub: returns 0.
-// Declared here so engine/gamemain.cpp's SpeechBankMountReportError
+// int ReportLuaScriptError(int vmcore, int a2, int a3, F3SharedBuffer **pathSlot,
+//                          F3SharedBuffer **msgSlot)   (sub_6281C0, 0x6281C0 - 0x6282E7)
+// -- the Lua-module script error report emitter: snapshots the KoreVM value
+// depth, builds the script's "@"-prefixed chunk name (the 0x1DBE290
+// script-directory slot + the path slot through SharedSlotConcat /
+// ResolvePathSlot / SharedSlotConcatLiteral), dispatches the run/format leaf
+// (Sub604CF0, sub_604CF0 -- a documented remaining stub) and restores the
+// depth through KoreValueStackSetDepth (sub_407440).  Returns 0 when the leaf
+// reported an error or the hash-table insert conflicted, 1 otherwise.
+// Declared here so engine/gamemain_banks.cpp's SpeechBankMountReportError
 // (sub_616660) can dispatch the same report.
-int Sub6281C0(size_t Size, int v3, int length, F3SharedBuffer **pathSlot,
-              F3SharedBuffer **msgSlot);
+int ReportLuaScriptError(int vmcore, int a2, int a3, F3SharedBuffer **pathSlot,
+                         F3SharedBuffer **msgSlot);
 
 // void WorkerWaitAndFlush(void)   (sub_19D8250, 0x19D8250 - 0x19D8317)
 // -- the a5<=0 path's wait/flush step (GetCurrentThreadId + the 4-slot

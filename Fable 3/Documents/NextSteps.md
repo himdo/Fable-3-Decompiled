@@ -94,7 +94,7 @@ requested name onto an archive is stubbed:
 | `CreateStreamingManager84` | `sub_18A9970` | 48 B | **done** — real 84-byte `CVirtualFileSystem` (ctor + vt[1] AddRef); `InitFrontendData` uses the page-sized `CreateStreamingManager` wrapper |
 | `VirtualFileSystemReindexArchives` hash-merge tail | (inside `sub_18A9C60`) | — | stub — the archive wrapper's `vt[6]` was null; now that `Win32FileSystemGetFileList` (`sub_18AB010`) is real, this can land |
 | `CFileDataInputStream` member `sub_1893DA0` | `sub_1893DA0` | 262 B | stub |
-| bank header/lookup | `sub_626AA0` | 405 B | stub |
+| bank header/lookup | `sub_626AA0` | 405 B | implemented as `BankCacheTreeInsertHinted` + the bank-cache tree cluster (`BankCacheTreeInsert` 0x626510 / `BankCacheTreeLocateOrInsert` 0x626910 / `BankCacheTreeIterNext` 0x61E430 / `BankCacheTreeIterPrev` 0x61E610 / `BankCacheTreeIterEq` 0x61E160 / `BankCacheTreeRotateLeft` 0x620380 / `BankCacheTreeRotateRight` 0x61DFC0) |
 
 `ResolveDirManifest` (`sub_180A240`), `MemoryFileReadFromSource`
 (`sub_18A9440`), `CreateFileSystemFromPath` (`sub_18AB910`),
@@ -154,7 +154,7 @@ sub_17E6660    519   gamemain_xml.cpp
 sub_D30170     510   gamemain_gui.cpp
 sub_776BF0/DE0/75EE80  486 each  gamemain_videopts.cpp
 (sub_190F9D0, 460 B, gamemain_gui.cpp — implemented as WideLoadElementFactory.)
-sub_626AA0     405   gamemain_banks.cpp
+sub_626AA0     405   gamemain_banks.cpp -- implemented as BankCacheTreeInsertHinted (+ the tree cluster)
 (sub_19C1690, 452 B, luavm.cpp — implemented as ResourceInfoMeshAcquire.)
 ```
 

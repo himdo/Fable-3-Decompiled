@@ -471,6 +471,18 @@ extern char *BuildReloadedObject(char *buffer, void *entry,
                                  unsigned int bitscanValue,
                                  int a3 = 0, int a4 = 0);
 
+//  NewBasicStream (sub_18A6660, defined in engine/gamemain_filesys.cpp) --
+//  wrap `entry` in the 72-byte LHVFS::CBasicStream reloaded object (the out
+//  slot gets the result with an AddRef); the serialisation call sites pass
+//  (0, 0, 0x10000) -- the 64 KiB stream width.
+extern void *NewBasicStream(void **out, void *entry, int a3, int a4,
+                            unsigned int bitscanValue);
+
+//  NewMemoryFileEx (sub_18A9360, defined in engine/gamemain_filesys.cpp) --
+//  the parameterized CMemoryFile create: LHAlloc(76) + MemoryFileCtor with
+//  the caller's size / flag, stored in the out slot with an AddRef (vt[1]).
+extern void *NewMemoryFileEx(void **out, int size, int flag);
+
 extern F3SharedBuffer *g_dword_1DDC7F0;
 
 extern CRITICAL_SECTION *MgrCs(void);

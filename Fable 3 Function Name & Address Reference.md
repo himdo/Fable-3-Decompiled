@@ -746,7 +746,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `IsLiveFunctionalityDisabled` | `sub_616640` | `0x616640 – 0x616645` | `Fable 3/engine/luavm.cpp:10414` |
 
-| `SpeechBankMountReportError` | `sub_616660` | `0x616660 – 0x616699` | `Fable 3/engine/gamemain.cpp:12520` |
+| `SpeechBankMountReportError` | `sub_616660` | `0x616660 – 0x61669A` | `Fable 3/engine/gamemain_banks.cpp:3269` |
 
 | `SetScreenResolution` | `sub_6166A0` | `0x6166A0 – 0x6166B5` | `Fable 3/engine/luavm.cpp:10326` |
 
@@ -932,7 +932,9 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `DestroyLuaModule` | not stated — likely `sub_6281B0` | `0x6281B0 – 0x6281B5` | `Fable 3/engine/luavm.cpp:590` |
 
-| `Sub6281C0` | `sub_6281C0` | `0x6281C0 – 0x6282E7` | `Fable 3/engine/luavm.cpp:9760` |
+| `ReportLuaScriptError` | `sub_6281C0` (was `Sub6281C0`) | `0x6281C0 – 0x6282E7` | `Fable 3/engine/luavm.cpp:10123` |
+| `KoreValueStackSetDepth` | `sub_407440` | `0x407440 – 0x407481` | `Fable 3/engine/luavm.cpp:10088` |
+| `Sub604CF0` | `sub_604CF0` | `0x604CF0 – 0x604D16` | `Fable 3/engine/luavm.cpp:10117` |
 | `PlatformGetPlatform` | `sub_6282F0` | `0x6282F0 – 0x6282F5` | `Fable 3/engine/luavm.cpp:11685` |
 | `EngineLuaSelectSerialiseType` | `sub_628820` | `0x628820 – 0x62883E` | `Fable 3/engine/luavm.cpp:11126` |
 | `PlatformFormatMemoryStats` | `sub_628850` | `0x628850 – 0x628CE1` | `Fable 3/engine/luavm.cpp:11707` |
@@ -1974,9 +1976,9 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `Win32FileWrite` | `Win32FileWrite` (renamed from `sub_18A3D30`) | `0x18A3D30 – 0x18A3FA2` | `Fable 3/engine/gamemain.cpp:6648` |
 
-| `RecordCollectionOp` | `RecordCollectionOp` (renamed from `sub_18A5410`) | `0x18A5410 – 0x18A5484` | `Fable 3/engine/gamemain.cpp:11901` |
+| `RecordCollectionOp` | `RecordCollectionOp` (renamed from `sub_18A5410`) | `0x18A5410 – 0x18A5484` | `Fable 3/engine/gamemain_banks.cpp:2263` |
 
-| `RecordAllocBlock` | `sub_18A5490` | `0x18A5490 – 0x18A5485` | `Fable 3/engine/gamemain.cpp:9981` |
+| `RecordAllocBlock` | `RecordAllocBlock` (renamed from `sub_18A5490`) | `0x18A5490 – 0x18A54C5` | `Fable 3/engine/gamemain_banks.cpp:1846` |
 
 | `Zero3Words` | `unknown_libname_2582` | `0x18A5F10` (start only) | `Fable 3/engine/gamemain.cpp:20143` |
 

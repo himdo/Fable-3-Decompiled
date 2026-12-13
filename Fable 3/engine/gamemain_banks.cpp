@@ -695,33 +695,569 @@ static DWORD *BankCacheNodeInit(DWORD *this_block, DWORD *src)
 }
 
 
-//  sub_626AA0  (0x626AA0 - 0x626C35)  [remaining stub] -- the bank-cache node
-//  build: the tree insert over the +0xC8 sub-object (sub_626510 / sub_626910 /
-//  sub_61E430 / sub_61E160 / sub_61E610 -- all unimplemented).  Keeps the out-block
-//  at the tree-walk result so the caller's final validity checks stay in-bounds.  [remaining stub]
-static DWORD *sub_626AA0(void *obj, DWORD *out_block, DWORD *a2, DWORD *a3, DWORD *a4)
+// ============================================================
+//  The bank-cache hash-keyed red-black tree helpers (the 0x61DFC0 -
+//  0x626C35 cluster behind the BankCacheTreeInsertHinted node build).  Layout:
+//
+//  Bank-cache tree object (the +0xC8 sub-object, 0x20 bytes):
+//    +0x00  head    -- the 4-byte back-reference block (block[0] = the
+//                     sub-object; obj+0x00, carried into the out-iterator)
+//    +0x18  H       -- the 44-byte head/sentinel block (see below)
+//    +0x1C  count   -- the node count
+//
+//  Head block H (44 bytes, the tree's sentinel node):
+//    +0x00  leftmost -- the leftmost node (self when empty)
+//    +0x04  root     -- the root node (self when empty)
+//    +0x08  rightmost-- the rightmost node (self when empty)
+//    +0x28  color byte
+//    +0x29  sentinel flag (1 -- terminates the tree walks)
+//
+//  Tree node (44 bytes, LHAlloc(44)):
+//    +0x00  left    -- left child (the head block when empty)
+//    +0x04  parent
+//    +0x08  right   -- right child (the head block when empty)
+//    +0x0C  key     -- the hash key
+//    +0x10  payload -- the 24-byte BankCacheNodeInit sub-object
+//    +0x28  color byte
+//    +0x29  sentinel flag (0)
+//
+//  Iterators are adjacent {tag, node} dword pairs: the tag must equal the
+//  tree's obj+0x00 head (the __invalid_parameter_noinfo guards), and the
+//  node is the {tag, node} slot the in-place advance helpers rewrite.
+// ============================================================
+
+//  BankCacheTreeRotateLeft  (0x620380 - 0x6203CE)  -- red-black rotate-left
+//  [NOT byte-identical] placement-dependent (the relative calls / the H
+//  root-slot indirection).
+//
+//  void BankCacheTreeRotateLeft(void *obj, void *x)   -- thiscall + retn 4
+//
+//  Standard MSVC _Rb_tree rotate-left of node `x` (y = x->right): y takes x's
+//  place (including the H[1] root slot / the parent-child relink), x becomes
+//  y's left child.
+// ============================================================
+static void BankCacheTreeRotateLeft(void *obj, void *x)
 {
-    (void)a2; (void)a4;
-    out_block[0] = (DWORD)obj;
-    out_block[1] = (DWORD)a3;
-    return out_block;
+    char *X = (char *)x;
+    char *Y = *(char **)(X + 8);              // y = x->right
+    char *yl = *(char **)Y;                   // y->left
+
+    *(char **)(X + 8) = yl;                   // x->right = y->left
+    if (*(BYTE *)(yl + 0x29) == 0)
+        *(char **)(yl + 4) = X;               // y->left->parent = x
+
+    char *xp = *(char **)(X + 4);             // x->parent
+    *(char **)(Y + 4) = xp;                   // y->parent = x->parent
+
+    char *H = *(char **)((char *)obj + 0x18);
+    if (X == *(char **)(H + 4))               // x was the root
+        *(char **)(H + 4) = Y;                // root = y
+    else if (X == *(char **)xp)               // x was the left child
+        *(char **)xp = Y;
+    else
+        *(char **)(xp + 8) = Y;               // x was the right child
+
+    *(char **)Y = X;                          // y->left = x
+    *(char **)(X + 4) = Y;                    // x->parent = y
+}
+
+// ============================================================
+//  BankCacheTreeRotateRight  (0x61DFC0 - 0x61E012)  -- red-black rotate-right
+//  [NOT byte-identical] placement-dependent (the same H indirection).
+//
+//  void BankCacheTreeRotateRight(void *obj, void *x)   -- thiscall + retn 4
+//
+//  Mirror of BankCacheTreeRotateLeft (y = x->left).
+// ============================================================
+static void BankCacheTreeRotateRight(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = *(char **)X;                    // y = x->left
+    char *yr = *(char **)(Y + 8);             // y->right
+
+    *(char **)X = yr;                         // x->left = y->right
+    if (*(BYTE *)(yr + 0x29) == 0)
+        *(char **)(yr + 4) = X;               // y->right->parent = x
+
+    char *xp = *(char **)(X + 4);             // x->parent
+    *(char **)(Y + 4) = xp;                   // y->parent = x->parent
+
+    char *H = *(char **)((char *)obj + 0x18);
+    if (X == *(char **)(H + 4))               // x was the root
+        *(char **)(H + 4) = Y;
+    else if (X == *(char **)(xp + 8))         // x was the right child
+        *(char **)(xp + 8) = Y;
+    else
+        *(char **)xp = Y;
+
+    *(char **)(Y + 8) = X;                    // y->right = x
+    *(char **)(X + 4) = Y;                    // x->parent = y
+}
+
+// ============================================================
+//  BankCacheTreeTooLong  (the 0x626510 overflow throw)  -- noreturn.
+//
+//  The original builds a std::length_error("map/set<T> too long") record over
+//  the CRT source-string machinery (F3AStringAssign + sub_401BD0 + the
+//  dword_1DDCF88 report hook + the vftable slot-+8 dtor + std::_Throw).
+//  The count guard (>= 0x9249248) is never reached in this build, so a plain
+//  std::length_error throw is functionally equivalent.
+// ============================================================
+static __declspec(noreturn) void BankCacheTreeTooLong(void)
+{
+    throw std::length_error("map/set<T> too long");
+}
+
+// ============================================================
+//  BankCacheTreeInsert  (0x626510 - 0x62676F)  -- the workhorse insert:
+//  allocate the 44-byte node, link it under `parent` (or rebuild the H
+//  triple when the tree was empty), run the insert fix-up, force the root
+//  color, and write {head, node} to the out-iterator.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  LHAlloc / BankCacheNodeInit / the rotate helpers / BankCacheTreeTooLong).
+//
+//  void *BankCacheTreeInsert(void *obj, void *out, int side, void *parent,
+//                            void *keyp)
+//  Original: thiscall + retn 0x10.  `side` picks the child slot when the
+//  parent is a real node (1 = left, 0 = right); `keyp` is the key pointer
+//  (the node key is *keyp, and the node payload is BankCacheNodeInit'd over
+//  keyp+1).  The disasm's fix-up loop is the standard MSVC red-black insert
+//  fix-up (uncle-red recolor + climb, else the rotate pair), with the
+//  original's "i = parent" trick before each rotate pair preserved.
+// ============================================================
+static void *BankCacheTreeInsert(void *obj, void *out, int side,
+                                 void *parent, void *keyp)
+{
+    char *m = (char *)obj;
+    char *H = *(char **)(m + 0x18);
+
+    if ((unsigned int)*(DWORD *)(m + 0x1C) >= 0x9249248u)
+        BankCacheTreeTooLong();               // throws; does not return
+
+    char *node = (char *)LHAlloc(44);
+    if (node != 0)
+    {
+        *(char **)node = H;                   // left = the head block
+        *(char **)(node + 4) = (char *)parent;
+        *(char **)(node + 8) = H;             // right = the head block
+        *(int *)(node + 0xC) = *(int *)keyp;  // the key
+        BankCacheNodeInit((DWORD *)(node + 0x10), (DWORD *)keyp + 1);
+        *(BYTE *)(node + 0x28) = 0;
+        *(BYTE *)(node + 0x29) = 0;
+    }
+
+    *(DWORD *)(m + 0x1C) += 1;
+
+    if (parent == (void *)H)
+    {
+        *(char **)(H + 4) = node;             // root
+        *(char **)H = node;                   // leftmost
+        *(char **)(H + 8) = node;             // rightmost
+    }
+    else if (side == 0)
+    {
+        *(char **)((char *)parent + 8) = node; // parent->right
+        if (parent == *(void **)(H + 8))
+            *(void **)(H + 8) = node;         // the rightmost grew
+    }
+    else
+    {
+        *(char **)parent = node;              // parent->left
+        if (parent == *(void **)H)
+            *(void **)H = node;               // the leftmost grew
+    }
+
+    // ---- the insert fix-up (the disasm's rebalance loop) ----
+    char *i = node;
+    while (*(BYTE *)(*(char **)(i + 4) + 0x28) == 0)   // the parent is red
+    {
+        char *P = *(char **)(i + 4);           // the parent
+        char *G = *(char **)(P + 4);           // the grandparent
+        if (P == *(char **)G)                  // P == G->left
+        {
+            char *uncle = *(char **)(G + 8);
+            if (*(BYTE *)(uncle + 0x28) == 0)  // uncle is red: recolor + climb
+            {
+                *(BYTE *)(P + 0x28) = 1;
+                *(BYTE *)(uncle + 0x28) = 1;
+                *(BYTE *)(G + 0x28) = 0;
+                i = G;
+                continue;
+            }
+            if (i == *(char **)(P + 8))        // i == P->right
+            {
+                i = P;                         // the original's trick: the
+                BankCacheTreeRotateLeft(obj, P); // recolor targets G below
+            }
+            *(BYTE *)(*(char **)(i + 4) + 0x28) = 1;
+            *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x28) = 0;
+            BankCacheTreeRotateRight(obj, *(char **)(*(char **)(i + 4) + 4));
+        }
+        else                                   // P == G->right
+        {
+            char *uncle = *(char **)G;
+            if (*(BYTE *)(uncle + 0x28) == 0)  // uncle is red: recolor + climb
+            {
+                *(BYTE *)(P + 0x28) = 1;
+                *(BYTE *)(uncle + 0x28) = 1;
+                *(BYTE *)(G + 0x28) = 0;
+                i = G;
+                continue;
+            }
+            if (i == *(char **)P)              // i == P->left
+            {
+                i = P;
+                BankCacheTreeRotateRight(obj, P);
+            }
+            *(BYTE *)(*(char **)(i + 4) + 0x28) = 1;
+            *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x28) = 0;
+            BankCacheTreeRotateLeft(obj, *(char **)(*(char **)(i + 4) + 4));
+        }
+    }
+    *(BYTE *)(*(char **)(H + 4) + 0x28) = 1;   // the root is forced
+
+    *(void **)((char *)out + 4) = node;        // out[1] = the new node
+    *(void **)out = *(void **)m;               // out[0] = the head
+    return out;
+}
+
+// ============================================================
+//  BankCacheTreeIterNext  (0x61E430 - 0x61E493)  -- advance a tree
+//  in-order iterator to its successor (in place)
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot calls).
+//
+//  void BankCacheTreeIterNext(void *iter)   -- thiscall, plain retn
+//
+//  `iter` is the adjacent {tag, node} pair.  The tag must be non-zero and
+//  the node must not be the head block.  With a real right child the
+//  successor is the leftmost node of that right subtree; otherwise it climbs
+//  the parent chain (+0x04) while the node is the parent's right child.
+// ============================================================
+static void BankCacheTreeIterNext(void *iter)
+{
+    void **it = (void **)iter;
+    if (it[0] == 0)
+        F3InvalidParam();                     // original: no return
+    char *node = (char *)it[1];
+    if (*(BYTE *)(node + 0x29) != 0)          // the node is the head block
+    {
+        F3InvalidParam();
+        return;
+    }
+
+    char *right = *(char **)(node + 8);
+    if (*(BYTE *)(right + 0x29) == 0)         // a real right child
+    {
+        char *cur = right;
+        for (;;)
+        {
+            char *left = *(char **)cur;
+            if (*(BYTE *)(left + 0x29) != 0)
+                break;
+            cur = left;
+        }
+        it[1] = cur;                          // successor = leftmost(right)
+        return;
+    }
+
+    // Climb: while X == Y->right: X = Y, Y = Y->parent.
+    char *y = *(char **)(node + 4);
+    for (;;)
+    {
+        if (*(BYTE *)(y + 0x29) != 0)
+            break;                            // y is the head block
+        if (it[1] != *(char **)(y + 8))
+            break;                            // the node is not the right child
+        it[1] = y;
+        y = *(char **)(y + 4);
+    }
+    it[1] = y;
+}
+
+// ============================================================
+//  BankCacheTreeIterPrev  (0x61E610 - 0x61E699)  -- advance a tree
+//  in-order iterator to its predecessor (in place)
+//  [NOT byte-identical] placement-dependent (the same IAT-slot calls).
+//
+//  void BankCacheTreeIterPrev(void *iter)   -- thiscall, plain retn
+//
+//  From the head block the predecessor wraps to the rightmost node (an
+//  invalid-parameter when the tree is empty).  Otherwise: with a real left
+//  child the predecessor is the rightmost node of that left subtree;
+//  otherwise it climbs the parent chain while the node is the parent's
+//  left child.
+// ============================================================
+static void BankCacheTreeIterPrev(void *iter)
+{
+    void **it = (void **)iter;
+    if (it[0] == 0)
+        F3InvalidParam();                     // original: no return
+    char *node = (char *)it[1];
+    if (*(BYTE *)(node + 0x29) != 0)          // the node is the head block
+    {
+        char *rm = *(char **)(node + 8);      // the rightmost (H[2])
+        it[1] = rm;
+        if (*(BYTE *)(rm + 0x29) != 0)
+            F3InvalidParam();                 // the empty tree
+        return;
+    }
+
+    char *left = *(char **)node;
+    if (*(BYTE *)(left + 0x29) != 0)          // no left child: climb
+    {
+        char *y = *(char **)(node + 4);
+        for (;;)
+        {
+            if (*(BYTE *)(y + 0x29) != 0)
+                break;                        // y is the head block
+            if (it[1] != *(char **)y)
+                break;                        // the node is not the left child
+            it[1] = y;
+            y = *(char **)(y + 4);
+        }
+        if (*(BYTE *)((char *)it[1] + 0x29) != 0)
+        {
+            F3InvalidParam();
+            return;
+        }
+        it[1] = y;
+        return;
+    }
+
+    // Predecessor = rightmost(left subtree).
+    char *cur = left;
+    for (;;)
+    {
+        char *right = *(char **)(cur + 8);
+        if (*(BYTE *)(right + 0x29) != 0)
+            break;
+        cur = right;
+    }
+    it[1] = cur;
+}
+
+// ============================================================
+//  BankCacheTreeIterEq  (0x61E160 - 0x61E189)  -- in-order iterator equality
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot call).
+//
+//  int BankCacheTreeIterEq(void *it0, void *it1)   -- thiscall + retn 4
+//
+//  Both tags must be non-zero and equal (the head); the result is whether
+//  the two node slots are equal.
+// ============================================================
+static int BankCacheTreeIterEq(void *it0, void *it1)
+{
+    if (*(void **)it0 == 0 || *(void **)it0 != *(void **)it1)
+        F3InvalidParam();                     // original: no return
+    return *(void **)((char *)it0 + 4) == *(void **)((char *)it1 + 4);
+}
+
+// ============================================================
+//  BankCacheTreeLocateOrInsert  (0x626910 - 0x6269E8)  -- the root-walk
+//  locate-or-insert (the hintless half of the node build)
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  BankCacheTreeInsert / BankCacheTreeIterPrev and the F3InvalidParam
+//  dispatch).
+//
+//  void *BankCacheTreeLocateOrInsert(void *obj, void *out, void *keyp)
+//  Original: thiscall + retn 8.  `out` is the 12-byte {node, node, byte}
+//  record: the head, the located/inserted node, and the inserted flag.
+//
+//  Walks the key down from the root (the head-block flag terminates it);
+//  the last visited node plus the last descent direction pick the outcome:
+//  an equal key (the predecessor / the node itself when the walk bottomed
+//  out on the right) returns {head, node, 0}, otherwise BankCacheTreeInsert
+//  links the new node with the last-descent hint and the result is
+//  {head, new node, 1}.
+// ============================================================
+static void *BankCacheTreeLocateOrInsert(void *obj, void *out, void *keyp)
+{
+    char *m = (char *)obj;
+    char *H = *(char **)(m + 0x18);
+    char *node = H;                           // the last visited node
+    char *cur = *(char **)(H + 4);            // the root
+    int wentLeft = 1;                         // the last descent went left
+    int hint = 1;                             // the insert hint side
+
+    if (*(BYTE *)(cur + 0x29) == 0)           // the root is real
+    {
+        int key = *(int *)keyp;
+        do
+        {
+            node = cur;
+            wentLeft = key < *(int *)(cur + 0xC);
+            hint = wentLeft;
+            cur = wentLeft ? *(char **)cur : *(char **)(cur + 8);
+        } while (*(BYTE *)(cur + 0x29) == 0);
+    }
+
+    void *head = *(void **)m;
+    void *v8 = head;
+    char *v9 = node;
+
+    if (wentLeft)
+    {
+        if (head == 0)
+            F3InvalidParam();
+        if ((void *)node == *(void **)H)      // node == the leftmost
+        {
+            void *scratch[2];
+            void **r = (void **)BankCacheTreeInsert(obj, scratch, 1, node, keyp);
+            *(void **)out = r[0];
+            *(void **)((char *)out + 4) = r[1];
+            *(BYTE *)((char *)out + 8) = 1;
+            return out;
+        }
+        void *it[2];                          // the {tag, node} pair
+        it[0] = head;
+        it[1] = node;
+        BankCacheTreeIterPrev(it);
+        v9 = (char *)it[1];                   // the predecessor
+        v8 = head;
+    }
+
+    if (*(int *)(v9 + 0xC) >= *(int *)keyp)   // an equal key was located
+    {
+        *(void **)out = v8;
+        *(BYTE *)((char *)out + 8) = 0;
+        *(void **)((char *)out + 4) = v9;
+        return out;
+    }
+
+    {
+        void *scratch[2];
+        void **r = (void **)BankCacheTreeInsert(obj, scratch, hint, node, keyp);
+        *(void **)out = r[0];
+        *(void **)((char *)out + 4) = r[1];
+        *(BYTE *)((char *)out + 8) = 1;
+    }
+    return out;
+}
+
+// ============================================================
+//  BankCacheTreeInsertHinted  (0x626AA0 - 0x626C35)  -- the bank-cache node
+//  build (the target): the hinted insert-or-locate entry over the +0xC8
+//  sub-object tree.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  BankCacheTreeInsert / BankCacheTreeLocateOrInsert / the iterator helpers
+//  + the __security_cookie prologue and the retn 0x10).
+//
+//  void *BankCacheTreeInsertHinted(void *obj, void *out, void *tag,
+//                                  void *hint, void *keyp)
+//  Original: thiscall + retn 0x10.  `tag` must be the tree's obj+0x00 head
+//  (the iterator-tag guard, checked twice as in the original), `hint` is
+//  the caller's tree-walk node (the head block included), and `keyp` is the
+//  key pointer.  Writes the {head, node} pair to `out` and returns it.
+//
+//  The empty tree inserts directly under the head block.  Otherwise the
+//  hint's position picks the outcome: an equal key (or a key the neighbors
+//  bracket) falls through to BankCacheTreeLocateOrInsert, and the insert
+//  path links the new node directly under the hint / its predecessor /
+//  its successor with the matching side flag.
+// ============================================================
+static void *BankCacheTreeInsertHinted(void *obj, void *out, void *tag,
+                                       void *hint, void *keyp)
+{
+    char *m = (char *)obj;
+    char *H = *(char **)(m + 0x18);
+    void *head = *(void **)m;
+    int key = *(int *)keyp;
+
+    if (*(DWORD *)(m + 0x1C) == 0)            // the empty tree
+    {
+        BankCacheTreeInsert(obj, out, 1, H, keyp);
+        return out;
+    }
+
+    if (tag == 0 || tag != head)
+        F3InvalidParam();                     // the iterator-tag guard
+
+    if (hint == *(void **)H)                  // hint == the leftmost
+    {
+        if (key >= *(int *)((char *)hint + 0xC))
+            goto locate;
+        BankCacheTreeInsert(obj, out, 1, hint, keyp);
+        return out;
+    }
+
+    if (tag == 0 || tag != head)              // the original repeats the guard
+        F3InvalidParam();
+
+    if (hint == (void *)H)                    // hint == the head block
+    {
+        char *rm = *(char **)(H + 8);         // the rightmost
+        if (*(int *)(rm + 0xC) >= key)
+            goto locate;
+        BankCacheTreeInsert(obj, out, 0, rm, keyp);
+        return out;
+    }
+
+    if (*(int *)((char *)hint + 0xC) > key)   // hint->key > key
+    {
+        void *it[2];
+        it[0] = tag;
+        it[1] = hint;
+        BankCacheTreeIterPrev(it);
+        char *pred = (char *)it[1];
+        if (*(int *)(pred + 0xC) >= key)
+            goto locate;
+        if (*(BYTE *)(pred + 8 + 0x29) == 0)  // pred->right is real
+            BankCacheTreeInsert(obj, out, 0, pred, keyp);
+        else
+            BankCacheTreeInsert(obj, out, 1, hint, keyp);
+        return out;
+    }
+
+    if (*(int *)((char *)hint + 0xC) >= key)  // hint->key == key
+        goto locate;
+
+    // hint->key < key: the successor side.
+    {
+        void *it[2];
+        it[0] = tag;
+        it[1] = hint;
+        BankCacheTreeIterNext(it);
+        char *succ = (char *)it[1];
+        void *cmpPair[2];                     // the original's {head, H} pair
+        cmpPair[0] = head;
+        cmpPair[1] = H;
+        if (!BankCacheTreeIterEq(it, cmpPair) && key >= *(int *)(succ + 0xC))
+            goto locate;
+        if (*(BYTE *)((char *)hint + 8 + 0x29) == 0) // hint->right is real
+            BankCacheTreeInsert(obj, out, 0, hint, keyp);
+        else
+            BankCacheTreeInsert(obj, out, 1, succ, keyp);
+        return out;
+    }
+
+locate:
+    {
+        DWORD v16[3];
+        BankCacheTreeLocateOrInsert(obj, v16, keyp);
+        DWORD *outD = (DWORD *)out;
+        outD[0] = v16[0];
+        outD[1] = v16[1];
+    }
+    return out;
 }
 
 
 //  UpdateBankCacheEntry  (0x626D20 - 0x626EB2)  -- the bank-cache update (the
 //  +0xC8 sub-object tree insert: the 4-byte owner wrapper, the BankCacheNodeInit node
-//  init, the sub_626AA0 node build, the BankCacheRangeRelease + LHFree release
+//  init, the BankCacheTreeInsertHinted node build, the BankCacheRangeRelease + LHFree release
 //  idioms).  The write-side sibling of FindBankCacheEntry (0x622E70): walks the
 //  wide-string hash over the hash-keyed red-black tree (the dword at +0x0C of each
 //  node; the sentinel -- flagged by byte at +0x29 -- terminates the walk
 //  immediately when the tree is empty) and, when the walk lands on the block or
 //  the hash does not fit the current use, rebuilds the cache node: the 4-byte
 //  owner wrapper (LHAlloc(4), *wrapper = &v16, v16[0] = wrapper, self-referenced,
-//  freed at the end), the BankCacheNodeInit node init, the sub_626AA0 node build, the
-//  re-zero + LHFree idioms, and the final validity checks.  [NOT byte-identical]
-//  placement-dependent (the relative E8 calls to LHAlloc / LHFree /
-//  BankCacheRangeRelease / BankCacheNodeInit / sub_626AA0 + the __security_cookie
-//  prologue).
+//  freed at the end), the BankCacheNodeInit node init, the BankCacheTreeInsertHinted
+//  node build, the re-zero + LHFree idioms, and the final validity checks.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+//  LHFree / BankCacheRangeRelease / BankCacheNodeInit / BankCacheTreeInsertHinted
+//  + the __security_cookie prologue).
 static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
 {
     DWORD *sub = (DWORD *)obj;                  // the +0xC8 sub-object
@@ -763,13 +1299,14 @@ static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
         // === the this block (the block BankCacheNodeInit fills; this = &thisBlock) ===
         DWORD thisBlock[6] = { 0, 0, 0, 0, 0, 0 };
 
-        // === the out-param slot (passed to sub_626AA0 as a4) ===
-        DWORD outParam = 0;                      // the out-param (the disasm's [esp+0x2C] slot)
+        // === the key slot (passed to BankCacheTreeInsertHinted as a5; the
+        // disasm's var_30 slot -- the original stores *hash_ptr there) ===
+        DWORD keySlot = hash;
 
         BankCacheNodeInit(thisBlock, v16);              // the node init
 
-        DWORD outBlock[2] = { 0, 0 };            // the out-block (a1) -- overwritten by sub_626AA0
-        sub_626AA0(sub, outBlock, v7, node, &outParam);  // the node build [remaining stub]
+        DWORD outBlock[2] = { 0, 0 };            // the out-block (a1) -- overwritten by the node build
+        BankCacheTreeInsertHinted(sub, outBlock, v7, node, &keySlot);  // the node build
 
         v7 = (DWORD *)outBlock[0];
         v25 = (DWORD *)outBlock[1];
@@ -1320,17 +1857,386 @@ static void *RecordAllocBlock(void **out, int a2)
 }
 
 
-//  RecordTableOp  (sub_5B6670, 0x5B6670 - 0x5B66E4)  -- the record-table helper:
-//  reads the 60-byte record block's +0x08 slot (the edi argument) and the
-//  2-DWORD stack out-slot (+0x00 = the third argument, +0x04 = the bank
-//  handle), then mutates the block (+0x14/+0x18/+0x1C region slots) and writes
-//  the out-slot with the block's +0x08 wrapper block and the +0x14 slot (via
-//  the sub_5B7150 chain).  Deep dependency chain (sub_5B7150 / sub_5B8150 /
-//  sub_5B99E0) -- out of scope.  Stub.  [remaining stub]
-static void *RecordTableOp(DWORD *block2, DWORD *outSlot)
+// =============================================================
+//  The record-table pair-vector chain  (sub_5BB220 / sub_5BA3A0 /
+//  sub_5BA540 / sub_5B8130 / sub_5B9F20 / sub_5BB020 / sub_5B9E80 /
+//  sub_5B9EC0 / sub_5B99E0 / sub_5B8150 / sub_5B7150) -- the
+//  std::vector-style machinery that RecordTableOp (sub_5B6670) drives.
+//  The record table is the {begin, cursor, capacityEnd} triple living at
+//  the record block's +0x0C / +0x10 / +0x14 (i.e. at table+0 / +4 / +8
+//  once the caller has passed block + 8); its elements are 8-byte
+//  refcounted pairs {void *handle, int index} whose vtable slot 1
+//  (offset 4) is AddRef and slot 2 (offset 8) is Release.
+//
+//  This is the 8-byte twin of the 4-byte record-array growth chain lower
+//  down this file (sub_71B980 / sub_71AAA0 / sub_71AFA0 / sub_71B2C0 /
+//  sub_71ACC0 / sub_71B3B0 / sub_71B440 / sub_71B630) -- same shape, same
+//  "vector<T> too long" throw, but an 8-byte element stride and a
+//  pair-copying leaf set, so it is reimplemented here rather than shared.
+//  The originals are a mix of __userpurge / __fastcall shapes (the
+//  container and the cursors travel in EAX / ECX / EDI / ESI); every one
+//  is declared here as a plain free function with the register-carried
+//  inputs written as the leading parameters, per the project convention.
+//  [NOT byte-identical] for all of them: the relative E8 calls, the
+//  vtable slot dispatches, the high-VA globals (the heap table at
+//  dword_2075B24) and the placement.
+// =============================================================
+
+//  The shared "vector<T> too long" throw, defined further down this file
+//  (sub_71B980, 0x71B980 - 0x71B9A8) for the 4-byte record-array chain;
+//  sub_5B8390 is the byte-for-byte equivalent for this chain.
+static __declspec(noreturn) void sub_71B980(void);
+
+
+//  RecordTableCopyRange  (0x5BB220 - 0x5BB25A)  -- the forward range
+//  copy: walk [src, srcEnd) in 8-byte pair steps and copy each pair into
+//  [dest, ...), AddRef'ing the copied handle (vtable slot 1, offset 4,
+//  stdcall) once per pair.  A null dest pointer skips the stores but
+//  keeps the walk alive.  __userpurge in the original (dest in EAX, src
+//  in ECX, srcEnd on the stack); returns the final dest cursor.  cdecl
+//  here.
+static DWORD *RecordTableCopyRange(DWORD *dest, DWORD *src, DWORD *srcEnd)
 {
-    (void)block2; (void)outSlot;
-    return 0;
+    DWORD *s = src;
+    DWORD *d = dest;
+    for (; s != srcEnd; s += 2, d += 2)
+    {
+        if (d != 0)
+        {
+            DWORD v = *s;
+            *d = v;
+            if (v != 0)
+                ((int (WINAPI *)(void *))F3_VT((void *)v)[1])((void *)v);   // vt[1] (offset 4)
+            d[1] = s[1];
+        }
+    }
+    return d;
+}
+
+
+//  RecordTableFillRange  (0x5BA3A0 - 0x5BA3D6)  -- the fill helper:
+//  write `count` copies of the pair at src into [dest, ...), AddRef'ing
+//  the handle (vtable slot 1) once per copy.  __usercall in the original
+//  (count in EAX, dest in ECX, src on the stack); cdecl here.
+static void RecordTableFillRange(DWORD *dest, const DWORD *src, unsigned int count)
+{
+    DWORD *d = dest;
+    while (count != 0)
+    {
+        if (d != 0)
+        {
+            DWORD v = *src;
+            *d = v;
+            if (v != 0)
+                ((int (WINAPI *)(void *))F3_VT((void *)v)[1])((void *)v);   // vt[1] (offset 4)
+            d[1] = src[1];
+        }
+        d += 2;
+        --count;
+    }
+}
+
+
+//  RecordTableAssignRange  (0x5BA540 - 0x5BA580)  -- the assign helper:
+//  for each slot in [dest, destEnd), AddRef the source handle (vtable
+//  slot 1), Release the outgoing handle (vtable slot 2) and overwrite the
+//  slot with the source pair.  __usercall in the original (dest in EAX,
+//  src in EDI, destEnd on the stack); cdecl here.
+static void RecordTableAssignRange(DWORD *dest, DWORD *destEnd, const DWORD *src)
+{
+    for (DWORD *d = dest; d != destEnd; d += 2)
+    {
+        if (*src != 0)
+            ((int (WINAPI *)(void *))F3_VT((void *)(DWORD)*src)[1])((void *)(DWORD)*src);   // vt[1] (offset 4)
+        if (*d != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)*d)[2])((void *)(DWORD)*d);      // vt[2] (offset 8)
+        *d = *src;
+        d[1] = src[1];
+    }
+}
+
+
+//  RecordTableDestroyRange  (0x5B8130 - 0x5B814D)  -- the range release:
+//  Release every non-null handle in [first, last) through vtable slot 2
+//  (offset 8, stdcall).  __usercall in the original (first in ECX, last
+//  in EDI); a plain free function here.
+static void RecordTableDestroyRange(DWORD *first, DWORD *last)
+{
+    for (DWORD *i = first; i != last; ++i)
+    {
+        if (*i != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)*i)[2])((void *)(DWORD)*i);   // vt[2] (offset 8)
+    }
+}
+
+
+//  RecordTableAllocElements  (0x5B9F20 - 0x5B9F8B)  -- the LHAlloc wrapper
+//  with the bad_alloc throw: when the element count is non-zero and the
+//  unsigned 0xFFFFFFFF / count is < 8 (the addressable-limit guard),
+//  build the stdext::bad_alloc record and std::_Throw it; otherwise
+//  LHAlloc(8 * count).  __usercall in the original (the count in EAX);
+//  cdecl here.  The original inlines the bad_alloc record + throw; the
+//  project models that as a plain throw (see sub_71AAA0 below).
+static DWORD *RecordTableAllocElements(unsigned int count)
+{
+    if (count != 0 && (unsigned int)(0xFFFFFFFFu / count) < 8)
+        throw std::bad_alloc();
+    return (DWORD *)LHAlloc(8 * count);
+}
+
+
+//  RecordTableCopyRangeBackward  (0x5BB020 - 0x5BB066)  -- the reverse
+//  range copy: walk [srcStart, srcEnd) and [dest-, destEnd) downwards in
+//  lockstep, AddRef'ing each incoming handle (vtable slot 1) and
+//  Release'ing each outgoing one (vtable slot 2) before overwriting the
+//  slot.  Returns the final dest cursor.  __usercall in the original
+//  (destEnd in EAX, srcEnd in ECX, srcStart on the stack); cdecl here.
+static DWORD *RecordTableCopyRangeBackward(DWORD *destEnd, DWORD *srcEnd, DWORD *srcStart)
+{
+    DWORD *s = srcEnd;
+    DWORD *d = destEnd;
+    if (srcStart == srcEnd)
+        return d;
+    do
+    {
+        DWORD v = *--s;
+        --d;
+        if (v != 0)
+            ((int (WINAPI *)(void *))F3_VT((void *)v)[1])((void *)v);   // vt[1] (offset 4)
+        if (*d != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)*d)[2])((void *)(DWORD)*d);  // vt[2] (offset 8)
+        *d = *s;
+        d[1] = s[1];
+    } while (s != srcStart);
+    return d;
+}
+
+
+//  RecordTableShiftUp  (0x5B9E80 - 0x5B9E9F)  -- the shift-up mover:
+//  copy [src, rangeEnd) one pair up onto [dest, ...), i.e. make room at
+//  src for a new element.  Returns the new dest cursor (the shifted
+//  array's end).  The original is a 6-instruction trampoline: it reloads
+//  both stack args into ECX / EAX, pushes the caller's live EDX as the
+//  third (range-end) argument and tail-calls RecordTableCopyRange with
+//  callee cleanup (retn 8).  EDX therefore carries the range end here as
+//  an implicit third input -- both call sites load it with the table's
+//  cursor immediately before the call.
+static DWORD *RecordTableShiftUp(DWORD *src, DWORD *dest, DWORD *rangeEnd)
+{
+    return RecordTableCopyRange(dest, src, rangeEnd);
+}
+
+
+//  RecordTableShiftDown  (0x5B9EC0 - 0x5B9F01)  -- the shift-down mover:
+//  run the reverse copy over [srcStart, srcEnd) onto the dest cursor and
+//  return the dest cursor shrunk by the moved region (destEnd -
+//  8 * ((srcEnd - srcStart) >> 3)).  __usercall in the original (srcEnd
+//  in EAX, destEnd in EDI, srcStart on the stack, plain retn); a plain
+//  free function here.
+static DWORD RecordTableShiftDown(DWORD *srcEnd, DWORD *destEnd, DWORD *srcStart)
+{
+    RecordTableCopyRangeBackward(destEnd, srcEnd, srcStart);
+    return (DWORD)((int)destEnd - 8 * ((int)(srcEnd - srcStart) >> 3));
+}
+
+
+//  RecordTableAdvanceCursor  (0x5B99E0 - 0x5B9A26)  -- the bounds-checked
+//  cursor bump: validate `cursor + 8 * count` against the record block's
+//  own window -- the floor is table[3] (+0x0C, the array start) and the
+//  ceiling is table[4] (+0x10, the cursor), both read through the anchor
+//  at cursor[0] (**(cursor[0])) -- then add 8 * count to the cursor slot.
+//  Returns the pair.  __userpurge in the original (the pair in ESI, count
+//  on the stack, retn 4); a plain free function here.  The two bounds
+//  come from the same object, so the anchor's null path reads the
+//  low-identity page exactly like the original.
+static DWORD *RecordTableAdvanceCursor(DWORD *pair, int count)
+{
+    DWORD *anchor = (DWORD *)pair[0];
+    DWORD *win;
+    if (anchor != 0)
+        win = (DWORD *)*anchor;
+    else
+    {
+        F3InvalidParam();
+        anchor = (DWORD *)pair[0];
+        win = (anchor != 0) ? (DWORD *)*anchor : 0;
+    }
+    DWORD next = (DWORD)(8 * count + (int)pair[1]);
+    if (next > *(DWORD *)((char *)win + 16) || next < *(DWORD *)((char *)win + 12))
+        F3InvalidParam();
+    pair[1] = (DWORD)((int)pair[1] + 8 * count);
+    return pair;
+}
+
+
+//  RecordTableInsertAt  (0x5B8150 - 0x5B8381)  -- the grow-or-insert
+//  helper: the capacity / size bookkeeping (the element stride is 8), the
+//  0x1FFFFFFF "vector<T> too long" guard, then either an in-place insert
+//  at `pos` (shifting the tail up or down and assigning the new pair)
+//  or a full reallocate-and-rebuild.  __userpurge in the original (the
+//  table in EAX; the value pair, an unused slot and `pos` on the stack,
+//  callee cleanup retn 0Ch).  The EAX result the original leaves behind is
+//  dead -- the sole caller ignores it -- so this returns void.
+//  [NOT byte-identical] placement-dependent.
+static void RecordTableInsertAt(DWORD *table, DWORD *value, DWORD *anchorUnused, DWORD *pos)
+{
+    (void)anchorUnused;                   // sub_5B8150's arg_4: the table's +0x08 anchor, never read
+    DWORD *begin   = table + 3;                                // +0x0C the array start
+    DWORD *cursor  = table + 4;                                // +0x10 the live cursor
+    DWORD *capEnd  = table + 5;                                // +0x14 the capacity end
+    unsigned int capSize = (*begin != 0) ? ((unsigned int)(*capEnd - *begin) >> 3) : 0;
+    unsigned int size    = (unsigned int)(*cursor - *begin) >> 3;
+    if (0x1FFFFFFFu - size < 1u)
+        sub_71B980();                                          // noreturn
+    unsigned int need = size + 1;
+
+    if (capSize >= need)
+    {
+        // ---- in-place insert: there is spare capacity ----
+        DWORD v15 = value[0];
+        DWORD tmp[2];                                          // the AddRef'd copy of the value
+        if (((unsigned int)((int)*cursor - (int)pos) >> 3) != 0)
+        {
+            // `pos` is short of the cursor: shift the tail up one pair,
+            // close the gap the shift opened, then assign the new pair.
+            tmp[0] = v15;
+            if (v15 != 0)
+                ((int (WINAPI *)(void *))F3_VT((void *)v15)[1])((void *)v15);   // vt[1] (offset 4)
+            tmp[1] = value[1];
+            *cursor = (DWORD)RecordTableShiftUp((DWORD *)(DWORD)*cursor - 2, (DWORD *)(DWORD)*cursor,
+                                                (DWORD *)(DWORD)*cursor);
+            RecordTableShiftDown((DWORD *)(DWORD)*cursor - 2, (DWORD *)(DWORD)*cursor, pos);
+            RecordTableAssignRange(pos, pos + 2, tmp);
+        }
+        else
+        {
+            // appending at the cursor: make room (a no-op here), fill the
+            // new tail slot, bump the cursor and re-assign the last slot.
+            tmp[0] = v15;
+            if (v15 != 0)
+                ((int (WINAPI *)(void *))F3_VT((void *)v15)[1])((void *)v15);   // vt[1] (offset 4)
+            tmp[1] = value[1];
+            RecordTableShiftUp(pos, pos + 2, (DWORD *)(DWORD)*cursor);
+            RecordTableFillRange((DWORD *)(DWORD)*cursor, tmp,
+                                   1u - ((unsigned int)((int)*cursor - (int)pos) >> 3));
+            *cursor = (DWORD)((int)*cursor + 8);
+            RecordTableAssignRange(pos, (DWORD *)(DWORD)*cursor - 2, tmp);
+        }
+        if (v15 != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)v15)[2])((void *)v15);      // vt[2] (offset 8)
+        return;
+    }
+
+    // ---- grow: a fresh buffer, a full rebuild, then release the old one ----
+    {
+        unsigned int half   = capSize >> 1;
+        unsigned int newCap;
+        if (0x1FFFFFFFu - half >= capSize)
+            newCap = half + capSize;                 // the 1.5x growth
+        else
+            newCap = 0;
+        if (newCap < need)
+            newCap = need;
+
+        DWORD *buf = (DWORD *)RecordTableAllocElements(newCap);
+        unsigned int idx = (unsigned int)((int)pos - (int)(DWORD)*begin) >> 3;   // the insert index
+        RecordTableFillRange(buf + idx, value, 1);                     // the new pair
+        RecordTableCopyRange(buf, (DWORD *)(DWORD)*begin, pos);                // before the insert point
+        RecordTableCopyRange(buf + idx + 2, pos, (DWORD *)(DWORD)*cursor);     // after the insert point
+        unsigned int newSize = ((unsigned int)(*cursor - *begin) >> 3) + 1;
+        if (*begin != 0)
+        {
+            RecordTableDestroyRange((DWORD *)(DWORD)*begin, (DWORD *)(DWORD)*cursor);
+            LHFreeCore((void *)(DWORD)*begin);   // the original's [dword_2075B24+0x10] free slot
+        }
+        *capEnd = (DWORD)(buf + newCap * 2);
+        *cursor = (DWORD)(buf + newSize * 2);
+        *begin  = (DWORD)buf;
+    }
+}
+
+
+//  RecordTableInsertHinted  (0x5B7150 - 0x5B71E6)  -- the hinted-insert
+//  wrapper: derive the hint index from the cursor (the iterator range
+//  sanity checks fire only when the cursor is not a whole number of pairs
+//  past the array start, which never happens with an 8-byte element, so
+//  the hint is always 0 in practice), run RecordTableInsertAt, then write
+//  the out pair {the table's anchor slot, the (advanced) array start}.
+//  __userpurge in the original (the table in EAX; the out pair, the value,
+//  the hint and the cursor on the stack, retn 10h); a plain free function
+//  here.  [NOT byte-identical] placement-dependent.
+static DWORD *RecordTableInsertHinted(DWORD *table, DWORD *out, DWORD *value, DWORD *pos, DWORD cursor)
+{
+    DWORD begin = table[3];
+    DWORD hint;
+    if (((cursor - begin) & 0xFFFFFFF8) != 0)
+    {
+        if (begin > cursor)
+            F3InvalidParam();
+        if (pos != 0 && pos != (DWORD *)(DWORD)table[0])
+            F3InvalidParam();
+        hint = (DWORD)((int)(cursor - begin) >> 3);
+    }
+    else
+        hint = 0;
+
+    // sub_5B7150 forwards (value, a4, a5) -- the insert position sub_5B8150
+    // actually uses is a5 (the cursor); a4 (the table's +0x08 anchor) is dead.
+    RecordTableInsertAt(table, value, pos, (DWORD *)(DWORD)cursor);
+
+    begin = table[3];
+    if (begin > table[4])
+        F3InvalidParam();
+    DWORD pair[2];
+    pair[0] = table[0];                     // the anchor (the record block's +0x08 slot)
+    pair[1] = begin;
+    RecordTableAdvanceCursor(pair, (int)hint);
+    out[1] = pair[1];
+    out[0] = pair[0];
+    return out;
+}
+
+
+//  RecordTableOp  (0x5B6670 - 0x5B66E1)  -- the record-table helper:
+//  push the {handle, index} pair at `value` onto the record table living
+//  at the record block's +0x08 slot (the caller passes block + 8).  When
+//  the table has spare capacity the pair is appended inline (the handle
+//  AddRef'd through vtable slot 1) and the cursor advances by 8; when it
+//  is full the whole hinted-insert chain takes over.  The EAX result is
+//  the appended index on the inline path and the insert helper's out
+//  pointer on the growth path -- the caller (RecordCollectionOp) ignores
+//  it.  __userpurge in the original (the table in EDI, the pair on the
+//  stack, retn 4); a plain free function here.
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  RecordTableInsertHinted + the vtable slot-1 dispatch).
+static unsigned int RecordTableOp(DWORD *table, DWORD *value)
+{
+    DWORD *begin  = table + 3;                                 // +0x0C the array start
+    DWORD *capEnd = table + 5;                                 // +0x14 the capacity end
+    DWORD *cursor = table + 4;                                 // +0x10 the live cursor
+    unsigned int capSize = (*begin != 0) ? ((unsigned int)(*capEnd - *begin) >> 3) : 0;
+    unsigned int size = (unsigned int)(*cursor - *begin) >> 3;
+
+    if (size >= capSize)
+    {
+        if (*begin > *cursor)
+            F3InvalidParam();
+        DWORD out[2];                                          // the insert helper's out pair (unused)
+        return (DWORD)RecordTableInsertHinted(table, out, value, (DWORD *)(DWORD)table[0], *cursor);
+    }
+
+    unsigned int result = capSize;
+    if (*cursor != 0)
+    {
+        DWORD v = value[0];
+        *cursor = v;
+        if (v != 0)
+            ((int (WINAPI *)(void *))F3_VT((void *)v)[1])((void *)v);   // vt[1] (offset 4)
+        result = value[1];
+        cursor[1] = value[1];
+    }
+    *cursor = (DWORD)((int)*cursor + 8);
+    return result;
 }
 
 
@@ -1342,10 +2248,14 @@ static void *RecordTableOp(DWORD *block2, DWORD *outSlot)
 //  2-DWORD stack out-slot (+0x00 = the bank handle a2, stored before the
 //  slot-1 dispatch; +0x04 = the third argument a3, stored after), the
 //  record-table helper (RecordTableOp, sub_5B6670 -- edi = the block's +0x08
-//  slot, a deep dependency chain through sub_5B7150 / sub_5B8150 / sub_5B99E0, so
-//  it stays a remaining stub that leaves the out-slot untouched -- in this build
-//  the out-slot always holds the original bank handle), the vtable-slot-2
-//  (Release) dispatch on the surviving record handle, and returns 1.
+//  slot, which pushes the {bank, a3} pair onto the record block's pair vector
+//  at +0x0C..+0x14; implemented together with the whole sub_5B7150 / sub_5B8150
+//  / sub_5B9F20 / sub_5BB220 / ... leaf chain -- see the record-table
+//  pair-vector chain block above), the vtable-slot-2 (Release) dispatch on the
+//  surviving record handle, and returns 1.  RecordTableOp writes its own out
+//  pair into its own frame, so this function's out-slot still holds the
+//  original bank handle after the call: the slot-2 release below drops the
+//  caller's reference while the vector keeps its own AddRef'd one.
 //  __thiscall in the original (this in ECX, two stack args: a2 / a3, retn 8);
 //  declared object-first here.  [NOT byte-identical] placement-dependent (the
 //  E8 call to sub_5B6670 + the vtable slot-1 / slot-2 dispatches + the
@@ -1364,7 +2274,7 @@ static char RecordCollectionOp(DWORD *obj, int a2, int a3)
     v5[0] = (DWORD)a2;        // the bank handle -- stored BEFORE the slot-1 dispatch (this + 0x00)
     ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)a2)[1])((void *)(DWORD)a2);   // the bank's vtable slot 1
     v5[1] = (DWORD)a3;        // the third arg -- stored AFTER the slot-1 dispatch (this + 0x04)
-    RecordTableOp(obj + 2, v5);   // sub_5B6670 [remaining stub]
+    RecordTableOp(obj + 2, (DWORD *)v5);   // 0x5B6670 -- the table's +0x0C..+0x14 vector
     if (v5[0] != 0)
         ((void (WINAPI *)(void *))F3_VT((void *)(DWORD)v5[0])[2])((void *)(DWORD)v5[0]);   // the slot-2 (Release)
     return 1;
@@ -1788,8 +2698,38 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  GetVfsArchiveCollection / VfsEntryLoad / LookupBnk / RecordAllocBlock /
 //  RecordCollectionOp / GetArchiveSlot / RecordArrayWalk + the vtable dispatches
 //  + the __security_cookie prologue of the callee).
-static char SpeechCallback(void *this_, int a2, int a3)
+//  CALLING CONVENTION (crash #39): this is invoked through FileSubsysInvokeCallback's
+//  `char (__thiscall *)(void *, int, int)` slot, so the FIRST parameter must
+//  arrive in ECX -- the walk's tag word -- with a2 / a3 as the two stack words
+//  (the locked collection entry, then the data word) and the callee cleaning 8.
+//  Declared as a plain function it read its first parameter off the stack instead,
+//  shifting every parameter by one (this_ got the entry, a2 got the data word, a3
+//  a stale slot) and leaving the two pushed words uncleaned.  VS2008 rejects
+//  __thiscall on a free function ("error C3865: '__thiscall' : can only be used
+//  on native member functions"), so the callback body lives on F3SpeechCallbackObj:
+//  a base-less class, whose member-function pointer converts to that
+//  function-pointer type, putting the tag word in ECX as `this`.
+typedef char (__thiscall *F3SpeechCallbackFn)(void *, int, int);
+
+struct F3SpeechCallbackObj
 {
+    char Run(int a2, int a3);
+};
+
+//  MSVC 2008 will not C-style-cast a member-function pointer straight to a
+//  function pointer (error C2440), so the conversion goes through a union -- the
+//  base-less class's member-function pointer is already just the code address.
+typedef char (F3SpeechCallbackObj::*F3SpeechCallbackMemFn)(int, int);
+
+union F3SpeechCallbackCast
+{
+    F3SpeechCallbackFn    fn;
+    F3SpeechCallbackMemFn mem;
+};
+
+char F3SpeechCallbackObj::Run(int a2, int a3)
+{
+    void *this_ = (void *)this;                     // the walk's tag word (ECX)
     (void)a3;
 
     F3WString ws;                                   // the wide string (headers + textures)
@@ -1970,11 +2910,18 @@ static void FileSubsysInvokeCallback(void *fs, int tag, char (__thiscall *callba
 //  discards it).  [NOT byte-identical] placement-dependent (the E8 calls
 //  to GetFileSubsystem / the collection walk + the __security_cookie
 //  prologue of the callee).
+static F3SpeechCallbackFn F3SpeechCbRun(void)
+{
+    F3SpeechCallbackCast c;
+    c.mem = &F3SpeechCallbackObj::Run;
+    return c.fn;
+}
+
 static int RegisterSpeechCallback(void)
 {
     void *fs = GetFileSubsystem(0);           // sub_1801C20
     FileSubsysInvokeCallback(fs, (int)GetDword1DC27D4(),
-                            (char (__thiscall *)(void *, int, int))SpeechCallback,
+                            F3SpeechCbRun(),
                             (int)GetDword1DC27D4());
     return 0;
 }
@@ -2308,21 +3255,22 @@ static F3SharedBuffer **NormalizeSpeechPath(F3SharedBuffer **a1,
 }
 
 
-//  sub_616660  (0x616660 - 0x616699)  -- the speech-bank mount error report:
-//  builds the "Lua DLC startup script has an error in it" slot, dispatches the
-//  Lua-module error report (Sub6281C0 -- the deep Lua VM chain:
-//  KoreFormatValue / KoreValueEq / KoreHashTableInsert / sub_18AFB90 /
-//  sub_604CF0) and releases the slot.  The report itself (Sub6281C0) is a
-//  documented [remaining stub] -- the deep VM-internal chain it dispatches is
-//  out of scope for this build (it returns 0 and no report is emitted).
-//  Returns ReleaseSharedSlot's result.  [NOT byte-identical]
-//  placement-dependent (the E8 calls to SetSharedSlot / Sub6281C0 /
-//  ReleaseSharedSlot + the __security_cookie prologue).
+//  SpeechBankMountReportError  (0x616660 - 0x61669A)  -- the speech-bank
+//  mount error report: builds the "Lua DLC startup script has an error in
+//  it" slot, dispatches the shared Lua-module script error report
+//  (ReportLuaScriptError, sub_6281C0 -- engine/luavm.cpp: the value-depth
+//  snapshot, the "@"-prefixed chunk-name build over the 0x1DBE290
+//  script-directory slot + the path slot, the Sub604CF0 run/format leaf
+//  [remaining stub], the KoreFormatValue / KoreHashTableInsert dispatches
+//  and the sub_407440 depth restore) and releases the slot.  The report's
+//  own result is discarded; the function returns ReleaseSharedSlot's result.
+//  [NOT byte-identical] placement-dependent (the E8 calls to SetSharedSlot /
+//  ReportLuaScriptError / ReleaseSharedSlot + the __security_cookie prologue).
 static long SpeechBankMountReportError(size_t Size, int a2, int a3, F3SharedBuffer **a4)
 {
     F3SharedBuffer *msg = 0;   // var_4
     SetSharedSlot(&msg, "Lua DLC startup script has an error in it", -1);
-    Sub6281C0(Size, a2, a3, a4, &msg);
+    ReportLuaScriptError((int)Size, a2, a3, a4, &msg);
     return ReleaseSharedSlot(&msg);
 }
 
@@ -2576,19 +3524,407 @@ static void *CSourceComponentTablesInit(void *obj)
 }
 
 
+// =============================================================
+//  NSupport::Containers::Flexible teardown family -- the audio tables
+//
+//  The 180-byte audio-tables block (CSourceComponentTablesInit, 0x149AAF0)
+//  embeds eleven NSupport::Containers::Flexible containers directly plus one
+//  inside each of the two component-table sub-objects (+0x18 source /
+//  +0x2C effect), twenty-two in all.  Every container is a 12-byte
+//  { void *data (+0x00); DWORD capacity (+0x04); DWORD size (+0x08) } vector,
+//  and the teardown runs each one through the same pair of template
+//  instantiations:
+//
+//    * the "_CManipulateDestroyer" step (the sub_14A0370 / sub_14A1070 /
+//      sub_14A10D0 / ... family) hands the container's buffer over to a
+//      zeroed 16-byte stack destroyer -- FlexibleVectorMoveInto below;
+//    * the "_CAutoDeleteDestroyer" step (the sub_14A2E10 / sub_14A2EF0 /
+//      sub_14A2F70 / ... family) compacts the destroyer's element array
+//      (dropping the null slots), destroys every remaining element and frees
+//      the buffer -- FlexibleDestroyerDestroy below.
+//
+//  All twenty-two instantiations have identical bodies; only the
+//  element-destroy step and the two vftable role stamps differ per container,
+//  so the family is modelled here as one generic pair of helpers plus the
+//  per-container row table g_FlexibleAudioTableSlots.  The grow / append
+//  leaves they call (the sub_149C4E0 / sub_149D330 / ... reserve family and
+//  the sub_149D3B0 / sub_149DE70 / ... append family) are likewise identical
+//  instantiations, collapsed into FlexibleVectorReserve /
+//  FlexibleVectorAppendInto.
+// =============================================================
+
+typedef struct F3FlexibleVector
+{
+    void *data;        // +0x00 the element array
+    DWORD capacity;    // +0x04 the allocated element count
+    DWORD size;        // +0x08 the live element count
+} F3FlexibleVector;
+
+// The 16-byte stack destroyer: the role vftable stamp plus the vector payload
+// the Manipulate step swaps into.  The Manipulate step is handed the payload
+// by address-of-payload-data (the original pushes &var_C, i.e. the three
+// trailing words), which is why the call below passes (F3FlexibleVector *)
+// &destroyer.data.
+typedef struct F3FlexibleDestroyer
+{
+    void *vftable;     // +0x00 the role stamp (auto-delete / manipulate)
+    void *data;        // +0x04
+    DWORD capacity;    // +0x08
+    DWORD size;        // +0x0C
+} F3FlexibleDestroyer;
+
+// The per-container element-destroy kinds (the _CAutoDeleteDestroyer body).
+enum
+{
+    F3_FLEX_ELEMENT_FREE = 0,           // LHFree(e) -- no null test
+    F3_FLEX_ELEMENT_FREE_NULLCHECK,     // if (e) LHFree(e)
+    F3_FLEX_ELEMENT_RELEASE_SLOT,       // if (e) { ReleaseSharedSlot(e); LHFree(e); }
+    F3_FLEX_ELEMENT_RELEASE_SLOT_4,     // if (e) { ReleaseSharedSlot(e + 4); LHFree(e); }
+    F3_FLEX_ELEMENT_RELEASE_SLOT_PAIR,  // CDocumentTrigger: e + 0x14 then e + 0x10
+    F3_FLEX_ELEMENT_RELEASE_SUBOBJECT,  // CDocumentEnvironmentalZone: the +0x3C sub-object
+    F3_FLEX_ELEMENT_VT0_RELEASE         // the source / effect table rows: vt[0](e, 1)
+};
+
+// One row per container of the 180-byte block, in CDocumentTablesDtor's own
+// teardown order -- note the original runs the +0x98 source->effect link pair
+// *before* the +0x80 / +0x8C export pairs, and that the two export containers
+// share one pair of instantiations.
+typedef struct F3FlexibleAudioTableSlot
+{
+    int   offset;              // the vector's offset inside the block
+    DWORD manipulateVftable;   // _CManipulateDestroyer<...>::`vftable'
+    DWORD autoDeleteVftable;   // _CAutoDeleteDestroyer<...>::`vftable'
+    int   elementKind;
+} F3FlexibleAudioTableSlot;
+
+static const F3FlexibleAudioTableSlot g_FlexibleAudioTableSlots[] =
+{
+    { 0x00, 0x01B71C18, 0x01B71F0C, F3_FLEX_ELEMENT_RELEASE_SLOT_PAIR }, // CDocumentTrigger
+    { 0x0C, 0x01B71C20, 0x01B71F14, F3_FLEX_ELEMENT_RELEASE_SLOT },      // CDocumentBank
+    { 0x40, 0x01B71B90, 0x01B71DE0, F3_FLEX_ELEMENT_FREE },              // CSourceToSourceComponentEntry
+    { 0x4C, 0x01B71BA0, 0x01B71DE8, F3_FLEX_ELEMENT_FREE },              // CEffectToEffectComponentEntry
+    { 0x5C, 0x01B71C28, 0x01B71F1C, F3_FLEX_ELEMENT_FREE_NULLCHECK },    // CDocumentEnvelope
+    { 0x68, 0x01B71C30, 0x01B71F24, F3_FLEX_ELEMENT_RELEASE_SLOT_4 },    // CDocumentFader
+    { 0x74, 0x01B71C38, 0x01B71F4C, F3_FLEX_ELEMENT_RELEASE_SUBOBJECT }, // CDocumentEnvironmentalZone
+    { 0x98, 0x01B71C40, 0x01B71F2C, F3_FLEX_ELEMENT_FREE },              // CDocumentSourceToEffectLink
+    { 0x80, 0x01B71C48, 0x01B71F34, F3_FLEX_ELEMENT_FREE },              // CDocumentExport
+    { 0x8C, 0x01B71C48, 0x01B71F34, F3_FLEX_ELEMENT_FREE },              // CDocumentExport (second)
+    { 0xA4, 0x01B71C50, 0x01B71F3C, F3_FLEX_ELEMENT_RELEASE_SLOT }       // CDocumentVariable
+};
+
+//  FlexibleVectorReserve  (the sub_149C4E0 / sub_149CC50 / sub_149D330 /
+//  sub_149D3B0 / ... reserve family, e.g. 0x149D340 - 0x149D3B1) -- grow the
+//  container's element array (thiscall + retn 4: the count is a stack arg).
+//  When the requested count exceeds the capacity: allocate 4 * count bytes
+//  (the original's mul/seto idiom passes ~0 on a >> 30 overflow), copy the
+//  live elements over when the old capacity was non-zero, free the old array
+//  and re-point the vector.  The size word is never touched.
+//  [NOT byte-identical] placement-dependent (the relative LHAlloc / LHFree /
+//  _memcpy_s calls).
+static void FlexibleVectorReserve(F3FlexibleVector *vec, DWORD want)
+{
+    if (vec->capacity < want)
+    {
+        void *fresh = LHAlloc(((want >> 30) != 0) ? 0xFFFFFFFFu : (4u * want));
+        if (vec->capacity != 0)
+        {
+            if (vec->size != 0)
+                memcpy_s(fresh, 4u * want, vec->data, 4u * vec->size);
+            LHFree(vec->data);
+            vec->data = 0;
+            vec->capacity = 0;
+        }
+        vec->data = fresh;
+        vec->capacity = want;
+    }
+}
+
+//  FlexibleVectorAppendInto  (the sub_149DA50 / sub_149DAE0 / sub_149DE70 /
+//  ... append family, e.g. 0x149DE80 - 0x149DEDA) -- append `src`'s elements
+//  onto `dst` (thiscall + retn 4).  A no-op on an empty source; otherwise it
+//  grows `dst` through the original's underflow-guarded "grow by at least the
+//  live count" idiom and memcpy_s the block over, then advances dst's size.
+//  [NOT byte-identical] placement-dependent (the relative calls above).
+static void FlexibleVectorAppendInto(F3FlexibleVector *dst, F3FlexibleVector *src)
+{
+    DWORD count = src->size;
+    if (count != 0)
+    {
+        DWORD size = dst->size;
+        if (dst->capacity - size < count)
+        {
+            DWORD grow = size - dst->capacity + count;   // wraps, as in the original
+            if (grow < size)                             // the original's cmovb
+                grow = size;
+            FlexibleVectorReserve(dst, size + grow);
+        }
+        memcpy_s((char *)dst->data + 4u * dst->size, 4u * src->size,
+                 src->data, 4u * src->size);
+        dst->size += src->size;
+    }
+}
+
+//  FlexibleVectorMoveInto  (the _CManipulateDestroyer step; the sub_14A0370 /
+//  sub_14A08F0 / sub_14A0950 / sub_14A1070 / sub_14A10D0 / sub_14A1130 /
+//  sub_14A1190 / sub_14A11F0 / sub_14A1250 / sub_14A12B0 / sub_14A1310
+//  family, e.g. 0x14A1080 - 0x14A10DB) -- concat `dst` and `src` keeping the
+//  larger buffer (thiscall + retn 4).  Self is a no-op; when dst's capacity is
+//  the larger of the two the three words are swapped so the buffer ends up in
+//  `src`, and only then does the (now non-empty) dst tail get reserved /
+//  appended into src and its size dropped.  With the zeroed destroyer the
+//  callers always pass, the swap is what runs and the container ends up empty.
+//  [NOT byte-identical] placement-dependent (the relative calls above).
+static void FlexibleVectorMoveInto(F3FlexibleVector *dst, F3FlexibleVector *src)
+{
+    if (src == dst)
+        return;
+    if (dst->capacity > src->capacity)
+    {
+        void *data = dst->data;
+        DWORD capacity = dst->capacity;
+        DWORD size = dst->size;
+        dst->data = src->data;
+        dst->capacity = src->capacity;
+        dst->size = src->size;
+        src->data = data;
+        src->capacity = capacity;
+        src->size = size;
+    }
+    if (dst->size != 0)
+    {
+        DWORD total = src->size + dst->size;
+        FlexibleVectorReserve(src, total);
+        FlexibleVectorAppendInto(src, dst);
+        dst->size = 0;
+    }
+}
+
+//  FlexibleVectorReleaseBuffer -- the trailing per-container free of the block
+//  destructor (the 0x149ADF1 / 0x149AE06 / ... sites): LHFree the data word and
+//  clear both the data (+0x00) and size (+0x08) words, all inside the null test
+//  (the capacity word is deliberately kept).  Dead in practice -- the Manipulate
+//  step above has already stolen every non-empty buffer -- but kept faithful.
+static void FlexibleVectorReleaseBuffer(F3FlexibleVector *vec)
+{
+    if (vec->data != 0)
+    {
+        LHFree(vec->data);
+        vec->data = 0;
+        vec->size = 0;
+    }
+}
+
+//  FlexibleDestroyerElement -- one element-destroy step of the
+//  _CAutoDeleteDestroyer family (see the F3_FLEX_ELEMENT_* kinds).
+static void FlexibleDestroyerElement(int kind, void *element)
+{
+    switch (kind)
+    {
+    case F3_FLEX_ELEMENT_FREE:
+        LHFree(element);
+        break;
+    case F3_FLEX_ELEMENT_FREE_NULLCHECK:
+        if (element != 0)
+            LHFree(element);
+        break;
+    case F3_FLEX_ELEMENT_RELEASE_SLOT:
+        if (element != 0)
+        {
+            ReleaseSharedSlot((F3SharedBuffer **)element);
+            LHFree(element);
+        }
+        break;
+    case F3_FLEX_ELEMENT_RELEASE_SLOT_4:
+        if (element != 0)
+        {
+            ReleaseSharedSlot((F3SharedBuffer **)((char *)element + 4));
+            LHFree(element);
+        }
+        break;
+    case F3_FLEX_ELEMENT_RELEASE_SLOT_PAIR:
+        if (element != 0)
+        {
+            ReleaseSharedSlot((F3SharedBuffer **)((char *)element + 0x14));
+            ReleaseSharedSlot((F3SharedBuffer **)((char *)element + 0x10));
+            LHFree(element);
+        }
+        break;
+    case F3_FLEX_ELEMENT_RELEASE_SUBOBJECT:
+        if (element != 0)
+        {
+            char *e = (char *)element;
+            void *sub = *(void **)(e + 0x3C);
+            if (sub != 0)
+                ((void (__thiscall *)(void *))F3_VT(sub)[1])(sub);
+            *(void **)(e + 0x3C) = 0;
+            *(void **)(e + 0x38) = 0;
+            LHFree(element);
+        }
+        break;
+    default:   // F3_FLEX_ELEMENT_VT0_RELEASE
+        if (element != 0)
+            ((void (WINAPI *)(void *, int))F3_VT(element)[0])(element, 1);
+        break;
+    }
+}
+
+//  FlexibleDestroyerDestroy  (the _CAutoDeleteDestroyer step; the sub_14A2C70 /
+//  sub_14A2D40 / sub_14A2E10 / sub_14A2EF0 / sub_14A2F70 / sub_14A2FF0 /
+//  sub_14A30C0 / sub_14A3190 / sub_14A32C0 / sub_14A3390 / sub_14A3460 /
+//  sub_14A6320 family, e.g. 0x14A2E20 - 0x14A2EA8) -- run the destroyer: stamp
+//  the auto-delete role, compact the element array over the null slots, destroy
+//  what is left, then reset the stamp to the manipulate role, drop the size and
+//  free the buffer.  [NOT byte-identical] placement-dependent (the table-driven
+//  element dispatch + the relative calls above).
+static void FlexibleDestroyerDestroy(F3FlexibleDestroyer *destroyer,
+                                     DWORD autoDeleteVftable,
+                                     DWORD manipulateVftable,
+                                     int elementKind)
+{
+    void **slots = (void **)destroyer->data;
+    DWORD read = 0;
+    DWORD write = 0;
+
+    destroyer->vftable = (void *)autoDeleteVftable;
+    while (read < destroyer->size)
+    {
+        void *element = slots[read];
+        if (element != 0)
+            slots[write++] = element;
+        ++read;
+    }
+    destroyer->size = write;
+
+    for (read = 0; read < destroyer->size; ++read)
+        FlexibleDestroyerElement(elementKind, slots[read]);
+
+    destroyer->vftable = (void *)manipulateVftable;
+    destroyer->size = 0;
+    if (destroyer->data != 0)
+    {
+        LHFree(destroyer->data);
+        destroyer->data = 0;
+        destroyer->size = 0;
+    }
+}
+
+//  ITablesVftableReset  (0x146DDB0 - 0x146DDB7) -- the shared 7-byte tail both
+//  component-table destructors jump into: reinstall the NLHAudio::NFramework::
+//  ITables vftable (0x1B6FC08) over the object.  Reached only through the two
+//  destructors below (the sole two xrefs in the image).
+//  [NOT byte-identical] trivial body; the original's tail `jmp` is a plain call
+//  here.
+static void ITablesVftableReset(void *obj)
+{
+    ((DWORD *)obj)[0] = 0x01B6FC08;   // &NLHAudio::NFramework::ITables::`vftable'
+}
+
+//  CSourceComponentTablesDtor  (sub_1_149AA00, 0x149AA10 - 0x149AA75) -- the
+//  ~CSourceComponentTables (thiscall): reinstall the CSourceComponentTables
+//  vftable (0x1B71E48), run the +0x04 table-name vector through the
+//  Manipulate / AutoDelete pair (the CSourceTable / CCharString instantiations
+//  0x14A0900 / 0x14A2C80 -- each row is released through its vt[0](row, 1)
+//  deleting-dtor slot), free the vector's buffer, then tail-jump into
+//  ITablesVftableReset.  Returns the object.
+//  [NOT byte-identical] placement-dependent (the flexible-family calls above +
+//  the vftable high-VA refs).
+static void *CSourceComponentTablesDtor(void *obj)
+{
+    F3FlexibleVector *vec = (F3FlexibleVector *)((char *)obj + 4);
+    F3FlexibleDestroyer destroyer;
+
+    ((DWORD *)obj)[0] = 0x01B71E48;   // &CSourceComponentTables::`vftable'
+    destroyer.vftable = (void *)0x01B71BC8;   // _CManipulateDestroyer<CSourceTable, CCharString>
+    destroyer.data = 0;
+    destroyer.capacity = 0;
+    destroyer.size = 0;
+    FlexibleVectorMoveInto(vec, (F3FlexibleVector *)&destroyer.data);
+    destroyer.vftable = (void *)0x01B71EFC;   // _CAutoDeleteDestroyer<CSourceTable, CCharString>
+    FlexibleDestroyerDestroy(&destroyer, 0x01B71EFC, 0x01B71BC8,
+                             F3_FLEX_ELEMENT_VT0_RELEASE);
+    FlexibleVectorReleaseBuffer(vec);
+    ITablesVftableReset(obj);
+    return obj;
+}
+
+//  CEffectComponentTablesDtor  (sub_1_149AA70, 0x149AA80 - 0x149AAE5) -- the
+//  ~CEffectComponentTables: the same shape as CSourceComponentTablesDtor over
+//  the CEffectTable / CCharString instantiations (0x14A0960 / 0x14A2D50) and
+//  the CEffectComponentTables vftable (0x1B71E58).
+//  [NOT byte-identical] placement-dependent (as above).
+static void *CEffectComponentTablesDtor(void *obj)
+{
+    F3FlexibleVector *vec = (F3FlexibleVector *)((char *)obj + 4);
+    F3FlexibleDestroyer destroyer;
+
+    ((DWORD *)obj)[0] = 0x01B71E58;   // &CEffectComponentTables::`vftable'
+    destroyer.vftable = (void *)0x01B71BD0;   // _CManipulateDestroyer<CEffectTable, CCharString>
+    destroyer.data = 0;
+    destroyer.capacity = 0;
+    destroyer.size = 0;
+    FlexibleVectorMoveInto(vec, (F3FlexibleVector *)&destroyer.data);
+    destroyer.vftable = (void *)0x01B71F04;   // _CAutoDeleteDestroyer<CEffectTable, CCharString>
+    FlexibleDestroyerDestroy(&destroyer, 0x01B71F04, 0x01B71BD0,
+                             F3_FLEX_ELEMENT_VT0_RELEASE);
+    FlexibleVectorReleaseBuffer(vec);
+    ITablesVftableReset(obj);
+    return obj;
+}
+
+
 //  CDocumentTablesDtor  (sub_1_149ABA0, 0x149ABB0 - 0x149AF03) -- the 180-byte
-//  audio-tables block destructor: the ~24 Flexible-container teardown pairs
-//  (the sub_14A0950 .. sub_14A6320 family: each container's destroy walk plus
-//  its _CAutoDeleteDestroyer / _CManipulateDestroyer release), the nine
-//  embedded-buffer frees (the +0x00 / +0x10..+0x29 pointer triplets), the
-//  sub_149AA70 (this + 0x2C) effect-tables teardown and the sub_149AA00
-//  (this + 0x18) source-tables teardown.  [STUB] -- out of scope here: the
-//  block this build creates is only ever zero-initialised
-//  (CSourceComponentTablesInit) plus the +0x58 owner word, so every container
-//  and embedded buffer is empty and the whole teardown is a no-op.
+//  audio-tables block destructor (thiscall, plain retn): the eleven
+//  Flexible-container teardown pairs (the _CManipulateDestroyer / _CAutoDelete-
+//  Destroyer family -- see g_FlexibleAudioTableSlots and FlexibleVectorMoveInto
+//  / FlexibleDestroyerDestroy above), then the nine embedded-buffer frees
+//  (+0xA4, +0x98, +0x8C, +0x80, +0x74, +0x68, +0x5C, +0x4C, +0x40 -- the +0x58
+//  owner word is not owned and is never touched), then the +0x2C effect-tables
+//  teardown (CEffectComponentTablesDtor, 0x149AA80) and the +0x18 source-tables
+//  teardown (CSourceComponentTablesDtor, 0x149AA10), and finally the +0x0C and
+//  +0x00 container buffers.  No return value.
+//  [NOT byte-identical] placement-dependent (the table-driven dispatch replaces
+//  the original's 34 relative E8 calls and the high-VA vftable / vtable refs).
+//  In this build the block is only ever zero-initialised
+//  (CSourceComponentTablesInit) plus the +0x58 owner word -- the serialisation
+//  loader (LoadAudioObjectFromDocument) parses nothing yet (its tag tokenizer
+//  and section readers remain [STUB]s) -- so every container and embedded
+//  buffer is empty and the whole teardown reduces to the two component-table
+//  vftable resets.
 static void CDocumentTablesDtor(void *obj)
 {
-    (void)obj;
+    char *block = (char *)obj;
+    unsigned int i;
+
+    for (i = 0; i < (sizeof(g_FlexibleAudioTableSlots) / sizeof(g_FlexibleAudioTableSlots[0])); ++i)
+    {
+        const F3FlexibleAudioTableSlot *slot = &g_FlexibleAudioTableSlots[i];
+        F3FlexibleDestroyer destroyer;
+
+        destroyer.vftable = (void *)slot->manipulateVftable;
+        destroyer.data = 0;
+        destroyer.capacity = 0;
+        destroyer.size = 0;
+        FlexibleVectorMoveInto((F3FlexibleVector *)(block + slot->offset),
+                               (F3FlexibleVector *)&destroyer.data);
+        FlexibleDestroyerDestroy(&destroyer, slot->autoDeleteVftable,
+                                 slot->manipulateVftable, slot->elementKind);
+    }
+
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0xA4));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x98));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x8C));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x80));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x74));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x68));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x5C));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x4C));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x40));
+
+    CEffectComponentTablesDtor(block + 0x2C);
+    CSourceComponentTablesDtor(block + 0x18);
+
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x0C));
+    FlexibleVectorReleaseBuffer((F3FlexibleVector *)(block + 0x00));
 }
 
 
@@ -2645,20 +3981,2251 @@ static void *CDocumentDtor(void *obj)
 }
 
 
-//  LoadAudioObjectFromDocument  (sub_1_145F0F0, 0x145F100 - 0x145F290) -- the
-//  AudioObject loader over a document's source file: the sub_1471C20 file-type
-//  probe (the "<?xml" header sniff vs the binary "############" magic vs the
-//  nested-entry recursion), the 72-byte LHVFS::CBasicStream over the source
-//  (NewBasicStream, the 0x10000 width), then the NSupport::Serialisation
-//  CReadXMLLogic / CReadBinaryLogic parse of the "AudioObject" element into
-//  the document.  [STUB] -- out of scope here: the whole serialisation-logic
-//  family (sub_1471C20 / sub_14713C0 / sub_1471580 / sub_1471A90 /
-//  sub_1471B30 / sub_18A9360 / sub_14721A0 / sub_1463CC0) is unimplemented, so
-//  no AudioObject is ever parsed in this build and the loader reports failure.
-static char LoadAudioObjectFromDocument(void *doc, void *file, void *a3)
+// =============================================================
+//  NSupport::Serialisation -- the LoadAudioObjectFromDocument family
+//
+//  Everything the audio-document loader needs: the file-type probe
+//  (ProbeAudioFileFormat, sub_1471C20), the CReadXMLLogic / CReadBinaryLogic
+//  parser logics (ctors / dtors + the vtable thunks), the intrusive runtime-
+//  object map family (sub_150B9A0 .. sub_150C6E0), the CTagCreator tag-tree
+//  accessors + the tag tokenizer entry, the CDocument section chain
+//  (sub_149B750 / sub_146DE10 / sub_145EE60), the nested-entry zlib copy
+//  (LHCompression::CZlibCompressor, sub_18A4xxx / sub_189xxxx) and the
+//  serialisation error-reporting CCharString helpers (sub_1463xxx).
+//
+//  Left as documented [STUB]s per the project's stub-leaf pattern: the four
+//  tag-tokenizer internals (sub_150CC00 / sub_150CBB0 / sub_150C960 /
+//  sub_150CC80), the 541-byte deletion rebalance sub_150C230, the eleven big
+//  section readers + the five final checks behind sub_149B750, and the
+//  4774-byte deflate core sub_189DB70.  The tag tree is therefore never
+//  built and the XML parse chain reports failure -- exactly the dead-path
+//  behaviour of the original in this build.
+// =============================================================
+
+//  SerialisationTopBitIndex / SerialisationEnsureBufferCapacity /
+//  SerialisationSlotFormat -- local static copies of the file-static helpers
+//  in engine/gamemain_sharedslot.cpp (sub_4040C0 / sub_403DB0) and
+//  engine/gamemain_package.cpp (sub_1A01670): the error formatting and
+//  SlotAppendChar need them and the originals are not exposed.
+static int SerialisationTopBitIndex(unsigned int x)
 {
-    (void)doc; (void)file; (void)a3;
-    return 0;   // the serialisation-logic chain below never parses anything
+    if (x == 0)
+        return -1;
+    if (x >= 0x80000000u)
+        return 31;
+    int r = 0;
+    while (x >= 2) { x >>= 1; ++r; }
+    return r;
+}
+
+static void SerialisationEnsureBufferCapacity(F3SharedBuffer *blk, unsigned int needed)
+{
+    unsigned int aligned = (needed + 4) & 0xFFFFFFFCu;
+    unsigned int cap     = blk->capacity;
+    if (aligned <= (cap & 0x7FFFFFFFu))
+        return;
+    unsigned int newsz;
+    if ((cap & 0x80000000u) == 0)
+        newsz = aligned;
+    else if (aligned == 0)
+        newsz = 0;
+    else
+    {
+        unsigned int v = aligned * 2u - 1u;
+        newsz = 1u << SerialisationTopBitIndex(v);
+    }
+    char *newdata = (char *)LHAlloc(newsz);
+    unsigned int len  = blk->length;
+    unsigned int tail = len + 1;
+    unsigned int pad  = ((len + 4) & 0xFFFFFFFCu) - tail;
+    if (pad)
+        memset(newdata + tail, 0, pad);
+    memcpy(newdata, blk->data, len);
+    newdata[len] = 0;
+    if (blk->data != 0)
+    {
+        LHFree(blk->data);
+        blk->data = 0;
+    }
+    blk->data = newdata;
+    blk->capacity = (cap & 0x80000000u) | (newsz & 0x7FFFFFFFu);
+}
+
+static F3SharedBuffer **SerialisationSlotFormat(F3SharedBuffer **out, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int flen = (int)strlen(fmt);
+    unsigned char *raw = (unsigned char *)malloc((unsigned)(flen + 1032));
+    if (raw != 0)
+    {
+        *(DWORD *)raw = 56797;
+        char *buf = (char *)(raw + 2);
+        int written = vsprintf_s(buf, (unsigned)(flen + 1024), fmt, ap);
+        if (written <= flen + 1024)
+        {
+            F3SharedBuffer *nb = 0;
+            if (buf != 0 && *buf != 0)
+            {
+                nb = (F3SharedBuffer *)LHAlloc(16);
+                if (nb != 0)
+                {
+                    nb->data = 0;
+                    nb->length = 0;
+                    nb->capacity = 0;
+                    unsigned int len = 0;
+                    while (buf[len] != 0)
+                        len++;
+                    SharedBufferAssign(nb, buf, len);
+                    nb->refcount = 1;
+                }
+            }
+            if (*out != 0)
+            {
+                if (InterlockedDecrement(&(*out)->refcount) <= 0)
+                    SharedBufferFree(*out);
+                *out = 0;
+            }
+            if (nb != 0)
+                *out = nb;
+        }
+        if (*(DWORD *)raw == 56797)
+            free(raw);
+    }
+    va_end(ap);
+    return out;
+}
+
+//  The serialisation XML text buffer (0x1DDC938 {data, capacity} + the
+//  0x1DDC940 init flag): CReadXMLLogicCtor reads every XML document through
+//  this growable global buffer and registers the atexit free (sub_1AD1F30).
+static DWORD g_SerialisationXmlBuffer[3];
+
+//  The LinkSources gate word (0x1DDCD38) read by CDocumentReadSections' final
+//  check block; nothing in this build ever sets it.
+static DWORD g_SerialisationLinkFlag;
+
+//  The 16-byte "############" hash token (0x1D6DFD4): the binary-format magic
+//  the probe / logic ctors compare against and ReadVersionToken's binary
+//  store target.  Mutable in the original (.data) -- WordQuadStoreSwap and
+//  the binary read chain overwrite it.
+static DWORD g_SerialisationHashToken[4] =
+    { 0x23232323, 0x23232323, 0x23232323, 0 };
+
+static void SerialisationBufferAtexit(void)
+{
+    if (g_SerialisationXmlBuffer[0] != 0)
+    {
+        LHFree((void *)g_SerialisationXmlBuffer[0]);
+        g_SerialisationXmlBuffer[0] = 0;
+    }
+}
+
+//  nullsub_125 (0x150BCE0) -- the no-op the parser family calls on a map
+//  node's parent word before releasing an entry.
+static void SerialisationNodeNoop(void *obj)
+{
+    (void)obj;
+}
+
+//  ClearNodeWords  (0x150C560) -- local static copy of the file-static helper
+//  in engine/gamemain_audio.cpp: zero words 0, 1, 2 and 4 of a map node.
+static void SerialisationClearNodeWords(void *obj)
+{
+    DWORD *p = (DWORD *)obj;
+    p[0] = 0; p[1] = 0; p[2] = 0; p[4] = 0;
+}
+
+//  CCharStringAssignAnsi  (sub_1_1463CC0, 0x1463CD0 - 0x1463CE3) -- assign
+//  (src) into the CCharString's slot (obj+4) and return obj (thiscall).
+static void *CCharStringAssignAnsi(void *obj, const char *src)
+{
+    SetSaveGamePath((F3SharedBuffer **)((char *)obj + 4), src);
+    return obj;
+}
+
+//  ErrorAppendSlot / ErrorAppendAnsi / ErrorAppendUint  (sub_1_1463E70 /
+//  sub_1_1463E90 / sub_1_1463ED0, 0x1463E80 / 0x1463EA0 / 0x1463EE0) -- the
+//  serialisation error-object appenders (all thiscall + retn 4 over the
+//  CCharString error object whose slot is at +4).  Each appends and returns
+//  the object so the callers chain them.
+static void *ErrorAppendSlot(void *obj, F3SharedBuffer **src)
+{
+    SharedSlotAppendSlot((F3SharedBuffer **)((char *)obj + 4), src);
+    return obj;
+}
+
+static void *ErrorAppendAnsi(void *obj, const char *src)
+{
+    AppendSharedSlot((F3SharedBuffer **)((char *)obj + 4), src);
+    return obj;
+}
+
+static void *ErrorAppendUint(void *obj, unsigned int value)
+{
+    F3SharedBuffer *tmpVar = 0;
+    F3SharedBuffer **tmp = InitSharedSlot(&tmpVar);
+    SerialisationSlotFormat(tmp, "%u", value);
+    SharedSlotAppendSlot((F3SharedBuffer **)((char *)obj + 4), tmp);
+    ReleaseSharedSlot(tmp);
+    return obj;
+}
+
+//  SerialisationBufferReserve  (sub_1_1472B40, 0x1472B50 - 0x1472C0F) -- the
+//  {data, capacity} descriptor grow (thiscall + retn 4): when the requested
+//  capacity differs from the stored one, reallocate (byte-by-byte copy of
+//  min(old, new)), free the old buffer and store the new pair.  No null check
+//  on the LHAlloc result, exactly as the original.
+static void *SerialisationBufferReserve(void *desc, unsigned int capacity)
+{
+    DWORD *d = (DWORD *)desc;
+    if (d[1] == capacity)
+        return desc;
+    if (capacity == 0)
+    {
+        if (d[0] != 0)
+            LHFree((void *)d[0]);
+        d[0] = 0;
+        d[1] = 0;
+        return desc;
+    }
+    char *fresh = (char *)LHAlloc(capacity);
+    unsigned int keep = d[1];
+    if (keep > capacity)
+        keep = capacity;
+    char *old = (char *)d[0];
+    for (unsigned int i = 0; i < keep; ++i)
+        fresh[i] = old[i];
+    if (old != 0)
+        LHFree(old);
+    d[0] = (DWORD)fresh;
+    d[1] = capacity;
+    return desc;
+}
+
+//  BufferAllocSet  (sub_1_1472AE0, 0x1472AF0 - 0x1472B13) -- the descriptor
+//  alloc (thiscall + retn 4): LHAlloc(size), store the pointer and the size
+//  as the capacity, no free of any previous buffer.
+static void *BufferAllocSet(void *desc, unsigned int size)
+{
+    DWORD *d = (DWORD *)desc;
+    d[1] = size;
+    d[0] = (DWORD)LHAlloc(size);
+    return desc;
+}
+
+//  BufferRelease  (sub_1_1472B10, 0x1472B20 - 0x1472B3F) -- free the
+//  descriptor's buffer (thiscall) and null the pointer word.
+static void BufferRelease(void *desc)
+{
+    char *d = *(char **)desc;
+    if (d != 0)
+    {
+        LHFree(d);
+        *(char **)desc = 0;
+    }
+}
+
+//  SlotAppendChar  (sub_1_1A01780, 0x1A01790 - 0x1A01871) -- append one char
+//  to the ANSI shared slot (thiscall + retn 4): detach, grow, store, bump the
+//  length, re-terminate and zero the alignment padding.  The null-slot path
+//  builds a fresh 16-byte control block around the single char.
+static F3SharedBuffer **SlotAppendChar(F3SharedBuffer **slot, char c)
+{
+    if (*slot != 0)
+    {
+        DetachSharedSlot(slot);
+        F3SharedBuffer *blk = *slot;
+        SerialisationEnsureBufferCapacity(blk, blk->length + 1);
+        blk->data[blk->length] = c;
+        blk->length++;
+        blk->data[blk->length] = 0;
+        unsigned int pad = ((blk->length + 4) & 0xFFFFFFFCu) - (blk->length + 1);
+        memset(blk->data + blk->length + 1, 0, pad);
+        return slot;
+    }
+    F3SharedBuffer *nb = 0;
+    if (c != 0)
+    {
+        nb = (F3SharedBuffer *)LHAlloc(16);
+        if (nb != 0)
+        {
+            nb->data = 0;
+            nb->length = 0;
+            nb->capacity = 0;
+            SharedBufferAssign(nb, &c, 1);
+            nb->refcount = 1;
+        }
+    }
+    if (*slot != 0)
+    {
+        if (InterlockedDecrement(&(*slot)->refcount) <= 0 && *slot != 0)
+            SharedBufferFree(*slot);
+        *slot = 0;
+    }
+    if (nb != 0)
+        *slot = nb;
+    return slot;
+}
+
+// ---- the intrusive map family (NSupport::Containers::Intrusive) ----
+
+//  MapFirstNode  (sub_1_150B9A0, 0x150B9B0 - 0x150B9D6) -- the intrusive map's
+//  leftmost-key walk (thiscall): follow the word-0 (left) links from the root
+//  sentinel's left child until the nil sentinel (mapbase[1]), returning the
+//  found node's key object (node word 4) or 0.
+static void *MapFirstNode(void *mapbase)
+{
+    DWORD *mb = (DWORD *)mapbase;
+    DWORD nil = mb[1];
+    DWORD *node = (DWORD *)((DWORD *)mb[0])[0];
+    if ((DWORD)node == nil)
+        return 0;
+    while (node[0] != nil)
+        node = (DWORD *)node[0];
+    if ((DWORD)node == nil)
+        return 0;
+    return (void *)node[4];
+}
+
+//  MapCompareKeys  (sub_1_150BA00, 0x150BA10 - 0x150BA67) -- the comparator
+//  dispatch (thiscall): vt[0]/vt[1] primary key extract+compare, then the
+//  vt[2]/vt[3] secondary tiebreak.  (The insert / lookup paths inline the
+//  same dispatch; this is the shared comparator entry.)
+static int MapCompareKeys(void *comparator, void *a2, void *a3)
+{
+    int v4 = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[0])(comparator, a2);
+    int v5 = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[0])(comparator, a3);
+    int r = ((int (WINAPI *)(void *, int, int))F3_VT(comparator)[1])(comparator, v4, v5);
+    if (r == 0)
+    {
+        int v7 = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[2])(comparator, a2);
+        int v8 = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[2])(comparator, a3);
+        return ((int (WINAPI *)(void *, int, int))F3_VT(comparator)[3])(comparator, v7, v8);
+    }
+    return r;
+}
+
+//  MapInsertNode  (sub_1_150BAE0, 0x150BAF0 - 0x150BBC7) -- the BST insert
+//  (thiscall): initialise the new node's links to the nil sentinel, descend
+//  from the root sentinel's left child comparing vt[0]/vt[1] then vt[2]/vt[3]
+//  (<= 0 takes the right child), splice the node under the last visited node
+//  and return the final comparison.
+static int MapInsertNode(void *mapbase, void *comparator, void *nodeArg)
+{
+    DWORD *mb = (DWORD *)mapbase;
+    DWORD nil = mb[1];
+    DWORD *root = (DWORD *)mb[0];
+    DWORD *n = (DWORD *)nodeArg;
+    n[0] = nil;
+    n[1] = nil;
+    DWORD *parent = root;
+    int result = 0;
+    DWORD *v7 = (DWORD *)root[0];
+    if ((DWORD)v7 != nil)
+    {
+        DWORD *v15 = v7;
+        do
+        {
+            int keyA = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[0])(comparator, (void *)v7[4]);
+            int keyB = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[0])(comparator, (void *)n[4]);
+            result = ((int (WINAPI *)(void *, int, int))F3_VT(comparator)[1])(comparator, keyA, keyB);
+            if (result == 0)
+            {
+                int keyC = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[2])(comparator, (void *)v7[4]);
+                int keyD = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[2])(comparator, (void *)n[4]);
+                result = ((int (WINAPI *)(void *, int, int))F3_VT(comparator)[3])(comparator, keyC, keyD);
+            }
+            int goRight = (result <= 0);
+            v15 = v7;
+            v7 = goRight ? (DWORD *)v7[1] : (DWORD *)v7[0];
+        } while ((DWORD)v7 != nil);
+        parent = v15;
+    }
+    n[2] = (DWORD)parent;
+    if (parent == root || MapCompareKeys(comparator, (void *)parent[4], (void *)n[4]) > 0)
+        parent[0] = (DWORD)n;
+    else
+        parent[1] = (DWORD)n;
+    return result;
+}
+
+//  MapNodeSuccessor  (sub_1_150BC20, 0x150BC30 - 0x150BC73) -- the in-order
+//  successor (thiscall): the right subtree's leftmost node, else climb the
+//  parent links while the node is a right child; the root sentinel yields the
+//  nil sentinel.
+static void *MapNodeSuccessor(void *mapbase, void *nodeArg)
+{
+    DWORD *mb = (DWORD *)mapbase;
+    DWORD nil = mb[1];
+    DWORD *n = (DWORD *)nodeArg;
+    DWORD *succ = (DWORD *)n[1];
+    if ((DWORD)succ != nil)
+    {
+        for (DWORD *i = (DWORD *)succ[0]; (DWORD)i != nil; i = (DWORD *)i[0])
+            succ = i;
+        return succ;
+    }
+    succ = (DWORD *)n[2];
+    if (n == (DWORD *)succ[1])
+    {
+        for (;;)
+        {
+            DWORD *prev = succ;
+            succ = (DWORD *)prev[2];
+            if (prev != (DWORD *)succ[1])
+                break;
+        }
+    }
+    if (succ == (DWORD *)mb[0])
+        return (void *)nil;
+    return succ;
+}
+
+//  MapLookupNode  (sub_1_150BD20, 0x150BD30 - 0x150BDAF) -- the map lookup
+//  (thiscall): descend comparing (keyA, node key) then (keyB, node key),
+//  returning the matching node's key object (node word 4) or 0.
+static void *MapLookupNode(void *mapbase, void *comparator, void *keyA, void *keyB)
+{
+    DWORD *mb = (DWORD *)mapbase;
+    DWORD nil = mb[1];
+    DWORD *node = (DWORD *)((DWORD *)mb[0])[0];
+    if ((DWORD)node == nil)
+        return 0;
+    for (;;)
+    {
+        DWORD *nodeKeyObj = (DWORD *)node[4];
+        int v6 = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[0])(comparator, nodeKeyObj);
+        int v7 = ((int (WINAPI *)(void *, int, int))F3_VT(comparator)[1])(comparator, (int)keyA, v6);
+        int goLeft;
+        if (v7 == 0)
+        {
+            int v9 = ((int (WINAPI *)(void *, void *))F3_VT(comparator)[2])(comparator, nodeKeyObj);
+            int v10 = ((int (WINAPI *)(void *, int, int))F3_VT(comparator)[3])(comparator, (int)keyB, v9);
+            if (v10 == 0)
+                break;
+            goLeft = (v10 < 0);
+        }
+        else
+            goLeft = (v7 < 0);
+        node = goLeft ? (DWORD *)node[0] : (DWORD *)node[1];
+        if ((DWORD)node == nil)
+            return 0;
+    }
+    return (void *)node[4];
+}
+
+//  MapRebalanceAfterDelete  (sub_1_150C230, 0x150C240 - 0x150C45A) -- the
+//  541-byte deletion rebalance.  [STUB] -- its private closure (the double-
+//  black fixup rotations) is out of scope; the parser family only unlinks
+//  single-entry trees here, so returning 0 keeps the observable behaviour.
+static void *MapRebalanceAfterDelete(void *mapbase, void *node)
+{
+    (void)mapbase; (void)node;
+    return 0;
+}
+
+//  MapNodeUnlink  (sub_1_150C450, 0x150C460 - 0x150C539) -- splice a node out
+//  of the tree (thiscall + retn 4): replace it by its successor when needed,
+//  fix the parent links, and when the unlinking node was black rebalance from
+//  the replacement.  When a different node splices in, the victim's links and
+//  colour transfer to it.
+static void *MapNodeUnlink(void *mapbase, void *victimArg)
+{
+    DWORD *mb = (DWORD *)mapbase;
+    DWORD nil = mb[1];
+    DWORD *v = (DWORD *)victimArg;
+    DWORD *repl = ((v[0] == nil || v[1] == nil) ? v : (DWORD *)MapNodeSuccessor(mapbase, v));
+    DWORD *splice = (DWORD *)repl[0];
+    if ((DWORD)splice == nil)
+        splice = (DWORD *)repl[1];
+    DWORD *parent = (DWORD *)repl[2];
+    splice[2] = (DWORD)parent;
+    if ((DWORD *)mb[0] == parent)
+        ((DWORD *)mb[0])[0] = (DWORD)splice;
+    else if (repl == (DWORD *)parent[0])
+        parent[0] = (DWORD)splice;
+    else
+        parent[1] = (DWORD)splice;
+    void *result;
+    if (repl == v)
+    {
+        if (repl[3] == 0)
+            result = MapRebalanceAfterDelete(mapbase, splice);
+        repl[0] = 0; repl[1] = 0; repl[2] = 0; repl[4] = 0;
+    }
+    else
+    {
+        repl[0] = v[0]; repl[1] = v[1]; repl[2] = v[2];
+        ((DWORD *)v[1])[2] = (DWORD)repl;
+        ((DWORD *)v[0])[2] = (DWORD)repl;
+        DWORD *vp = (DWORD *)v[2];
+        if (v == (DWORD *)vp[0])
+            vp[0] = (DWORD)repl;
+        else
+            vp[1] = (DWORD)repl;
+        if (repl[3] != 0)
+        {
+            result = (void *)v[3];
+            repl[3] = v[3];
+        }
+        else
+        {
+            repl[3] = v[3];
+            result = MapRebalanceAfterDelete(mapbase, splice);
+        }
+        v[0] = 0; v[1] = 0; v[2] = 0; v[4] = 0;
+    }
+    return result;
+}
+
+//  MapNodeUnlinkPair  (sub_1_150C530, 0x150C540 - 0x150C55F) -- the entry-level
+//  unlink (thiscall + retn 8): the comparator's vt[4] yields the key offset;
+//  the map node sits at object+keyOff.
+static void *MapNodeUnlinkPair(void *mapbase, void *comparator, void *object)
+{
+    int keyOff = ((int (WINAPI *)(void *))F3_VT(comparator)[4])(comparator);
+    return MapNodeUnlink(mapbase, (char *)object + keyOff);
+}
+
+//  MapBufferFree  (sub_1_150C6E0, 0x150C6F0 - 0x150C713) -- free both map
+//  sentinel nodes (thiscall).
+static void *MapBufferFree(void *mapbase)
+{
+    DWORD *mb = (DWORD *)mapbase;
+    void *a = (void *)mb[1];
+    if (a != 0)
+        LHFree(a);
+    void *b = (void *)mb[0];
+    if (b != 0)
+        LHFree(b);
+    return b;
+}
+
+//  MapInsertRebalance  (sub_1_150C050, 0x150C060 - 0x150C1DF) -- the insert
+//  rebalance (thiscall): link the node in (MapInsertNode), colour it red (1),
+//  then while the parent is black-coloured (word 3 != 0) fix the imbalance
+//  with the standard single + double rotations, and recolour the root
+//  sentinel black.  Ported literally from the Hex-Rays body.
+static void *MapInsertRebalance(void *mapbase, void *comparator, void *entry)
+{
+    DWORD *mb = (DWORD *)mapbase;
+    int keyOff = ((int (WINAPI *)(void *))F3_VT(comparator)[4])(comparator);
+    DWORD *v5 = (DWORD *)((char *)entry + keyOff);
+    v5[4] = (DWORD)entry;
+    MapInsertNode(mapbase, comparator, v5);
+    v5[3] = 1;
+    DWORD *i;
+    for (i = (DWORD *)v5[2]; i[3] != 0; i = (DWORD *)v5[2])
+    {
+        DWORD *v7 = (DWORD *)i[2];
+        DWORD *v8;
+        if (i == (DWORD *)v7[0])
+        {
+            v8 = (DWORD *)v7[1];
+            if (v8[3] == 0)
+            {
+                if (v5 == (DWORD *)i[1])
+                {
+                    //  rotate left around i
+                    v5 = i;
+                    DWORD *r = (DWORD *)i[1];
+                    v5[1] = r[0];
+                    if (r[0] != mb[1])
+                        ((DWORD *)r[0])[2] = (DWORD)v5;
+                    r[2] = v5[2];
+                    DWORD *pr = (DWORD *)v5[2];
+                    if (v5 == (DWORD *)pr[0])
+                        pr[0] = (DWORD)r;
+                    else
+                        pr[1] = (DWORD)r;
+                    r[0] = (DWORD)v5;
+                    v5[2] = (DWORD)r;
+                }
+                DWORD *pp = (DWORD *)v5[2];
+                DWORD *gp = (DWORD *)pp[2];
+                pp[3] = 0;
+                gp[3] = 1;
+                DWORD *v12 = (DWORD *)gp[0];
+                gp[0] = v12[1];
+                if (v12[1] != mb[1])
+                    ((DWORD *)v12[1])[2] = (DWORD)gp;
+                v12[2] = gp[2];
+                DWORD *v14 = (DWORD *)gp[2];
+                if (gp == (DWORD *)v14[0])
+                    v14[0] = (DWORD)v12;
+                else
+                    v14[1] = (DWORD)v12;
+                v12[1] = (DWORD)gp;
+                gp[2] = (DWORD)v12;
+                continue;
+            }
+        }
+        else
+        {
+            v8 = (DWORD *)v7[0];
+            if (v8[3] == 0)
+            {
+                if (v5 == (DWORD *)i[0])
+                {
+                    //  rotate right around i
+                    v5 = i;
+                    DWORD *r = (DWORD *)i[0];
+                    v5[0] = r[1];
+                    if (r[1] != mb[1])
+                        ((DWORD *)r[1])[2] = (DWORD)v5;
+                    r[2] = v5[2];
+                    DWORD *pr = (DWORD *)v5[2];
+                    if (v5 == (DWORD *)pr[0])
+                        pr[0] = (DWORD)r;
+                    else
+                        pr[1] = (DWORD)r;
+                    r[1] = (DWORD)v5;
+                    v5[2] = (DWORD)r;
+                }
+                DWORD *pp = (DWORD *)v5[2];
+                DWORD *gp = (DWORD *)pp[2];
+                pp[3] = 0;
+                gp[3] = 1;
+                DWORD *v12 = (DWORD *)gp[1];
+                gp[1] = v12[0];
+                if (v12[0] != mb[1])
+                    ((DWORD *)v12[0])[2] = (DWORD)gp;
+                v12[2] = gp[2];
+                DWORD *v18 = (DWORD *)gp[2];
+                if (gp == (DWORD *)v18[0])
+                    v18[0] = (DWORD)v12;
+                else
+                    v18[1] = (DWORD)v12;
+                v12[0] = (DWORD)gp;
+                gp[2] = (DWORD)v12;
+                continue;
+            }
+        }
+        //  the uncle was coloured: recolour up and re-descend
+        DWORD *pp = (DWORD *)v5[2];
+        pp[3] = 0;
+        v8[3] = 0;
+        ((DWORD *)pp[2])[3] = 1;
+        v5 = (DWORD *)pp[2];
+    }
+    DWORD *result = (DWORD *)mb[0];
+    result[3] = 0;
+    return result;
+}
+
+// ---- the version / token helpers ----
+
+//  VersionPrefixParse  (sub_1_146F7C0, 0x146F7D0 - 0x146F819) -- thiscall +
+//  retn 4 over the destination block: copy up to 12 chars of the slot string,
+//  then sscanf_s ("%u %1s") the tail into block+12 (the original passes the
+//  parameter's own stack slot as the %1s target; VS2008's sscanf_s reads a
+//  stale size word there, harmless under the width-1 constraint).
+static char VersionPrefixParse(void *block, F3SharedBuffer **slot)
+{
+    const char *s = GetSlotString(slot);
+    char *o = (char *)block;
+    unsigned int i = 0;
+    while (*s != 0)
+    {
+        o[i++] = *s++;
+        if (i >= 12)
+        {
+            if (*s == 0)
+                return 0;
+            F3SharedBuffer **scratch = slot;
+            return (sscanf_s(s, "%u %1s", (int *)(o + 12), (char *)&scratch) == 1) ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
+//  WordQuadLoadSwap / WordQuadStoreSwap  (sub_1_146F640 / sub_1_146F6F0,
+//  0x146F650 / 0x146F700) -- the 4-word big-endian pair helpers: LoadSwap
+//  copies the block's four words out through the four destination pointers
+//  (byte-swapping words 0-2), StoreSwap stores four words into the block
+//  byte-swapping words 0-2.
+static void WordQuadLoadSwap(const DWORD *src, DWORD *d0, DWORD *d1, DWORD *d2, DWORD *d3)
+{
+    *d0 = src[0]; *d1 = src[1]; *d2 = src[2]; *d3 = src[3];
+    *d0 = ((*d0 << 24) | ((*d0 & 0xFF00) << 8) | ((*d0 >> 8) & 0xFF00) | ((*d0 >> 24) & 0xFF));
+    *d1 = ((*d1 << 24) | ((*d1 & 0xFF00) << 8) | ((*d1 >> 8) & 0xFF00) | ((*d1 >> 24) & 0xFF));
+    *d2 = ((*d2 << 24) | ((*d2 & 0xFF00) << 8) | ((*d2 >> 8) & 0xFF00) | ((*d2 >> 24) & 0xFF));
+}
+
+static void WordQuadStoreSwap(DWORD *block, DWORD w0, DWORD w1, DWORD w2, DWORD w3)
+{
+    block[0] = w0; block[1] = w1; block[2] = w2; block[3] = w3;
+    block[0] = ((block[0] << 24) | ((block[0] & 0xFF00) << 8) | ((block[0] >> 8) & 0xFF00) | ((block[0] >> 24) & 0xFF));
+    block[1] = ((block[1] << 24) | ((block[1] & 0xFF00) << 8) | ((block[1] >> 8) & 0xFF00) | ((block[1] >> 24) & 0xFF));
+    block[2] = ((block[2] << 24) | ((block[2] & 0xFF00) << 8) | ((block[2] >> 8) & 0xFF00) | ((block[2] >> 24) & 0xFF));
+}
+
+//  TokenBlockEquals16  (sub_1_146F5E0, 0x146F5F0 - 0x146F61F) -- thiscall +
+//  retn 4: compare exactly four words (16 bytes) of the block against the
+//  argument, returning the setz result.
+static char TokenBlockEquals16(const DWORD *block, const DWORD *other)
+{
+    return (block[0] == other[0] && block[1] == other[1]
+         && block[2] == other[2] && block[3] == other[3]) ? 1 : 0;
+}
+
+// ---- LHCompression::CZlibCompressor (0x18A4xxx / 0x189xxxx) ----
+
+//  ZlibAllocCb / ZlibFreeCb  (sub_1_18A4F00 / sub_1_18A4EE0, 0x18A4F10 /
+//  0x18A4EF0) -- the CZlibCompressor's allocator callbacks: LHAlloc(count *
+//  size) and the heap-table free (dword_2075B24+0x10, i.e. LHFree).
+static void *ZlibAllocCb(void *ctx, unsigned int count, unsigned int size)
+{
+    (void)ctx;
+    return LHAlloc(count * size);
+}
+
+static void ZlibFreeCb(void *ctx, void *ptr)
+{
+    (void)ctx;
+    LHFree(ptr);
+}
+
+//  ZlibAllocDefault / ZlibFreeDefault  (sub_1_189B860 / sub_1_189B850,
+//  0x189B870 / 0x189B860) -- the plain-CRT default allocator pair installed
+//  into a zlib stream that has no callbacks of its own.
+static void *ZlibAllocDefault(void *ctx, unsigned int count, unsigned int size)
+{
+    (void)ctx;
+    return malloc(count * size);
+}
+
+static void ZlibFreeDefault(void *ctx, void *ptr)
+{
+    (void)ctx;
+    free(ptr);
+}
+
+//  ZlibStreamStateInit  (sub_1_189D970, 0x189D980 - 0x189D9D9) -- initialise
+//  the freshly allocated zlib block's deflate state (fastcall; the first
+//  argument is unused): clear the block words, set the 0x8000 window and
+//  point the three state pointers at the embedded v2+332 workspace.
+static int ZlibStreamStateInit(void *zblock, void *stream)
+{
+    (void)zblock;
+    DWORD *st = (DWORD *)stream;
+    DWORD *v2 = (DWORD *)st[7];
+    if (v2 == 0)
+        return -2;
+    v2[7] = 0;
+    st[5] = 0;
+    st[2] = 0;
+    st[6] = 0;
+    st[12] = 1;
+    *v2 = 0; v2[1] = 0; v2[3] = 0; v2[8] = 0; v2[10] = 0;
+    v2[11] = 0; v2[12] = 0; v2[14] = 0; v2[15] = 0;
+    v2[5] = 0x8000;
+    v2[27] = (DWORD)(v2 + 332);
+    v2[20] = (DWORD)(v2 + 332);
+    v2[19] = (DWORD)(v2 + 332);
+    return 0;
+}
+
+//  ZlibStreamInit  (sub_1_189EEE0, 0x189EEF0 - 0x189EF9D) -- the zlib stream
+//  init (usercall: the version string in EAX, its length in ECX, the stream
+//  block in ESI, the block size on the stack): validate ("1.x" + size 56),
+//  install the default allocator pair, allocate the 9520-byte zlib block and
+//  tail-jump ZlibStreamStateInit.
+static int ZlibStreamInit(const char *ver, int verLen, void *stream, int streamSize)
+{
+    if (ver == 0 || *ver != '1' || streamSize != 56)
+        return -6;
+    if (stream != 0)
+    {
+        DWORD *st = (DWORD *)stream;
+        st[6] = 0;
+        if (st[8] == 0)
+        {
+            st[8] = (DWORD)ZlibAllocDefault;
+            st[10] = 0;
+        }
+        if (st[9] == 0)
+            st[9] = (DWORD)ZlibFreeDefault;
+        void *z = ((void *(__cdecl *)(void *, int, int))st[8])((void *)st[10], 1, 9520);
+        if (z == 0)
+            return -4;
+        st[7] = (DWORD)z;
+        ((DWORD *)z)[2] = (verLen >> 4) + 1;
+        if (verLen < 48)
+            verLen &= 0xF;
+        if ((unsigned int)(verLen - 8) <= 7u)
+        {
+            ((DWORD *)z)[9] = verLen;
+            ((DWORD *)z)[13] = 0;
+            return ZlibStreamStateInit(z, stream);
+        }
+        ((void (__cdecl *)(void *, void *))st[9])((void *)st[10], z);
+        st[7] = 0;
+    }
+    return -2;
+}
+
+//  ZlibFlushDeflate  (sub_1_189F2B0, 0x189F2C0 - 0x189F388) -- flush + free
+//  the deflate stream (usercall: the compressor's +8 sub-block in ESI):
+//  validate the zlib block's magic word, free its four buffers and the block
+//  itself through the heap free callback, and clear the block pointer.
+static unsigned int ZlibFlushDeflate(void *sub)
+{
+    char *sb = (char *)sub;
+    if (sub == 0)
+        return (unsigned int)-2;
+    DWORD *z = *(DWORD **)(sb + 28);
+    if (z == 0)
+        return (unsigned int)-2;
+    int magic = z[1];
+    if (magic != 42 && magic != 69 && magic != 73 && magic != 91
+        && magic != 103 && magic != 113 && magic != 666)
+        return (unsigned int)-2;
+    void (*freeCb)(void *, int) = (void (*)(void *, int))(*(DWORD *)(sb + 36));
+    void *ctx = *(void **)(sb + 40);
+    if (z[2] != 0)
+        freeCb(ctx, (int)z[2]);
+    if (z[17] != 0)
+        freeCb(ctx, (int)z[17]);
+    if (z[16] != 0)
+        freeCb(ctx, (int)z[16]);
+    if (z[14] != 0)
+        freeCb(ctx, (int)z[14]);
+    freeCb(ctx, (int)z);
+    *(DWORD *)(sb + 28) = 0;
+    return (magic != 113) ? 0u : 0xFFFFFFFDu;
+}
+
+//  ZlibFlushInflate  (sub_1_189D7C0, 0x189D7D0 - 0x189D811) -- the inflate
+//  counterpart (usercall: the +8 sub-block in ESI): free the zlib block's one
+//  buffer and the block itself, then clear the block pointer.
+static int ZlibFlushInflate(void *sub)
+{
+    char *sb = (char *)sub;
+    if (sub == 0)
+        return -2;
+    DWORD *z = *(DWORD **)(sb + 28);
+    if (z == 0)
+        return -2;
+    void (*freeCb)(void *, int) = (void (*)(void *, int))(*(DWORD *)(sb + 36));
+    if (freeCb == 0)
+        return -2;
+    void *ctx = *(void **)(sb + 40);
+    if (z[13] != 0)
+        freeCb(ctx, (int)z[13]);
+    freeCb(ctx, (int)z);
+    *(DWORD *)(sb + 28) = 0;
+    return 0;
+}
+
+//  ZlibCompressorInit  (sub_1_18A4F20, 0x18A4F30 - 0x18A4F4F) -- install the
+//  CZlibCompressor vftable (0x1BF7A40), clear the state word and install the
+//  allocator callbacks (thiscall).
+static void *ZlibCompressorInit(void *comp)
+{
+    DWORD *c = (DWORD *)comp;
+    c[0] = 0x01BF7A40;    // &LHCompression::CZlibCompressor::`vftable'
+    c[1] = 0;
+    c[10] = (DWORD)ZlibAllocCb;
+    c[11] = (DWORD)ZlibFreeCb;
+    c[12] = 0;
+    return comp;
+}
+
+//  ZlibCompressorReset  (sub_1_18A4CC0, 0x18A4CD0 - 0x18A4CF7) -- reinstall
+//  the vftable and flush the stream according to the state word (state 1 ->
+//  deflate flush, state 2 -> inflate flush, otherwise the state itself).
+static int ZlibCompressorReset(void *comp)
+{
+    DWORD *c = (DWORD *)comp;
+    int state = c[1];
+    c[0] = 0x01BF7A40;
+    if (state - 1 == 0)
+        return (int)ZlibFlushDeflate((char *)comp + 8);
+    if (state - 2 == 0)
+        return ZlibFlushInflate((char *)comp + 8);
+    return state - 2;
+}
+
+//  ZlibDeflateCore  (sub_1_189DB70, 0x189DB80 - 0x18EE5E6) -- the 4774-byte
+//  deflate core over the {src, srcLen, pad, dst, dstLen} stream block.
+//  [STUB] -- out of scope: the largest leaf of the family; the nested-entry
+//  copy path that consumes its progress words is dead in this build.
+static int ZlibDeflateCore(void *stream)
+{
+    (void)stream;
+    return 0;
+}
+
+//  ZlibCompressorCopy  (sub_1_18A4D60, 0x18A4D70 - 0x18A4E0F) -- the
+//  compressor copy (thiscall + retn 0x14): flush + re-init the stream when
+//  the state word is not 2, store the src/dst pair, run the deflate core and
+//  report the consumed / produced word counts in the out block.
+static void *ZlibCompressorCopy(void *comp, void *out, void *srcData, int srcLen,
+                                void *dstData, int dstLen)
+{
+    DWORD *c = (DWORD *)comp;
+    int state = c[1];
+    if (state != 2)
+    {
+        if (state - 1 == 0)
+            ZlibFlushDeflate((char *)comp + 8);
+        else if (state - 2 == 0)
+            ZlibFlushInflate((char *)comp + 8);
+        ZlibStreamInit("1.2.3", 0x2F, (char *)comp + 8, 0x38);
+    }
+    c[1] = 2;
+    if (srcLen != 0 && dstLen != 0)
+    {
+        c[2] = (DWORD)srcData;
+        c[3] = srcLen;
+        c[5] = (DWORD)dstData;
+        c[6] = dstLen;
+        ZlibDeflateCore((char *)comp + 8);
+        ((int *)out)[0] = srcLen - (int)c[3];
+        ((int *)out)[1] = dstLen - (int)c[6];
+        return out;
+    }
+    ((int *)out)[0] = 0;
+    ((int *)out)[1] = 0;
+    return out;
+}
+
+// ---- the small vtable thunks (the original's 3-6 byte slots) ----
+
+static int ParserFormatKindBase(void)   { return 2; }   // 0x14734B0: IParser vt[0]
+static int ParserFormatKindXml(void)    { return 1; }   // 0x14737D0: CReadXMLLogic vt[0]
+static int ParserFormatKindBinary(void) { return 0; }   // 0x1473850: CReadBinaryLogic vt[0]
+static int SerialisationSlotZero(void)  { return 0; }   // 0x14734C0..F0 / 0x14737C0 / 0x1473830 / 0x1473840
+static void *SerialisationSlotSelf(void *obj) { return obj; }   // 0x14737B0
+static void SerialisationNullSlot(void) { }             // nullsub_162 (0x6148C0)
+
+//  0x146F530 / 0x146F540: the binary logic's vt[6] / vt[7] -- both "mov al,1"
+//  (every element trivially matches / pops).  0x146F520: the binary vt[16]
+//  error object (this+0x14, the embedded CStringStream).
+static char WINAPI BinaryReadTagTrue(void *obj, const char *tag)
+{
+    (void)obj; (void)tag;
+    return 1;
+}
+
+static char WINAPI BinaryEndTagTrue(void *obj)
+{
+    (void)obj;
+    return 1;
+}
+
+static void *BinaryErrorSlot(void *obj)
+{
+    return (char *)obj + 0x14;
+}
+
+// ---- the CReadXMLLogic / CReadBinaryLogic reader methods ----
+
+//  SerialReadTag / SerialEndTag / SerialErrorObject -- the shared vt[6] /
+//  vt[7] / vt[16] dispatch helpers the logic methods and the section chain
+//  use (the format-kind slot 0 accessor drives ReadVersionToken).
+static char SerialReadTag(void *logic, const char *name)
+{
+    return ((char (WINAPI *)(void *, const char *))F3_VT(logic)[6])(logic, name);
+}
+
+static char SerialEndTag(void *logic)
+{
+    return ((char (WINAPI *)(void *))F3_VT(logic)[7])(logic);
+}
+
+static void *SerialErrorObject(void *logic)
+{
+    return ((void *(WINAPI *)(void *))F3_VT(logic)[16])(logic);
+}
+
+static void TagNodeRelease(void *objArg);
+
+//  XmlReadTag  (sub_1_1471790, 0x14717A0 - 0x1471962) -- CReadXMLLogic vt[6]
+//  (thiscall + retn 4): descend the CTagCreator's tag tree.  With no current
+//  tag it matches (or installs) the root; inside a tag it looks the name up in
+//  the current tag's child CMap (the child block's mapbase at +4, the block
+//  itself as the comparator) and installs the hit.  The "Could not find" / \
+//  "Cannot pop" errors go through vt[16] + the ErrorAppend chain.
+static char WINAPI XmlReadTag(void *obj, const char *name)
+{
+    DWORD *o = (DWORD *)obj;
+    DWORD **tc = (DWORD **)(o + 9);              // +0x24: the CTagCreator
+    if (tc == 0)
+        return 0;
+    DWORD *cur = tc[2];                          // the current tag
+    if (cur != 0)
+    {
+        // ---- inside a tag: find the named child ----
+        DWORD *childBlock = (DWORD *)cur[8];     // cur + 0x20: the child block
+        if (childBlock == 0)
+            goto noChildren;
+        DWORD *firstNode = (DWORD *)MapFirstNode(childBlock + 1);   // childBlock + 4
+        if (firstNode == 0 || firstNode[0] == 0)
+            goto noChildren;
+        F3SharedBuffer *keySlot = 0;
+        SetSharedSlot(&keySlot, name, -1);
+        DWORD *found = (DWORD *)MapLookupNode(childBlock + 1, childBlock, &keySlot, &keySlot);
+        DWORD *hit = (found != 0) ? (DWORD *)found[0] : 0;
+        ReleaseSharedSlot(&keySlot);
+        if (hit != 0)
+        {
+            tc[2] = hit;
+            return 1;
+        }
+        if (o[5] != 0)
+        {
+            // "Could not find tag '<name>' (first valid child is '<first>')"
+            DWORD *first2 = (DWORD *)MapFirstNode(childBlock + 1);
+            F3SharedBuffer **firstSlot = (first2 != 0) ? (F3SharedBuffer **)first2[0] : 0;
+            void *err = SerialErrorObject(obj);
+            ErrorAppendAnsi(err, "Could not find tag '");
+            ErrorAppendAnsi(err, name);
+            ErrorAppendAnsi(err, "' (first valid child is '");
+            ErrorAppendSlot(err, firstSlot);
+        }
+        return 0;
+noChildren:
+        if (o[5] != 0)
+        {
+            void *err = SerialErrorObject(obj);
+            ErrorAppendAnsi(err, "Could not find tag '");
+            ErrorAppendAnsi(err, name);
+            ErrorAppendAnsi(err, "' (No children)");
+        }
+        return 0;
+    }
+    // ---- no current tag: the root match ----
+    DWORD *root = tc[1];
+    if (root == 0)
+    {
+        tc[2] = 0;
+        return 1;
+    }
+    F3SharedBuffer **nameSlot = (F3SharedBuffer **)root[0];
+    const char *rootName = (nameSlot != 0) ? (const char *)*nameSlot : "";
+    if (_stricmp(rootName, name) == 0)
+    {
+        tc[2] = root;
+        return 1;
+    }
+    if (o[5] != 0)
+    {
+        // "Could not find root tag '<name>' (actual XML root is '<root>')"
+        void *err = SerialErrorObject(obj);
+        ErrorAppendAnsi(err, "Could not find root tag '");
+        ErrorAppendAnsi(err, name);
+        ErrorAppendAnsi(err, "' (actual XML root is '");
+        ErrorAppendSlot(err, (F3SharedBuffer **)root);
+        ErrorAppendAnsi(err, "')");
+    }
+    return 0;
+}
+
+//  XmlEndTag  (sub_1_14727A0, 0x14727B0 - 0x147287C) -- CReadXMLLogic vt[7]
+//  (thiscall): pop the current tag -- unless the state byte (logic+0x10) is
+//  clear and it still has children ("Cannot pop, still has children" error)
+//  -- reinstall the parent as current, release the popped tag and free it.
+static char WINAPI XmlEndTag(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    if (o[9] == 0)
+        return 0;
+    DWORD *cur = (DWORD *)((DWORD *)o[9])[2];
+    if (cur == 0)
+    {
+        if (o[5] != 0)
+        {
+            void *err = SerialErrorObject(obj);
+            ErrorAppendAnsi(err, "Internal error in XML parser or serialisation wrapping code");
+        }
+        return 0;
+    }
+    if (*((BYTE *)o + 16) == 0)
+    {
+        DWORD *childBlock = (DWORD *)cur[8];
+        if (childBlock != 0)
+        {
+            DWORD *firstNode = (DWORD *)MapFirstNode(childBlock + 1);
+            if (firstNode != 0 && firstNode[0] != 0)
+            {
+                if (o[5] != 0)
+                {
+                    DWORD *v7 = (DWORD *)MapFirstNode(childBlock + 1);
+                    F3SharedBuffer **firstSlot = (v7 != 0) ? (F3SharedBuffer **)v7[0] : 0;
+                    void *err = SerialErrorObject(obj);
+                    ErrorAppendAnsi(err, "Cannot pop, still has children (first is '");
+                    ErrorAppendSlot(err, firstSlot);
+                    ErrorAppendAnsi(err, "')");
+                }
+                return 0;
+            }
+        }
+    }
+    ((DWORD *)o[9])[2] = cur[3];                 // the parent becomes current
+    if (cur == (DWORD *)((DWORD *)o[9])[1])
+        ((DWORD *)o[9])[1] = 0;                  // popping the root clears it
+    TagNodeRelease(cur);
+    LHFree(cur);
+    return 1;
+}
+
+//  XmlReadUnsigned  (sub_1_146FF80, 0x146FF90 - 0x1470055) -- CReadXMLLogic
+//  vt[8] (thiscall + retn 4): sscanf_s the current tag's data slot into the
+//  out word, reporting "Could not convert '<slot>' into unsigned int".
+static char WINAPI XmlReadUnsigned(void *obj, unsigned int *out)
+{
+    DWORD *o = (DWORD *)obj;
+    if (o[9] == 0)
+        return 0;
+    DWORD *cur = (DWORD *)((DWORD *)o[9])[2];
+    if (cur == 0)
+    {
+        if (o[5] != 0)
+        {
+            void *err = SerialErrorObject(obj);
+            ErrorAppendAnsi(err, "Internal error in XML parser or serialisation wrapping code");
+        }
+        return 0;
+    }
+    F3SharedBuffer **dataSlot = (F3SharedBuffer **)(cur + 1);   // &cur[1]
+    F3SharedBuffer *blk = (F3SharedBuffer *)cur[1];
+    if (blk == 0 || blk->length == 0)
+    {
+        if (o[5] != 0)
+        {
+            void *err = SerialErrorObject(obj);
+            ErrorAppendAnsi(err, "Could not convert empty data into signed int");
+            return 0;
+        }
+        return 0;
+    }
+    const char *s = GetSlotString(dataSlot);
+    unsigned int *outLocal = out;
+    if (sscanf_s(s, "%u %1s", (int *)out, (char *)&outLocal) == 1)
+        return 1;
+    if (o[5] == 0)
+        return 0;
+    void *err = SerialErrorObject(obj);
+    ErrorAppendAnsi(err, "Could not convert '");
+    ErrorAppendSlot(err, dataSlot);
+    ErrorAppendAnsi(err, "' into unsigned int");
+    return 0;
+}
+
+//  XmlReadStringSlot  (sub_1_146F2E0, 0x146F2F0 - 0x146F32F) -- CReadXMLLogic
+//  vt[15] (thiscall + retn 4): CopySharedSlot the current tag's data slot.
+static char WINAPI XmlReadStringSlot(void *obj, F3SharedBuffer **outSlot)
+{
+    DWORD *o = (DWORD *)obj;
+    if (o[9] == 0)
+        return 0;
+    DWORD *cur = (DWORD *)((DWORD *)o[9])[2];
+    if (cur == 0)
+    {
+        if (o[5] != 0)
+        {
+            void *err = SerialErrorObject(obj);
+            ErrorAppendAnsi(err, "Internal error in XML parser or serialisation wrapping code");
+        }
+        return 0;
+    }
+    CopySharedSlot(outSlot, (F3SharedBuffer **)(cur + 1));
+    return 1;
+}
+
+//  XmlErrorPosition  (sub_1_146F320, 0x146F330 - 0x146F406) -- CReadXMLLogic
+//  vt[16] (thiscall): the error-object accessor -- when the error slot and
+//  the tag creator are present it resets the slot and builds the
+//  "[Line(n), Char(m), Tag 'x']: " prefix by walking the text slot; the
+//  returned object's +4 slot is the append target (the embedded CStringStream
+//  at +0x18 when the early bail fires).
+static void *XmlErrorPosition(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    F3SharedBuffer **errSlot = (F3SharedBuffer **)o[5];
+    if (errSlot == 0 || o[9] == 0)
+        return (void *)(o + 6);                  // +0x18: the embedded CStringStream
+    CCharStringAssignAnsi(errSlot, "");
+    DWORD cur = ((DWORD *)o[9])[2];
+    if (cur != 0)
+    {
+        errSlot[2] = (F3SharedBuffer *)((DWORD *)cur)[4];
+        const char *p = GetSlotString((F3SharedBuffer **)(o + 8));    // +0x20: the text slot
+        unsigned int line = 1, col = 1;
+        unsigned int count = (unsigned int)errSlot[2];
+        while (count != 0)
+        {
+            if (*p == 13) { line++; col = 1; }
+            else if (*p != 10) { col++; }
+            ++p;
+            --count;
+        }
+        void *err = errSlot;
+        ErrorAppendAnsi(err, "[Line(");
+        ErrorAppendUint(err, line);
+        ErrorAppendAnsi(err, "), Char(");
+        ErrorAppendUint(err, col);
+        ErrorAppendAnsi(err, "), Tag '");
+        ErrorAppendSlot(err, (F3SharedBuffer **)errSlot[2]);
+        ErrorAppendAnsi(err, "']: ");
+        return errSlot;
+    }
+    errSlot[2] = 0;
+    return errSlot;
+}
+
+//  BinaryReadUnsigned  (sub_1_1470460, 0x1470470 - 0x14704D6) -- CReadBinaryLogic
+//  vt[8] (thiscall + retn 4): read four stream bytes through the stream's vt[3]
+//  and byte-reverse the word in place.
+static char WINAPI BinaryReadUnsigned(void *obj, unsigned int *out)
+{
+    DWORD *o = (DWORD *)obj;
+    void *stream = (void *)o[1];                 // +0x10: the stream
+    unsigned int word = 0;
+    struct { char *data; unsigned int off; } rd;
+    rd.data = (char *)&word;
+    rd.off = 0;
+    if (((int (WINAPI *)(void *, void *, unsigned int))F3_VT(stream)[3])(stream, &rd, 4) < 0)
+        return 0;
+    *out = ((word << 24) | ((word & 0xFF00) << 8) | ((word >> 8) & 0xFF00) | ((word >> 24) & 0xFF));
+    return 1;
+}
+
+//  BinaryReadStringSlot  (sub_1_1470FB0, 0x1470FC0 - 0x14710EC) --
+//  CReadBinaryLogic vt[15] (thiscall + retn 4): read the length word through
+//  vt[8], bounds-check it against the stream's remaining size, then read the
+//  bytes, NUL-terminate and assign them to the out slot.
+static char WINAPI BinaryReadStringSlot(void *obj, F3SharedBuffer **outSlot)
+{
+    DWORD *o = (DWORD *)obj;
+    unsigned int len = 0;
+    if (((char (WINAPI *)(void *, unsigned int *))F3_VT(obj)[8])(obj, &len) == 0)
+        return 0;
+    void *stream = (void *)o[1];
+    int pos = ((int (WINAPI *)(void *))F3_VT(stream)[6])(stream);
+    int end = ((int (WINAPI *)(void *))F3_VT(stream)[7])(stream);
+    if (len > (unsigned int)(end - pos))
+    {
+        int pos2 = ((int (WINAPI *)(void *))F3_VT(stream)[6])(stream);
+        unsigned int remain = (unsigned int)(end - pos2);
+        void *err = SerialErrorObject(obj);
+        ErrorAppendAnsi(err, "A string of ");
+        ErrorAppendUint(err, len);
+        ErrorAppendAnsi(err, " is in excess of the length of the stream (");
+        ErrorAppendUint(err, remain);
+        return 0;
+    }
+    if (len == 0)
+    {
+        SetSaveGamePath(outSlot, "");
+        return 1;
+    }
+    char *buf = (char *)LHAlloc(len + 1);
+    struct { char *data; unsigned int off; } rd;
+    rd.data = buf;
+    rd.off = 0;
+    if (((int (WINAPI *)(void *, void *, unsigned int))F3_VT(stream)[3])(stream, &rd, len) >= 0)
+    {
+        buf[len] = 0;
+        SetSaveGamePath(outSlot, buf);
+        if (buf != 0)
+            LHFree(buf);
+        return 1;
+    }
+    if (buf != 0)
+        LHFree(buf);
+    return 0;
+}
+
+// ---- the tag-tree family ----
+
+//  ListPairUnlink  (sub_1_1472CA0, 0x1472CB0 - 0x1472D1C) -- the doubly-linked
+//  list unlink (thiscall): the node's {prev@+20, next@+24, owner@+28} words
+//  are spliced out of the list headed by the object's +0/+4 words, but only
+//  when the node's owner word points at the list header.
+static void ListPairUnlink(void *obj, void *nodeArg)
+{
+    DWORD *o = (DWORD *)obj;
+    DWORD *n = (DWORD *)nodeArg;
+    if (n[7] != (DWORD)o)
+        return;
+    DWORD *prev = (DWORD *)n[5];
+    DWORD *next = (DWORD *)n[6];
+    if (prev != 0)
+    {
+        if (next != 0)
+        {
+            prev[6] = (DWORD)next;
+            next[5] = (DWORD)prev;
+        }
+        else
+        {
+            o[1] = (DWORD)prev;
+            prev[5] = 0;
+        }
+        n[5] = 0; n[6] = 0; n[7] = 0;
+    }
+    else
+    {
+        if (next != 0)
+        {
+            o[0] = (DWORD)next;
+            next[6] = 0;
+        }
+        else
+        {
+            o[0] = 0;
+            o[1] = 0;
+        }
+        n[5] = 0; n[6] = 0; n[7] = 0;
+    }
+}
+
+//  TagParentUnlink  (sub_1_1473650, 0x1473660 - 0x14736B5) -- unlink a tag
+//  node from its parent's child map (thiscall + retn 4): look the node up in
+//  the parent's mapbase (the parent+4 CMap header), splice it out and free the
+//  wrapper when the links match.
+static void TagParentUnlink(void *obj, void *a2)
+{
+    DWORD *o = (DWORD *)obj;
+    DWORD *found = (DWORD *)MapLookupNode(o + 1, o, (void *)a2, (void *)a2);
+    if (found[0] == found[1])
+    {
+        MapNodeUnlinkPair(o + 1, o, found);
+        ListPairUnlink(found, a2);
+        SerialisationNodeNoop(found + 2);
+    }
+    LHFree(found);
+}
+
+//  TagNodeRelease  (sub_1_1471E80, 0x1471E90 - 0x1471EE1) -- release a tag
+//  node (thiscall): clear + free its child map block, unlink it from the
+//  parent, and release its three shared slots.
+static void TagNodeRelease(void *objArg);
+
+static void TagMapClear(void *obj)
+{
+    DWORD **o = (DWORD **)obj;
+    DWORD **mapbase = o + 1;
+    DWORD *first = (DWORD *)MapFirstNode(mapbase);
+    if (first != 0)
+    {
+        DWORD *v4 = (DWORD *)first[0];
+        if (v4 != 0)
+        {
+            do
+            {
+                TagNodeRelease((void *)v4);
+                LHFree(v4);
+                DWORD *next = (DWORD *)MapFirstNode(mapbase);
+                if (next == 0)
+                    break;
+                v4 = (DWORD *)next[0];
+            } while (v4 != 0);
+        }
+    }
+    o[0] = (DWORD *)0x01B6FF04;                  // &CBase vftable
+    MapBufferFree(mapbase);
+}
+
+static void TagNodeRelease(void *objArg)
+{
+    DWORD *o = (DWORD *)objArg;
+    if (o[8] != 0)
+    {
+        TagMapClear((void *)o[8]);
+        LHFree((void *)o[8]);
+        o[8] = 0;
+    }
+    if (o[3] != 0)
+    {
+        TagParentUnlink((void *)((DWORD *)o[3])[8], objArg);
+        o[3] = 0;
+    }
+    ReleaseSharedSlot((F3SharedBuffer **)(o + 2));
+    ReleaseSharedSlot((F3SharedBuffer **)(o + 1));
+    ReleaseSharedSlot((F3SharedBuffer **)o);
+}
+
+// ---- the tag tokenizer ----
+
+//  TagCtxScanA / TagCtxScanB / TagCtxCheck / TagCtxParseCore  (sub_150CC00 /
+//  sub_150CBB0 / sub_150C960 / sub_150CC80) -- the four tokenizer internals.
+//  [STUB]s -- out of scope: they build the tag tree (119 / 71 / 165 / 1053
+//  bytes); with them inert the tree stays empty and the XML chain reports
+//  failure, matching the dead paths of the original in this build.
+static void TagCtxScanA(void *ctx)  { (void)ctx; }
+static void TagCtxScanB(void *ctx)  { (void)ctx; }
+static char TagCtxCheck(void *ctx, int c) { (void)ctx; (void)c; return 0; }
+static void TagCtxParseCore(void *ctx) { (void)ctx; }
+
+//  TagCtxInit  (sub_1_150D0C0, 0x150D0D0 - 0x150D129) -- the parse-context
+//  init (thiscall + retn 0Ch): store {tagCreator, text, text, 0, stream},
+//  reset the stream, run the first scan pass and -- while no error position
+//  (ctx word 3) was recorded -- the second pass plus the '<' check and the
+//  1053-byte core.
+static void *TagCtxInit(void *ctx, const char *text, void *tagCreator, void *stream)
+{
+    DWORD *c = (DWORD *)ctx;
+    c[0] = (DWORD)tagCreator;
+    c[1] = (DWORD)text;
+    c[2] = (DWORD)text;
+    c[3] = 0;
+    c[4] = (DWORD)stream;
+    CCharStringAssignAnsi(stream, "");
+    TagCtxScanA(ctx);
+    if (c[3] == 0)
+    {
+        TagCtxScanB(ctx);
+        if (TagCtxCheck(ctx, 0x3C) != 0)
+            TagCtxParseCore(ctx);
+    }
+    return ctx;
+}
+
+//  CTagSlotInit  (sub_1_150C850, 0x150C860 - 0x150C876) -- initialise the
+//  TagCreatorParse out block: {slotPtr, 0, 0, 0} (thiscall + retn 4).
+static void *CTagSlotInit(void *out, F3SharedBuffer **slot)
+{
+    DWORD *o = (DWORD *)out;
+    o[0] = (DWORD)slot;
+    o[1] = 0;
+    o[2] = 0;
+    o[3] = 0;
+    return out;
+}
+
+//  TagCreatorParse  (sub_1_150C870, 0x150C880 - 0x150C94F) -- the tag-creator
+//  parse (cdecl): run TagCtxInit over the text slot with a local CStringStream
+//  + 20-byte context; on success (no error position) return 1, otherwise copy
+//  the stream's error text into out[0] and report the remaining byte count and
+//  the line / column of the error position in out[1..3].
+static void *CStringStreamInit(void *obj);
+static void CStringStreamReset(void *obj);
+
+static char TagCreatorParse(F3SharedBuffer **textSlot, void *tagCreator, unsigned int *out)
+{
+    char stream[8];                    // the NSupport::CStringStream {vtable, slot}
+    char ctx[20];                      // {tagCreator, text, text, errPos, stream}
+    CStringStreamInit(stream);
+    const char *text = GetSlotString(textSlot);
+    TagCtxInit(ctx, text, tagCreator, stream);
+    if ((DWORD)ctx[3] != 0)            // the errPos word
+    {
+        if (out != 0)
+        {
+            F3SharedBuffer **streamSlot = (F3SharedBuffer **)(stream + 4);   // sub_1464050
+            F3SharedBuffer *tmpVar = 0;
+            F3SharedBuffer **tmp = RefSharedSlot(&tmpVar, streamSlot);
+            CopySharedSlot((F3SharedBuffer **)out[0], tmp);
+            ReleaseSharedSlot(tmp);
+            const char *p = GetSlotString(textSlot);
+            int remaining = (int)(DWORD)(DWORD)ctx[3] - (int)(DWORD)p;
+            out[1] = (unsigned int)remaining;
+            out[2] = 1;
+            out[3] = 1;
+            for (int i = 0; i < remaining; ++i)
+            {
+                if (*p == 10) { out[2]++; out[3] = 1; }
+                else out[3]++;
+                ++p;
+            }
+        }
+        CStringStreamReset(stream);
+        return 0;
+    }
+    CStringStreamReset(stream);
+    return 1;
+}
+
+// ---- the NSupport::CStringStream helpers ----
+
+//  CStringStreamInit  (sub_1_1463C70, 0x1463C80 - 0x1463C95) -- install the
+//  CStringStream vftable (0x1B6FA98) and init the +4 slot (thiscall).
+static void *CStringStreamInit(void *obj)
+{
+    *(DWORD *)obj = 0x01B6FA98;    // &NSupport::CStringStream::`vftable'
+    InitSharedSlot((F3SharedBuffer **)((char *)obj + 4));
+    return obj;
+}
+
+//  CStringStreamReset  (sub_1_1463C90, 0x1463CA0 - 0x1463CB3) -- reinstall
+//  the vftable and release the +4 slot (thiscall, tail-jumps ReleaseSharedSlot).
+static void CStringStreamReset(void *obj)
+{
+    *(DWORD *)obj = 0x01B6FA98;
+    ReleaseSharedSlot((F3SharedBuffer **)((char *)obj + 4));
+}
+
+// ---- the vtable arrays ----
+
+static void *WINAPI ParserDeletingDtor(void *obj, int flag);
+
+//  0x1B70224: NSupport::Serialisation::IParser vftable
+static void *g_SerialisationIParserVtable[18] =
+{
+    (void *)ParserFormatKindBase,     // [0]
+    (void *)SerialisationSlotZero,    // [1]
+    (void *)SerialisationSlotZero,    // [2]
+    (void *)SerialisationSlotZero,    // [3]
+    (void *)SerialisationSlotZero,    // [4]
+    (void *)SerialisationNullSlot,    // [5]
+    (void *)SerialisationNullSlot,    // [6]
+    (void *)SerialisationNullSlot,    // [7]
+    (void *)SerialisationNullSlot,    // [8]
+    (void *)SerialisationNullSlot,    // [9]
+    (void *)SerialisationNullSlot,    // [10]
+    (void *)SerialisationNullSlot,    // [11]
+    (void *)SerialisationNullSlot,    // [12]
+    (void *)SerialisationNullSlot,    // [13]
+    (void *)SerialisationNullSlot,    // [14]
+    (void *)SerialisationNullSlot,    // [15]
+    (void *)SerialisationNullSlot,    // [16]
+    (void *)ParserDeletingDtor,       // [17] 0x14737E0
+};
+
+//  0x1B70284: CReadXMLLogic vftable (slots 9-14 / 17 are the unused reader /
+//  deleting-dtor methods -- left null per the project's vtable convention)
+static void *g_CReadXMLLogicVtable[18] =
+{
+    (void *)ParserFormatKindXml,      // [0]
+    (void *)SerialisationSlotZero,    // [1] 0x14734C0
+    (void *)SerialisationSlotZero,    // [2] 0x14734D0
+    (void *)SerialisationSlotSelf,    // [3] 0x14737B0
+    (void *)SerialisationSlotZero,    // [4] 0x14734F0
+    (void *)SerialisationSlotZero,    // [5] 0x14737C0
+    (void *)XmlReadTag,               // [6] 0x14717A0
+    (void *)XmlEndTag,                // [7] 0x14727B0
+    (void *)XmlReadUnsigned,          // [8] 0x146FF90
+    0, 0, 0, 0, 0, 0,                 // [9..14] 0x146FA70..0x146FE50
+    (void *)XmlReadStringSlot,        // [15] 0x146F2F0
+    (void *)XmlErrorPosition,         // [16] 0x146F330
+    0                                 // [17] 0x14738B0
+};
+
+//  0x1B703D4: CReadBinaryLogic vftable (slots 9-14 / 17 unused -- left null)
+static void *g_CReadBinaryLogicVtable[18] =
+{
+    (void *)ParserFormatKindBinary,   // [0] 0x1473850
+    (void *)SerialisationSlotZero,    // [1] 0x1473830
+    (void *)SerialisationSlotZero,    // [2] 0x14734D0
+    (void *)SerialisationSlotZero,    // [3] 0x14734E0
+    (void *)SerialisationSlotZero,    // [4] 0x14734F0
+    (void *)SerialisationSlotZero,    // [5] 0x1473840
+    (void *)BinaryReadTagTrue,        // [6] 0x146F530
+    (void *)BinaryEndTagTrue,         // [7] 0x146F540
+    (void *)BinaryReadUnsigned,       // [8] 0x1470470
+    0, 0, 0, 0, 0, 0,                 // [9..14]
+    (void *)BinaryReadStringSlot,     // [15] 0x1470FC0
+    (void *)BinaryErrorSlot,          // [16] 0x146F520
+    0                                 // [17] 0x1473920
+};
+
+// ---- the parser logic lifecycle ----
+
+//  IParserCommonDtor  (sub_1_1471130, 0x1471140 - 0x14711EF) -- the shared
+//  IParser teardown (thiscall): reinstall the IParser vftable, unlink + free
+//  every runtime-object entry (leftmost first), reinstall the CBase vftable
+//  over the map header and free the sentinel nodes.
+static void IParserCommonDtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = 0x01B70224;    // &NSupport::Serialisation::IParser::`vftable'
+    DWORD *mapbase = o + 2;
+    for (;;)
+    {
+        DWORD *entry = (DWORD *)MapFirstNode(mapbase);
+        if (entry == 0)
+            break;
+        MapNodeUnlinkPair(mapbase, (void *)(o + 1), entry);
+        SerialisationNodeNoop(entry + 2);
+        ReleaseSharedSlot((F3SharedBuffer **)entry);
+        LHFree(entry);
+    }
+    o[1] = 0x01B6FF04;    // &...Intrusive::CBase<...>::`vftable'
+    MapBufferFree(mapbase);
+}
+
+//  ParserDeletingDtor  (sub_1_14737D0, 0x14737E0 - 0x14737FF) -- the IParser
+//  deleting destructor (thiscall + retn 4): the common teardown, then free
+//  the object when the flag's low bit is set.
+static void *WINAPI ParserDeletingDtor(void *obj, int flag)
+{
+    IParserCommonDtor(obj);
+    if ((flag & 1) != 0)
+        LHFree(obj);
+    return obj;
+}
+
+//  ParserAddObject  (sub_1_14710E0, 0x14710F0 - 0x147113E) -- register a
+//  runtime object (thiscall): the 28-byte {nameSlot, object, mapNode} entry,
+//  its null slot + cleared node words, the name assign and the map insert.
+static void *ParserAddObject(void *obj, const char *name, void *object)
+{
+    DWORD *o = (DWORD *)obj;
+    void *entry = LHAlloc(28);
+    if (entry == 0)
+        entry = 0;
+    else
+    {
+        InitSharedSlot((F3SharedBuffer **)entry);
+        SerialisationClearNodeWords((char *)entry + 8);
+    }
+    SetSaveGamePath((F3SharedBuffer **)entry, name);
+    ((DWORD *)entry)[1] = (DWORD)object;
+    return MapInsertRebalance(o + 2, (void *)(o + 1), entry);
+}
+
+//  ParserRemoveObject  (sub_1_14711A0, 0x14711B0 - 0x147120F) -- unregister a
+//  runtime object (thiscall + retn 4): the temporary key slot, the map lookup,
+//  the unlink and the entry free.
+static void *ParserRemoveObject(void *obj, const char *name)
+{
+    DWORD *o = (DWORD *)obj;
+    F3SharedBuffer *keySlot = 0;
+    SetSharedSlot(&keySlot, name, -1);
+    DWORD *mapbase = o + 2;
+    DWORD *comparator = o + 1;
+    DWORD *found = (DWORD *)MapLookupNode(mapbase, comparator, &keySlot, &keySlot);
+    ReleaseSharedSlot(&keySlot);
+    void *r = MapNodeUnlinkPair(mapbase, comparator, found);
+    if (found != 0)
+    {
+        SerialisationNodeNoop(found + 2);
+        ReleaseSharedSlot((F3SharedBuffer **)found);
+        LHFree(found);
+    }
+    return r;
+}
+
+// ---- the CDocument section chain ----
+
+//  The twelve CDocument section readers -- eleven are [STUB]s (sub_14B05D0 /
+//  sub_14B07D0 / sub_14B09C0 / sub_14B0BC0 / sub_14B0DC0 / sub_14B1510 /
+//  sub_14B1AD0 / sub_14B1700 / sub_14B0FC0 x2 / sub_14B1F20, each 496-515
+//  bytes): their private closures would roughly double the porting volume, so
+//  they report the section consumed (1) and let the caller pop it.
+static char SectionReaderTriggers(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderBanks(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderEnvelopes(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderFaders(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderEnvironmentalZones(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderSourceTables(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderSourceToEffectLinks(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderEffectTables(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderSourceExports(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderEffectExports(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+static char SectionReaderVariables(void *logic, void *target)
+{ (void)logic; (void)target; return 1; }
+
+//  The CategoryMixer reader is the one 17-byte leaf (sub_146F860): it merely
+//  tail-dispatches the logic's vt[8] (read-unsigned) against the section
+//  target, so it is ported in full.
+static char SectionReaderCategoryMixer(void *logic, void *target)
+{
+    return ((char (WINAPI *)(void *, void *))F3_VT(logic)[8])(logic, target);
+}
+
+//  The five final checks behind CDocumentReadSections -- [STUB]s reporting
+//  "pass" (the fader-name uniqueness check sub_14AE520, the duplicate source
+//  ids check sub_149B090, the source effect index sub_149B280, the dependency
+//  check sub_149A6B0 and the LinkSources relink sub_149B670).
+static char SectionCheckFaderNames(void *tables)    { (void)tables; return 1; }
+static char SectionCheckSourceIds(void *tables)     { (void)tables; return 1; }
+static char SectionCheckSourceEffects(void *tables) { (void)tables; return 1; }
+static char SectionCheckDependencies(void *tables)  { (void)tables; return 1; }
+static void SectionLinkSources(void *tables, void *targets)
+{ (void)tables; (void)targets; }
+
+//  CDocumentReadSections  (sub_1_149B750, 0x149B760 - 0x149B9FB) -- the
+//  section reader (userpurge: the tables block in ECX, the logic on the stack):
+//  bail when the +0x58 owner word is clear, otherwise for each of the twelve
+//  section names run vt[6](name) && reader(logic, tables+offset) && vt[7], and
+//  when vt[5] reports no error run the five final checks (each failure
+//  reporting its own message through vt[16] + ErrorAppendAnsi).
+static char CDocumentReadSections(void *tables, void *logic)
+{
+    char *t = (char *)tables;
+    if (*(DWORD *)(t + 88) == 0)
+        return 0;
+    if (SerialReadTag(logic, "CategoryMixer") && SectionReaderCategoryMixer(logic, t + 176))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "Triggers") && SectionReaderTriggers(logic, t))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "Banks") && SectionReaderBanks(logic, t + 12))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "Envelopes") && SectionReaderEnvelopes(logic, t + 92))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "Faders") && SectionReaderFaders(logic, t + 104))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "EnvironmentalZones") && SectionReaderEnvironmentalZones(logic, t + 116))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "SourceTables") && SectionReaderSourceTables(logic, t + 28))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "SourceToEffectLinks") && SectionReaderSourceToEffectLinks(logic, t + 152))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "EffectTables") && SectionReaderEffectTables(logic, t + 48))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "SourceExports") && SectionReaderSourceExports(logic, t + 128))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "EffectExports") && SectionReaderEffectExports(logic, t + 140))
+        SerialEndTag(logic);
+    if (SerialReadTag(logic, "Variables") && SectionReaderVariables(logic, t + 164))
+        SerialEndTag(logic);
+    if (((int (WINAPI *)(void *))F3_VT(logic)[5])(logic) == 0)
+    {
+        const char *msg = 0;
+        if (SectionCheckFaderNames(t + 104) == 0)
+            msg = "Fader names are not unique.";
+        else if (SectionCheckSourceIds(t) == 0)
+            msg = "Duplicate Source ids - aborting...";
+        else if (SectionCheckSourceEffects(t) == 0)
+            msg = "Could not build the Source Effect index...";
+        else if (SectionCheckDependencies(t) == 0)
+            msg = "Dependency check failed...";
+        if (msg != 0)
+        {
+            void *err = SerialErrorObject(logic);
+            ErrorAppendAnsi(err, msg);
+            return 0;
+        }
+        if (g_SerialisationLinkFlag != 0)
+            SectionLinkSources(t, t + 24);
+    }
+    return 1;
+}
+
+//  CDocumentParseSections  (sub_1_146DE10, 0x146DE20 - 0x146DE53) -- register
+//  the document as "CDocument", run CDocumentReadSections over its +4 tables
+//  block and unregister it (thiscall).
+static char CDocumentParseSections(void *doc, void *logic)
+{
+    ParserAddObject(logic, "CDocument", doc);
+    char r = CDocumentReadSections((void *)((DWORD *)doc)[1], logic);
+    ParserRemoveObject(logic, "CDocument");
+    return r;
+}
+
+//  ReadSerialisationObject  (sub_1_145EE60, 0x145EE70 - 0x145EE9F) -- the
+//  element wrapper (cdecl): vt[6](name) && CDocumentParseSections && vt[7].
+static char ReadSerialisationObject(void *logic, const char *name, void *doc)
+{
+    return SerialReadTag(logic, name) != 0
+        && CDocumentParseSections(doc, logic) != 0
+        && SerialEndTag(logic) != 0;
+}
+
+// ---- the version token readers ----
+
+//  ReadVersionToken  (sub_1_1470A10, 0x1470A20 - 0x1470BB5) -- the version /
+//  magic token reader (cdecl, caller cleans): dispatches on the logic's vt[0]
+//  format kind.  XML (1): state 0 reads the current tag's data slot through
+//  vt[15] and VersionPrefixParse's it ("Could not convert '<slot>' into a
+//  formatted version number" on failure); state 1 assigns the caller's block
+//  to a fresh slot, appends its 12th byte through SlotAppendChar and reads
+//  through vt[15].  Binary (0): state 0 reads four words through vt[8] and
+//  WordQuadStoreSwap's them into the caller's block; state 1 WordQuadLoadSwap-
+//  copies the block then reads and discards four words.  The vt[5] state is
+//  always 0 in this build (both logics' slot 5 return 0), so the state-1 and
+//  fall-through branches are dead.
+static char ReadVersionToken(void *logic, unsigned char *Source)
+{
+    int kind = ((int (WINAPI *)(void *))F3_VT(logic)[0])(logic);
+    if (kind != 0)
+    {
+        if (kind == 1)
+        {
+            int state = ((int (WINAPI *)(void *))F3_VT(logic)[5])(logic);
+            if (state == 0)
+            {
+                F3SharedBuffer *slotVar = 0;
+                F3SharedBuffer **slot = InitSharedSlot(&slotVar);
+                if (((char (WINAPI *)(void *, F3SharedBuffer **))F3_VT(logic)[15])(logic, slot) != 0)
+                {
+                    if (VersionPrefixParse(Source, slot) != 0)
+                    {
+                        ReleaseSharedSlot(slot);
+                        return 1;
+                    }
+                    void *err = SerialErrorObject(logic);
+                    ErrorAppendAnsi(err, "Could not convert '");
+                    ErrorAppendSlot(err, slot);
+                    ErrorAppendAnsi(err, "' into a formatted version number");
+                }
+                ReleaseSharedSlot(slot);
+                return 0;
+            }
+            if (state == 1)
+            {
+                F3SharedBuffer *slotVar = 0;
+                F3SharedBuffer **slot = InitSharedSlot(&slotVar);
+                SetSaveGamePath(slot, (const char *)Source);
+                SlotAppendChar(slot, Source[12]);
+                if (((char (WINAPI *)(void *, F3SharedBuffer **))F3_VT(logic)[15])(logic, slot) != 0)
+                {
+                    ReleaseSharedSlot(slot);
+                    return 1;
+                }
+                ReleaseSharedSlot(slot);
+                return 0;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    int state = ((int (WINAPI *)(void *))F3_VT(logic)[5])(logic);
+    DWORD words[4];
+    if (state == 1)
+    {
+        WordQuadLoadSwap((const DWORD *)Source, &words[0], &words[1], &words[2], &words[3]);
+        for (int i = 0; i < 4; ++i)
+            if (((char (WINAPI *)(void *, DWORD *))F3_VT(logic)[8])(logic, &words[i]) == 0)
+                return 0;
+        return 1;
+    }
+    if (state == 0)
+    {
+        for (int i = 0; i < 4; ++i)
+            if (((char (WINAPI *)(void *, DWORD *))F3_VT(logic)[8])(logic, &words[i]) == 0)
+                return 0;
+        WordQuadStoreSwap((DWORD *)Source, words[0], words[1], words[2], words[3]);
+        return 1;
+    }
+    return 0;
+}
+
+//  ReadElementTokenEquals  (sub_1_14731A0, 0x14731B0 - 0x147320F) -- the
+//  element-token wrapper: vt[6](tag) && ReadVersionToken(logic, source) && vt[7].
+static char ReadElementTokenEquals(void *logic, const char *tag, unsigned char *source)
+{
+    return SerialReadTag(logic, tag) != 0
+        && ReadVersionToken(logic, source) != 0
+        && SerialEndTag(logic) != 0;
+}
+
+//  ReadWordTokenEquals  (sub_1_1472D80, 0x1472D90 - 0x1472DCF) -- the word-
+//  token wrapper: vt[6](tag) && vt[8](out) && vt[7].
+static char ReadWordTokenEquals(void *logic, const char *tag, unsigned int *out)
+{
+    return SerialReadTag(logic, tag) != 0
+        && ((char (WINAPI *)(void *, unsigned int *))F3_VT(logic)[8])(logic, out) != 0
+        && SerialEndTag(logic) != 0;
+}
+
+// ---- the logic constructors / destructors ----
+
+//  CReadXMLLogicCtor  (sub_1_14713C0, 0x14713D0 - 0x147158F) -- the
+//  CReadXMLLogic constructor (thiscall + retn 8): the IParser / CBase / CMap
+//  vftable installs + CMapBaseCtor, the own vftable over +0, the state byte /
+//  error slot / embedded CStringStream / text slot init, the whole-stream read
+//  into the global XML buffer (growing it + registering the atexit free), the
+//  text slot assign, the CTagCreator alloc and the TagCreatorParse -- on
+//  success the creator's current word is cleared; on failure the
+//  "Line(n), Char(m), " error is appended and the creator torn down.
+static void *CReadXMLLogicCtor(void *obj, void *stream, void *errSlot)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = 0x01B70224;    // &NSupport::Serialisation::IParser::`vftable'
+    o[1] = 0x01B6FF04;    // &...Intrusive::CBase<...>::`vftable'
+    CMapBaseCtor(o + 2);
+    o[1] = 0x01B70188;    // &...Intrusive::CMap<...>::`vftable'
+    o[0] = 0x01B70284;    // &NSupport::Serialisation::CReadXMLLogic::`vftable'
+    ((BYTE *)o)[16] = 0;  // +0x10: the state byte
+    o[5] = (DWORD)errSlot;
+    CStringStreamInit(o + 6);              // +0x18
+    InitSharedSlot((F3SharedBuffer **)(o + 8));    // +0x20: the text slot
+    int len = ((int (WINAPI *)(void *))F3_VT(stream)[7])(stream);
+    if ((g_SerialisationXmlBuffer[2] & 1) == 0)
+    {
+        g_SerialisationXmlBuffer[2] |= 1;
+        g_SerialisationXmlBuffer[0] = 0;
+        g_SerialisationXmlBuffer[1] = 0;
+        atexit(SerialisationBufferAtexit);
+    }
+    SerialisationBufferReserve(&g_SerialisationXmlBuffer[0], (unsigned int)len + 1);
+    ((void (WINAPI *)(void *, long long, int))F3_VT(stream)[5])(stream, 0, 0);   // seek 0
+    char *buf = (char *)g_SerialisationXmlBuffer[0];
+    struct { char *data; unsigned int off; } rd;
+    rd.data = buf;
+    rd.off = 0;
+    ((void (WINAPI *)(void *, void *, unsigned int))F3_VT(stream)[3])(stream, &rd, (unsigned int)len);
+    buf[len] = 0;
+    SetSaveGamePath((F3SharedBuffer **)(o + 8), buf);
+    F3SharedBuffer *textErrSlot = 0;
+    InitSharedSlot(&textErrSlot);
+    unsigned int outBlock[4];
+    CTagSlotInit(outBlock, &textErrSlot);
+    void *tagCreator = LHAlloc(12);
+    if (tagCreator != 0)
+    {
+        *(DWORD *)tagCreator = 0x01B6FEC4;    // &NSupport::Serialisation::CTagCreator::`vftable'
+        ((DWORD *)tagCreator)[1] = 0;
+        ((DWORD *)tagCreator)[2] = 0;
+    }
+    o[9] = (DWORD)tagCreator;
+    if (TagCreatorParse((F3SharedBuffer **)(o + 8), tagCreator, outBlock) != 0)
+    {
+        if (tagCreator != 0)
+            ((DWORD *)tagCreator)[2] = 0;
+        ReleaseSharedSlot(&textErrSlot);
+        return obj;
+    }
+    if (o[5] != 0)
+    {
+        ((DWORD *)o[5])[2] = outBlock[1];
+        void *err = (void *)o[5];
+        ErrorAppendAnsi(err, "Line(");
+        ErrorAppendUint(err, outBlock[2]);
+        ErrorAppendAnsi(err, "), Char(");
+        ErrorAppendUint(err, outBlock[3]);
+        ErrorAppendAnsi(err, "), ");
+        ErrorAppendSlot(err, (F3SharedBuffer **)outBlock[0]);
+    }
+    if (tagCreator != 0)
+        ((void (WINAPI *)(void *, int))F3_VT(tagCreator)[4])(tagCreator, 1);
+    o[9] = 0;
+    ReleaseSharedSlot(&textErrSlot);
+    return obj;
+}
+
+//  CReadXMLLogicDtor  (sub_1_1471580, 0x1471590 - 0x14715EF) -- the
+//  CReadXMLLogic destructor (thiscall): reinstall the vftable, tear down the
+//  tag creator (vt[4](1)), release the text slot, reset the embedded stream
+//  and tail-jump the shared IParser teardown.
+static void CReadXMLLogicDtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    void *tagCreator = (void *)o[9];      // +0x24
+    o[0] = 0x01B70284;
+    if (tagCreator != 0)
+    {
+        ((void (WINAPI *)(void *, int))F3_VT(tagCreator)[4])(tagCreator, 1);
+        o[9] = 0;
+    }
+    ReleaseSharedSlot((F3SharedBuffer **)(o + 8));   // +0x20: the text slot
+    CStringStreamReset(o + 6);            // +0x18
+    IParserCommonDtor(obj);
+}
+
+//  CReadBinaryLogicCtor  (sub_1_1471A90, 0x1471AA0 - 0x1471B2F) -- the
+//  CReadBinaryLogic constructor (thiscall + retn 8): the vftable installs +
+//  CMapBaseCtor, the own vftable over +0, the stream store + AddRef, the
+//  embedded CStringStream init and -- when the flag is set -- the empty-tag /
+//  version-token validation (releasing the stream on failure).
+static void *CReadBinaryLogicCtor(void *obj, void *stream, int flag)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = 0x01B70224;    // &NSupport::Serialisation::IParser::`vftable'
+    o[1] = 0x01B6FF04;    // &...Intrusive::CBase<...>::`vftable'
+    CMapBaseCtor(o + 2);
+    o[1] = 0x01B70188;    // &...Intrusive::CMap<...>::`vftable'
+    o[0] = 0x01B703D4;    // &NSupport::Serialisation::CReadBinaryLogic::`vftable'
+    o[4] = (DWORD)stream;                 // +0x10: the stream
+    if (stream != 0)
+        ((void (WINAPI *)(void *))F3_VT(stream)[1])(stream);   // AddRef
+    CStringStreamInit(o + 5);             // +0x14
+    if (flag != 0
+        && (SerialReadTag(obj, "") == 0
+            || ReadVersionToken(obj, (unsigned char *)g_SerialisationHashToken) == 0
+            || SerialEndTag(obj) == 0))
+    {
+        void *s = (void *)o[4];
+        if (s != 0)
+        {
+            ((void (WINAPI *)(void *))F3_VT(s)[2])(s);   // Release
+            o[4] = 0;
+        }
+    }
+    return obj;
+}
+
+//  CReadBinaryLogicDtor  (sub_1_1471B30, 0x1471B40 - 0x1471B8F) -- the
+//  CReadBinaryLogic destructor (thiscall): reinstall the vftable, reset the
+//  embedded stream, release the stream and tail-jump the shared teardown.
+static void CReadBinaryLogicDtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = 0x01B703D4;
+    CStringStreamReset(o + 5);            // +0x14
+    void *stream = (void *)o[4];          // +0x10
+    if (stream != 0)
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);   // Release
+    IParserCommonDtor(obj);
+}
+
+// ---- the probe + the nested copy ----
+
+//  ProbeAudioFileFormat  (sub_1_1471C20, 0x1471C30 - 0x1471E8F) -- the
+//  file-type probe (cdecl): 3 when the file is shorter than 16 bytes or the
+//  head read fails; 0 for XML (the first 16 bytes' prefix matches "<?xml"
+//  case-insensitively); otherwise the binary path -- a fresh CBasicStream +
+//  CReadBinaryLogic + ReadElementTokenEquals against the 16-byte
+//  "############" token decides 1 (the binary magic at 0x1D6DFD4) vs 2 (the
+//  nested token at 0x1D6DFE4 -- the same value, so dead) vs 3.
+static int ProbeAudioFileFormat(void *file)
+{
+    int size = ((int (WINAPI *)(void *))F3_VT(file)[7])(file);
+    if (size < 0x10)
+        return 3;
+    char buf16[17];
+    memset(buf16, 0, sizeof(buf16));
+    struct { char *data; unsigned int off; } rd;
+    rd.data = buf16;
+    rd.off = 0;
+    if (((int (WINAPI *)(void *, void *, int, int, int, int))F3_VT(file)[3])(file, &rd, 0, 0, 16, 0) < 0)
+        return 3;
+    F3SharedBuffer *slotA = 0;            // "<?xml"
+    F3SharedBuffer *slotB = 0;            // the 16-byte head
+    SetSharedSlot(&slotA, "<?xml", -1);
+    SetSharedSlot(&slotB, buf16, -1);
+    unsigned int headLen = (slotA != 0) ? slotA->length : 0;
+    //  the substring out slot reuses the read descriptor local, as the original
+    F3SharedBuffer *subOut = 0;
+    F3SharedBuffer **sub = SubstringSharedSlot(&slotB, &subOut, 0, (int)headLen);
+    CopySharedSlot(&slotB, sub);
+    ReleaseSharedSlot(&subOut);
+    const char *bData = (slotB != 0) ? (const char *)slotB->data : "";
+    const char *aData = (slotA != 0) ? (const char *)slotA->data : "";
+    if (_stricmp(aData, bData) == 0)
+    {
+        ReleaseSharedSlot(&slotB);
+        ReleaseSharedSlot(&slotA);
+        return 0;
+    }
+    ReleaseSharedSlot(&slotB);
+    ReleaseSharedSlot(&slotA);
+    void *stream = 0;
+    NewBasicStream(&stream, file, 0, 0, 0x10000u);
+    if (stream == 0)
+        return 3;
+    char logic[0x1C];                     // the 28-byte CReadBinaryLogic
+    CReadBinaryLogicCtor(logic, stream, 0);
+    DWORD token[4];
+    token[0] = 0x23232323; token[1] = 0x23232323;
+    token[2] = 0x23232323; token[3] = 0;
+    if (ReadElementTokenEquals(logic, "", (unsigned char *)token) == 0)
+    {
+        CReadBinaryLogicDtor(logic);
+        if (stream != 0)
+            ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+        return 3;
+    }
+    //  both constants (0x1D6DFD4 / 0x1D6DFE4) hold the same 16 bytes, so the
+    //  second comparison (return 2) is unreachable dead code -- modelled anyway
+    if (TokenBlockEquals16(token, g_SerialisationHashToken) != 0)
+    {
+        CReadBinaryLogicDtor(logic);
+        if (stream != 0)
+            ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+        return 1;
+    }
+    if (TokenBlockEquals16(token, g_SerialisationHashToken) == 0)
+    {
+        CReadBinaryLogicDtor(logic);
+        if (stream != 0)
+            ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+        return 3;
+    }
+    CReadBinaryLogicDtor(logic);
+    if (stream != 0)
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+    return 2;
+}
+
+//  CopyEntryToMemoryFile  (sub_1_14721A0, 0x14721B0 - 0x14724BB) -- the
+//  nested-entry copy (cdecl): for the XML / plain-binary formats, read the
+//  whole entry through a reserved scratch buffer and write it into the memory
+//  file (vt[6]); for the nested format, decompress through the local
+//  CZlibCompressor over a CBasicStream + CReadBinaryLogic (the "############"
+//  token check, the two length words, the src/dst buffers and the deflate
+//  copy), requiring the produced count to equal the destination length.
+static char CopyEntryToMemoryFile(void *file, void *memFile)
+{
+    int fmt = ProbeAudioFileFormat(file);
+    if (fmt < 2)
+    {
+        int size = ((int (WINAPI *)(void *))F3_VT(file)[7])(file);
+        struct { char *data; unsigned int cap; } desc;
+        desc.data = 0;
+        desc.cap = 0;
+        SerialisationBufferReserve(&desc, (unsigned int)size);
+        char *buf = desc.data;
+        struct { char *data; unsigned int off; } rd;
+        rd.data = buf;
+        rd.off = 0;
+        if (((int (WINAPI *)(void *, void *, int, int, int, int))F3_VT(file)[3])(file, &rd, 0, 0, size, 0) >= 0)
+        {
+            struct { char *data; unsigned int off; } wd;
+            wd.data = buf;
+            wd.off = 0;
+            if (((int (WINAPI *)(void *, void *, int, int, int))F3_VT(memFile)[6])(memFile, &wd, 0, 0, size) >= 0)
+            {
+                if (buf != 0)
+                    LHFree(buf);
+                return 1;
+            }
+        }
+        if (buf != 0)
+            LHFree(buf);
+        return 0;
+    }
+    if (fmt != 2)
+        return 0;
+    char comp[0x40];                      // the 52-byte CZlibCompressor block
+    ZlibCompressorInit(comp);
+    void *stream = 0;
+    NewBasicStream(&stream, file, 0, 0, 0x10000u);
+    if (stream == 0)
+    {
+        ZlibCompressorReset(comp);
+        return 0;
+    }
+    char logic[0x1C];                     // the 28-byte CReadBinaryLogic
+    CReadBinaryLogicCtor(logic, stream, 0);
+    DWORD token[4];
+    token[0] = 0x23232323; token[1] = 0x23232323;
+    token[2] = 0x23232323; token[3] = 0;
+    if (ReadElementTokenEquals(logic, "", (unsigned char *)token) == 0
+        || TokenBlockEquals16(token, g_SerialisationHashToken) == 0)
+        goto dtor;
+    unsigned int lenA = 0, lenB = 0;
+    if (ReadWordTokenEquals(logic, "", &lenA) == 0
+        || ReadWordTokenEquals(logic, "", &lenB) == 0)
+        goto dtor;
+    struct { char *data; unsigned int cap; } srcDesc;
+    srcDesc.data = 0;
+    srcDesc.cap = 0;
+    BufferAllocSet(&srcDesc, lenB);
+    char *srcData = srcDesc.data;
+    struct { char *data; unsigned int off; } rd;
+    rd.data = srcData;
+    rd.off = 0;
+    if (((int (WINAPI *)(void *, void *, unsigned int))F3_VT(stream)[3])(stream, &rd, lenB) < 0)
+    {
+        BufferRelease(&srcDesc);
+        goto dtor;
+    }
+    struct { char *data; unsigned int cap; } dstDesc;
+    dstDesc.data = 0;
+    dstDesc.cap = 0;
+    BufferAllocSet(&dstDesc, lenA);
+    char *dstData = dstDesc.data;
+    int outBlock[2];
+    ZlibCompressorCopy(comp, outBlock, srcData, (int)lenB, dstData, (int)lenA);
+    if (outBlock[1] != (int)lenA)
+    {
+        BufferRelease(&dstDesc);
+        BufferRelease(&srcDesc);
+        goto dtor;
+    }
+    struct { char *data; unsigned int off; } wd;
+    wd.data = dstData;
+    wd.off = 0;
+    if (((int (WINAPI *)(void *, void *, int, int, int))F3_VT(memFile)[6])(memFile, &wd, 0, 0, (int)lenA) < 0)
+    {
+        BufferRelease(&dstDesc);
+        BufferRelease(&srcDesc);
+        goto dtor;
+    }
+    BufferRelease(&dstDesc);
+    BufferRelease(&srcDesc);
+    CReadBinaryLogicDtor(logic);
+    if (stream != 0)
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+    ZlibCompressorReset(comp);
+    return 1;
+dtor:
+    CReadBinaryLogicDtor(logic);
+    if (stream != 0)
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+    ZlibCompressorReset(comp);
+    return 0;
+}
+
+//  LoadAudioObjectFromDocument  (sub_1_145F0F0, 0x145F100 - 0x145F290) -- the
+//  AudioObject loader over a document's source file: reset the caller's error
+//  slot, ProbeAudioFileFormat the file, wrap it in the 72-byte
+//  LHVFS::CBasicStream (NewBasicStream, the 0x10000 width), then run the
+//  NSupport::Serialisation parse of the "AudioObject" element into the
+//  document: the CReadXMLLogic / CReadBinaryLogic chain for formats 0 / 1, or
+//  the nested-entry recursion (NewMemoryFileEx + CopyEntryToMemoryFile +
+//  re-entry) for format 2.  The only real caller, AudioDocumentRegister, always
+//  passes a null error slot.
+static char LoadAudioObjectFromDocument(void *doc, void *file, void *errSlot)
+{
+    if (errSlot != 0)
+    {
+        ((DWORD *)errSlot)[2] = 0;
+        CCharStringAssignAnsi(errSlot, "");
+    }
+    int fmt = ProbeAudioFileFormat(file);
+    void *stream = 0;
+    NewBasicStream(&stream, file, 0, 0, 0x10000u);
+    if (stream == 0)
+        return 0;
+    if (fmt == 0)
+    {
+        char logic[0x28];                 // the 40-byte CReadXMLLogic
+        CReadXMLLogicCtor(logic, stream, errSlot);
+        char r = ReadSerialisationObject(logic, "AudioObject", doc);
+        CReadXMLLogicDtor(logic);
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);   // Release
+        return r;
+    }
+    if (fmt == 1)
+    {
+        char logic[0x28];                 // the 28-byte CReadBinaryLogic
+        CReadBinaryLogicCtor(logic, stream, 1);
+        char r = ReadSerialisationObject(logic, "AudioObject", doc);
+        CReadBinaryLogicDtor(logic);
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);   // Release
+        return r;
+    }
+    if (fmt != 2)
+    {
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);   // Release
+        return 0;
+    }
+    //  the nested entry: a fresh CMemoryFile sized by the file's vt[10] count,
+    //  the entry copied into it, then the loader re-enters over it.  The
+    //  AddRef/Release pair on the memory file nets zero (NewMemoryFileEx
+    //  already AddRefs internally) -- modelled literally.
+    int count = ((int (WINAPI *)(void *))F3_VT(file)[10])(file);
+    void *memSlotVar = 0;
+    NewMemoryFileEx(&memSlotVar, 0, count);    // size 0, flag = count
+    void *memFile = memSlotVar;
+    if (memFile != 0)
+        ((void (WINAPI *)(void *))F3_VT(memFile)[1])(memFile);   // AddRef
+    if (memFile != 0)
+        ((void (WINAPI *)(void *))F3_VT(memFile)[2])(memFile);   // Release
+    if (memFile == 0)
+    {
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);     // Release
+        return 0;
+    }
+    if (CopyEntryToMemoryFile(file, memFile) != 0)
+    {
+        char r = LoadAudioObjectFromDocument(doc, memFile, errSlot);
+        ((void (WINAPI *)(void *))F3_VT(memFile)[2])(memFile);   // Release
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);     // Release
+        return r;
+    }
+    ((void (WINAPI *)(void *))F3_VT(memFile)[2])(memFile);       // Release
+    ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);         // Release
+    return 0;
 }
 
 

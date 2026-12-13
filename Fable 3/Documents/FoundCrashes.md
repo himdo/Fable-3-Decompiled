@@ -1442,7 +1442,9 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   `UpdateBankCacheEntry` returned are never initialised in this build.
   `sub_626AA0` (the bank-cache node build) is a documented remaining stub that
   keeps the tree-walk node as the out node, so `UpdateBankCacheEntry` returns
-  **the 44-byte sentinel block itself** at `+0x10`, and
+  **the 44-byte sentinel block itself** at `+0x10`, and (update: `sub_626AA0`
+  is now implemented as `BankCacheTreeInsertHinted` + the bank-cache tree
+  cluster, so the out node is a real 44-byte tree node again)
   `UpdateBankCacheSlot` / `BankCacheSlotReset` then read the sentinel's *own*
   words:
 
@@ -1725,3 +1727,99 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   dependent `c0000005` executing a heap block -- `eip` in the `0e57xxxx` range --
   was seen once in an earlier pass and not in the confirming pass; it is not the
   slot-7 fault and remains to be re-observed.)
+
+## Crash #39 -- SpeechCallback missing `__thiscall`: the data word used as the bank-lookup query object (2026-12-11)
+- **Symptom:** first- then second-chance `c0000005` at `Fable3!LookupBnk+0x1d`
+  (`mov edx,dword ptr [eax+10h]`, `eax = 0xFFFFFFFF` -> read of `0xF`).  Chain:
+  `MountPermanentBanks -> RegisterSpeechCallback+0x5b ->
+  FileSubsysInvokeCallback+0x2e -> SpeechCallback+0x185 -> LookupBnk+0x1d`.
+  At the fault `esi = 0x0103D28C` (= `&g_dword_1DC27D4`, the walk's tag/data
+  word) and `*(DWORD *)esi = 0xFFFFFFFF` -- the *value* of that DWORD global was
+  being read as a vtable pointer.
+- **Stack:** `LookupBnk+0x1d` / `SpeechCallback+0x185` /
+  `FileSubsysInvokeCallback+0x2e` / `RegisterSpeechCallback+0x5b` /
+  `MountPermanentBanks+0x2cb` / `_callthreadstart`.  Faulting instruction
+  `00f9da5d 8b5010 mov edx,[eax+10h]` -- the `F3_VT(queryObj)[4]` open dispatch.
+- **Root cause:** calling-convention drift on the collection callback, the same
+  family as crashes #35/#36/#38.  `FileSubsysInvokeCallback` invokes the
+  callback through a `char (__thiscall *)(void *, int, int)` slot and compiles
+  that correctly -- `mov ecx,tag` (the walk's tag word), `push data`,
+  `push element`, `call`, expecting the callee to clean the 2 stack words.
+  `SpeechCallback`, however, was declared as a **plain** function
+  (`static char SpeechCallback(void *this_, int a2, int a3)`), so it read its
+  first parameter off the stack instead of out of ECX:
+  * `this_` received the locked collection *entry*,
+  * `a2` received the *data word* (`&g_dword_1DC27D4`),
+  * `a3` a stale stack slot,
+  * and its epilogue was a bare `ret` (cleans 0, not 8), leaking the two pushed
+    words on every walk step.
+  `SpeechCallback` passes `a2` straight to `LookupBnk` as the **query object**
+  (`LookupBnk(&bank1, (void *)(DWORD)a2, &entry1, 0)`), whose `vt[4]` is the
+  file-system open method -- so the data word `&g_dword_1DC27D4` (a `DWORD`
+  global holding `0xFFFFFFFF`) was dereferenced as an object and its value read
+  as a vtable pointer.
+- **Fix:** `engine/gamemain_banks.cpp` -- `SpeechCallback` becomes
+  `static char __thiscall SpeechCallback(void *this_, int a2, int a3)`, matching
+  the `__thiscall` callback slot it is invoked through: `this_` = ECX = the tag
+  word, `a2` = the locked collection entry (a real vtable-bearing provider
+  object, which is what `LookupBnk`'s `vt[4]` open needs), `a3` = the data word,
+  and the callee cleans the 2 stack words.  The comment block above the function
+  now records the convention.  (The `this_`-consuming uses -- `v7[1]` /
+  `GetArchiveSlot` / `RecordArrayWalk` -- all live on the `bank1 && bank2`
+  success path, so they are unaffected by the re-mapping.)
+- **Verification:** rebuild + cdb re-run; the `LookupBnk+0x1d` fault is gone.
+
+## Crash #40 -- SpeechBankMount path: heap corruption (c0000374) then a smashed security cookie (2026-12-11)
+- **Symptom:** two stops, same thread, same call, in this order:
+  1. `Critical error detected c0000374` (`STATUS_HEAP_CORRUPTION`) raised by the
+     ntdll heap manager from `ntdll!RtlFreeHeap` <- `Fable3!free` <-
+     `Fable3!SharedBufferFree` <- `Fable3!SpeechBankMount+0x2a3` <-
+     `Fable3!FileSubsysMountCollection+0x29` <- `Fable3!SpeechBankTablePass+0x72`
+     <- `Fable3!MountPermanentBanks+0x376`.
+  2. `STATUS_STACK_BUFFER_OVERRUN` -- `KERNELBASE!UnhandledExceptionFilter` <-
+     `Fable3!__report_gsfailure` <- `Fable3!SpeechBankMount`'s epilogue (the
+     `__security_check_cookie` call).  The process then exits.
+  Zero `c0000005` in the whole session -- the crash #39 fault is gone.
+- **Evidence gathered:** the reconstruction's `SpeechBankMount` frame is
+  `sub esp,0x48` with the cookie at `esp+0x44`, and its locals exactly fill
+  `esp+0x00..0x44` (`slot13` / `slotPath10` / `v11` / `slotPath` / `slotConcat`
+  / `slotNorm` / `blockPair[2]` / `F3WString wstr`, the 36-byte `wstr` ending
+  precisely on the cookie).  Nothing in the function's own instruction stream
+  stores at or above that slot, so the smash comes from a callee writing through
+  a pointer handed into the frame -- the same convention/arity family as
+  crashes #35/#36/#38/#39.  Note the original `sub_61ACA0` is 0x1CB bytes and
+  calls `sub_5AF180` for the wide-string build; the reconstruction inlines that
+  (assign + separator pass) into `SpeechBankMount`, so an overrun that the
+  original would have contained in `sub_5AF180`'s frame lands here instead.
+- **Root cause (narrowed, not yet fixed):** a hardware write breakpoint on the
+  cookie slot (`bp Fable3!SpeechBankMount+0xe`, then `ba w4 (esp+44h)` at the
+  hit) caught the writer:
+  `Fable3!SpeechBankMount+0x24c: mov dword ptr [esp+50h],ebx` -- the
+  `F3WStringReset`/reset-idiom store of `wstr.e2`.  At that point
+  `esp = esp0-0x0C`, but the instruction only lands on `wstr.e2`
+  (`esp0+0x40`) when `esp = esp0-0x10` (the four callee-saved pushes
+  `esi/ebx/ebp/edi`).  So **ESP is 4 bytes higher than the compiler assumes**
+  by the time the function reaches its own `wstr` teardown, and every
+  `wstr.*` store in that block lands one dword high -- the last one
+  (`wstr.e2`) falling exactly on the cookie at `esp0+0x44`.
+  The frame itself is correct and exactly full
+  (`slot13` / `slotPath10` / `v11` / `slotPath` / `slotNorm` / `slotConcat`
+  / `blockPair[2]` / the 36-byte `wstr` ending precisely on the cookie), and
+  no instruction in the function stores at or above `esp0+0x44`, so the drift
+  is a **call-cleanup (arity) mismatch**, not a buffer overrun: one callee or
+  vtable slot reached from `SpeechBankMount` returns 4 bytes short of what the
+  call site expects.  Candidates, in program order ahead of the teardown:
+  `SharedSlotConcat` / `NormalizedCopySlot` / `NormalizeSpeechPath` /
+  `RefSharedSlot` / `SubstringSharedSlot` / `CopySharedSlot` /
+  `SharedSlotCloneWide` / `GetLocalizedString` / `F3WStringAssign` and the
+  entry `vt[4]` mount dispatch -- the same convention family as crashes
+  #35/#36/#38/#39.
+  Note also that the original `sub_61ACA0` (0x1CB bytes) calls `sub_5AF180`
+  for the wide-string build and `ReleaseSharedSlot` as a thiscall, whereas the
+  reconstruction inlines both into `SpeechBankMount` -- so the reconstruction
+  has more call sites whose cleanup it must get right than the original does.
+- **Fix:** _none yet._
+- **Verification:** the pass-6 probe above; the ESP-trace probe (pass 7)
+  failed to hit its breakpoints (the run died before reaching those offsets),
+  so the offending dispatch is still unnamed.
+- **Status:** open

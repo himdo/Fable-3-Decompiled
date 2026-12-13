@@ -6459,7 +6459,10 @@ static int KoreSetArrayEnd(int vmcore, int count)
     return count;
 }
 
-// ---- sub_407440: structural value equality (top of the value stack).
+// ---- structural value equality (top of the value stack).  NOTE: the
+// `sub_407440` label this used to carry is stale -- IDA's 0x407440 is the
+// 2-arg KoreValueStackSetDepth defined further down this file (it is named
+// KoreValueStackSetDepth in IDA too); this helper's own address is unlabelled.
 static int KoreValueEq(int type, int a, int b)
 {
     if (type == 4) {
@@ -10025,20 +10028,151 @@ static int LegacyMemoryFileGetDataWord(void *obj)
     return (int)buf[0];
 }
 
-// sub_6281C0 (0x6281C0 - 0x6282E7) -- the Lua-module error report emitter:
-// takes the Lua module (Size, a size_t), the inner buffer-start word, the
-// inner file length, the path slot and the message slot and reports the
-// error (the deep Lua VM chain: KoreFormatValue / KoreValueEq /
-// KoreHashTableInsert / sub_18AFB90 / sub_604CF0).  Deep VM-internal --
-// out of scope.  Stub: returns 0 (no report; the caller's result byte is 0).
-// Exported (declared in engine/luavm.h) so the speech-bank mount error report
-// (SpeechBankMountReportError, sub_616660, in engine/gamemain.cpp) can dispatch
-// the same report.
-int Sub6281C0(size_t Size, int v3, int length,
-              F3SharedBuffer **pathSlot, F3SharedBuffer **msgSlot)
+// ----------------------------------------------------------------
+//  sub_6281C0 (0x6281C0 - 0x6282E7) -- the Lua-module script error report
+//  emitter, shared by LogScriptError (sub_629660) and the speech-bank
+//  mount error report (SpeechBankMountReportError, sub_616660).
+//
+//  int ReportLuaScriptError(int vmcore, int a2, int a3,
+//                           F3SharedBuffer **pathSlot, F3SharedBuffer **msgSlot)
+//
+//  cdecl, four used stack arguments (the callers push a fifth -- msgSlot --
+//  which the emitter never reads):
+//    arg_0  the KoreVM core (the same object KoreFormatValue / KoreGetArgSlot
+//           index; +0x1C is the value-stack TOP pointer, +0x20 the frame BASE)
+//    arg_4  the caller's first int (LogScriptError passes the inner file's
+//           data word, sub_17FDD90)
+//    arg_8  the caller's second int (LogScriptError passes the inner file's
+//           length, sub_17FDD50)
+//    arg_C  the script's path slot
+//
+//  It snapshots the live value depth ((top - base) >> 3), builds the
+//  script's chunk name -- the 0x1DBE290 script-directory slot concat'd with
+//  the path slot (SharedSlotConcat 0x1A02260), run through the path resolver
+//  (ResolvePathSlot, sub_18AFB90) and "@"-prefixed (SharedSlotConcatLiteral,
+//  0x1A02200 -- the Lua file-chunk name convention) -- and hands the name to
+//  the run/format leaf (Sub604CF0, sub_604CF0).
+//    * the leaf returned non-zero (the script reported an error): format the
+//      top-of-stack value (KoreFormatValue, sub_5EF090) into a scratch slot
+//      (SetSharedSlot 0x1A01CC0 -- the slot is released again and never read,
+//      exactly as the original discards it) and restore the depth; returns 0.
+//    * otherwise insert into the VM hash table (KoreHashTableInsert,
+//      sub_5EC960) and restore the depth; returns 0 when the insert
+//      reported a conflict and 1 otherwise.
+//  The depth restore is KoreValueStackSetDepth (sub_407440) in all three
+//  paths.
+//
+//  [NOT byte-identical] placement-dependent (the E8 calls to the shared-slot
+//  builders / the VM helpers + the __security_cookie prologue) and it refs
+//  the high-VA 0x1DBE290 data slot through g_unk_1DBE290.
+//  Exported (declared in engine/luavm.h) so the speech-bank mount error
+//  report can dispatch the same emitter.
+
+// 0x1DBE290: the script-directory slot ReportLuaScriptError concats with the
+// script's path slot (SharedSlotConcat, 0x1A02260) before the path resolve +
+// the "@" chunk-name prefix.  Zero in this build (populated by the real
+// game's init); sibling of the startup-script slot g_unk_1DBE2B4 above.
+static F3SharedBuffer *g_unk_1DBE290 = 0;   // 0x1DBE290: script-directory slot
+
+// sub_18AFB90: the path resolver (implemented in engine/gamemain_disk.cpp;
+// declared here file-locally the same way gamemain_disk.cpp declares it).
+extern F3SharedBuffer **ResolvePathSlot(F3SharedBuffer **a1, F3SharedBuffer **a2);
+
+// sub_407440 (0x407440 - 0x407481) -- the value-stack depth setter.  The
+// KoreVM core carries the stack TOP at +0x1C and the frame BASE at +0x20
+// (the same pair KoreGetArgSlot / KoreFormatValue index).  With a negative
+// `depth` the top moves down by 8 * depth + 8 bytes (a relative pop) and the
+// core pointer is returned; with a non-negative `depth` every 8-byte slot
+// between the current top and base + 8 * depth has its type word (+4) zeroed
+// and the top is set to base + 8 * depth (the final cell pointer is
+// returned).  25 callers; VM-internal.
+//  [NOT byte-identical] placement-dependent (the zeroing loop is not
+//  straight-line code).
+static int KoreValueStackSetDepth(int vmcore, int depth)
 {
-    (void)Size; (void)v3; (void)length; (void)pathSlot; (void)msgSlot;
+    int *vm = (int *)vmcore;
+    if (depth < 0)
+    {
+        vm[7] += 8 * depth + 8;              // vmcore+0x1C the stack top
+        return vmcore;
+    }
+    int end = vm[8] + 8 * depth;             // base + 8 * depth
+    int cell;
+    for (cell = vm[7]; cell < end; cell += 8)
+        *(int *)(cell + 4) = 0;              // clear each slot's type word
+    vm[7] = end;
+    return end;
+}
+// NOTE: the 3-arg `KoreValueEq` above carries a stale `sub_407440` label --
+// IDA's 0x407440 is this 2-arg depth setter (the structural-equality helper
+// lives elsewhere in the VM).
+
+// sub_604CF0 (0x604CF0 - 0x604D16) -- the script run/format leaf: a 38-byte
+// wrapper that tail-calls sub_604C60(vmcore, *vmcore + 0x288, a2, a3, chunk)
+// -- the host object behind the VM core's first word plus its +0x288 member,
+// the two caller ints and the "@"-prefixed chunk name -- and sub_604C60 in
+// turn buffers short chunk names (under 0x103 bytes) through sub_5D7820 and
+// dispatches the callback pair {sub_5D78F0, the int pair} into sub_603950,
+// which times the run with __rdtsc against the VM core's +0x1E8/+0x1EC
+// cycle counters.  Deep VM-internal -- out of scope for this build.
+// Stub: returns 0 (the report emitter therefore takes its
+// KoreHashTableInsert path).
+static int Sub604CF0(int vmcore, int a2, int a3, const char *chunk)
+{
+    (void)vmcore; (void)a2; (void)a3; (void)chunk;
     return 0;
+}
+
+int ReportLuaScriptError(int vmcore, int a2, int a3,
+                         F3SharedBuffer **pathSlot, F3SharedBuffer **msgSlot)
+{
+    int *vm = (int *)vmcore;
+    (void)msgSlot;                           // the callers push it; never read
+
+    // the live value depth the three exit paths all restore
+    int depth = (vm[7] - vm[8]) >> 3;
+
+    // the chunk name: the script directory + the path, resolved, "@"-prefixed.
+    // Each builder stores its result in its out slot and returns that same
+    // address, so the chain feeds the out-slot address forward exactly as the
+    // original feeds the previous call's return value forward.
+    F3SharedBuffer *slotConcat = 0;          // var_8
+    SharedSlotConcat(&slotConcat, &g_unk_1DBE290, pathSlot);
+
+    F3SharedBuffer *slotResolved = 0;        // var_10
+    ResolvePathSlot(&slotResolved, &slotConcat);
+
+    F3SharedBuffer *slotChunk = 0;           // var_C
+    SharedSlotConcatLiteral(&slotChunk, "@", &slotResolved);
+
+    const char *chunk = GetSlotString(&slotChunk);
+    int reported = Sub604CF0(vmcore, a2, a3, chunk);
+
+    ReleaseSharedSlot(&slotChunk);
+    ReleaseSharedSlot(&slotResolved);
+    ReleaseSharedSlot(&slotConcat);
+
+    if (reported != 0)
+    {
+        // format the top-of-stack value into the scratch slot (the original
+        // reuses var_8 and discards the result); an empty stack yields null
+        int cell = vm[7] - 8;
+        int formatted = ((unsigned int)cell >= (unsigned int)vm[8])
+                            ? KoreFormatValue(vmcore, cell, 0) : 0;
+        SetSharedSlot(&slotConcat, (const char *)formatted, -1);
+        KoreValueStackSetDepth(vmcore, depth);
+        ReleaseSharedSlot(&slotConcat);
+        return 0;
+    }
+
+    if (KoreHashTableInsert(vmcore, 0, 0, 0) != 0)
+    {
+        KoreValueStackSetDepth(vmcore, depth);
+        return 0;
+    }
+
+    KoreValueStackSetDepth(vmcore, depth);
+    return 1;
 }
 
 // sub_629660 (0x629660 - 0x629732) -- LogScriptError: report an error against
@@ -10059,8 +10193,8 @@ int Sub6281C0(size_t Size, int v3, int length,
 //  helpers + the __security_check_cookie prologue) and it refs the high-VA
 //  vtables / globals through the helpers.  Sub-callees: CLegacyMemoryFileCtorInit,
 //  CLegacyMemoryFileOpen, CLegacyMemoryFileReleaseInnerStream,
-//  CLegacyMemoryFileGetLength (gamemain.cpp, implemented), Sub6281C0 +
-//  LegacyMemoryFileGetDataWord (documented stub / local).
+//  CLegacyMemoryFileGetLength (gamemain.cpp, implemented), ReportLuaScriptError
+//  (sub_6281C0, implemented below) + LegacyMemoryFileGetDataWord (local).
 static int LogScriptError(int luaModule, F3SharedBuffer **pathSlot, F3SharedBuffer **msgSlot)
 {
     DWORD file[4];   // the 16-byte LHSFS::CLegacyMemoryFile (v8)
@@ -10075,7 +10209,7 @@ static int LogScriptError(int luaModule, F3SharedBuffer **pathSlot, F3SharedBuff
         // a __thiscall pointer instead.
         int length = ((int (__thiscall *)(void *))CLegacyMemoryFileGetLength)(file);   // sub_17FDD50
         int v3     = LegacyMemoryFileGetDataWord(file);  // sub_17FDD90
-        int result = Sub6281C0((size_t)(DWORD)luaModule, v3, length, pathSlot, msgSlot);
+        int result = ReportLuaScriptError((int)(DWORD)luaModule, v3, length, pathSlot, msgSlot);
         ReleaseLegacyMemoryFile(file);                   // sub_17FDE20
         return result;
     }

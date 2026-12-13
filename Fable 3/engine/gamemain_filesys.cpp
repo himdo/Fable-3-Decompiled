@@ -679,6 +679,23 @@ static void *CreateEmptyMemoryFile(void **out)
     return out;
 }
 
+// sub_1_18A9360 (0x18A9370 - 0x18A93AA) -- the parameterized CMemoryFile
+// create (cdecl): LHAlloc(76), MemoryFileCtor (the caller's size / flag --
+// the original keeps the object in ESI and the flag in the first stack
+// argument, exactly as MemoryFileCtor above models them), store the object in
+// the out slot, AddRef (vt[1]) and return the out slot.  The
+// LoadAudioObjectFromDocument nested-entry path (sub_145F0F0) uses it with
+// (0, the file's vt[10] count).  [NOT byte-identical] placement-dependent.
+void *NewMemoryFileEx(void **out, int size, int flag)
+{
+    void *mem = LHAlloc(76);
+    void *r = (mem != 0) ? MemoryFileCtor(mem, size, flag) : 0;
+    *out = r;
+    if (r != 0)
+        ((void (WINAPI *)(void *))F3_VT(r)[1])(r);
+    return out;
+}
+
 
 // The source IFile's vt[4] read (CCompositeFile::Read sub_18A1010, or
 // CWin32File's request read sub_18A39D0): thiscall with the object in ECX and
@@ -6525,9 +6542,11 @@ static void *WINAPI Win32FileSystemGetFileList(void *obj, void **out,
 //  shared gamemain_gui.cpp build) over the block; the out slot gets the
 //  result with an AddRef (vt[1]).  Returns the out slot.  The dir.manifest
 //  call site passes (0, 0, 0x10000) -- the 64 KiB stream width.  cdecl.
+//  Exposed (non-static) for the LoadAudioObjectFromDocument family in
+//  engine/gamemain_banks.cpp; declared in gamemain_internal.h.
 //  [NOT byte-identical] placement-dependent (the relative E8 calls).
-static void *NewBasicStream(void **out, void *entry, int a3, int a4,
-                            unsigned int bitscanValue)
+void *NewBasicStream(void **out, void *entry, int a3, int a4,
+                     unsigned int bitscanValue)
 {
     void *s = 0;
     if (entry != 0)
