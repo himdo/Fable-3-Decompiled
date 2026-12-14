@@ -2355,7 +2355,9 @@ static long VirtualFileSystemOpenViaWin32Wrapper(void **out,
 }
 
 
-//  VirtualFileSystemOpen  (0x18AA930 - 0x18AAB3D, 525 bytes)  -- the
+//  VirtualFileSystemOpen  (0x18AA930 - 0x18AAB3E, 526 bytes; the original's
+//  `retn 0Ch` is the last instruction at 0x18AAB3C and IDA's 527-byte size
+//  includes the 10h align pad)  -- the
 //  LHVFS::CVirtualFileSystem vt[4] "open" method: resolve a wide file name
 //  to a file object through the +0x38 name index (or hand the open to the
 //  process-wide CWin32FileSystem wrapper when the VFS cannot serve it) and
@@ -2374,7 +2376,8 @@ static long VirtualFileSystemOpenViaWin32Wrapper(void **out,
 //      (OPEN_ALWAYS / read-write / CREATE_ALWAYS) -- bypass the name index
 //      and go straight to the wrapper;
 //    - a name whose data contains a ':' (a drive-letter / absolute path) or
-//      starts with L"\\" (a UNC path) also goes to the wrapper;
+//      starts with the two-backslash UNC literal at 0x1BF7650 (L"\\\\",
+//      i.e. "\\server\share") also goes to the wrapper;
 //    - otherwise the +0x38 name index is searched under the +8 critical
 //      section: GetWideStringHash(name), then VfsNameKeyLowerBound over the
 //      sorted {hash, key} vector (the original builds the two range
@@ -2410,11 +2413,14 @@ static long __stdcall VirtualFileSystemOpen(void *self, void **out,
     const wchar_t *str = F3WStringData(name);
     if (str != 0 && str[wcscspn(str, L":")] != 0)
         return VirtualFileSystemOpenViaWin32Wrapper(out, name, mode);
-    // The original compares the wcsstr result against the string itself
-    // (a UNC "\\server\..." prefix goes to the wrapper); the null-data case
-    // is unreachable -- F3WString always carries a valid data pointer --
-    // and the original would fault reading the word at address 0 there.
-    if (str == 0 || wcsstr(str, L"\\") == str)
+    // The original compares the wcsstr result against the string itself, so
+    // the needle is the original's 0x1BF7650 literal -- TWO backslashes
+    // (5C 00 5C 00 00 00), a "\\server\share" UNC prefix.  (A single
+    // leading backslash, "\foo", does NOT match and stays on the name-index
+    // path.)  The null-data case is unreachable -- F3WString always carries a
+    // valid data pointer -- and the original would fault reading the word at
+    // address 0 there.
+    if (str == 0 || wcsstr(str, L"\\\\") == str)
         return VirtualFileSystemOpenViaWin32Wrapper(out, name, mode);
 
     // the VFS name-index lookup under the +8 critical section

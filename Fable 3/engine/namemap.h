@@ -128,6 +128,25 @@ void *NameMapTreeFindOrInsert(void *obj, unsigned int key);
 void *NameMapTreeLowerBound(void *obj, void *out, unsigned int key);
 
 
+// sub_5AAB50 (0x5AAB60 - 0x5AABD5) -- the name-map tree copy (the MSVC
+// debug _Rb_tree copy of one 48-byte-node tree object into another).
+// thiscall + `retn 4` (the destination tree object in ECX, the source
+// tree object on the stack), declared object-first.  Deep-copies `src`'s
+// tree into `obj` (whose +0x18 sentinel must already be self-looped and
+// whose +0x1C count zero -- every caller runs InitNameMapSentinel first):
+// the source root is cloned node-by-node through the internal
+// sub_5AB6B0 recursive copy (each new node constructed with the source
+// key / wide-string payload and colour), the +0x1C count is copied over,
+// and the destination sentinel's leftmost / rightmost are recomputed.
+// Returns the rightmost node (the sentinel when the copy is empty).
+// Callers: XApiErrorReport (0x18C42C0) and Win32DeviceLogErrorHandler
+// (0x18B1620) clone the CWin32Device +0x44 status-name map into a stack
+// throw-away tree for the status-name lookup, and the tree-clone ctors
+// sub_5A9D00 / sub_5AA2D0 (the map copy ctor) clone one tree object into
+// a fresh one.  See engine/namemap.cpp.
+void *NameMapTreeCopy(void *obj, void *src);
+
+
 // sub_5AAFD0 (0x5AAFD0 - 0x5AB0AE) -- the error-handler small-map range
 // erase (the 24-byte-node sibling of NameMapEraseRange over the
 // LHVFS::CWin32Device +0x24 per-level handler tree).  Same signature and

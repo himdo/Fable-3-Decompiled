@@ -9258,24 +9258,51 @@ extern void *VfsReloadFileEntry(void *collection, void **out, void *entry, void 
 //  CBasicStream vftable (0x1BF79AC, 10 slots) over the LHAlloc'd 72-byte block
 //  in BuildReloadedObject: [0] QueryInterface (sub_5B6210), [1] AddRef
 //  (sub_5B6170, InterlockedIncrement), [2] Release (sub_5B61B0), [3] Read
-//  (sub_18A64F0), [7] the size query (sub_18A6170 -- a tail-jmp to the wrapped
-//  file's vt[7] = Win32FileGetFileSize), the rest the IFileStream methods.
+//  (sub_18A64F0), [4] Write (sub_18A6370), [5] the seek (sub_18A6180), [7] the size query (sub_18A6170
+//  -- a tail-jmp to the wrapped file's vt[7] = Win32FileGetFileSize), [9] the
+//  scalar deleting dtor (sub_5B6420), the rest the IFileStream methods.
 //  NewBasicStream dispatches vt[1] (AddRef) and ResolveDirManifest dispatches
 //  vt[7] (size), vt[3] (read) and vt[2] (release); the previous fake hardcoded
 //  vftable address left slot [1] null and crashed the AddRef (call edx with
-//  edx = 0).  vt[3]'s deep block-copy chain (sub_18A64F0 -> sub_18A62D0 -> the
-//  payload-ring copy) stays an inert stub per the existing convention, so the
-//  read clamps against the file size and advances the position without copying.
+//  edx = 0).  vt[3] (CBasicStreamRead, sub_18A64F0) is now fully implemented
+//  together with its payload-ring refill (CBasicStreamRefillPayload, sub_18A62D0)
+//  and the copy-thunk table (0x1DB56C8), so the read clamps against
+//  max(+0x18, the file size), refills the +0x30 ring per width-aligned block and
+//  memcpy_s the spans into the caller's descriptor buffer.
 //  The vftable is a real array (like g_CBasicFolderVtable) so the compiler
 //  emits a relocated pointer instead of the original's raw 0x1BF79AC literal.
+//  Slot [2] (sub_5B61B0, IDA-renamed CBasicStreamRelease) and slot [9] (the
+//  vt[9] deleting dtor, IDA-renamed CBasicStreamDeletingDtor) are both
+//  implemented, so the stream block is now really deleted at refcount zero --
+//  the deviation FoundCrashes.md pass 128 recorded (the leaked block holding
+//  the Win32-device reference alive) is gone.
 static long WINAPI CBasicStreamAddRef(void *obj)
 {
     return InterlockedIncrement((volatile long *)((char *)obj + 4));
 }
 
+
+//  CBasicStreamRelease  (sub_1_5B61A0, 0x5B61B0 - 0x5B6207)  -- the
+//  LHVFS::CBasicStream vt[2] COM release (stdcall, `retn 4`): decrement the
+//  +0x04 refcount and, when it reaches 0 on a non-null object, dispatch
+//  obj->vt[9](obj, 1) -- the scalar deleting destructor (CBasicStreamDeleting-
+//  Dtor, sub_5B6420, defined below) -- and return the new count.  The
+//  project's vtable convention passes `self` as the first stdcall argument, so
+//  the slot is arity-matched stdcall here (the same convention as
+//  F3VfsRelease / VirtualFileSystemDeletingDtor in engine/gamemain_vfs.cpp).
+//  [NOT byte-identical] placement-dependent (the `__security_cookie`
+//  prologue/epilogue, the indirect vt[9] dispatch and the InterlockedDecrement
+//  IAT call).
 static long WINAPI CBasicStreamRelease(void *obj)
 {
-    return InterlockedDecrement((volatile long *)((char *)obj + 4));
+    long count = InterlockedDecrement((volatile long *)((char *)obj + 4));
+    if (count == 0 && obj != 0)
+    {
+        const void **vt = (const void **)obj;
+        if (vt[9] != 0)
+            ((void *(WINAPI *)(void *, int))vt[9])(obj, 1);
+    }
+    return count;
 }
 
 static int WINAPI CBasicStreamGetSize(void *stream)
@@ -9284,16 +9311,219 @@ static int WINAPI CBasicStreamGetSize(void *stream)
     return (int)((int (WINAPI *)(void *))F3_VT(entry)[7])(entry);   // the file's vt[7]
 }
 
+//  F3StreamMemcpyCopy  (0x403620 - 0x40363C)  -- the typed-copy thunk of the
+//  stream copy-function table: memcpy_s(dest, size, src, size) and return
+//  dest.  The original keeps four such thunks (0x403620 / 0x5C1AC0 / 0x5C1AD0 /
+//  0x5C1AE0) -- byte-identical instruction-for-instruction apart from their
+//  addresses -- selected by the descriptor's copy-kind word, so one
+//  reimplementation backs every slot.  [NOT byte-identical] placement-dependent
+//  (the relative E8 call to memcpy_s + the `push esi` frame the original uses).
+static void *WINAPI F3StreamMemcpyCopy(void *dest, const void *src, unsigned int size)
+{
+    memcpy_s(dest, size, src, size);
+    return dest;
+}
+
+//  The stream copy-function table (the original's rdata array at 0x1DB56C8,
+//  IDA's `funcs_189C88A`): the descriptor's second word indexes it and the
+//  selected thunk copies `size` bytes from the payload ring to the caller's
+//  buffer.  Every live slot (0 / 2 / 6 / 7 / 8) is the same memcpy_s thunk, so
+//  the rebuilt table holds F3StreamMemcpyCopy throughout; slots 1 / 3 / 4 / 5
+//  are null in the original (unused element sizes) and the words past index 8
+//  are the adjacent string data, not function pointers.
+static void *(*const g_F3StreamCopyFns[9])(void *, const void *, unsigned int) =
+{
+    (void *(*)(void *, const void *, unsigned int))F3StreamMemcpyCopy,  // [0] 0x403620
+    0,                                                                  // [1]
+    (void *(*)(void *, const void *, unsigned int))F3StreamMemcpyCopy,  // [2] 0x5C1AC0
+    0,                                                                  // [3]
+    0,                                                                  // [4]
+    0,                                                                  // [5]
+    (void *(*)(void *, const void *, unsigned int))F3StreamMemcpyCopy,  // [6] 0x5C1AE0
+    (void *(*)(void *, const void *, unsigned int))F3StreamMemcpyCopy,  // [7] 0x5C1AE0
+    (void *(*)(void *, const void *, unsigned int))F3StreamMemcpyCopy   // [8] 0x5C1AE0
+};
+
+static int WINAPI CBasicStreamFlushPending(void *stream);   // defined below (sub_1_18A61F0)
+
+//  CBasicStreamRefillPayload  (sub_1_18A62C0, 0x18A62D0 - 0x18A6367)  -- the
+//  CBasicStream payload-ring refill (thiscall, `this` in EAX, plain `retn`):
+//  the +0x30 payload block caches one +0x20-wide ring of the wrapped file, and
+//  the ring's file block starts at (the +0x10/+0x14 stream position) rounded
+//  down to the width.  When the +0x28/+0x2C loaded-block pair already equals
+//  that block the cache is hot and the function returns 1; otherwise it flushes
+//  the pending payload (CBasicStreamFlushPending -- 0 returns 0), records the
+//  new block in +0x28/+0x2C, clears the +0x38 dirty byte and the +0x3C/+0x40
+//  write-offset / end pair, then reads min(width, fileSize - block) bytes from
+//  the wrapped file's vt[3] (the Read: &the +0x30 block, the block offset, the
+//  count, 0) and returns whether that read was >= 0.
+//  CBasicStreamRead drives it once per ring span; CBasicStreamWrite (the
+//  vt[4] write path, sub_18A6370) shares it.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  CBasicStreamFlushPending / the entry's vt[7] + vt[3] dispatches).
+static int WINAPI CBasicStreamRefillPayload(void *stream)
+{
+    DWORD *o = (DWORD *)stream;
+    unsigned char *raw = (unsigned char *)stream;
+    unsigned int width = o[8];                    // +0x20 the ring width
+    unsigned int block = o[4] & ~(width - 1);     // the position's low word, block-aligned
+    unsigned int blockHigh = o[5];                // the position's high word
+    unsigned long long blockStart = ((unsigned long long)blockHigh << 32) | block;
+    if (*(unsigned long long *)(o + 10) == blockStart)         // +0x28/+0x2C the loaded block
+        return 1;                                 // the cache already covers this block
+    if (CBasicStreamFlushPending(stream) == 0)
+        return 0;
+    o[10] = block;                                // +0x28
+    o[11] = blockHigh;                            // +0x2C
+    raw[56] = 0;                                  // +0x38 clear the dirty byte
+    o[15] = 0;                                    // +0x3C the write offset
+    o[16] = 0;                                    // +0x40 the payload end
+    void *entry = (void *)o[2];                   // +0x08 the wrapped file
+    unsigned long long fileSize = (unsigned long long)
+        ((int (WINAPI *)(void *))F3_VT(entry)[7])(entry);   // the file's vt[7]
+    if (blockStart >= fileSize)
+        return 0;                                 // nothing left to cache
+    unsigned int count = (unsigned int)(fileSize - blockStart);
+    if (width < count)
+        count = width;
+    return ((int (WINAPI *)(void *, void **, unsigned int, unsigned int,
+                            unsigned int, int))F3_VT(entry)[3])
+               (entry, (void **)(o + 12), block, blockHigh, count, 0) >= 0;
+}
+
+//  CBasicStreamRead  (sub_1_18A64E0, 0x18A64F0 - 0x18A65A4)  -- the
+//  LHVFS::CBasicStream vt[3] Read (thiscall + `retn 8`): clamp the limit to
+//  max(the +0x18 word, the wrapped file's vt[7] size) exactly as the seek does,
+//  reject a (the +0x10/+0x14 position) + chunk that runs past it with
+//  E_INVALIDARG, then copy `chunk` bytes out of the +0x30 payload ring into the
+//  caller's descriptor buffer, refilling the ring (CBasicStreamRefillPayload --
+//  its result is ignored, as in the original) once per ring span: each span is
+//  min(width - (position & (width - 1)), the bytes left), copied with the
+//  descriptor's copy-kind thunk out of g_F3StreamCopyFns, and the position
+//  advances by the span (64-bit, carry into +0x14).  Returns 0.
+//  The descriptor is the caller's {void *data; unsigned int copyKind} pair
+//  (BinaryReadUnsigned / BinaryReadStringSlot / ResolveDirManifest all pass
+//  copyKind 0 = the byte memcpy_s thunk).
+//  [NOT byte-identical] placement-dependent (the `and esp, -8` frame
+//  alignment, the relative E8 calls to CBasicStreamRefillPayload / the copy
+//  thunk and the indirect vt[7] dispatch).
 static int WINAPI CBasicStreamRead(void *stream, void **desc, unsigned int chunk)
 {
     DWORD *o = (DWORD *)stream;
     void *entry = (void *)o[2];                   // +0x08 the wrapped file
-    DWORD position = o[4];                        // +0x10 the position low
-    DWORD size = (DWORD)((int (WINAPI *)(void *))F3_VT(entry)[7])(entry);
-    if ((position + chunk) > size)
-        return 0x80004005;                        // E_INVALIDARG past EOF
-    //  [sub_18A62D0 payload refill + the payload-ring copy -- inert stubs]
-    o[4] = position + chunk;                      // advance the position
+    unsigned int limit = o[6];                    // +0x18
+    unsigned int size = (unsigned int)((int (WINAPI *)(void *))F3_VT(entry)[7])(entry);
+    if (size >= limit)
+        limit = size;
+    unsigned long long position = *(unsigned long long *)(o + 4);   // +0x10/+0x14
+    if (position + (unsigned long long)chunk > (unsigned long long)limit)
+        return 0x80004005;                        // E_INVALIDARG past the limit
+    char *dest = (char *)desc[0];                 // the caller's buffer
+    unsigned int kind = (unsigned int)(DWORD)desc[1];   // the copy-kind index
+    while (chunk != 0)
+    {
+        CBasicStreamRefillPayload(stream);        // the payload-ring refill
+        unsigned int width = o[8];                // +0x20
+        unsigned int offset = (unsigned int)o[4] & (width - 1);
+        unsigned int span = width - offset;
+        if (span > chunk)
+            span = chunk;
+        g_F3StreamCopyFns[kind](dest, (char *)o[12] + offset, span);   // +0x30 the ring
+        dest += span;
+        *(unsigned long long *)(o + 4) += span;   // advance the position
+        chunk -= span;
+    }
+    return 0;
+}
+
+//  CBasicStreamWrite  (sub_18A6370, 0x18A6370 - 0x18A64E2)  -- the
+//  LHVFS::CBasicStream vt[4] Write (thiscall + `retn 8`): write `chunk` bytes
+//  from the caller's {void *data; unsigned int copyKind} descriptor.  When the
+//  +0x10/+0x14 position's ring block (the position rounded down to the +0x20
+//  width) differs from the +0x28/+0x2C loaded block, flush the pending payload
+//  and refill the ring (CBasicStreamRefillPayload -- both results ignored, as
+//  in the original).  Then:
+//  - ring path (the chunk fits the current ring span): copy the bytes into the
+//    +0x30 payload block at (the position & (width - 1)) through the copy-thunk
+//    table slot (the ring's +0x34 copy kind + 3 * the descriptor's copy kind --
+//    the original indexes g_F3StreamCopyFns that way on this path), set the
+//    +0x38 dirty byte, widen the +0x3C dirty-start / +0x40 dirty-end pair
+//    around the written span (min / max) and bump the +0x18/+0x1C limit to the
+//    position plus the widened dirty end; the shared tail advances the
+//    position.
+//  - direct path (the chunk runs past the ring span): flush the dirty payload,
+//    advance the position first, refill the ring for the new position, write
+//    the whole chunk through the wrapped file's vt[6] at the old position (the
+//    descriptor's second word forced to 0; a negative result is E_INVALIDARG),
+//    then -- when the new position is not block-aligned -- copy the written
+//    tail of the new ring block (the descriptor's bytes ending at the new
+//    position, which start at the block start because the write began at or
+//    before it) into the +0x30 payload block at slot 0, reset the +0x3C write
+//    offset (copy path only) / +0x40 payload end / +0x38 dirty byte, and store
+//    the new position into the +0x18/+0x1C limit.  The original's shared tail
+//    (position -= chunk, then += chunk) is a no-op on this path because the
+//    advance already happened before the write.
+//  Returns 0, or 0x80004005 (E_INVALIDARG) when the wrapped file's vt[6]
+//  rejects the direct write.
+//  [NOT byte-identical] placement-dependent (the `and esp, -8` frame
+//  alignment, the relative E8 calls to CBasicStreamFlushPending /
+//  CBasicStreamRefillPayload, the high-VA copy-table ref 0x1DB56C8 and the
+//  indirect vt[6] / copy-thunk dispatches).
+static int WINAPI CBasicStreamWrite(void *stream, void **desc, unsigned int chunk)
+{
+    DWORD *o = (DWORD *)stream;
+    unsigned char *raw = (unsigned char *)stream;
+    void *entry = (void *)o[2];                   // +0x08 the wrapped file
+    unsigned int width = o[8];                    // +0x20 the ring width
+    unsigned int ringOff = (unsigned int)o[4] & (width - 1);
+    unsigned long long blockStart = *(unsigned long long *)(o + 4) - ringOff;
+    if (blockStart != *(unsigned long long *)(o + 10))   // +0x28 the loaded block
+    {
+        CBasicStreamFlushPending(stream);
+        CBasicStreamRefillPayload(stream);
+    }
+    if (chunk > width - ringOff)
+    {
+        unsigned int oldLo = (unsigned int)o[4];   // +0x10 the old position
+        unsigned int oldHi = o[5];                 // +0x14
+        CBasicStreamFlushPending(stream);          // push the dirty payload out
+        *(unsigned long long *)(o + 4) += chunk;   // advance first, as in the original
+        CBasicStreamRefillPayload(stream);         // reload the ring for the new block
+        struct F3StreamWriteDesc { void *data; unsigned int kind; } direct;
+        direct.data = desc[0];
+        direct.kind = 0;
+        if (((int (WINAPI *)(void *, void *, unsigned int, unsigned int,
+                                 unsigned int))
+             F3_VT(entry)[6])(entry, &direct, oldLo, oldHi, chunk) < 0)
+            return 0x80004005;                     // the file's vt[6] write failed
+        unsigned int delta = (unsigned int)o[4] - o[10];   // the new position in the new block
+        if (delta != 0)
+        {
+            g_F3StreamCopyFns[o[13] + 3 * (unsigned int)(DWORD)desc[1]](
+                (void *)o[12], (char *)desc[0] + chunk - delta, delta);
+            o[15] = 0;                             // +0x3C the write offset
+        }
+        o[16] = 0;                                 // +0x40 the payload end
+        raw[56] = 0;                               // +0x38 clear the dirty byte
+        o[6] = o[4];                               // +0x18 the limit <- the new position
+        o[7] = o[5];                               // +0x1C
+    }
+    else
+    {
+        g_F3StreamCopyFns[o[13] + 3 * (unsigned int)(DWORD)desc[1]](
+            (char *)o[12] + ringOff, desc[0], chunk);   // copy into the ring
+        if (o[15] >= ringOff)
+            o[15] = ringOff;                       // +0x3C widen the dirty start
+        if (o[16] < ringOff + chunk)
+            o[16] = ringOff + chunk;               // +0x40 widen the dirty end
+        {
+            unsigned long long limit = *(unsigned long long *)(o + 4)
+                                     + (unsigned long long)(o[16] - ringOff);
+            o[6] = (unsigned int)limit;            // +0x18 the limit
+            o[7] = (unsigned int)(limit >> 32);    // +0x1C
+        }
+        *(unsigned long long *)(o + 4) += chunk;   // the original's shared tail
+    }
     return 0;
 }
 
@@ -9326,18 +9556,146 @@ static int WINAPI CBasicStreamSeek(void *stream, long long offset, int whence)
     return 0;
 }
 
+//  CBasicStreamFlushPending  (sub_1_18A61F0, 0x18A6200 - 0x18A625D)  -- the
+//  CBasicStream pending-payload flush (thiscall, `this` in ESI, plain `retn`):
+//  when the +0x38 payload-dirty byte is set, pull the (+0x40) - (+0x3C) bytes
+//  from the wrapped file's vt[6] into the +0x30 payload block at the +0x3C
+//  write offset (the 8-byte destination pair is {+0x30 + +0x3C, +0x34} and the
+//  source offset is the +0x28/+0x2C 64-bit file position plus +0x3C, the high
+//  word carrying the 32-bit add's overflow), clear the byte and return 1; a
+//  negative vt[6] result returns 0 with the byte left set.  Five other call
+//  sites share it (the read / tell / seek-family helpers 0x18A6263 / 0x18A6289
+//  / 0x18A6301 / 0x18A63A6 / 0x18A6419) plus the vt[9] deleting dtor below.
+//  Nothing sets +0x38 in this build (the vt[3] read path's refill chain is an
+//  inert stub), so the byte stays clear and this returns 1 -- it is implemented
+//  anyway so the deleting dtor's call is faithful.
+//  [NOT byte-identical] placement-dependent (the `and esp, -8` frame alignment,
+//  the relative E8 call through the entry's vt[6] slot and the push/adc
+//  register shuffle the original uses for the 64-bit position add).
+static int WINAPI CBasicStreamFlushPending(void *stream)
+{
+    DWORD *o = (DWORD *)stream;
+    unsigned char *raw = (unsigned char *)stream;
+    if (raw[56] != 0)                        // +0x38 the payload-dirty byte
+    {
+        unsigned int cur   = o[15];          // +0x3C the payload write offset
+        unsigned int count = o[16] - cur;    // +0x40 the payload end - the offset
+        unsigned int posLo = o[10];          // +0x28 the file position (low)
+        unsigned int posHi = o[11];          // +0x2C the file position (high)
+        struct F3StreamDest { void *data; unsigned int high; } dest;
+        unsigned long long sum = (unsigned long long)posLo + cur;
+        void *entry = (void *)o[2];          // +0x08 the wrapped file
+        int result;
+        dest.data = (void *)(o[12] + cur);   // +0x30 the payload block + the offset
+        dest.high = o[13];                   // +0x34
+        result = ((int (WINAPI *)(void *, void *, unsigned int, unsigned int,
+                                 unsigned int))
+                  F3_VT(entry)[6])(entry, &dest, (unsigned int)sum,
+                                   posHi + (unsigned int)(sum >> 32), count);
+        if (result < 0)
+            return 0;
+        raw[56] = 0;                         // +0x38 clear the dirty byte
+    }
+    return 1;
+}
+
+
+//  CBasicStreamFlush  (sub_1_18A6250, 0x18A6260 - 0x18A627B)  -- the
+//  LHVFS::CBasicStream vt[8] Flush (thiscall + plain retn): flush the pending
+//  payload (CBasicStreamFlushPending) and map its bool result onto the HRESULT
+//  pair -- 0 (S_OK) when the flush succeeds, 0x80004005 (E_FAIL) when the
+//  wrapped file's vt[6] write rejects it (the original builds the result with
+//  the movzx / neg / sbb / and 7FFFBFFB / add 80004005 flag shuffle, which
+//  selects {0, 0x80004005} from the bool).  Nothing sets the +0x38 dirty byte
+//  in this build (the vt[3] read path's refill chain is inert), so the flush
+//  always succeeds and this returns 0.
+//  [NOT byte-identical] placement-dependent (the `push esi` frame and the
+//  relative E8 call to CBasicStreamFlushPending).
+static int WINAPI CBasicStreamFlush(void *stream)
+{
+    return CBasicStreamFlushPending(stream) != 0 ? 0 : 0x80004005;
+}
+
+
+//  CBasicStreamBodyDtor  (sub_1_5B6410, 0x5B6420 - 0x5B647A, inlined)  -- the
+//  LHVFS::CBasicStream destructor body (~CBasicStream): the non-freeing half
+//  of the vt[9] scalar deleting destructor.  Re-store the CBasicStream vtable
+//  (0x1BF79AC), flush the pending payload (CBasicStreamFlushPending, the
+//  result ignored), free the +0x30 payload block through the heap table
+//  ([dword_2075B24+0x10], LHFree here) and zero +0x30 / +0x34, release the
+//  +0x08 wrapped file through its vt[2] (Release) when non-null, then swap the
+//  vtable to the CAddRelQueryImp<LHVFS::IFileStream, CNULLCompose,
+//  CNULLCompose, CNULLCompose> base (0x1AF5B9C).  The object block itself is
+//  freed by the caller (CBasicStreamDeletingDtor) on the free flag -- this is
+//  the body / deleting-dtor split the LHVFS CAddRelQueryImp family uses
+//  throughout (MemoryFileDtor / MemoryFileDeletingDtor, Win32FileDtor /
+//  Win32FileDeletingDtor, CNetManagerDtorBody / CNetManagerDtor).  The
+//  original inlines this body into the scalar deleting destructor, so it has
+//  no separate address in the binary (it lives inside sub_5B6420).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  CBasicStreamFlushPending / the entry's vt[2] dispatch / LHFree and the
+//  high-VA vtable + heap-table refs).
+static void WINAPI CBasicStreamBodyDtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = 0x1BF79AC;                        // &LHVFS::CBasicStream::vftable
+    CBasicStreamFlushPending(obj);           // the pending-payload flush
+    void *payload = (void *)o[12];           // +0x30 the payload block
+    LHFree(payload);                         // [dword_2075B24+0x10]
+    o[12] = 0;                               // +0x30
+    o[13] = 0;                               // +0x34
+    void *entry = (void *)o[2];              // +0x08 the wrapped file
+    if (entry != 0)
+        ((void (WINAPI *)(void *))F3_VT(entry)[2])(entry);   // the file's vt[2] (Release)
+    o[0] = 0x1AF5B9C;                        // &CAddRelQueryImp<IFileStream,...>::vftable
+}
+
+
+//  CBasicStreamDeletingDtor  (sub_1_5B6410, 0x5B6420 - 0x5B647A)  -- the
+//  LHVFS::CBasicStream vt[9] scalar deleting destructor (thiscall + `retn 4`,
+//  the free flag on the stack): run the destructor body (CBasicStreamBodyDtor,
+//  above -- the CBasicStream member teardown and the swap to the
+//  CAddRelQueryImp<LHVFS::IFileStream, ...> base vtable) then free the object
+//  itself through the heap when the flag's bit 0 is set, returning the object.
+//  CBasicStreamRelease dispatches it as vt[2] -> vt[9] (obj, 1) at refcount
+//  zero.  This is the body / deleting-dtor split the LHVFS CAddRelQueryImp
+//  family uses (MemoryFileDeletingDtor / Win32FileDeletingDtor /
+//  CNetManagerDtor: the body plus the conditional heap free).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  CBasicStreamBodyDtor / LHFree).
+static void *WINAPI CBasicStreamDeletingDtor(void *self, int flag)
+{
+    CBasicStreamBodyDtor(self);              // the member teardown + base swap
+    if (flag & 1)
+        LHFree(self);
+    return self;
+}
+
+
+//  CBasicStreamGetPos  (sub_18A6160, 0x18A6160 - 0x18A6167) -- the stream
+//  position getter (vt[6], thiscall + plain retn): returns the +0x10 / +0x14
+//  64-bit position field (EDX:EAX) that CBasicStreamSeek (sub_18A6180) writes
+//  and CBasicStreamRead / CBasicStreamWrite advance.  thiscall: obj in ECX,
+//  no stack args.  [NOT byte-identical] a stdcall reimplementation matching the
+//  vtable's WINAPI dispatch convention (the original reads ECX, not the stack).
+static unsigned __int64 WINAPI CBasicStreamGetPos(void *stream)
+{
+    const DWORD *o = (const DWORD *)stream;
+    return (unsigned __int64)o[4] | ((unsigned __int64)o[5] << 32);   // +0x10 / +0x14
+}
+
 static void *g_CBasicStreamVtable[10] =
 {
     0,                                  // [0] sub_5B6210 (QueryInterface)
     (void *)CBasicStreamAddRef,         // [1] sub_5B6170
     (void *)CBasicStreamRelease,        // [2] sub_5B61B0
     (void *)CBasicStreamRead,           // [3] sub_18A64F0
-    0,                                  // [4] sub_18A6370
+    (void *)CBasicStreamWrite,          // [4] sub_18A6370
     (void *)CBasicStreamSeek,           // [5] sub_18A6180
-    0,                                  // [6] sub_18A6160
+    (void *)CBasicStreamGetPos,         // [6] sub_18A6160
     (void *)CBasicStreamGetSize,        // [7] sub_18A6170
-    0,                                  // [8] sub_18A6260
-    0                                   // [9] sub_5B6420
+    (void *)CBasicStreamFlush,          // [8] sub_1_18A6250
+    (void *)CBasicStreamDeletingDtor    // [9] sub_5B6420
 };
 
 //  BuildReloadedObject  (sub_18A65B0, 0x18A65B0 - 0x18A66AE)  -- the 72-byte
@@ -10048,11 +10406,13 @@ static F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src,
 //  via sub_4C6770's behavior, and returns (result == 0).  Returns the bool
 //  result as an int (the callers store it at [object + 4]).  The vt[3] slot
 //  is a [remaining stub]: the object's vtable is a fake hardcoded address
-//  (0x1BF79AC) and the deep chain (sub_18A64F0 -- the block copy --
-//  sub_18A62D0 / funcs_189C88A / the payload-block copy) is out of scope --
-//  the dispatch is inert (the out-buffer is left untouched and the slot is
-//  treated as having succeeded, result = 0).  [NOT byte-identical] the
-//  indirect vt[3] call (FF D0) and the E8 byte-swap.
+//  (0x1BF79AC) rather than the real CBasicStream vtable, so the deep chain it
+//  would drive (CBasicStreamRead sub_18A64F0 -- the block copy --
+//  CBasicStreamRefillPayload sub_18A62D0 / the StreamCopyFns table) is not
+//  reached here even though those are now implemented -- the dispatch is inert
+//  (the out-buffer is left untouched and the slot is treated as having
+//  succeeded, result = 0).  [NOT byte-identical] the indirect vt[3] call
+//  (FF D0) and the E8 byte-swap.
 int ObjectFlagCodec(DWORD *object, int *buffer)   // non-static: shared with BankFileSystemOpen (gamemain_filesys.cpp)
 {
     //  [object + 0] is the inner object (the vt[3] this) -- inert dispatch
@@ -10079,11 +10439,12 @@ int ObjectFlagCodec(DWORD *object, int *buffer)   // non-static: shared with Ban
 //  non-zero, dispatches the same slot, byte-swaps the first 4 bytes of the
 //  buffer via sub_4C6770's behavior, and returns (result == 0).  Returns the bool
 //  result as an int.  The vt[3] dispatch is a [remaining stub]: the object's
-//  vtable is a fake hardcoded address (0x1BF79AC) and the deep chain
-//  (sub_18A64F0 -- the block copy -- sub_18A62D0 / funcs_189C88A / the
-//  payload-block copy) is out of scope -- the dispatch is inert (the
-//  out-buffer is left untouched by the slot and the slot is treated as having
-//  succeeded, result = 0).  [NOT byte-identical] the indirect vt[3] call
+//  vtable is a fake hardcoded address (0x1BF79AC) rather than the real
+//  CBasicStream vtable, so the deep chain (CBasicStreamRead sub_18A64F0 -- the
+//  block copy -- CBasicStreamRefillPayload sub_18A62D0 / the StreamCopyFns
+//  table) is not reached here -- the dispatch is inert (the out-buffer is left
+//  untouched by the slot and the slot is treated as having succeeded,
+//  result = 0).  [NOT byte-identical] the indirect vt[3] call
 //  (FF D0) and the __security_cookie prologue.
 static int ContainerDecodeCodec(DWORD *object, int *buffer)
 {
@@ -10205,9 +10566,10 @@ static DWORD *WideStringErase(DWORD *object, unsigned int offset,
 //  arg_3).  When the flag byte at [object + 5] is non-zero, loops `count`
 //  times, dispatches the slot per word, and byte-swaps each written word;
 //  when it is zero, dispatches the slot once with the full 2 * count byte
-//  payload.  The vt[3] slot is a [remaining stub] (the fake vtable + the deep
-//  block-copy chain -- sub_18A64F0 / sub_18A62D0 / funcs_189C88A): inert, the
-//  bytes at `data` are only touched by the byte-swap loop.  [NOT
+//  payload.  The vt[3] slot is a [remaining stub] (the fake vtable, so the
+//  now-implemented block-copy chain -- CBasicStreamRead sub_18A64F0 /
+//  CBasicStreamRefillPayload sub_18A62D0 / the StreamCopyFns table -- is not
+//  reached): inert, the bytes at `data` are only touched by the byte-swap loop.  [NOT
 //  byte-identical] the indirect vt[3] call (FF D0) + the __security_cookie
 //  prologue.
 static bool PayloadWrite(BYTE *object, BYTE *data, int count)
@@ -10826,11 +11188,11 @@ static DWORD *SlotVectorReplay(DWORD *obj, DWORD *out, int a3, unsigned int a4, 
 //  5] (both branches of the check produce the identical {out, 0} buffer),
 //  dispatches the inner object's vtable slot 3 (thiscall -- the inner
 //  object as this, the {out, 0} byref as arg_2 and 1 as arg_3) and returns
-//  (result == 0).  The vt[3] slot is a [remaining stub]: the object's
-//  vtable is a fake hardcoded address (0x1BF79AC) and the deep chain
-//  (sub_18A64F0 -- the block copy -- sub_18A62D0 / funcs_189C88A / the
-//  payload-block copy) is out of scope -- the dispatch is inert (result =
-//  0).  [NOT byte-identical] the indirect vt[3] call (FF D0) and the
+//  (result == 0).  The vt[3] slot is a [remaining stub]: the object's vtable
+//  is a fake hardcoded address (0x1BF79AC) rather than the real CBasicStream
+//  vtable, so the deep chain (CBasicStreamRead sub_18A64F0 -- the block copy --
+//  CBasicStreamRefillPayload sub_18A62D0 / the StreamCopyFns table) is not
+//  reached -- the dispatch is inert (result = 0).  [NOT byte-identical] the indirect vt[3] call (FF D0) and the
 //  __stdcall retn 8.
 static int SlotDispatchCodec(DWORD *object, BYTE *out)
 {

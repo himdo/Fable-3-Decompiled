@@ -1240,6 +1240,115 @@ void *NameMapTreeLowerBound(void *obj, void *out, unsigned int key)
 }
 
 // ============================================================
+//  NameMapTreeCopyNode  (sub_5AB6B0 - 0x5AB73E)  -- the recursive
+//  name-map subtree copy (the MSVC debug _Rb_tree _Copy helper)
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapAllocBlock / NameMapNodeConstruct / itself + the push /
+//  pop frame).
+//
+//  void *NameMapTreeCopyNode(void *obj, void *srcNode, void *destParent)
+//  -- thiscall + `retn 8` in the original (the destination tree object
+//  in ECX, the source node and the destination parent node on the
+//  stack), declared object-first per the project convention.
+//
+//  Deep-copies the `srcNode` subtree into `obj`'s tree: when `srcNode`
+//  is a real node (sentinel flag +0x2D clear) it allocates a 48-byte
+//  node (NameMapAllocBlock(1)), constructs it with the destination
+//  sentinel as both children, `destParent` as its parent, the source
+//  node's {key, wide string} payload (node + 0x0C) and the source
+//  colour byte (NameMapNodeConstruct), then recurses into the source
+//  left / right children with the new node as the destination parent
+//  and stores the results at +0x00 / +0x08.  Returns the copy's root
+//  for the caller's parent slot: the destination sentinel (a null
+//  child) when `srcNode` is the sentinel, else the new node when the
+//  destination sentinel still self-loops (an empty destination -- the
+//  MSVC template artifact the original's dead-true flag test encodes).
+//  The OOM path is the original's wild write (the NULL node's children
+//  are stored unconditionally) and is not guarded here either.
+// ============================================================
+static void *NameMapTreeCopyNode(void *obj, void *srcNode, void *destParent)
+{
+    char *m      = (char *)obj;
+    char *sent   = *(char **)(m + 0x18);       // the destination sentinel
+    char *result = sent;
+
+    if (*(BYTE *)((char *)srcNode + 0x2D) == 0)    // a real node
+    {
+        BYTE  color = *(BYTE *)((char *)srcNode + 0x2C);
+        char *nn    = (char *)NameMapAllocBlock(1);
+        if (nn != 0)
+            NameMapNodeConstruct(nn, sent, destParent, sent,
+                                 (char *)srcNode + 0x0C, color);
+        if (*(BYTE *)(sent + 0x2D) != 0)           // the empty-destination test
+            result = nn;
+        *(char **)nn       = (char *)NameMapTreeCopyNode(obj, *(char **)srcNode, nn);
+        *(char **)(nn + 8) = (char *)NameMapTreeCopyNode(
+                                obj, *(char **)((char *)srcNode + 8), nn);
+        return result;
+    }
+    return sent;                                   // a null child: the sentinel
+}
+
+// ============================================================
+//  NameMapTreeCopy  (sub_5AAB50 - 0x5AABD5)  -- the name-map tree
+//  copy (the MSVC debug _Rb_tree copy of one tree object into a
+//  freshly-initialized empty one)
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapTreeCopyNode + the push / pop ebx / esi / edi frame).
+//
+//  void *NameMapTreeCopy(void *obj, void *src)
+//  -- thiscall + `retn 4` in the original (the destination tree
+//  object in ECX, the source tree object on the stack), declared
+//  object-first per the project convention.
+//
+//  Deep-copies `src`'s 48-byte-node tree into `obj` (whose +0x18
+//  sentinel must already be self-looped and whose +0x1C count must be
+//  zero -- every caller runs InitNameMapSentinel first): the source
+//  root (the source sentinel's +0x04 parent) is cloned through
+//  NameMapTreeCopyNode and the result stored into the destination
+//  sentinel's +0x04 root slot, the +0x1C node count is copied over,
+//  and the destination sentinel's +0x00 leftmost / +0x08 rightmost
+//  are recomputed -- both self-loops when the copy came out empty,
+//  else the leftmost / rightmost of the new root.  Returns the rightmost
+//  node (the sentinel when the tree is empty).  Callers: XApiErrorReport
+//  (0x18C42C0) and Win32DeviceLogErrorHandler (0x18B1620) clone the
+//  device's +0x44 status-name map into a stack throw-away tree for the
+//  status-name lookup, and the tree-clone ctors sub_5A9D00 / sub_5AA2D0
+//  (the _Rb_tree map copy ctor reached from SyncNameMapCollection's
+//  0x72DAB0 replay) clone one tree object into a fresh one.
+// ============================================================
+void *NameMapTreeCopy(void *obj, void *src)
+{
+    char *m       = (char *)obj;
+    char *dstSent = *(char **)(m + 0x18);          // the destination sentinel
+    char *srcSent = *(char **)((char *)src + 0x18);
+    char *srcRoot = *(char **)(srcSent + 4);       // the source root
+
+    *(char **)(dstSent + 4) =
+        (char *)NameMapTreeCopyNode(obj, srcRoot, dstSent);
+    *(DWORD *)(m + 0x1C) = *(DWORD *)((char *)src + 0x1C);   // the node count
+
+    char *root = *(char **)(dstSent + 4);
+    if (*(BYTE *)(root + 0x2D) != 0)               // empty copy
+    {
+        *(char **)dstSent       = dstSent;         // leftmost  = the sentinel
+        *(char **)(dstSent + 8) = dstSent;         // rightmost = the sentinel
+        return dstSent;
+    }
+
+    char *node = root;                             // leftmost of the new root
+    while (*(BYTE *)(*(char **)node + 0x2D) == 0)
+        node = *(char **)node;
+    *(char **)dstSent = node;                      // +0x00: the leftmost
+
+    node = root;                                   // rightmost of the new root
+    while (*(BYTE *)(*(char **)(node + 8) + 0x2D) == 0)
+        node = *(char **)(node + 8);
+    *(char **)(dstSent + 8) = node;                // +0x08: the rightmost
+    return node;
+}
+
+// ============================================================
 //  The error-handler small name map -- the 24-byte-node red-black
 //  tree the LHVFS::CWin32Device keeps at object +0x24 (the per-level
 //  error-handler map Win32DeviceReportHandler looks the handler up in).

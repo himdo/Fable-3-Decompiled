@@ -3526,9 +3526,12 @@ static F3WString *WideStringJoinNormalize(F3WString *desc, F3WString *out,
 //  Win32FileSystemBuildRootPath  (sub_5AF470, 0x5AF470 - 0x5AF5AC) -- build
 //  the wrapper's root path into the 28-byte out block from the caller's
 //  source path (the 36-byte F3WString): when the source contains a ':'
-//  (wcscspn against L":" 0x1BF7630) or starts with a backslash, it is used
-//  as-is (SpeechBankWideAssign); otherwise the path is relative -- the
-//  current directory (GetCurrentDirectoryW 0x104 + wcsncat_s L"\\") becomes
+//  (wcscspn against L":" 0x1BF7630) or starts with the two-backslash literal
+//  at 0x1BF7650 (wcsstr against L"\\\\" -- 5C 00 5C 00 00 00, a UNC
+//  "\\server\share" prefix; a single "\foo" leading backslash does NOT
+//  match), it is used as-is (SpeechBankWideAssign); otherwise the path is
+//  relative -- the current directory (GetCurrentDirectoryW 0x104 +
+//  wcsncat_s L"\\") becomes
 //  the descriptor (F3DescInitSource, sub_5AF290), the join is built and
 //  normalized (WideStringJoinNormalize, sub_5AF2E0 over sub_5B12A0 / sub_
 //  436610), assigned into the out block, and both temp blocks are freed
@@ -3542,7 +3545,7 @@ static F3WString28 *Win32FileSystemBuildRootPath(F3WString *src,
                                                  F3WString28 *out)
 {
     const wchar_t *data = F3WStringData(src);
-    if (data[wcscspn(data, L":")] != 0 || wcsstr(data, L"\\") == data)
+    if (data[wcscspn(data, L":")] != 0 || wcsstr(data, L"\\\\") == data)
     {
         out->cap = 7;
         out->pad0 = 0;
@@ -3800,6 +3803,15 @@ static void *WINAPI Win32DeviceDeletingDtor(void *obj, int freeFlag)
 }
 
 
+// 0x2075C0C -- the third live-object counter of the shared-buffer family
+// (next to g_Addend 0x2075C48 and g_WideSlotCount 0x2075C4C in
+// common/common.cpp).  Only the two front-end error paths touch it:
+// Win32DeviceStatusNameFor (0x18C4040) bumps it around its "%u"
+// status-code format and Win32DeviceLogErrorHandler (0x18B1620) drops it
+// on the way out, so it stays file-local here.
+static DWORD g_dword_2075C0C = 0;
+
+
 //  Win32DeviceLogErrorHandler  (0x18B1620 - 0x18B175F) -- the per-level
 //  error-log handler the device installs for levels 0 and 1.  The 319-byte
 //  twin of XApiErrorReport (0x18C42C0): SetLastError, the "ERROR" shared
@@ -3809,17 +3821,84 @@ static void *WINAPI Win32DeviceDeletingDtor(void *obj, int freeFlag)
 //  "REQUEST FAILED (%u) #%08x" format through FormatSharedSlotWide
 //  (sub_19FFEC0), the status-tree clear and the two InterlockedDecrement
 //  live-slot counters.  It ends `xor eax,eax; retn` (cdecl, the hash in the
-//  single stack argument).  [remaining stub] only the sub_5AAB50 tree copy is
-//  still unimplemented here -- the sub_5AA380 48-byte lower bound and the
-//  sub_19FFEC0 format logger are now implemented (NameMapTreeLowerBound /
-//  FormatSharedSlotWide, both driven by the FrontendLogError pass below), but
-//  the throw-away +0x44 status tree this handler builds from the device's own
-//  map still needs the tree copy, so the body degrades to the original's
-//  constant 0 return -- which is also what the vt[6] dispatch observes for
-//  levels 0 and 1.  [NOT byte-identical] (the stub body).
+//  single stack argument).
+//
+//  Body (mirrors XApiErrorReport's shape, differing only in the leading
+//  GetLastError and the final constant-0 return):
+//    - GetLastError into `err`; SetSlotWide over the local message slot with
+//      the "ERROR" default (which registers the slot in the wide live-slot
+//      counter);
+//    - GetWin32DeviceSlot AddRefs the CWin32Device singleton into a local slot;
+//      InitNameMapTree builds a stack throw-away 48-byte-node RB tree object
+//      (the 4-byte head node + the self-looped sentinel) and NameMapTreeCopy
+//      deep-clones the device's +0x44 status-name map into it; the AddRef'd
+//      device is then released through its vt[2];
+//    - NameMapTreeLowerBound(err) tells "this status code has a display name"
+//      from "format the bare code": a hit (a real node) resolves the value
+//      through NameMapTreeFindOrInsert and logs "%s (%u) #%08x" (the SSO /
+//      heap data pick -- cap +0x18 < 8 -> the inline buffer), a miss (the
+//      sentinel) logs "REQUEST FAILED (%u) #%08x";
+//    - NameMapClearStatusTree destroys the throw-away tree, the message slot's
+//      block is released through its +0x0C refcount (SharedBufferFree at zero)
+//      and the wide live-slot counter is dropped.  Returns 0 (what the vt[6]
+//      dispatch observes for levels 0 and 1).
+//  [NOT byte-identical] placement-dependent (the __security_cookie / `and
+//  esp,-8` prologue, the relative E8 calls and the high-VA 0x1BE78DC /
+//  0x1BE78F8 format strings and the 0x2075C4C live-slot counter global).
 static int Win32DeviceLogErrorHandler(int code)
 {
-    (void)code;
+    unsigned int    err  = GetLastError();        // edi -- the last error code
+    F3SharedBuffer *slot = 0;                     // v8  -- the wide message slot
+
+    SetSlotWide(&slot, L"ERROR", -1);             // the "ERROR" shared slot
+
+    // the CWin32Device singleton (AddRef'd through its vt[1]).
+    void *device = 0;
+    GetWin32DeviceSlot(&device);                  // v9 -- the device slot
+
+    // the throw-away +0x44 status-name tree: a 48-byte-node RB map built on
+    // the stack (head node + sentinel) and deep-copied from the device's own
+    // +0x44 status-name map.
+    unsigned int tree[8];                         // v12 -- the 0x20-byte tree obj
+    tree[0] = tree[6] = tree[7] = 0;
+    InitNameMapTree(tree);                        // the head node + sentinel
+    NameMapTreeCopy(tree, (char *)device + 0x44); // clone the device +0x44 map
+
+    if (device != 0)                              // release the AddRef'd device
+        ((void (WINAPI *)(void *))F3_VT(device)[2])(device);
+
+    // look `err` up in the throw-away tree: a hit resolves the status display
+    // name ("%s (%u) #%08x"), a miss logs "REQUEST FAILED (%u) #%08x".
+    DWORD head = tree[0];                         // v3  -- the tree head word
+    DWORD it[2];                                  // v11 -- the lower-bound out block
+    NameMapTreeLowerBound(tree, it, err);
+    char *tag  = (char *)it[0];
+    char *node = (char *)it[1];
+    char *sent = (char *)tree[6];                 // v10 -- the tree sentinel
+
+    if (tag == 0 || tag != (char *)head)          // the MSVC debug iterator check
+        F3InvalidParam();
+
+    if (node == sent)
+    {
+        FormatSharedSlotWide(&slot, L"REQUEST FAILED (%u) #%08x",
+                             err, (unsigned int)code);
+    }
+    else
+    {
+        F3WString     *v    = (F3WString *)NameMapTreeFindOrInsert(tree, err);
+        const wchar_t *text = (v->cap < 8) ? (const wchar_t *)v->u.buf
+                                           : (const wchar_t *)v->u.ptr;
+        FormatSharedSlotWide(&slot, L"%s (%u) #%08x", text, err,
+                             (unsigned int)code);
+    }
+
+    NameMapClearStatusTree(tree);                 // destroy the throw-away tree
+
+    // release the message slot's block and drop the wide live-slot counter.
+    if (slot != 0 && InterlockedDecrement(&slot->refcount) <= 0)
+        SharedBufferFree(slot);
+    InterlockedDecrement(&g_dword_2075C0C);
     return 0;
 }
 
@@ -6625,15 +6704,6 @@ static int ExeDirSlotIsDirectory(F3SharedBuffer *slot)
 }
 
 
-// 0x2075C0C -- the third live-object counter of the shared-buffer family
-// (next to g_Addend 0x2075C48 and g_WideSlotCount 0x2075C4C in
-// common/common.cpp).  Only the two front-end error paths touch it:
-// Win32DeviceStatusNameFor (0x18C4040) bumps it around its "%u"
-// status-code format and Win32DeviceLogErrorHandler (0x18B1620) drops it
-// on the way out, so it stays file-local here.
-static DWORD g_dword_2075C0C = 0;
-
-
 //  FormatSharedSlotWide  (sub_19FFEC0, 0x19FFED0 - 0x1A00010) -- the wide
 //  varargs formatter of the WIDE (WCHAR) shared-slot family: vswprintf_s the
 //  (fmt, ...) pair into a wide buffer and, when the result fits, replace the
@@ -6908,8 +6978,17 @@ static DWORD g_dword_1E2D8B4 = 0;
 
 
 // sub_180AC90 (0x180AC90 - 0x180ACAC): the archive manager slot (the
-// dword_1E2D864 handle) with a reference: *out = the slot handle (AddRef'd
-// through vtable slot 1 when non-null); returns the out slot.
+// g_dword_1E2D864 handle) with a reference: *out = the slot handle (AddRef'd
+// through vtable slot 1 when non-null); returns the out slot.  The original's
+// 28 bytes are A1 64 D8 E2 01 / 56 / 8B 74 24 08 / 89 06 / 85 C0 / 74 08 /
+// 8B 08 / 8B 51 04 / 50 / FF D2 / 8B C6 / 5E / C3 -- i.e. exactly the
+// instruction sequence below (the vt[1] AddRef through F3CallVtable emits the
+// same mov ecx,[eax] / mov edx,[ecx+4] / push eax / call edx), with no E8
+// call, no E9 jmp and only a short 74 conditional.  [NOT byte-identical]
+// high-VA absolute operand: the slot global sits at 0x1E2D864 in the original
+// while this build's .data (0x48F000 .. 0x8E15AC) places g_dword_1E2D864
+// elsewhere, so the four operand bytes of the leading `mov eax, [slot]`
+// differ (the deferred PE post-processor placement would fix it).
 extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out)
 {
     F3SharedBuffer *h = (F3SharedBuffer *)g_dword_1E2D864;
@@ -11331,12 +11410,25 @@ static void DataFileRegisterEntry(void *file, void *handle, void *nameBuf,
 
 
 // the archive manager's "add path" method (vtable slot 4):
-// (this, deviceSlot, bookPath, namePtr, flags)
+// (this, deviceSlot, bookPath, flags) -- the original's 0x61B4D0-0x61B4E5
+// dispatch: archive->vt[4](archive, deviceSlot, bookPath, flags), the
+// streaming manager's VirtualFileSystemOpen (sub_18AA930) resolving the
+// wide book path and writing the resolved entry into the out slot (the
+// caller's device slot).  The original dereferences the archive handle
+// unguarded (it is always live there -- the CRT static-initialiser thunk
+// sub_1AA64E0 publishes the manager into dword_1E2D864); here the handle
+// slot g_dword_1E2D864 is still 0 (the archive framework is stubbed), so
+// the dispatch is guarded and the null-archive path takes the deviation
+// fallback below.
 static void ArchiveMgrAddPath(void *archive, void **deviceSlot,
-                              void *bookPath, void *namePtr, int flags)
+                              F3WString *bookPath, int flags)
 {
-    (void)archive; (void)bookPath;
-    (void)namePtr; (void)flags;
+    if (archive != 0 && F3_VT(archive) != 0)
+    {
+        ((void (WINAPI *)(void *, void **, F3WString *, int))
+            F3_VT(archive)[4])(archive, deviceSlot, bookPath, flags);
+        return;
+    }
     //  [DEVIATION FIX -- crash #45] the original's archive vt[4] dispatch
     //  (0x61B4E5: archive->vt[4](&var_1C, &var_48, 1), the streaming
     //  manager's VirtualFileSystemOpen) writes its out slot -- the device
@@ -11344,7 +11436,8 @@ static void ArchiveMgrAddPath(void *archive, void **deviceSlot,
     //  new entry, Release the old slot object, store).  Step 10's tail
     //  release then acts on the ARCHIVE ENTRY, not on the device, so the
     //  device's accessor reference survives InitFrontendData.  The stub
-    //  never wrote deviceSlot, so step 10 released the device instead:
+    //  (before this fallback landed) never wrote deviceSlot, so step 10
+    //  released the device instead:
     //  together with the two LookupBnk tail releases (which release the
     //  device itself, the vt[4] detach being a no-op that never replaces
     //  the a2 slot) that ate the singleton's creation reference, and the
@@ -11367,22 +11460,1312 @@ static void ArchiveMgrAddPath(void *archive, void **deviceSlot,
 //  registration cluster.
 // ============================================================
 
+// sub_1819600 (0x1819600 - 0x18196A2) -- init a 64-byte VFS config node as a
+// "group" node: the LHVFS::VFSConfigNodes::CConfigNode vtable (0x1BC840C),
+// the 28-byte embedded name string at +4 (empty, SSO cap 15), the handle at
+// +0x20, then the CGroupNode vtable (0x1BC8420) re-stored, a 4-byte heap
+// wrapper at +0x24 (pointing at the member slot), three zeroed words at
+// +0x30, the flag byte at +0x3C, and -- when the handle is non-null and the
+// name non-empty -- the node registered under its name (sub_181D270). The
+// node vtables are unimplemented in this build, so a placeholder no-release
+// vtable is stored instead.  (Defined up here: the Bank-provider config-node
+// inits below share the same placeholder CConfigNode vtable.)
+static void *g_VfsCfgNodeVtable[2] = { (void *)F3StubRelease, 0 };
+
+
 // sub_1812C10 / sub_18120A0 / sub_1812410 / sub_1812C30 / sub_1812350 /
 // sub_1813030 -- the six registered file-provider ctors ("Group" / "Bank" /
 // "Win32" / "Composite" / "Ref" / "Switch"). The LHSFS provider framework is
-// unimplemented in this build, so each ctor degrades to a null-returning
-// no-op.
-static void *FileProviderGroupCtor     (void) { return 0; }   // sub_1812C10
+// otherwise unimplemented in this build, so none of the six is left a
+// null-returning no-op any more: "Group" (sub_1812C10) is a real
+// thunk, "Bank" (sub_18120A0) builds the CBankFileSystemNode, "Win32"
+// (sub_1812410) builds the CWin32FileSystemNode, "Composite" (sub_1812C30)
+// builds the CCompositeFileSystemNode, "Ref" (sub_1812350) builds the
+// CFileSystemReferenceNode and "Switch" (sub_1813030) walks the switch/case
+// flag table (all below).
 
-static void *FileProviderBankCtor      (void) { return 0; }   // sub_18120A0
+// BuildVfsConfigGroup (sub_1812980) is defined further below in this file;
+// forward-declare it so FileProviderGroupCtor can forward to it.
+static void *BuildVfsConfigGroup(void *fs, void *pair, int flag1, int flag2);
 
-static void *FileProviderWin32Ctor     (void) { return 0; }   // sub_1812410
+//  FileProviderGroupCtor  (0x1812C10 - 0x1812C21)  -- the "Group" file-provider
+//  ctor: re-invokes the VFS config-group builder over the same {entry, stream}
+//  pair with both flags set.  The original is a thiscall + `retn 4` thunk (the
+//  file subsystem forwarded in ECX, the pair on the stack): it reads its stack
+//  argument into a register, pushes the two 1 flags and that argument, then
+//  tail-calls BuildVfsConfigGroup(this, pair, 1, 1) and pops the one argument.
+//  Declared cdecl here to match BuildVfsConfigGroup (the file subsystem `fs`
+//  as the first argument, this file's convention); the ctor is only ever stored
+//  as a function pointer in the provider table (FileSubsysCtorBody), so no
+//  call site depends on the convention.  [NOT byte-identical] -- the original
+//  forwards `this` in ECX to a thiscall BuildVfsConfigGroup, whereas this
+//  forwards `fs` as a cdecl argument to the cdecl BuildVfsConfigGroup.
+static void *FileProviderGroupCtor(void *fs, void *pair)
+{
+    return BuildVfsConfigGroup(fs, pair, 1, 1);   // sub_1812980
+}
 
-static void *FileProviderCompositeCtor (void) { return 0; }   // sub_1812C30
+//  AStringCompareChars  (sub_6F9AE0, 0x6F9AE0 - 0x6F9B54) -- the string-family
+//  buffer compare: 0 when the first `count` bytes are equal (or count == 0),
+//  otherwise the sign of the first differing pair compared as unsigned chars.
+//  The original walks the buffers four bytes at a time through the dword
+//  compares and finishes with the byte compares; the result is identical.
+//  cdecl.  [NOT byte-identical] placement-dependent (the byte loop).
+static int AStringCompareChars(const char *a, const char *b, unsigned int count)
+{
+    unsigned int i = 0;
+    while (i < count)
+    {
+        int d = (int)(unsigned char)a[i] - (int)(unsigned char)b[i];
+        if (d != 0)
+            return (d >> 31) | 1;
+        ++i;
+    }
+    return 0;
+}
 
-static void *FileProviderRefCtor       (void) { return 0; }   // sub_1812350
 
-static void *FileProviderSwitchCtor    (void) { return 0; }   // sub_1813030
+//  AStringSliceCompare  (sub_724E10, 0x724E10 - 0x724E7E) -- the F3AString
+//  counterpart of WideSliceCompare (sub_5B0160): compare the
+//  [offset, offset + count) slice of `s` against `str` (at most maxLen chars).
+//  The offset guard is the original's sub_1519722 (StringOutOfRangeThrow), the
+//  compared length clamps to min(count, s->len - offset, maxLen) and the
+//  slices go through AStringCompareChars; when they are equal up to the clamp
+//  the shorter side wins (-1), a tie is 0 and a longer slice is +1.
+//  thiscall + retn 10h in the original.  [NOT byte-identical]
+//  placement-dependent (the AStringCompareChars call).
+static int AStringSliceCompare(F3AString *s, unsigned int offset,
+                               unsigned int count, const char *str,
+                               unsigned int maxLen)
+{
+    if (s->len < offset)
+        StringOutOfRangeThrow();
+    unsigned int n = count;
+    if (s->len - offset < count)
+        n = s->len - offset;
+    unsigned int m = (n < maxLen) ? n : maxLen;
+    const char *data = (s->cap < 16) ? (const char *)s->u.buf
+                                     : (const char *)s->u.ptr;
+    int result = AStringCompareChars(data + offset, str, m);
+    if (result != 0)
+        return result;
+    if (n < maxLen)
+        return -1;
+    return (n != maxLen) ? 1 : 0;
+}
+
+
+//  VfsCfgNodeGetAttribute  (sub_1812030, 0x1812030 - 0x1812096) -- read one
+//  attribute of a VFS config node into an F3AString: intern the empty string
+//  (byte_1BCE523) into a handle slot, dispatch the node's vtable slot 11 with
+//  the attribute name and that handle slot (the slot comes back holding the
+//  attribute value's interned string), resolve the handle through
+//  ResolveXmlString, reset the out string's SSO layout and assign the C
+//  string.  usercall in the original (the node in EAX, the out string in ESI,
+//  the attribute name on the stack); a plain three-arg function here.
+//  [NOT byte-identical] placement-dependent (the vt[11] indirect call and the
+//  InternXmlString / ResolveXmlString / F3AStringAssign relative calls).
+static F3AString *VfsCfgNodeGetAttribute(void *node, F3AString *out,
+                                         const F3AString *name)
+{
+    DWORD handle;
+    InternXmlString(&handle, "");                   // byte_1BCE523, len 0
+    const char *attrName = (name->cap < 16) ? (const char *)name->u.buf
+                                            : (const char *)name->u.ptr;
+    ((void (WINAPI *)(void *, const char *, DWORD *))
+        F3_VT(node)[11])(node, attrName, &handle);
+    const char *value = ResolveXmlString(&handle);
+    out->cap = 15;
+    out->len = 0;
+    out->u.buf[0] = 0;
+    return F3AStringAssign(out, value, (unsigned int)strlen(value));
+}
+
+
+//  WideAssignChars  (sub_1814F00, 0x1814F00 - 0x1815025) -- assign `count`
+//  single-byte source characters into the wide string, widening each byte one
+//  at a time (the original's reserve-check sub_436840 + the per-character
+//  WideStringInsert loop, which is a documented no-op stub leaf here): grow
+//  the destination to count + 1 wchars past the SSO limit, copy the widened
+//  characters and NUL-terminate.  Returns dst.
+//  [NOT byte-identical] placement-dependent (the sub_436840 /
+//  WideStringInsert leaf family is folded into the copy loop).
+static F3WString *WideAssignChars(F3WString *dst, const char *src,
+                                  unsigned int count)
+{
+    if (count > 7)
+    {
+        dst->u.ptr = (DWORD)LHAlloc(2 * (count + 1));
+        dst->cap = count + 1;
+    }
+    else
+        dst->cap = 7;
+    wchar_t *d = F3WStringData(dst);
+    for (unsigned int i = 0; i < count; i++)
+        d[i] = (wchar_t)(unsigned char)src[i];
+    d[count] = 0;
+    dst->len = count;
+    return dst;
+}
+
+
+//  WideFromAString  (sub_18153A0, 0x18153A0 - 0x181545E) -- build the wide
+//  path string from an F3AString: reset the SSO layout (cap 7, len 0, the
+//  first wchar 0), widen the whole source through WideAssignChars, zero the
+//  +28 / +32 words and run the sub_4357C0 separator pass ('/' -> '\\').
+//  thiscall + retn 4 in the original.  [NOT byte-identical] placement-
+//  dependent (the WideAssignChars / F3WStringNormalizeSeparators calls).
+static F3WString *WideFromAString(F3WString *dst, const F3AString *src)
+{
+    dst->cap = 7;
+    dst->len = 0;
+    dst->u.buf[0] = 0;
+    WideAssignChars(dst, (src->cap < 16) ? (const char *)src->u.buf
+                                         : (const char *)src->u.ptr,
+                    src->len);
+    dst->e1 = 0;
+    dst->e2 = 0;
+    F3WStringNormalizeSeparators(dst);
+    return dst;
+}
+
+
+//  The 120-byte LHVFS::VFSConfigNodes::CBankFileSystemNode built by
+//  BankFileSystemNodeCtor (sub_1819710) over the caller's LHAlloc(0x78) block:
+//    +0x00  vtable        (CConfigNode -> CFileSystemNode -> CBankFileSystemNode)
+//    +0x04  F3AString     name    (the "ID" attribute)
+//    +0x20  void *        resource (the file subsystem's config-node resource)
+//    +0x24  BYTE / DWORD  zeroed by the CFileSystemNode init
+//    +0x2C  F3AString     mount   (the "Mount" attribute)
+//    +0x48  DWORD         nodeFlag (always 2 from the Bank provider)
+//    +0x4C  void *        fileHandle (AddRef'd through vtable slot 1)
+//    +0x50  F3WString     path    (the "Path" attribute, widened + normalised)
+//    +0x74  DWORD         memoryMode (Mode == "memory")
+typedef struct F3BankFsNode
+{
+    void      *vtable;          // +0x00
+    F3AString  name;            // +0x04 (28 bytes)
+    void      *resource;        // +0x20
+    DWORD      pad24;           // +0x24 (zeroed)
+    DWORD      pad28;           // +0x28 (zeroed)
+    F3AString  mount;           // +0x2C (28 bytes)
+    DWORD      nodeFlag;        // +0x48
+    void      *fileHandle;      // +0x4C
+    F3WString  path;            // +0x50 (36 bytes)
+    DWORD      memoryMode;      // +0x74
+} F3BankFsNode;                 // 0x78 bytes
+
+
+// the placeholder vtables the config-node init steps store (the original's
+// LHVFS::VFSConfigNodes::CFileSystemNode 0x1BC844C, CBankFileSystemNode
+// 0x1BC8464, CCompositeFileSystemNode 0x1BC8434 and CWin32FileSystemNode
+// 0x1BC847C / CFileSystemReferenceNode 0x1BC8494 vtables are unimplemented
+// in this build, so the no-release placeholder of VfsCfgGroupNodeInit is
+// re-used).
+static void *g_VfsCfgFileSystemNodeVtable[2] = { (void *)F3StubRelease, 0 };
+static void *g_VfsCfgBankFileSystemNodeVtable[2] = { (void *)F3StubRelease, 0 };
+static void *g_VfsCfgWin32FileSystemNodeVtable[2] = { (void *)F3StubRelease, 0 };
+static void *g_VfsCfgCompositeFileSystemNodeVtable[2] = { (void *)F3StubRelease, 0 };
+static void *g_VfsCfgFileSystemReferenceNodeVtable[2] = { (void *)F3StubRelease, 0 };
+
+
+//  VfsCfgNodeRegisterSlot  (sub_181D160, 0x181D160 - 0x181D248) -- find-or-create
+//  the config-node list slot keyed by a node's name and return it (the caller
+//  stores the node pointer into it): the name-keyed sorted-map lower-bound
+//  walk (sub_181AEF0) + the find-or-create insert (sub_181CCD0) are
+//  unimplemented in this build, so the lookup degrades to one fixed slot --
+//  the same shape as VfsCfgNodeNameSlot (sub_181D270) below.
+static DWORD *g_VfsCfgNodeListSlot = 0;
+
+static DWORD *VfsCfgNodeRegisterSlot(void *resource, F3AString *name)
+{
+    (void)resource; (void)name;
+    return (DWORD *)&g_VfsCfgNodeListSlot;
+}
+
+
+//  VfsCfgFileSystemNodeInit  (sub_1819690, 0x1819690 - 0x1819707) -- init a
+//  config node as a "file system" node: the CConfigNode vtable (0x1BC840C),
+//  the 28-byte name string at +0x04 assigned from `name`, the resource handle
+//  at +0x20, then the CFileSystemNode vtable (0x1BC844C) re-stored, the
+//  +0x24 / +0x28 words zeroed, the 28-byte mount string at +0x2C assigned
+//  from `mount`, the node flag at +0x48, and -- when the name is non-empty --
+//  the node registered under its name (VfsCfgNodeRegisterSlot).  thiscall +
+//  retn 10h in the original.  [NOT byte-identical] placement-dependent.
+static void *VfsCfgFileSystemNodeInit(void *obj, F3AString *name, void *resource,
+                                      F3AString *mount, int nodeFlag)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0] = (DWORD)g_VfsCfgNodeVtable;                   // CConfigNode (0x1BC840C)
+    F3AStringReset((F3AString *)(o + 1));
+    AStringAssignRange((F3AString *)(o + 1), name, 0, 0xFFFFFFFFu);
+    o[0x20 / 4] = (DWORD)resource;
+    o[0] = (DWORD)g_VfsCfgFileSystemNodeVtable;         // CFileSystemNode (0x1BC844C)
+    o[0x24 / 4] = 0;                                    // +0x24 byte
+    o[0x28 / 4] = 0;                                    // +0x28 word
+    F3AStringReset((F3AString *)(o + 0x2C / 4));
+    AStringAssignRange((F3AString *)(o + 0x2C / 4), mount, 0, 0xFFFFFFFFu);
+    o[0x48 / 4] = (DWORD)nodeFlag;
+    if (name->len != 0)
+        *VfsCfgNodeRegisterSlot(resource, name) = (DWORD)obj;
+    return obj;
+}
+
+
+//  BankFileSystemNodeCtor  (sub_1819710, 0x1819710 - 0x181979B) -- the 120-byte
+//  CBankFileSystemNode ctor over the caller's LHAlloc(0x78) block: the
+//  VfsCfgFileSystemNodeInit base (ID / resource / Mount / node flag), the
+//  CBankFileSystemNode vtable re-stored, the AddRef'd file handle at +0x4C
+//  (vtable slot 1), the 36-byte wide path at +0x50 assigned from `path`
+//  (SpeechBankWideAssign, plus the +0x6C / +0x70 e1 / e2 copy), the
+//  memory-mode flag at +0x74, and the node re-registered under its name.
+//  thiscall + retn 1Ch in the original.  [NOT byte-identical]
+//  placement-dependent (the VfsCfgFileSystemNodeInit / SpeechBankWideAssign /
+//  VfsCfgNodeRegisterSlot calls).
+static void *BankFileSystemNodeCtor(void *obj, F3AString *id, void *resource,
+                                    void *file, F3WString *path, int memoryMode,
+                                    F3AString *mount, int nodeFlag)
+{
+    F3BankFsNode *n = (F3BankFsNode *)obj;
+    VfsCfgFileSystemNodeInit(obj, id, resource, mount, nodeFlag);
+    n->vtable = g_VfsCfgBankFileSystemNodeVtable;       // 0x1BC8464
+    n->fileHandle = file;
+    if (file != 0)
+        F3CallVtable(file, 1);                          // vtable slot 1 (AddRef)
+    F3WStringReset(&n->path);
+    SpeechBankWideAssign(&n->path, path, 0, 0xFFFFFFFFu);
+    n->path.e1 = path->e1;
+    n->path.e2 = path->e2;
+    n->memoryMode = (DWORD)memoryMode;
+    if (id->len != 0)
+        *VfsCfgNodeRegisterSlot(resource, id) = (DWORD)obj;
+    return obj;
+}
+
+
+//  FileProviderBankCtor  (0x18120A0 - 0x1812348)  -- the "Bank" file-provider
+//  ctor: read the four XML attributes (ID / Path / Mount / Mode) of the
+//  provider's config node, AddRef the provider's file handle, build the
+//  120-byte LHVFS::VFSConfigNodes::CBankFileSystemNode over LHAlloc(0x78)
+//  (BankFileSystemNodeCtor) with the widened + separator-normalised Path and
+//  the Mode == "memory" flag, then release the handle and free the four
+//  attribute strings; returns the node, or 0 when the block allocation fails
+//  (the wide-path teardown is then skipped, exactly as the original does).
+//  thiscall + retn 4 in the original (the file subsystem in ECX -- its +0x20
+//  config-node resource is handed to the node -- and the
+//  {file handle, config node} pair on the stack); declared cdecl here per the
+//  project convention, the ctor only ever being stored as a function pointer
+//  in the provider table (FileSubsysCtorBody).
+//  [NOT byte-identical] placement-dependent (the E8 calls to F3AStringAssign /
+//  LHFree / LHAlloc / the helper chain, the high-VA "ID" / "Path" / "Mount" /
+//  "Mode" / "memory" rdata refs and the security cookie).
+static void *FileProviderBankCtor(void *fs, void **pair)
+{
+    void *file = pair[0];
+    void *node = pair[1];
+    F3AString attrName, id, path, mount, mode;
+    F3WString widePath;
+    int haveWidePath = 0;
+    void *result = 0;
+
+    // the per-attribute frees after each GetAttribute release the attrName
+    // scratch's buffer (the original's var_88 / var_9C check); attrName only
+    // ever holds the short SSO literals here, so they never fire -- the
+    // attribute strings themselves are freed in the teardown below.
+    F3AStringAssign(&attrName, "ID", 2);
+    VfsCfgNodeGetAttribute(node, &id, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    F3AStringAssign(&attrName, "Path", 4);
+    VfsCfgNodeGetAttribute(node, &path, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    F3AStringAssign(&attrName, "Mount", 5);
+    VfsCfgNodeGetAttribute(node, &mount, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    F3AStringAssign(&attrName, "Mode", 4);
+    VfsCfgNodeGetAttribute(node, &mode, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    int memoryMode = (AStringSliceCompare(&mode, 0, mode.len, "memory", 6) == 0);
+
+    if (file != 0)
+        F3CallVtable(file, 1);                          // vtable slot 1 (AddRef)
+
+    void *block = LHAlloc(0x78);
+    if (block != 0)
+    {
+        WideFromAString(&widePath, &path);
+        haveWidePath = 1;
+        result = BankFileSystemNodeCtor(block, &id, (void *)((DWORD *)fs)[0x20 / 4],
+                                        file, &widePath, memoryMode,
+                                        &mount, 2);
+    }
+
+    if (haveWidePath)
+    {
+        F3WStringFree(&widePath);
+        widePath.cap = 7;
+        widePath.len = 0;
+        widePath.u.buf[0] = 0;
+    }
+
+    if (file != 0)
+        ((void (WINAPI *)(void *))F3_VT(file)[2])(file);   // vtable slot 2 (Release)
+
+    if (mode.cap >= 16)
+        LHFree((void *)mode.u.ptr);
+    mode.cap = 15;
+    mode.len = 0;
+    mode.u.buf[0] = 0;
+
+    if (mount.cap >= 16)
+        LHFree((void *)mount.u.ptr);
+    mount.cap = 15;
+    mount.len = 0;
+    mount.u.buf[0] = 0;
+
+    if (path.cap >= 16)
+        LHFree((void *)path.u.ptr);
+    path.cap = 15;
+    path.len = 0;
+    path.u.buf[0] = 0;
+
+    if (id.cap >= 16)
+        LHFree((void *)id.u.ptr);
+    id.cap = 15;
+    id.len = 0;
+    id.u.buf[0] = 0;
+
+    return result;
+}
+
+// the 108-byte LHVFS::VFSConfigNodes::CWin32FileSystemNode built by
+// Win32FileSystemNodeCtor (sub_18197A0) over the caller's LHAlloc(0x6C)
+// block: the CFileSystemNode base (name / resource / mount / node flag),
+// then the +0x4C word zeroed and the 28-byte wide path at +0x50 assigned
+// from the caller's pre-built normalized wide path.  Unlike the Bank node
+// there is no file handle (the +0x4C word is zeroed, not AddRef'd), no
+// e1 / e2 copy and no memory-mode flag -- the block ends at +0x6C, so the
+// path string only has room for the d0 / SSO-buffer / len / cap words.
+typedef struct F3Win32FsNode
+{
+    void      *vtable;          // +0x00
+    F3AString  name;            // +0x04 (28 bytes)
+    void      *resource;        // +0x20
+    DWORD      pad24;           // +0x24 (zeroed)
+    DWORD      pad28;           // +0x28 (zeroed)
+    F3AString  mount;           // +0x2C (28 bytes)
+    DWORD      nodeFlag;        // +0x48
+    DWORD      pad4C;           // +0x4C (zeroed by the Win32 node ctor)
+    F3WString  path;            // +0x50 -- only the first 28 bytes exist in
+                               // the 0x6C block (d0 / SSO buffer / len /
+                               // cap); e1 / e2 live past the block and are
+                               // never touched by the ctor
+} F3Win32FsNode;
+
+
+//  WideFromAStringNormalized  (sub_1816100, 0x1816100 - 0x18161BC) -- build
+//  the normalized wide path string from an F3AString: reset the SSO layout
+//  (cap 7, len 0, the first wchar 0), widen the whole source through
+//  WideAssignChars and run the F3WStringNormalize pass ('/' -> '\\' plus the
+//  trailing separator).  The Bank-provider WideFromAString (sub_18153A0) is
+//  the same shape except it zeroes the e1 / e2 words and runs the
+//  separators-only F3WStringNormalizeSeparators pass instead; this variant
+//  leaves e1 / e2 alone.  The original's inlined __invalid_parameter_noinfo
+//  range asserts (the begin / end iterator re-checks over the source) never
+//  fire on a valid source and are omitted.  thiscall + retn 4 in the
+//  original.  [NOT byte-identical] placement-dependent (the WideAssignChars /
+//  F3WStringNormalize relative calls).
+static F3WString *WideFromAStringNormalized(F3WString *dst, const F3AString *src)
+{
+    dst->cap = 7;
+    dst->len = 0;
+    dst->u.buf[0] = 0;
+    WideAssignChars(dst, (src->cap < 16) ? (const char *)src->u.buf
+                                         : (const char *)src->u.ptr,
+                    src->len);
+    F3WStringNormalize(dst);
+    return dst;
+}
+
+
+//  Win32FileSystemNodeCtor  (sub_18197A0, 0x18197A0 - 0x1819809) -- the
+//  108-byte CWin32FileSystemNode ctor over the caller's LHAlloc(0x6C) block:
+//  the VfsCfgFileSystemNodeInit base (ID / resource / Mount / node flag), the
+//  CWin32FileSystemNode vtable re-stored (0x1BC847C, placeholder here), the
+//  +0x4C word zeroed, the 28-byte wide path at +0x50 reset (cap 7, len 0, the
+//  first wchar 0 -- the e1 / e2 words are past the block, so this is the
+//  reset without them) and assigned from the caller's pre-built normalized
+//  wide path (SpeechBankWideAssign, no e1 / e2 copy), and the node
+//  re-registered under its name.  thiscall + retn 14h in the original.
+//  [NOT byte-identical] placement-dependent (the VfsCfgFileSystemNodeInit /
+//  SpeechBankWideAssign / VfsCfgNodeRegisterSlot calls and the high-VA
+//  vftable ref).
+static void *Win32FileSystemNodeCtor(void *obj, F3AString *id, void *resource,
+                                     F3WString *path, F3AString *mount,
+                                     int nodeFlag)
+{
+    F3Win32FsNode *n = (F3Win32FsNode *)obj;
+    VfsCfgFileSystemNodeInit(obj, id, resource, mount, nodeFlag);
+    n->vtable = g_VfsCfgWin32FileSystemNodeVtable;         // 0x1BC847C
+    n->pad4C = 0;
+    n->path.cap = 7;
+    n->path.len = 0;
+    n->path.u.buf[0] = 0;
+    SpeechBankWideAssign(&n->path, path, 0, 0xFFFFFFFFu);
+    if (id->len != 0)
+        *VfsCfgNodeRegisterSlot(resource, id) = (DWORD)obj;
+    return obj;
+}
+
+
+//  FileProviderWin32Ctor  (0x1812410 - 0x18125F3)  -- the "Win32" file-provider
+//  ctor: read the three XML attributes (ID / Path / Mount) of the provider's
+//  config node, build the normalized wide path from Path (WideFromAString-
+//  Normalized), allocate the 108-byte LHVFS::VFSConfigNodes::CWin32FileSystem-
+//  Node over LHAlloc(0x6C) (Win32FileSystemNodeCtor) with the file subsystem's
+//  +0x20 config-node resource and the node flag 2, then free the wide path and
+//  the three attribute strings; returns the node, or 0 when the block
+//  allocation fails (the wide-path teardown is then skipped, exactly as the
+//  original does).  Unlike the Bank provider the {file handle, config node}
+//  pair's file handle is never read and there is no Mode attribute.  The
+//  original recycles the attrName F3AString slot as the wide-path F3WString
+//  (separate locals here; the overlap is an optimization only) and frees the
+//  ID string without resetting it afterwards (kept).
+//  thiscall + retn 4 in the original (the file subsystem in ECX -- its +0x20
+//  config-node resource is handed to the node -- and the pair on the stack);
+//  declared cdecl here per the project convention, the ctor only ever being
+//  stored as a function pointer in the provider table (FileSubsysCtorBody).
+//  [NOT byte-identical] placement-dependent (the E8 calls to F3AStringAssign /
+//  VfsCfgNodeGetAttribute / LHFree / LHAlloc / the helper chain, the high-VA
+//  "ID" / "Path" / "Mount" rdata refs and the security cookie).
+static void *FileProviderWin32Ctor(void *fs, void **pair)
+{
+    void *node = pair[1];
+    F3AString attrName, id, path, mount;
+    F3WString widePath;
+    int haveWidePath = 0;
+    void *result = 0;
+
+    // the per-attribute frees after each GetAttribute release the attrName
+    // scratch's buffer (the original's var_60 / var_74 check); attrName only
+    // ever holds the short SSO literals here, so they never fire -- the
+    // attribute strings themselves are freed in the teardown below.
+    F3AStringAssign(&attrName, "ID", 2);
+    VfsCfgNodeGetAttribute(node, &id, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    F3AStringAssign(&attrName, "Path", 4);
+    VfsCfgNodeGetAttribute(node, &path, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    F3AStringAssign(&attrName, "Mount", 5);
+    VfsCfgNodeGetAttribute(node, &mount, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    void *block = LHAlloc(0x6C);
+    if (block != 0)
+    {
+        WideFromAStringNormalized(&widePath, &path);
+        haveWidePath = 1;
+        result = Win32FileSystemNodeCtor(block, &id,
+                                         (void *)((DWORD *)fs)[0x20 / 4],
+                                         &widePath, &mount, 2);
+    }
+
+    if (haveWidePath)
+    {
+        F3WStringFree(&widePath);
+        widePath.cap = 7;
+        widePath.len = 0;
+        widePath.u.buf[0] = 0;
+    }
+
+    if (mount.cap >= 16)
+        LHFree((void *)mount.u.ptr);
+    mount.cap = 15;
+    mount.len = 0;
+    mount.u.buf[0] = 0;
+
+    if (path.cap >= 16)
+        LHFree((void *)path.u.ptr);
+    path.cap = 15;
+    path.len = 0;
+    path.u.buf[0] = 0;
+
+    if (id.cap >= 16)
+        LHFree((void *)id.u.ptr);
+
+    return result;
+}
+
+//  VfsCfgNodeGetAttributeInt  (sub_1811F90, 0x1811F90 - 0x1811FEB) -- read one
+//  attribute of a VFS config node as an integer: the same vt[11] interned-name
+//  lookup as VfsCfgNodeGetAttribute, except the resolved value is measured (the
+//  inlined strlen walk) and handed to _atoi when it is non-empty, 0 when the
+//  attribute is absent or empty (the original re-resolves the handle for the
+//  atoi call, kept below).  usercall in the original (the attribute-name
+//  F3AString in EDI, the node in ESI); a plain two-argument function here.
+//  [NOT byte-identical] placement-dependent (the vt[11] indirect call, the
+//  inlined strlen loop and the InternXmlString / ResolveXmlString / _atoi
+//  relative calls).
+static int VfsCfgNodeGetAttributeInt(void *node, const F3AString *name)
+{
+    DWORD handle;
+    InternXmlString(&handle, "");                   // byte_1BCE523, len 0
+    const char *attrName = (name->cap < 16) ? (const char *)name->u.buf
+                                            : (const char *)name->u.ptr;
+    ((void (WINAPI *)(void *, const char *, DWORD *))
+        F3_VT(node)[11])(node, attrName, &handle);
+    const char *value = ResolveXmlString(&handle);
+    return (strlen(value) != 0) ? atoi(ResolveXmlString(&handle)) : 0;
+}
+
+
+//  XmlCurrentNodeName  (sub_17DC140, 0x17DC140 - 0x17DC151) -- resolve the
+//  current node's name string: the object's +0x0C member is the current node
+//  record (the F3XmlStream `section` slot) whose +0x08 word is the name's
+//  interned handle, resolved through ResolveXmlString; 0 when the record is
+//  null.  The original tail-jumps ResolveXmlString (a plain call here).
+//  [NOT byte-identical] placement-dependent (the tail jump).
+//  (gamemain_package.cpp mirrors the same address over its F3XmlStream view.)
+static const char *XmlCurrentNodeName(void *obj)
+{
+    void *record = ((void **)obj)[0x0C / 4];
+    return (record != 0) ? ResolveXmlString((DWORD *)((char *)record + 8)) : 0;
+}
+
+
+// the config-node child cursor's two vtable dispatches -- the original inlines
+// `mov ecx, cursor; call [vt+N]` for both (a plain thiscall, the cursor in ECX
+// and no stack argument, unlike the retn-4 AddRef / Release slots): slot 20
+// tests whether the cursor still has a child to read, slot 3 advances it onto
+// the next one.  The cursor class is unimplemented in this build (the provider
+// framework never runs here, so the pair's +0x04 slot is only ever read on the
+// dead path), so both are unguarded exactly like the original.
+static int VfsCfgCursorHasChild(void *cursor)
+{
+    return ((int (__thiscall *)(void *))F3_VT(cursor)[20])(cursor);
+}
+
+static void VfsCfgCursorAdvance(void *cursor)
+{
+    ((void (__thiscall *)(void *))F3_VT(cursor)[3])(cursor);
+}
+
+
+//  VfsCfgNodeListGrow  (sub_181C230, 0x181C230 - 0x181C2DE) -- the child-list
+//  grow leaf (its sole caller is the push below).  Unimplemented in this build:
+//  the record is dropped when the container has to grow.
+static void VfsCfgNodeListGrow(void *container, const DWORD *record)
+{
+    (void)container;
+    (void)record;
+}
+
+
+//  VfsCfgNodeListPush  (sub_181C8D0, 0x181C8D0 - 0x181C93B) -- append one
+//  8-byte record to a config-node child-list container -- the same
+//  {begin +0x00, free-cursor +0x0C, end +0x10, capacity-end +0x14} layout the
+//  VFS config nodes and the file subsystem's directory handles share: while the
+//  free run [cursor, capacity-end) is at least as long as the used run
+//  [cursor, end) the record is written at `end` and the end pointer advances by
+//  8; otherwise the grow leaf rebuilds the container.  The original's
+//  _invalid_parameter_noinfo range asserts never fire on a valid container and
+//  are omitted.  thiscall + retn 4 in the original.
+//  [NOT byte-identical] placement-dependent (the grow leaf call).
+static void VfsCfgNodeListPush(void *container, const DWORD *record)
+{
+    DWORD *c = (DWORD *)container;
+    DWORD cursor = c[0x0C / 4];
+    DWORD end = c[0x10 / 4];
+    unsigned int freeRun = (cursor != 0) ? ((c[0x14 / 4] - cursor) >> 3) : 0;
+    if (((end - cursor) >> 3) >= freeRun)
+    {
+        if (end != 0)
+        {
+            *(DWORD *)end = record[0];
+            *(DWORD *)(end + 4) = record[1];
+        }
+        c[0x10 / 4] = end + 8;
+        return;
+    }
+    VfsCfgNodeListGrow(container, record);          // sub_181C230 -- [STUB]
+}
+
+
+//  CompositeNodeAddChild  (sub_1819320, 0x1819320 - 0x1819343) -- append one
+//  child to a composite node's child list: the {child, optional-flag} pair is
+//  staged as an 8-byte stack record and pushed onto the +0x4C container
+//  (VfsCfgNodeListPush).  thiscall + retn 8 in the original.
+//  [NOT byte-identical] placement-dependent (the record staging + the
+//  VfsCfgNodeListPush call).
+static void CompositeNodeAddChild(void *node, void *child, int optional)
+{
+    DWORD record[2];
+    record[0] = (DWORD)child;
+    record[1] = (DWORD)optional;
+    VfsCfgNodeListPush((char *)node + 0x4C, record);
+}
+
+
+// the 104-byte LHVFS::VFSConfigNodes::CCompositeFileSystemNode built by
+// CompositeFileSystemNodeCtor (sub_1819810) over the caller's LHAlloc(0x68)
+// block: the CFileSystemNode base (name / resource / mount / node flag) plus
+// the child-list container that starts at +0x4C -- the 4-byte heap wrapper at
+// +0x4C points back at that same word, which is the container's own (zeroed)
+// begin pointer, and the container's free-cursor / end / capacity-end words at
+// +0x58 / +0x5C / +0x60 are zeroed too (+0x50 / +0x54 are never touched) --
+// then the "MinOptional" attribute value at +0x64.
+typedef struct F3CompositeFsNode
+{
+    void      *vtable;          // +0x00
+    F3AString  name;            // +0x04 (28 bytes)
+    void      *resource;        // +0x20
+    DWORD      pad24;           // +0x24 (zeroed)
+    DWORD      pad28;           // +0x28 (zeroed)
+    F3AString  mount;           // +0x2C (28 bytes)
+    DWORD      nodeFlag;        // +0x48
+    void      *childListBegin;  // +0x4C -- the container's begin word (0) and,
+                               // through the 4-byte LHAlloc wrapper stored at
+                               // the same offset, the container head itself
+    DWORD      pad50;           // +0x50 (untouched by the ctor)
+    DWORD      pad54;           // +0x54 (untouched by the ctor)
+    DWORD      childListCursor; // +0x58 (zeroed)
+    DWORD      childListEnd;    // +0x5C (zeroed)
+    DWORD      childListCapEnd; // +0x60 (zeroed)
+    int        minOptional;     // +0x64 -- the "MinOptional" attribute
+} F3CompositeFsNode;            // 0x68 bytes
+
+
+//  CompositeFileSystemNodeCtor  (sub_1819810, 0x1819810 - 0x1819879) -- the
+//  104-byte CCompositeFileSystemNode ctor over the caller's LHAlloc(0x68)
+//  block: the VfsCfgFileSystemNodeInit base (ID / resource / Mount / node
+//  flag), the CCompositeFileSystemNode vtable re-stored (0x1BC8434, placeholder
+//  here), the 4-byte child-list wrapper at +0x4C pointing at the +0x4C member,
+//  the four zeroed container words (+0x4C / +0x58 / +0x5C / +0x60), the
+//  min-optional value at +0x64, and -- when the name is non-empty -- the node
+//  re-registered under its name.  thiscall + retn 14h in the original.
+//  [NOT byte-identical] placement-dependent (the VfsCfgFileSystemNodeInit /
+//  LHAlloc / VfsCfgNodeRegisterSlot calls and the high-VA vftable ref).
+static void *CompositeFileSystemNodeCtor(void *obj, F3AString *id, void *resource,
+                                         int minOptional, F3AString *mount,
+                                         int nodeFlag)
+{
+    F3CompositeFsNode *n = (F3CompositeFsNode *)obj;
+    VfsCfgFileSystemNodeInit(obj, id, resource, mount, nodeFlag);
+    n->vtable = g_VfsCfgCompositeFileSystemNodeVtable;   // 0x1BC8434
+    void *w = LHAlloc(4);
+    if (w != 0)
+        *(void **)w = (void *)&n->childListBegin;
+    n->childListBegin = 0;
+    n->childListCursor = 0;
+    n->childListEnd = 0;
+    n->childListCapEnd = 0;
+    n->minOptional = minOptional;
+    if (id->len != 0)
+        *VfsCfgNodeRegisterSlot(resource, id) = (DWORD)obj;
+    return obj;
+}
+
+
+// the 108-byte LHVFS::VFSConfigNodes::CFileSystemReferenceNode built by
+// FileSystemReferenceNodeCtor over the caller's LHAlloc(0x6C) block: the
+// CFileSystemNode base (empty name / resource / empty mount / node flag 2),
+// then the +0x4C 28-byte id string (the "ID" attribute) and the resource
+// re-stored at +0x68.  Unlike the Bank / Win32 / Composite nodes the Ref node
+// is never re-registered under its name.
+typedef struct F3RefFsNode
+{
+    void      *vtable;          // +0x00
+    F3AString  name;            // +0x04 (28 bytes -- empty)
+    void      *resource;        // +0x20
+    DWORD      pad24;           // +0x24 (zeroed)
+    DWORD      pad28;           // +0x28 (zeroed)
+    F3AString  mount;           // +0x2C (28 bytes -- empty)
+    DWORD      nodeFlag;        // +0x48 (2)
+    F3AString  id;              // +0x4C (28 bytes -- the "ID" attribute)
+    void      *resource2;       // +0x68 (the resource, re-stored)
+} F3RefFsNode;                  // 0x6C bytes
+
+
+//  FileSystemReferenceNodeCtor  (sub_1_1819870, 0x1819880 - 0x1819940) -- the
+//  108-byte CFileSystemReferenceNode ctor over the caller's LHAlloc(0x6C)
+//  block: the VfsCfgFileSystemNodeInit base over two empty name / mount
+//  scratch strings (the original assigns the empty string byte_1BCE523 into
+//  both first) and the node flag 2, then -- after freeing the two scratch
+//  strings (the SSO cap >= 16 idiom; the name scratch is re-initialised in
+//  between, as in the original) -- the CFileSystemReferenceNode vtable
+//  re-stored (0x1BC8494, placeholder here), the +0x4C id string reset and
+//  assigned from `id` (AStringAssignRange over the whole tail) and the
+//  resource re-stored at +0x68.  The node is never registered under its name
+//  (the only config-node ctor without the re-registration step).  thiscall +
+//  retn 8 in the original.  [NOT byte-identical] placement-dependent (the
+//  F3AStringAssign / VfsCfgFileSystemNodeInit / LHFree / AStringAssignRange
+//  calls and the high-VA vftable ref).
+static void *FileSystemReferenceNodeCtor(void *obj, F3AString *id,
+                                         void *resource)
+{
+    F3RefFsNode *n = (F3RefFsNode *)obj;
+    F3AString nameScratch, mountScratch;
+
+    F3AStringReset(&nameScratch);
+    F3AStringAssign(&nameScratch, "", 0);           // byte_1BCE523, len 0
+    F3AStringReset(&mountScratch);
+    F3AStringAssign(&mountScratch, "", 0);
+
+    VfsCfgFileSystemNodeInit(obj, &nameScratch, resource, &mountScratch, 2);
+    if (nameScratch.cap >= 16)
+        LHFree((void *)nameScratch.u.ptr);
+    F3AStringReset(&nameScratch);                   // the original's re-init
+    if (mountScratch.cap >= 16)
+        LHFree((void *)mountScratch.u.ptr);
+
+    n->vtable = g_VfsCfgFileSystemReferenceNodeVtable;   // 0x1BC8494
+    F3AStringReset((F3AString *)&n->id);
+    AStringAssignRange((F3AString *)&n->id, id, 0, 0xFFFFFFFFu);
+    n->resource2 = resource;
+    return obj;
+}
+
+
+//  FileProviderCompositeCtor  (0x1812C30 - 0x181302A)  -- the "Composite"
+//  file-provider ctor: read the provider config node's ID / Mount / MinOptional
+//  attributes, allocate the 104-byte LHVFS::VFSConfigNodes::
+//  CCompositeFileSystemNode over LHAlloc(0x68) (CompositeFileSystemNodeCtor)
+//  with the file subsystem's +0x20 config-node resource and the node flag 2,
+//  then walk the config node's child groups: each child whose name is
+//  "Optional" / "Required" (AStringCompareChars over the 8-byte prefix / the
+//  AStringSliceCompare "Required" match -- anything else fails the whole ctor)
+//  selects that group's min-optional flag, the group is built through
+//  BuildVfsConfigGroup(this, pair, 0, 0) and every element of the group's
+//  +0x24 child list is appended to the composite node's own child list with
+//  that flag.  The cursor is tested through vtable slot 20 and advanced through
+//  vtable slot 3 between children; the walk ends when the cursor runs out (the
+//  node is returned) or on a null element / an unknown group name / a null
+//  group build (0 is returned).  Returns the node, or 0 when the block
+//  allocation or the node ctor fails.
+//  thiscall + retn 4 in the original (the file subsystem in ECX -- its +0x20
+//  config-node resource is handed to the node -- and the {handle, config node}
+//  pair on the stack; the pair's handle slot is never read here); declared
+//  cdecl here per the project convention, the ctor only ever being stored as a
+//  function pointer in the provider table (FileSubsysCtorBody).
+//  [NOT byte-identical] placement-dependent (the E8 calls to F3AStringAssign /
+//  VfsCfgNodeGetAttribute / LHFree / LHAlloc / the helper chain and the
+//  BuildVfsConfigGroup forwarder, the high-VA "ID" / "Mount" / "MinOptional" /
+//  "Optional" / "Required" rdata refs, the four vtable dispatches and the
+//  security cookie).
+static void *FileProviderCompositeCtor(void *fs, void **pair)
+{
+    void *cursor = pair[1];
+    F3AString attrName, id, mount;
+    int minOptional = 0;
+    void *node = 0;
+    void *result = 0;
+
+    // the per-attribute frees after each GetAttribute release the attrName
+    // scratch's buffer (the original's var_40 check); attrName only ever holds
+    // the short SSO literals here, so they never fire -- the attribute strings
+    // themselves are freed in the teardown below.
+    F3AStringAssign(&attrName, "ID", 2);
+    VfsCfgNodeGetAttribute(cursor, &id, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    F3AStringAssign(&attrName, "Mount", 5);
+    VfsCfgNodeGetAttribute(cursor, &mount, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    F3AStringAssign(&attrName, "MinOptional", 11);
+    minOptional = VfsCfgNodeGetAttributeInt(cursor, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    void *block = LHAlloc(0x68);
+    if (block != 0)
+    {
+        node = CompositeFileSystemNodeCtor(block, &id,
+                                           (void *)((DWORD *)fs)[0x20 / 4],
+                                           minOptional, &mount, 2);
+        int walkFailed = 0;
+        if (node != 0 && VfsCfgCursorHasChild(cursor) != 0)
+        {
+            for (;;)                        // the child-group walk
+            {
+                //  [NOTE] XmlCurrentNodeName can hand back null when the cursor
+                //  carries no record; the original strlen-walks that null too
+                //  (no guard), so none is added here.
+                const char *childName = XmlCurrentNodeName(cursor);
+                unsigned int childLen;
+                int optional = -1;
+                void *group;
+
+                F3AStringAssign(&attrName, childName, (unsigned int)strlen(childName));
+                childLen = attrName.len;
+                if (childLen == 8)
+                {
+                    const char *data = (attrName.cap < 16)
+                                            ? (const char *)attrName.u.buf
+                                            : (const char *)attrName.u.ptr;
+                    if (AStringCompareChars(data, "Optional", 8) == 0)
+                        optional = 1;
+                }
+                else if (AStringSliceCompare(&attrName, 0, childLen,
+                                             "Required", 8) == 0)
+                    optional = 0;
+
+                group = (optional < 0) ? 0 : BuildVfsConfigGroup(fs, pair, 0, 0);
+                if (optional < 0 || group == 0)
+                {
+                    walkFailed = 1;
+                    break;
+                }
+
+                {
+                    // the group's child list (sub_1818B30 -- the group node's
+                    // +0x24 container), walked over [cursor, end)
+                    DWORD *list = (DWORD *)((char *)group + 0x24);
+                    DWORD *p = list + 0x0C / 4;
+                    DWORD *end = (DWORD *)list[0x10 / 4];
+                    while (p != end)
+                    {
+                        void *child = (void *)*p;
+                        if (child == 0)              // a null element fails
+                        {
+                            walkFailed = 1;
+                            break;
+                        }
+                        CompositeNodeAddChild(node, child, optional);
+                        ++p;
+                    }
+                }
+
+                VfsCfgCursorAdvance(cursor);
+                if (attrName.cap >= 16)
+                    LHFree((void *)attrName.u.ptr);
+                attrName.cap = 15;
+                attrName.len = 0;
+                attrName.u.buf[0] = 0;
+                if (walkFailed || VfsCfgCursorHasChild(cursor) == 0)
+                    break;
+            }
+        }
+        if (!walkFailed)
+            result = node;
+    }
+
+    if (mount.cap >= 16)
+        LHFree((void *)mount.u.ptr);
+    mount.cap = 15;
+    mount.len = 0;
+    mount.u.buf[0] = 0;
+
+    //  the ID string is freed without an SSO reset afterwards (kept)
+    if (id.cap >= 16)
+        LHFree((void *)id.u.ptr);
+
+    return result;
+}
+
+//  FileProviderRefCtor  (0x1812350 - 0x1812402)  -- the "Ref" file-provider
+//  ctor: read the provider config node's "ID" attribute, allocate the
+//  108-byte LHVFS::VFSConfigNodes::CFileSystemReferenceNode over
+//  LHAlloc(0x6C) (FileSystemReferenceNodeCtor) with the id string and the
+//  file subsystem's +0x20 config-node resource, free the scratch strings
+//  (the SSO cap >= 16 idiom) and return the node -- 0 when the block
+//  allocation fails.
+//  thiscall + retn 4 in the original (the file subsystem in ECX -- its +0x20
+//  config-node resource is handed to the node -- and the {handle, config
+//  node} pair on the stack; the pair's handle slot is never read here);
+//  declared cdecl here per the project convention, the ctor only ever being
+//  stored as a function pointer in the provider table (FileSubsysCtorBody).
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  F3AStringAssign / VfsCfgNodeGetAttribute / LHFree / LHAlloc /
+//  FileSystemReferenceNodeCtor and the __security_cookie prologue).
+static void *FileProviderRefCtor(void *fs, void **pair)
+{
+    void *cursor = pair[1];
+    F3AString attrName, id;
+    void *block, *result;
+
+    F3AStringReset(&attrName);
+    F3AStringAssign(&attrName, "ID", 2);
+    VfsCfgNodeGetAttribute(cursor, &id, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    block = LHAlloc(0x6C);
+    if (block != 0)
+        result = FileSystemReferenceNodeCtor(block, &id,
+                                             (void *)((DWORD *)fs)[0x20 / 4]);
+    else
+        result = 0;
+
+    if (id.cap >= 16)
+        LHFree((void *)id.u.ptr);
+    return result;
+}
+
+// the switch-flag map's tree node -- the {key, value} string container the
+// file subsystem keeps at +0x24 (and the config-group object at 0x18128F0
+// keeps at the same +0x24 offset), walked by sub_18147E0 / sub_1817060 and
+// inserted through sub_1817710:
+//    +0x00  void *        left child
+//    +0x04  void *        unused by the node walks -- the tree's *root* lives
+//                         here on the header node (sub_18147E0 reads it
+//                         through *(header + 4))
+//    +0x08  void *        right child
+//    +0x0C  F3AString     key   (d0 @ +0x0C, the SSO buffer / heap pointer
+//                                @ +0x10, len @ +0x20, cap @ +0x24)
+//    +0x28  F3AString     value (the same layout shifted by 0x28 -- the
+//                                sub_1817710 map value, and what the Switch
+//                                provider and 0x18128F0 hand back)
+//    +0x45  BYTE          the null / leaf sentinel flag
+//  (sub_1817710 returns the node's +0x28 -- `v4 + 10` over an int*.)
+typedef struct F3SwitchFlagNode
+{
+    void      *left;            // +0x00
+    void      *rootOrPad;       // +0x04
+    void      *right;           // +0x08
+    F3AString  key;             // +0x0C (28 bytes)
+    F3AString  value;           // +0x28 (28 bytes)
+    BYTE       pad44;           // +0x44
+    BYTE       sentinel;        // +0x45 -- the null / leaf sentinel flag
+} F3SwitchFlagNode;             // 0x46 bytes
+
+// the node's key data pointer (the SSO buffer when cap < 16, the heap pointer
+// otherwise) -- the idiom sub_18147E0 / sub_1815020 / sub_1817C90 inline.
+static const char *SwitchFlagNodeKey(const F3SwitchFlagNode *n)
+{
+    return (n->key.cap < 16) ? (const char *)n->key.u.buf
+                             : (const char *)n->key.u.ptr;
+}
+
+// an F3AString's data pointer (the same SSO / heap idiom the provider ctors
+// and the map walks inline).
+static const char *F3AStringDataOf(const F3AString *s)
+{
+    return (s->cap < 16) ? (const char *)s->u.buf : (const char *)s->u.ptr;
+}
+
+
+//  SwitchFlagMapFind  (sub_1_18147E0, 0x18147F0 - 0x181487C) -- walk the
+//  switch-flag map's key tree for `key` and return the best node: the tree is
+//  ordered so a key sorting *before* the node's key goes right (the
+//  original's reversed compare), every step the key sorts at-or-after records
+//  that node, and the walk stops on the null / leaf sentinel (node + 0x45),
+//  returning the last recorded node -- the map's header sentinel (map + 0x18)
+//  when the tree is empty.  The key compare is AStringCompareChars over
+//  min(node len, key len) bytes, and an equal prefix only breaks right when
+//  the node's key is the shorter one.  thiscall + retn 4 in the original.
+//  [NOT byte-identical] placement-dependent (the reversed-compare walk and the
+//  AStringCompareChars call).
+static void *SwitchFlagMapFind(void *map, const F3AString *key)
+{
+    F3SwitchFlagNode *header =
+        (F3SwitchFlagNode *)*(DWORD *)((char *)map + 0x18);
+    F3SwitchFlagNode *node =
+        (F3SwitchFlagNode *)*(DWORD *)((char *)header + 4);
+    F3SwitchFlagNode *best = header;
+    const char *keyData = F3AStringDataOf(key);
+
+    while (node->sentinel == 0)
+    {
+        unsigned int nodeLen = node->key.len;
+        unsigned int n = (nodeLen < key->len) ? nodeLen : key->len;
+        int cmp = AStringCompareChars(SwitchFlagNodeKey(node), keyData, n);
+        int goRight = (cmp == 0) ? (nodeLen < key->len) : (cmp < 0);
+        if (goRight)
+            node = (F3SwitchFlagNode *)node->right;
+        else
+        {
+            best = node;
+            node = (F3SwitchFlagNode *)node->left;
+        }
+    }
+    return best;
+}
+
+
+//  SwitchFlagMapLookup  (sub_1_1815020, 0x1815030 - 0x18150BF) -- the
+//  switch-flag map's find: write the {owner, hit} pair into `out` and return
+//  it.  out[0] is always the map's first word (the owner slot both callers
+//  range-assert non-null), out[1] is the node SwitchFlagMapFind returned, or
+//  the map's header sentinel (map + 0x18) when the key is absent or sorts
+//  before the node's key (the AStringSliceCompare < 0 test) -- which is how
+//  the Switch provider and 0x18128F0 tell "not in the map" from "in the map".
+//  thiscall + retn 8 in the original; the _invalid_parameter_noinfo range
+//  asserts (a null map / a null owner word) never fire on a live map and are
+//  omitted.  [NOT byte-identical] placement-dependent (the
+//  SwitchFlagMapFind / AStringSliceCompare calls).
+static void *SwitchFlagMapLookup(void *map, DWORD *out, const F3AString *key)
+{
+    void *header = *(void **)((char *)map + 0x18);
+    void *node = SwitchFlagMapFind(map, key);
+    if (node != header)
+    {
+        F3SwitchFlagNode *n = (F3SwitchFlagNode *)node;
+        if (AStringSliceCompare((F3AString *)key, 0, key->len,
+                                SwitchFlagNodeKey(n), n->key.len) < 0)
+            out[1] = (DWORD)header;
+        else
+            out[1] = (DWORD)node;
+    }
+    else
+        out[1] = (DWORD)header;
+    out[0] = *(DWORD *)map;
+    return out;
+}
+
+
+//  SwitchFlagMapInsert  (sub_1_1817710, 0x1817720 - 0x181794F) -- the
+//  switch-flag map's insert leaf: link a new {keyCopy, value} node into the
+//  tree and hand back the {owner, node} pair.  Unimplemented in this build
+//  (the map is never populated -- the provider framework is a dead path): on
+//  this build's map the original's +0x1C word is 0, so its empty-tree branch
+//  (sub_1_18165D0 over the header sentinel) does the whole insert; that
+//  degrades here to the pair {the map's owner word, the map's header
+//  sentinel}, which keeps the caller's `node != *(*(owner) + 0x18)` range
+//  assert satisfied.  thiscall + retn 10h in the original.
+static void *SwitchFlagMapInsert(void *map, DWORD *out, void *owner,
+                                 void *node, F3AString *key)
+{
+    (void)owner; (void)node; (void)key;
+    out[0] = *(DWORD *)map;
+    out[1] = (DWORD)*(void **)((char *)map + 0x18);
+    return out;
+}
+
+
+//  SwitchFlagMapValue  (sub_1_1817C90, 0x1817CA0 - 0x1817DFF) -- the
+//  switch-flag map's operator[]: return the pointer to the matched node's +0x28
+//  value string (node + 0x28), creating the entry first when the key is absent
+//  or sorts before it -- a copy of the key plus an empty value scratch go
+//  through SwitchFlagMapInsert and the two scratch strings are then freed (the
+//  third, empty-source scratch, is reset-only).  The original recycles its
+//  empty-source scratch's tail as the insert's out pair (a separate local here;
+//  the overlap is an optimization only) and its two range asserts (a null owner
+//  word, a node equal to the owner's header) never fire and are omitted.
+//  thiscall + retn 4 in the original.
+//  [NOT byte-identical] placement-dependent (the SwitchFlagMapFind /
+//  AStringAssignRange / AStringSliceCompare / LHFree / SwitchFlagMapInsert
+//  calls).
+static void *SwitchFlagMapValue(void *map, const F3AString *key)
+{
+    void *header = *(void **)((char *)map + 0x18);
+    F3SwitchFlagNode *node = (F3SwitchFlagNode *)SwitchFlagMapFind(map, key);
+
+    if (node != header)
+    {
+        if (AStringSliceCompare((F3AString *)key, 0, key->len,
+                                SwitchFlagNodeKey(node), node->key.len) >= 0)
+            return (char *)node + 0x28;      // hit -- no create
+    }
+    {
+        F3AString emptySource, keyCopy, emptyValue;
+        DWORD insertPair[2];
+
+        F3AStringReset(&emptySource);
+        F3AStringReset(&keyCopy);
+        AStringAssignRange(&keyCopy, (F3AString *)key, 0, 0xFFFFFFFFu);
+        F3AStringReset(&emptyValue);
+        AStringAssignRange(&emptyValue, &emptySource, 0, 0xFFFFFFFFu);
+        SwitchFlagMapInsert(map, insertPair, *(void **)map, node, &keyCopy);
+        node = (F3SwitchFlagNode *)insertPair[1];
+
+        if (emptyValue.cap >= 16)
+            LHFree((void *)emptyValue.u.ptr);
+        emptyValue.cap = 15;
+        emptyValue.len = 0;
+        emptyValue.u.buf[0] = 0;
+
+        if (keyCopy.cap >= 16)
+            LHFree((void *)keyCopy.u.ptr);
+        keyCopy.cap = 15;
+        keyCopy.len = 0;
+        keyCopy.u.buf[0] = 0;
+
+        if (emptySource.cap >= 16)
+            LHFree((void *)emptySource.u.ptr);
+        emptySource.cap = 15;
+        emptySource.len = 0;
+        emptySource.u.buf[0] = 0;
+    }
+    return (char *)node + 0x28;
+}
+
+
+//  FileProviderSwitchCtor  (0x1813030 - 0x18134E4)  -- the "Switch"
+//  file-provider ctor: read the provider config node's "Flag" and "Default"
+//  attributes, resolve the active switch-flag string through the file
+//  subsystem's +0x24 switch-flag map (SwitchFlagMapLookup -- a map hit takes
+//  that entry's value string through SwitchFlagMapValue, a miss falls back to
+//  the "Default" attribute and fails the whole ctor when that is empty too),
+//  then walk the config node's child groups: every child must be named
+//  "Case" (AStringCompareChars over the 4-byte prefix plus the length test --
+//  anything else fails the whole ctor), its "Value" attribute is compared
+//  against the active flag string (AStringCompareChars over min(len, len)
+//  bytes plus the length tie-break, i.e. plain string equality), and the first
+//  matching child's group is built through BuildVfsConfigGroup(this, pair, 1,
+//  1) and returned.  The cursor is tested through vtable slot 20 and advanced
+//  through vtable slot 3 between children; the walk ends when the cursor runs
+//  out (0 is returned).  Each exit path frees the attribute strings exactly as
+//  the original's teardown blocks do -- the SSO reset idiom included where the
+//  original resets and left out where it does not (the child name on the
+//  no-match path, the case value on the mismatch path).
+//  thiscall + retn 4 in the original (the file subsystem in ECX -- its +0x24
+//  switch-flag map is the lookup target -- and the {handle, config node} pair
+//  on the stack; the pair's handle slot is never read here); declared cdecl
+//  here per the project convention, the ctor only ever being stored as a
+//  function pointer in the provider table (FileSubsysCtorBody).
+//  [NOT byte-identical] placement-dependent (the E8 calls to F3AStringAssign /
+//  VfsCfgNodeGetAttribute / LHFree / the helper chain and the
+//  BuildVfsConfigGroup forwarder, the high-VA "Flag" / "Default" / "Case" /
+//  "Value" rdata refs, the vtable dispatches and the security cookie).
+static void *FileProviderSwitchCtor(void *fs, void **pair)
+{
+    void *node = pair[1];
+    F3AString attrName;        // var_A0 -- the "Flag" / "Default" / "Value" scratch
+    F3AString flag;            // var_20 -- the "Flag" attribute value
+    F3AString deflt;           // var_74 -- the "Default" attribute value
+    F3AString childName;       // var_58 -- the current child's name
+    F3AString caseValue;       // var_3C -- the current "Case" child's "Value"
+    F3AString *activeFlag;     // var_84 -- the resolved switch-flag string
+    void *result = 0;
+
+    F3AStringAssign(&attrName, "Flag", 4);
+    VfsCfgNodeGetAttribute(node, &flag, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    F3AStringAssign(&attrName, "Default", 7);
+    VfsCfgNodeGetAttribute(node, &deflt, &attrName);
+    if (attrName.cap >= 16)
+        LHFree((void *)attrName.u.ptr);
+
+    //  the switch-flag map lookup.  The original writes the {owner, hit} pair
+    //  over var_84 / var_80 and then reuses var_84 for the resolved flag
+    //  string; the pair's owner word is only ever range-asserted.
+    activeFlag = 0;
+    {
+        DWORD lookup[2];
+        SwitchFlagMapLookup((char *)fs + 0x24, lookup, &flag);
+        if (lookup[1] != *(DWORD *)((char *)fs + 0x3C))
+            activeFlag = (F3AString *)SwitchFlagMapValue((char *)fs + 0x24, &flag);
+        else if (deflt.len != 0)
+            activeFlag = &deflt;
+    }
+
+    if (activeFlag != 0 && VfsCfgCursorHasChild(node) != 0)
+    {
+        for (;;)                            // the child-group walk
+        {
+            //  [NOTE] XmlCurrentNodeName can hand back null when the cursor
+            //  carries no record; the original strlen-walks that null too (no
+            //  guard), so none is added here.
+            const char *childText = XmlCurrentNodeName(node);
+            unsigned int childLen;
+            int matched = 0;
+
+            F3AStringReset(&childName);
+            F3AStringAssign(&childName, childText, (unsigned int)strlen(childText));
+            childLen = childName.len;
+
+            if (AStringCompareChars(F3AStringDataOf(&childName), "Case",
+                                    (childLen < 4) ? childLen : 4) != 0
+                || childLen != 4)
+            {
+                //  a child that is not a "Case" fails the whole ctor: the
+                //  cursor is advanced, then the child name / default / flag
+                //  strings are torn down and 0 is returned.
+                VfsCfgCursorAdvance(node);
+                if (childName.cap >= 16)
+                    LHFree((void *)childName.u.ptr);
+                childName.cap = 15;
+                childName.len = 0;
+                childName.u.buf[0] = 0;
+                if (deflt.cap >= 16)
+                    LHFree((void *)deflt.u.ptr);
+                deflt.cap = 15;
+                deflt.len = 0;
+                deflt.u.buf[0] = 0;
+                if (flag.cap >= 16)
+                    LHFree((void *)flag.u.ptr);
+                return 0;
+            }
+
+            F3AStringAssign(&attrName, "Value", 5);
+            VfsCfgNodeGetAttribute(node, &caseValue, &attrName);
+            if (attrName.cap >= 16)
+                LHFree((void *)attrName.u.ptr);
+
+            {
+                unsigned int flagLen = activeFlag->len;
+                unsigned int valueLen = caseValue.len;
+                unsigned int n = (flagLen < valueLen) ? flagLen : valueLen;
+                matched = (AStringCompareChars(F3AStringDataOf(activeFlag),
+                                               F3AStringDataOf(&caseValue), n) == 0
+                           && flagLen == valueLen);
+            }
+
+            if (matched)
+            {
+                result = BuildVfsConfigGroup(fs, pair, 1, 1);
+                VfsCfgCursorAdvance(node);
+                if (caseValue.cap >= 16)
+                    LHFree((void *)caseValue.u.ptr);
+                caseValue.cap = 15;
+                caseValue.len = 0;
+                caseValue.u.buf[0] = 0;
+                if (childName.cap >= 16)
+                    LHFree((void *)childName.u.ptr);
+                childName.cap = 15;
+                childName.len = 0;
+                childName.u.buf[0] = 0;
+                if (deflt.cap >= 16)
+                    LHFree((void *)deflt.u.ptr);
+                deflt.cap = 15;
+                deflt.len = 0;
+                deflt.u.buf[0] = 0;
+                if (flag.cap >= 16)
+                    LHFree((void *)flag.u.ptr);
+                return result;
+            }
+
+            //  no match -- drop the case value and the child name (the original
+            //  frees both without an SSO reset here) and read the next child.
+            if (caseValue.cap >= 16)
+                LHFree((void *)caseValue.u.ptr);
+            VfsCfgCursorAdvance(node);
+            if (childName.cap >= 16)
+                LHFree((void *)childName.u.ptr);
+            if (VfsCfgCursorHasChild(node) == 0)
+                break;                      // the cursor ran out
+        }
+    }
+
+    //  the shared teardown (the flag absent from the map with no default, the
+    //  cursor empty on entry, or the walk running out): the two attribute
+    //  values are the only strings left alive on these paths.
+    if (deflt.cap >= 16)
+        LHFree((void *)deflt.u.ptr);
+    deflt.cap = 15;
+    deflt.len = 0;
+    deflt.u.buf[0] = 0;
+    if (flag.cap >= 16)
+        LHFree((void *)flag.u.ptr);
+    return 0;
+}
 
 
 // sub_1817B50 (0x1817B50 - 0x1817D14) -- look up (creating when absent) the
@@ -11419,17 +12802,6 @@ static void *VfsCfgNodeResCtor(void *obj)
     return obj;
 }
 
-
-// sub_1819600 (0x1819600 - 0x18196A2) -- init a 64-byte VFS config node as a
-// "group" node: the LHVFS::VFSConfigNodes::CConfigNode vtable (0x1BC840C),
-// the 28-byte embedded name string at +4 (empty, SSO cap 15), the handle at
-// +0x20, then the CGroupNode vtable (0x1BC8420) re-stored, a 4-byte heap
-// wrapper at +0x24 (pointing at the member slot), three zeroed words at
-// +0x30, the flag byte at +0x3C, and -- when the handle is non-null and the
-// name non-empty -- the node registered under its name (sub_181D270). The
-// node vtables are unimplemented in this build, so a placeholder no-release
-// vtable is stored instead.
-static void *g_VfsCfgNodeVtable[2] = { (void *)F3StubRelease, 0 };
 
 static void *VfsCfgGroupNodeInit(void *obj, F3AString *name, void *handle, int flag)
 {
@@ -13531,7 +14903,7 @@ afterArchive:
     F3WStringFromAnsi(&bookPath, "language\\en-uk\\text\\book.babel");  // sub_4358A0
     if (streamMgr != 0)
         ((char *)streamMgr)[0x161] = 1;
-    ArchiveMgrAddPath(archive, &device, &bookPath, &langSet.u, 1);
+    ArchiveMgrAddPath(archive, &device, &bookPath, 1);
     int bookPtrWasSet = (bookPath.u.ptr != 0);
     F3WStringClear(&bookPath);
     if (streamMgr != 0 && !bookPtrWasSet)

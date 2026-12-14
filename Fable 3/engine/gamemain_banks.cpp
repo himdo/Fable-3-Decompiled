@@ -7887,6 +7887,490 @@ static void *FileSubsysRecordDestroy(int *rec)
 }
 
 
+// ============================================================
+//  The record-map red-black tree cluster (sub_1_1465A60 / sub_1_1466190 /
+//  sub_1_14663B0 / sub_1_1465C10 / sub_1_146C750 / sub_1_146CB90 /
+//  sub_1_146CE80) -- the third compilation of the MSVC _Rb_tree insert /
+//  iterate primitives, the twins of the engine/namemap.cpp name-map cluster
+//  (NameMapIterEqual / NameMapInsertNode / NameMapInsertKeyValue) and the
+//  engine/gamemain_gui.cpp cursor-tree cluster (CursorTreeIterPrev /
+//  CursorTreeInsertNode / CursorTreeInsertKeyValue), re-instantiated over
+//  the 76-byte record node.  Layout:
+//
+//  Record-map tree object:
+//    +0x00  head    -- the iterator tag block; every {tag, node} pair is
+//                     validated against it (the __invalid_parameter_noinfo
+//                     guards) and it is carried into the out-iterator
+//    +0x18  H       -- the sentinel / head node
+//    +0x1C  count   -- the node count
+//
+//  Sentinel H:
+//    +0x00  leftmost / +0x04 root / +0x08 rightmost
+//    +0x48  color byte
+//    +0x49  the sentinel flag (1 -- terminates the tree walks)
+//
+//  Tree node (76 bytes, LHAlloc(76) + FileSubsysRecordNodeInit):
+//    +0x00  left / +0x04 parent / +0x08 right   (the sentinel at a leaf)
+//    +0x0C  key
+//    +0x10  the 52-byte FileSubsysRecordInit record payload
+//    +0x48  color byte (0 = red, 1 = black)
+//    +0x49  the sentinel flag (0 -- a real node)
+//
+//  The insert value block handed to the tree is {+0x00 the key, +0x04 the
+//  52-byte record}; FileSubsysRecordFindOrInsert builds exactly that stack
+//  block.  Iterators are {tag, node} dword pairs.
+// ============================================================
+
+
+// FileSubsysRecordTreeIterEqual  (sub_1_1465A60, 0x1465A70 - 0x1465A99) --
+// the record-map iterator comparison (thiscall + retn 4: iterator `a` in
+// ECX, iterator `b` on the stack).
+// [NOT byte-identical] placement-dependent (the E8 call to
+// __invalid_parameter_noinfo).
+//
+//  The NameMapIterEqual (0x5AAD40) / CursorTreeIterEqual (0x7223C0) twin:
+//  both tags must be non-null and equal (F3InvalidParam otherwise); the
+//  result is whether the two node words match.
+static int FileSubsysRecordTreeIterEqual(int *a, int *b)
+{
+    if (a[0] == 0 || a[0] != b[0])
+        F3InvalidParam();
+    return a[1] == b[1];
+}
+
+
+// FileSubsysRecordTreeIterNext  (sub_1_1466190, 0x14661A0 - 0x1466203) --
+// advance a {tag, node} iterator in place to its in-order successor
+// (thiscall).
+// [NOT byte-identical] placement-dependent (the E8 call to
+// __invalid_parameter_noinfo).
+//
+//  The CursorTreeIterNext / NameMapIterNext twin over the record node (the
+//  sentinel flag at +0x49): a null tag is F3InvalidParam, and so is the
+//  sentinel itself (there is no ++end()).  Otherwise the successor is the
+//  leftmost node of the node's right subtree when that subtree exists, else
+//  the top ancestor for which the node sits in a right subtree (climbing
+//  while the current node is its parent's right child).
+static void FileSubsysRecordTreeIterNext(int *it)
+{
+    if (it[0] == 0)
+        F3InvalidParam();
+
+    char *node = (char *)it[1];
+    if (*(unsigned char *)(node + 0x49) != 0)         // the sentinel: ++end()
+        F3InvalidParam();
+
+    char *right = *(char **)(node + 8);
+    if (*(unsigned char *)(right + 0x49) != 0)        // no right child: climb
+    {
+        char *anc = *(char **)(node + 4);
+        while (*(unsigned char *)(anc + 0x49) == 0)
+        {
+            if (it[1] != *(int *)(anc + 8))           // not a right child
+                break;
+            it[1] = (int)anc;
+            anc = *(char **)(anc + 4);
+        }
+        it[1] = (int)anc;
+        return;
+    }
+
+    char *cur  = right;                               // the right subtree's
+    char *next = *(char **)cur;                       // leftmost node
+    while (*(unsigned char *)(next + 0x49) == 0)
+    {
+        cur  = next;
+        next = *(char **)cur;
+    }
+    it[1] = (int)cur;
+}
+
+
+// FileSubsysRecordTreeIterPrev  (sub_1_14663B0, 0x14663C0 - 0x1466449) --
+// step a {tag, node} iterator in place to its in-order predecessor
+// (thiscall).
+// [NOT byte-identical] placement-dependent (the E8 call to
+// __invalid_parameter_noinfo).
+//
+//  The CursorTreeIterPrev (0x724290) / NameMapIterPrev (0x5AC7C0) twin over
+//  the record node: the rightmost node of the node's left subtree when that
+//  subtree exists, otherwise the ancestor chain top for which the node sits
+//  in a left subtree; decrementing the sentinel (the end iterator) yields
+//  the tree's rightmost node.  F3InvalidParam fires on a null tag and on a
+//  sentinel result of the two sentinel-shaped paths.
+static void FileSubsysRecordTreeIterPrev(int *it)
+{
+    if (it[0] == 0)
+        F3InvalidParam();
+
+    char *node = (char *)it[1];
+    if (*(unsigned char *)(node + 0x49) != 0)         // the sentinel: --end()
+    {
+        node = *(char **)(node + 8);                  // the rightmost
+        it[1] = (int)node;
+        if (*(unsigned char *)(node + 0x49) != 0)
+            F3InvalidParam();
+        return;
+    }
+
+    char *left = *(char **)node;
+    if (*(unsigned char *)(left + 0x49) != 0)         // no left subtree: climb
+    {
+        char *anc = *(char **)(node + 4);
+        if (*(unsigned char *)(anc + 0x49) == 0)
+        {
+            for (;;)
+            {
+                if (it[1] != *(int *)anc)             // not a left child
+                    break;
+                it[1] = (int)anc;
+                anc = *(char **)(anc + 4);
+                if (*(unsigned char *)(anc + 0x49) != 0)
+                    break;
+            }
+        }
+        if (*(unsigned char *)(*(char **)((char *)it + 4) + 0x49) != 0)
+            F3InvalidParam();
+        it[1] = (int)anc;
+        return;
+    }
+
+    char *cur = left;                                 // the left subtree's
+    char *nxt = *(char **)(cur + 8);                  // rightmost node
+    while (*(unsigned char *)(nxt + 0x49) == 0)
+    {
+        cur = nxt;
+        nxt = *(char **)(cur + 8);
+    }
+    it[1] = (int)cur;
+}
+
+
+// FileSubsysRecordTreeRotateRight  (sub_1_1465C10, 0x1465C20 - 0x1465C72) --
+// the record-map red-black rotate-right (thiscall + retn 4; the tree in ECX,
+// the node on the stack).  Returns the node that took `x`'s place.
+// [NOT byte-identical] placement-dependent (the H root-slot indirection).
+//
+//  The BankCacheTreeRotateRight (0x61DFC0) twin: y = x->left; y takes x's
+//  place (including the H[1] root slot / the parent-child relink) and x
+//  becomes y's right child.
+static int *FileSubsysRecordTreeRotateRight(int *tree, int *x)
+{
+    int *y  = (int *)x[0];                            // y = x->left
+    int *yr = (int *)y[2];                            // y->right
+
+    x[0] = (int)yr;                                   // x->left = y->right
+    if (*(unsigned char *)((char *)yr + 0x49) == 0)
+        *(int **)((char *)yr + 4) = x;                // y->right->parent = x
+
+    int *xp = (int *)x[1];                            // x->parent
+    *(int **)((char *)y + 4) = xp;                    // y->parent = x->parent
+
+    int *H = (int *)tree[6];
+    if (x == (int *)H[1])                             // x was the root
+    {
+        H[1] = (int)y;                                // root = y
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        if (x == (int *)xp[2])                        // x was the right child
+            xp[2] = (int)y;
+        else
+            xp[0] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+
+// FileSubsysRecordTreeRotateLeft  -- the record-map rotate-left.
+// [code-only helper] the original inlines both rotate-left sites
+// (0x146CD16 and 0x146CDE2 inside sub_1_146CB90) instead of sharing a
+// helper the way it does for the rotate-right (sub_1_1465C10), so this one
+// has no IDA address of its own.
+//
+//  The BankCacheTreeRotateLeft (0x620380) twin: y = x->right; y takes x's
+//  place and x becomes y's left child.
+static void FileSubsysRecordTreeRotateLeft(int *tree, int *x)
+{
+    int *y  = (int *)x[2];                            // y = x->right
+    int *yl = (int *)y[0];                            // y->left
+
+    x[2] = (int)yl;                                   // x->right = y->left
+    if (*(unsigned char *)((char *)yl + 0x49) == 0)
+        *(int **)((char *)yl + 4) = x;                // y->left->parent = x
+
+    int *xp = (int *)x[1];                            // x->parent
+    *(int **)((char *)y + 4) = xp;                    // y->parent = x->parent
+
+    int *H = (int *)tree[6];
+    if (x == (int *)H[1])                             // x was the root
+        H[1] = (int)y;                                // root = y
+    else if (x == (int *)xp[0])                       // x was the left child
+        xp[0] = (int)y;
+    else
+        xp[2] = (int)y;                               // x was the right child
+
+    y[0] = (int)x;
+    x[1] = (int)y;
+}
+
+
+// FileSubsysRecordTreeTooLong  (the 0x146CBB8 overflow throw) -- noreturn.
+//
+//  The original builds a std::length_error("map/set<T> too long") record over
+//  the CRT source-string machinery (F3AStringAssign + AStringAssignRange +
+//  the dword_1DDCF88 report hook + the vftable slot-+8 dtor + std::_Throw).
+//  The count guard (>= 0x4444443) is never reached in this build, so a plain
+//  std::length_error throw is functionally equivalent (the same stand-in the
+//  BankCacheTreeTooLong / CursorTreeInsertNode paths use).
+static __declspec(noreturn) void FileSubsysRecordTreeTooLong(void)
+{
+    throw std::length_error("map/set<T> too long");
+}
+
+
+// FileSubsysRecordNodeInit  (sub_1_146C750, 0x146C760 - 0x146C7C3) -- the
+// record-map node constructor (thiscall + retn 14h: the node in ECX, the
+// child/parent slots, the {key, record} value block and the color on the
+// stack).  Returns the node.
+// [NOT byte-identical] placement-dependent.
+//
+//  Fills {left, parent, right} (the sentinel at a leaf), the key from
+//  value[0], clones the record's two vectors (FileSubsysVectorInitSized) and
+//  refs its shared slot (RefSharedSlot) over value+1, copies the trailing
+//  int, then colours the node (the +0x48 byte) and clears the +0x49
+//  sentinel flag.
+static int *FileSubsysRecordNodeInit(int *node, int *left, int *parent,
+                                     int *right, int *value, int color)
+{
+    *(int **)node     = left;
+    *(int **)((char *)node + 4)  = parent;
+    *(int **)((char *)node + 8)  = right;
+    node[3] = value[0];                               // the key
+    FileSubsysVectorInitSized(node + 4, value + 1);   // the record's vector A
+    FileSubsysVectorInitSized(node + 10, value + 7);  // the record's vector B
+    RefSharedSlot((F3SharedBuffer **)(node + 16), (F3SharedBuffer **)(value + 13));
+    node[17] = value[14];                             // the record's +0x34 int
+    *(unsigned char *)((char *)node + 0x48) = (unsigned char)color;
+    *(unsigned char *)((char *)node + 0x49) = 0;
+    return node;
+}
+
+
+// FileSubsysRecordTreeInsertNode  (sub_1_146CB90, 0x146CBA0 - 0x146CE51) --
+// the workhorse insert: allocate the 76-byte node, link it under `parent`
+// (or rebuild the H triple when the tree was empty), run the red-black insert
+// fix-up, force the root colour, and write {head, node} to the out-iterator
+// (thiscall + retn 0x10).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+// FileSubsysRecordNodeInit / the rotate helpers / FileSubsysRecordTreeTooLong
+// + the __security_cookie-free prologue of the throw path).
+//
+//  void *FileSubsysRecordTreeInsertNode(int *tree, int *out, int side,
+//                                       int *parent, int *value)
+//  `side` picks the child slot when the parent is a real node (nonzero =
+//  left, 0 = right); `value` is the {key, record} block.  The fix-up loop is
+//  the standard MSVC red-black insert fix-up (the uncle-red recolor + climb,
+//  else the rotate pair), keeping the disasm's "i = parent" trick before each
+//  rotate pair -- the same transcription BankCacheTreeInsert (0x626510) uses.
+static void *FileSubsysRecordTreeInsertNode(int *tree, int *out, int side,
+                                            int *parent, int *value)
+{
+    int *H = (int *)tree[6];
+
+    if ((unsigned int)tree[7] >= 0x4444443u)
+        FileSubsysRecordTreeTooLong();                // throws; does not return
+
+    char *node = (char *)LHAlloc(76);
+    if (node != 0)
+        FileSubsysRecordNodeInit((int *)node, H, parent, H, value, 0);
+
+    tree[7] = tree[7] + 1;                            // ++count
+
+    if (parent == H)
+    {
+        H[1] = (int)node;                             // the new root
+        H[0] = (int)node;                             // the new leftmost
+        H[2] = (int)node;                             // the new rightmost
+    }
+    else if (side != 0)
+    {
+        parent[0] = (int)node;                        // parent->left
+        if (parent == (int *)H[0])
+            H[0] = (int)node;                         // the leftmost grew
+    }
+    else
+    {
+        parent[2] = (int)node;                        // parent->right
+        if (parent == (int *)H[2])
+            H[2] = (int)node;                         // the rightmost grew
+    }
+
+    // ---- the insert fix-up (the disasm's rebalance loop) ----
+    char *i = node;
+    while (*(unsigned char *)(*(char **)(i + 4) + 0x48) == 0)   // the parent is red
+    {
+        char *P = *(char **)(i + 4);                  // the parent
+        char *G = *(char **)(P + 4);                  // the grandparent
+        if (P == *(char **)G)                         // P == G->left
+        {
+            char *uncle = *(char **)(G + 8);
+            if (*(unsigned char *)(uncle + 0x48) == 0)   // uncle is red
+            {
+                *(unsigned char *)(P + 0x48)     = 1;
+                *(unsigned char *)(uncle + 0x48) = 1;
+                *(unsigned char *)(G + 0x48)     = 0;
+                i = G;
+                continue;
+            }
+            if (i == *(char **)(P + 8))               // i == P->right
+            {
+                i = P;                                // the original's trick:
+                FileSubsysRecordTreeRotateLeft(tree, (int *)P);   // the recolor
+            }                                         // targets G's slot below
+            *(unsigned char *)(*(char **)(i + 4) + 0x48) = 1;
+            *(unsigned char *)(*(*(char **)(i + 4) + 4) + 0x48) = 0;
+            FileSubsysRecordTreeRotateRight(tree, (int *)(*(*(char **)(i + 4) + 4)));
+        }
+        else                                          // P == G->right
+        {
+            char *uncle = *(char **)G;
+            if (*(unsigned char *)(uncle + 0x48) == 0)   // uncle is red
+            {
+                *(unsigned char *)(P + 0x48)     = 1;
+                *(unsigned char *)(uncle + 0x48) = 1;
+                *(unsigned char *)(G + 0x48)     = 0;
+                i = G;
+                continue;
+            }
+            if (i == *(char **)P)                     // i == P->left
+            {
+                i = P;
+                FileSubsysRecordTreeRotateRight(tree, (int *)P);
+            }
+            *(unsigned char *)(*(char **)(i + 4) + 0x48) = 1;
+            *(unsigned char *)(*(*(char **)(i + 4) + 4) + 0x48) = 0;
+            FileSubsysRecordTreeRotateLeft(tree, (int *)(*(*(char **)(i + 4) + 4)));
+        }
+    }
+    *(unsigned char *)(*(char **)(H + 4) + 0x48) = 1; // the root is forced black
+
+    out[1] = (int)node;                               // out[1] = the new node
+    out[0] = tree[0];                                 // out[0] = the head
+    return out;
+}
+
+
+// FileSubsysRecordLinkAtNode  -- the hinted link-at-a-node step of
+// FileSubsysRecordTreeInsert (the 0x146D14B / 0x146D1CD tails).
+// [code-only helper] the original inlines both copies.
+//
+//  Tests `node`'s right child: when it is a real node the new node links as
+// `node`'s right child (side 0), otherwise it links as `fallback`'s left child
+// (side 1) -- the NameMapLinkAtNode (0x5AAA36 / 0x5AAAB4) twin over the record
+// node.  `fallback` is the hint node the caller was stepping away from (the
+// stepped-back predecessor's hint in one tail, the iterator's successor in the
+// other), so the two branches parent under *different* nodes.
+static int *FileSubsysRecordLinkAtNode(int *tree, int *out, int *node, int *fallback,
+                                       int *value)
+{
+    if (*(unsigned char *)(*(char **)((char *)node + 8) + 0x49) != 0)
+        return (int *)FileSubsysRecordTreeInsertNode(tree, out, 0, node, value);
+    return (int *)FileSubsysRecordTreeInsertNode(tree, out, 1, fallback, value);
+}
+
+
+// FileSubsysRecordTreeInsertKeyValue  (sub_1_146CE80, 0x146CE90 - 0x146CF7E) --
+// the record map's full find-or-insert (the MSVC debug lower-bound descent;
+// thiscall + retn 8: the tree in ECX, the {tag, node} scratch and the out
+// pair on the stack).  Returns the out pair.
+// [NOT byte-identical] placement-dependent (the E8 calls to
+// FileSubsysRecordTreeInsertNode / FileSubsysRecordTreeIterPrev +
+// __invalid_parameter_noinfo).
+//
+//  void *FileSubsysRecordTreeInsertKeyValue(int *tree, int *out, int *value)
+//  `out` is the 12-byte {iterator, inserted} block.  Descends from the root
+//  while the current node is real, tracking the last real node (the insert
+//  parent) and the side the key belongs on (left while key < node->key); an
+//  empty tree leaves the sentinel as the parent.  A key sorting left of the
+//  parent whose parent is the tree's leftmost links as the parent's left
+//  child; otherwise the iterator steps back (FileSubsysRecordTreeIterPrev)
+//  and, when that predecessor's key is already >= the key, the insert is
+//  refused (inserted = 0, the iterator on the predecessor).  A key sorting
+//  right of the parent is refused when the parent's key is already >= the key,
+//  else linked as the parent's right child.  Every accepted insert goes
+//  through FileSubsysRecordTreeInsertNode (inserted = 1).
+static void *FileSubsysRecordTreeInsertKeyValue(int *tree, int *out, int *value)
+{
+    int *H       = (int *)tree[6];
+    int *head    = (int *)tree[0];
+    unsigned int key = (unsigned int)value[0];
+    DWORD *op    = (DWORD *)out;
+
+    int *hint     = (int *)H[1];                      // the root
+    int  leftHint = 1;
+    if (*(unsigned char *)((char *)hint + 0x49) == 0) // a non-empty tree
+    {
+        for (;;)
+        {
+            leftHint = ((unsigned int)hint[3] > key) ? 0 : 1;
+            hint = (int *)(leftHint ? hint[0] : hint[2]);
+            if (*(unsigned char *)((char *)hint + 0x49) != 0)   // the sentinel
+                break;
+        }
+    }
+
+    int it[2];
+    it[0] = (int)head;
+    it[1] = (int)hint;
+
+    if (leftHint)                                     // key < hint->key
+    {
+        if (head == 0)
+            F3InvalidParam();
+        if (hint == (int *)H[0])                      // the parent is the leftmost
+        {
+            FileSubsysRecordTreeInsertNode(tree, it, 1, hint, value);
+            op[0] = (DWORD)it[0];
+            op[1] = (DWORD)it[1];
+            op[2] = 1;
+            return out;
+        }
+        FileSubsysRecordTreeIterPrev(it);             // step back to the predecessor
+        if ((unsigned int)((int *)it[1])[3] >= key)   // the predecessor covers the key
+        {
+            op[0] = (DWORD)it[0];
+            op[1] = (DWORD)it[1];
+            op[2] = 0;
+            return out;
+        }
+        FileSubsysRecordTreeInsertNode(tree, it, leftHint, hint, value);
+        op[0] = (DWORD)it[0];
+        op[1] = (DWORD)it[1];
+        op[2] = 1;
+        return out;
+    }
+
+    if ((unsigned int)hint[3] >= key)                 // the parent already covers the key
+    {
+        op[0] = (DWORD)head;
+        op[1] = (DWORD)hint;
+        op[2] = 0;
+        return out;
+    }
+
+    FileSubsysRecordTreeInsertNode(tree, it, leftHint, hint, value);
+    op[0] = (DWORD)it[0];
+    op[1] = (DWORD)it[1];
+    op[2] = 1;
+    return out;
+}
+
+
 // FileSubsysRecordMapLowerBound  (sub_1_1469400, 0x1469410 - 0x146949A) -- the
 // record map's red-black-tree lower_bound (thiscall + retn 8): the tree is
 // {+0x00 = comparator, +0x18 = header sentinel} and each node is {+0x00 =
@@ -7929,30 +8413,631 @@ static int *FileSubsysRecordMapLowerBound(int *tree, int *out, int *key)
 
 
 // FileSubsysRecordTreeInsert  (sub_1_146D050, 0x146D060 - 0x146D22A) -- the
-// record map's insert-at-hint (thiscall + retn 10h: the out pair, the
-// comparator, the hint node, the {key, value} block).  [remaining stub]: the
-// 462-byte rebalance cluster (sub_1_146CB90 insert-at-hint / sub_1_14663B0 /
-// sub_1_1466190 / sub_1_1465A60 / sub_1_146CE80) is unimplemented, so the out
-// pair is forwarded as {comparator, hint} -- exactly the shape the caller
-// (FileSubsysRecordFindOrInsert) validates and dereferences.
-static int *FileSubsysRecordTreeInsert(int *out, int comparator, int hint, int *value)
+// record map's insert-at-hint (thiscall + retn 0x10: the tree in ECX, the out
+// pair, the iterator tag, the hint node and the {key, record} block on the
+// stack).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// FileSubsysRecordTreeInsertNode / FileSubsysRecordTreeIterPrev /
+// FileSubsysRecordTreeIterNext / FileSubsysRecordTreeIterEqual /
+// FileSubsysRecordTreeInsertKeyValue + __invalid_parameter_noinfo).
+//
+//  void *FileSubsysRecordTreeInsert(int *tree, int *out, int tag, int hint,
+//                                   int *value)
+//  The NameMapInsertHinted (0x5AA950) / CursorTreeInsertHinted (0x72AD70)
+//  twin.  Writes the resulting {tag, node} iterator into `out` and returns it.
+//
+//  Fast paths that link the new node directly (all through
+//  FileSubsysRecordTreeInsertNode): an empty tree (the count at +0x1C is 0)
+//  links it as the root; a leftmost hint whose key is smaller links it as the
+//  new leftmost; a sentinel (end) hint whose key is larger than the tree's
+//  rightmost links it as the new rightmost.  An interior hint whose key is
+//  larger steps its iterator back (FileSubsysRecordTreeIterPrev) and, when the
+//  stepped-back node still sorts before the key, links at the hint node itself
+//  (FileSubsysRecordLinkAtNode); an interior hint whose key is smaller steps
+//  forward (FileSubsysRecordTreeIterNext) and links at the hint node only when
+//  that forward step reaches the end (the node is the tree's maximum).  Every
+//  other case falls through to the full find-or-insert
+//  FileSubsysRecordTreeInsertKeyValue, whose {iterator, inserted} result is
+//  copied into `out` with the inserted flag dropped.  Every branch validates
+//  the iterator tag against the tree's +0x00 head word first
+//  (F3InvalidParam on a null / foreign tag).
+static int *FileSubsysRecordTreeInsert(int *tree, int *out, int tag, int hint,
+                                       int *value)
 {
-    (void)value;
-    out[0] = comparator;
-    out[1] = hint;
+    int *H  = (int *)tree[6];
+    int  head = tree[0];
+    unsigned int key = (unsigned int)value[0];
+
+    if ((unsigned int)tree[7] == 0)                   // an empty tree
+        return (int *)FileSubsysRecordTreeInsertNode(tree, out, 1, H, value);
+
+    if (tag == 0 || tag != head)
+        F3InvalidParam();
+
+    if ((int *)hint == *(int **)H)                    // the hint is the leftmost
+    {
+        if (key < (unsigned int)((int *)hint)[3])
+            return (int *)FileSubsysRecordTreeInsertNode(tree, out, 1, (int *)hint, value);
+    }
+    else
+    {
+        if (tag == 0 || tag != head)
+            F3InvalidParam();
+
+        if (hint == (int)H)                           // the hint is the sentinel
+        {
+            int *rightmost = (int *)H[2];
+            if ((unsigned int)rightmost[3] < key)
+                return (int *)FileSubsysRecordTreeInsertNode(tree, out, 0, rightmost, value);
+        }
+        else
+        {
+            unsigned int nodeKey = (unsigned int)((int *)hint)[3];
+            if (nodeKey > key)
+            {
+                int it[2];
+                int *pred;
+                it[0] = tag;
+                it[1] = hint;
+                FileSubsysRecordTreeIterPrev(it);     // step back to the predecessor
+                pred = (int *)it[1];
+                if ((unsigned int)pred[3] < key)      // the predecessor still sorts before
+                    return FileSubsysRecordLinkAtNode(tree, out, pred, (int *)hint, value);
+            }                                        // else: the find-or-insert below covers it
+            else if (nodeKey < key)
+            {
+                int it[2];
+                int endIt[2];
+                it[0]    = tag;
+                it[1]    = hint;
+                endIt[0] = head;
+                endIt[1] = (int)H;
+                FileSubsysRecordTreeIterNext(it);
+                // link at the hint when the forward step ran off the end of the
+                // tree, or when the successor still sorts after the key
+                if (FileSubsysRecordTreeIterEqual(it, endIt) ||
+                    key < (unsigned int)((int *)it[1])[3])
+                    return FileSubsysRecordLinkAtNode(tree, out, (int *)hint, (int *)it[1], value);
+            }
+        }
+    }
+
+    //  The full find-or-insert path (the lower-bound descent + link).
+    {
+        int it[2];
+        int pair[3];
+        it[0] = tag;
+        it[1] = hint;
+        int *r = (int *)FileSubsysRecordTreeInsertKeyValue(tree, it, value);
+        out[0] = r[0];
+        out[1] = r[1];
+        return out;
+    }
+}
+
+
+// ============================================================
+//  The .bnk header-map tree: the 28-byte header-node compilation of the same
+//  MSVC _Rb_tree insert family the record map above uses.  Every member is the
+//  record-map twin with the colour / sentinel-flag offsets moved from
+//  +0x48 / +0x49 to +0x18 / +0x19 and the node build changed for the 12-byte
+//  {key, shared slot, header} value block.
+//
+//  Header-map tree object (the record map's layout):
+//    +0x00  head    -- the iterator tag block; every {tag, node} pair is
+//                     validated against it and carried into the out-iterator
+//    +0x18  H       -- the sentinel / head node
+//    +0x1C  count   -- the node count
+//
+//  Sentinel H:
+//    +0x00  leftmost / +0x04 root / +0x08 rightmost
+//    +0x18  colour byte
+//    +0x19  the sentinel flag (1 -- terminates the tree walks)
+//
+//  Header node (28 bytes, LHAlloc(28)):
+//    +0x00  left / +0x04 parent / +0x08 right   (the sentinel at a leaf)
+//    +0x0C  key
+//    +0x10  the ref'd shared slot / +0x14 the header sentinel word
+//           (FileSubsysHeaderFindOrInsert builds exactly that 12-byte block)
+//    +0x18  colour byte (0 = red, 1 = black)
+//    +0x19  the sentinel flag (0 -- a real node)
+// ============================================================
+
+
+// FileSubsysHeaderTreeIterEqual  (sub_1_1465DD0, 0x1465DE0 - 0x1465DD9) -- the
+// header-map iterator comparison (thiscall + retn 4: iterator `a` in ECX,
+// iterator `b` on the stack).
+// [NOT byte-identical] placement-dependent (the E8 call to
+// __invalid_parameter_noinfo).
+//
+//  The FileSubsysRecordTreeIterEqual (0x1465A70) twin: both tags must be
+//  non-null and equal (F3InvalidParam otherwise); the result is whether the two
+//  node words match.
+static int FileSubsysHeaderTreeIterEqual(int *a, int *b)
+{
+    if (a[0] == 0 || a[0] != b[0])
+        F3InvalidParam();
+    return a[1] == b[1];
+}
+
+
+// FileSubsysHeaderTreeIterNext  (sub_1_14671E0, 0x14671F0 - 0x1467253) --
+// advance a {tag, node} iterator in place to its in-order successor
+// (thiscall).
+// [NOT byte-identical] placement-dependent (the E8 call to
+// __invalid_parameter_noinfo).
+//
+//  The FileSubsysRecordTreeIterNext (0x14661A0) twin over the 28-byte header
+//  node (the sentinel flag at +0x19).
+static void FileSubsysHeaderTreeIterNext(int *it)
+{
+    if (it[0] == 0)
+        F3InvalidParam();
+
+    char *node = (char *)it[1];
+    if (*(unsigned char *)(node + 0x19) != 0)         // the sentinel: ++end()
+        F3InvalidParam();
+
+    char *right = *(char **)(node + 8);
+    if (*(unsigned char *)(right + 0x19) != 0)        // no right child: climb
+    {
+        char *anc = *(char **)(node + 4);
+        while (*(unsigned char *)(anc + 0x19) == 0)
+        {
+            if (it[1] != *(int *)(anc + 8))           // not a right child
+                break;
+            it[1] = (int)anc;
+            anc = *(char **)(anc + 4);
+        }
+        it[1] = (int)anc;
+        return;
+    }
+
+    char *cur  = right;                               // the right subtree's
+    char *next = *(char **)cur;                       // leftmost node
+    while (*(unsigned char *)(next + 0x19) == 0)
+    {
+        cur  = next;
+        next = *(char **)cur;
+    }
+    it[1] = (int)cur;
+}
+
+
+// FileSubsysHeaderTreeIterPrev  (sub_1_1466440, 0x1466450 - 0x14664D9) --
+// step a {tag, node} iterator in place to its in-order predecessor
+// (thiscall).
+// [NOT byte-identical] placement-dependent (the E8 call to
+// __invalid_parameter_noinfo).
+//
+//  The FileSubsysRecordTreeIterPrev (0x14663C0) twin over the 28-byte header
+//  node.
+static void FileSubsysHeaderTreeIterPrev(int *it)
+{
+    if (it[0] == 0)
+        F3InvalidParam();
+
+    char *node = (char *)it[1];
+    if (*(unsigned char *)(node + 0x19) != 0)         // the sentinel: --end()
+    {
+        node = *(char **)(node + 8);                  // the rightmost
+        it[1] = (int)node;
+        if (*(unsigned char *)(node + 0x19) != 0)
+            F3InvalidParam();
+        return;
+    }
+
+    char *left = *(char **)node;
+    if (*(unsigned char *)(left + 0x19) != 0)         // no left subtree: climb
+    {
+        char *anc = *(char **)(node + 4);
+        if (*(unsigned char *)(anc + 0x19) == 0)
+        {
+            for (;;)
+            {
+                if (it[1] != *(int *)anc)             // not a left child
+                    break;
+                it[1] = (int)anc;
+                anc = *(char **)(anc + 4);
+                if (*(unsigned char *)(anc + 0x19) != 0)
+                    break;
+            }
+        }
+        if (*(unsigned char *)(*(char **)((char *)it + 4) + 0x19) != 0)
+            F3InvalidParam();
+        it[1] = (int)anc;
+        return;
+    }
+
+    char *cur = left;                                 // the left subtree's
+    char *nxt = *(char **)(cur + 8);                  // rightmost node
+    while (*(unsigned char *)(nxt + 0x19) == 0)
+    {
+        cur = nxt;
+        nxt = *(char **)(cur + 8);
+    }
+    it[1] = (int)cur;
+}
+
+
+// FileSubsysHeaderTreeRotateRight  (sub_1_14675E0, 0x14675F0 - 0x1467642) --
+// the header-map red-black rotate-right (thiscall + retn 4; the tree in ECX,
+// the node on the stack).  Returns the node that took `x`'s place.
+// [NOT byte-identical] placement-dependent (the H root-slot indirection).
+//
+//  The FileSubsysRecordTreeRotateRight (0x1465C20) twin over the header node:
+//  y = x->left; y takes x's place (including the H[1] root slot / the
+//  parent-child relink) and x becomes y's right child.
+static int *FileSubsysHeaderTreeRotateRight(int *tree, int *x)
+{
+    int *y  = (int *)x[0];                            // y = x->left
+    int *yr = (int *)y[2];                            // y->right
+
+    x[0] = (int)yr;                                   // x->left = y->right
+    if (*(unsigned char *)((char *)yr + 0x19) == 0)
+        *(int **)((char *)yr + 4) = x;                // y->right->parent = x
+
+    int *xp = (int *)x[1];                            // x->parent
+    *(int **)((char *)y + 4) = xp;                    // y->parent = x->parent
+
+    int *H = (int *)tree[6];
+    if (x == (int *)H[1])                             // x was the root
+    {
+        H[1] = (int)y;                                // root = y
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        if (x == (int *)xp[2])                        // x was the right child
+            xp[2] = (int)y;
+        else
+            xp[0] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+
+// FileSubsysHeaderTreeRotateLeft  -- the header-map rotate-left.
+// [code-only helper] the original inlines the rotate-left sites inside
+// sub_1_1469BC0 / sub_1_1469EF0 instead of sharing a helper the way it does
+// for the rotate-right (sub_1_14675E0), so this one has no IDA address of its
+// own.
+//
+//  The FileSubsysRecordTreeRotateLeft twin: y = x->right; y takes x's place and
+//  x becomes y's left child.
+static void FileSubsysHeaderTreeRotateLeft(int *tree, int *x)
+{
+    int *y  = (int *)x[2];                            // y = x->right
+    int *yl = (int *)y[0];                            // y->left
+
+    x[2] = (int)yl;                                   // x->right = y->left
+    if (*(unsigned char *)((char *)yl + 0x19) == 0)
+        *(int **)((char *)yl + 4) = x;                // y->left->parent = x
+
+    int *xp = (int *)x[1];                            // x->parent
+    *(int **)((char *)y + 4) = xp;                    // y->parent = x->parent
+
+    int *H = (int *)tree[6];
+    if (x == (int *)H[1])                             // x was the root
+        H[1] = (int)y;                                // root = y
+    else if (x == (int *)xp[0])                       // x was the left child
+        xp[0] = (int)y;
+    else
+        xp[2] = (int)y;                               // x was the right child
+
+    y[0] = (int)x;
+    x[1] = (int)y;
+}
+
+
+// FileSubsysHeaderTreeInsertNode  (sub_1_1469EF0, 0x1469F00 - 0x146A1E2) --
+// the header-map workhorse insert: allocate the 28-byte node, link it under
+// `parent` (or rebuild the H triple when the tree was empty), run the
+// red-black insert fix-up, force the root colour, and write {head, node} to the
+// out-iterator (thiscall + retn 0x10).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+// RefSharedSlot / FileSubsysHeaderTreeRotateRight / FileSubsysRecordTreeTooLong
+// + the __security_cookie prologue of the throw path).
+//
+//  void *FileSubsysHeaderTreeInsertNode(int *tree, int *out, int side,
+//                                       int *parent, int *value)
+//  The FileSubsysRecordTreeInsertNode (0x146CBA0) twin.  Unlike the record node
+//  there is no node-constructor callee -- the 12-byte {key, slot, header} build
+//  is inlined (left / right = the sentinel, the parent, the key from value[0],
+//  RefSharedSlot over value+1, the header word from value[2], the colour and
+//  the +0x19 flag cleared) -- and the size guard is the header node's own
+//  0x15555554 threshold (the record map's 76-byte nodes throw at 0x4444443).
+//  `side` picks the child slot when the parent is a real node (nonzero = left,
+//  0 = right).
+static void *FileSubsysHeaderTreeInsertNode(int *tree, int *out, int side,
+                                            int *parent, int *value)
+{
+    int *H = (int *)tree[6];
+
+    if ((unsigned int)tree[7] >= 0x15555554u)
+        FileSubsysRecordTreeTooLong();                // throws; does not return
+
+    char *node = (char *)LHAlloc(28);
+    if (node != 0)
+    {
+        *(int **)node            = H;                 // node->left  = the sentinel
+        *(int **)(node + 8)      = H;                 // node->right = the sentinel
+        *(int **)(node + 4)      = parent;            // node->parent
+        *(int *)(node + 12)      = value[0];          // the key
+        RefSharedSlot((F3SharedBuffer **)(node + 16),
+                      (F3SharedBuffer **)(value + 1));// the ref'd shared slot
+        *(int *)(node + 20)      = value[2];          // the header sentinel word
+        *(unsigned char *)(node + 24) = 0;            // the colour (red)
+        *(unsigned char *)(node + 25) = 0;            // clear the +0x19 flag
+    }
+
+    tree[7] = tree[7] + 1;                            // ++count
+
+    if (parent == H)
+    {
+        H[1] = (int)node;                             // the new root
+        H[0] = (int)node;                             // the new leftmost
+        H[2] = (int)node;                             // the new rightmost
+    }
+    else if (side != 0)
+    {
+        parent[0] = (int)node;                        // parent->left
+        if (parent == (int *)H[0])
+            H[0] = (int)node;                         // the leftmost grew
+    }
+    else
+    {
+        parent[2] = (int)node;                        // parent->right
+        if (parent == (int *)H[2])
+            H[2] = (int)node;                         // the rightmost grew
+    }
+
+    // ---- the insert fix-up (the disasm's rebalance loop) ----
+    char *i = node;
+    while (*(unsigned char *)(*(char **)(i + 4) + 0x18) == 0)   // the parent is red
+    {
+        char *P = *(char **)(i + 4);                  // the parent
+        char *G = *(char **)(P + 4);                  // the grandparent
+        if (P == *(char **)G)                         // P == G->left
+        {
+            char *uncle = *(char **)(G + 8);
+            if (*(unsigned char *)(uncle + 0x18) == 0)   // uncle is red
+            {
+                *(unsigned char *)(P + 0x18)     = 1;
+                *(unsigned char *)(uncle + 0x18) = 1;
+                *(unsigned char *)(G + 0x18)     = 0;
+                i = G;
+                continue;
+            }
+            if (i == *(char **)(P + 8))               // i == P->right
+            {
+                i = P;                                // the original's trick:
+                FileSubsysHeaderTreeRotateLeft(tree, (int *)P);   // the recolor
+            }                                         // targets G's slot below
+            *(unsigned char *)(*(char **)(i + 4) + 0x18) = 1;
+            *(unsigned char *)(*(*(char **)(i + 4) + 4) + 0x18) = 0;
+            FileSubsysHeaderTreeRotateRight(tree, (int *)(*(*(char **)(i + 4) + 4)));
+        }
+        else                                          // P == G->right
+        {
+            char *uncle = *(char **)G;
+            if (*(unsigned char *)(uncle + 0x18) == 0)   // uncle is red
+            {
+                *(unsigned char *)(P + 0x18)     = 1;
+                *(unsigned char *)(uncle + 0x18) = 1;
+                *(unsigned char *)(G + 0x18)     = 0;
+                i = G;
+                continue;
+            }
+            if (i == *(char **)P)                     // i == P->left
+            {
+                i = P;
+                FileSubsysHeaderTreeRotateRight(tree, (int *)P);
+            }
+            *(unsigned char *)(*(char **)(i + 4) + 0x18) = 1;
+            *(unsigned char *)(*(*(char **)(i + 4) + 4) + 0x18) = 0;
+            FileSubsysHeaderTreeRotateLeft(tree, (int *)(*(*(char **)(i + 4) + 4)));
+        }
+    }
+    *(unsigned char *)(*(char **)(H + 4) + 0x18) = 1; // the root is forced black
+
+    out[1] = (int)node;                               // out[1] = the new node
+    out[0] = tree[0];                                 // out[0] = the head
     return out;
 }
 
 
-// FileSubsysHeaderTextTreeInsert  (sub_1_146BBD0, 0x146BBE0 - 0x146BDAC) -- the
-// header map's insert-at-hint (thiscall + retn 10h, the same 462-byte shape as
-// FileSubsysRecordTreeInsert).  [remaining stub]: the same rebalance cluster.
-static int *FileSubsysHeaderTextTreeInsert(int *out, int comparator, int hint, int *value)
+// FileSubsysHeaderLinkAtNode  -- the hinted link-at-a-node step of
+// FileSubsysHeaderTextTreeInsert (the 0x146BCD9 / 0x146BD5D tails).
+// [code-only helper] the original inlines both copies.
+//
+//  The FileSubsysRecordLinkAtNode twin: tests `node`'s right child -- a real
+//  node links the new node as `node`'s right child (side 0), otherwise it links
+//  as `fallback`'s left child (side 1).
+static int *FileSubsysHeaderLinkAtNode(int *tree, int *out, int *node, int *fallback,
+                                       int *value)
 {
-    (void)value;
-    out[0] = comparator;
-    out[1] = hint;
+    if (*(unsigned char *)(*(char **)((char *)node + 8) + 0x19) != 0)
+        return (int *)FileSubsysHeaderTreeInsertNode(tree, out, 0, node, value);
+    return (int *)FileSubsysHeaderTreeInsertNode(tree, out, 1, fallback, value);
+}
+
+
+// FileSubsysHeaderTreeInsertKeyValue  (sub_1_146B4E0, 0x146B4F0 - 0x146B5DE) --
+// the header map's full find-or-insert (the MSVC debug lower-bound descent;
+// thiscall + retn 8: the tree in ECX, the {tag, node} scratch and the out pair
+// on the stack).  Returns the out pair.
+// [NOT byte-identical] placement-dependent (the E8 calls to
+// FileSubsysHeaderTreeInsertNode / FileSubsysHeaderTreeIterPrev +
+// __invalid_parameter_noinfo).
+//
+//  void *FileSubsysHeaderTreeInsertKeyValue(int *tree, int *out, int *value)
+//  The FileSubsysRecordTreeInsertKeyValue (0x146CE90) twin over the header
+//  node.  `out` is the 12-byte {iterator, inserted} block.
+static void *FileSubsysHeaderTreeInsertKeyValue(int *tree, int *out, int *value)
+{
+    int *H       = (int *)tree[6];
+    int *head    = (int *)tree[0];
+    unsigned int key = (unsigned int)value[0];
+    DWORD *op    = (DWORD *)out;
+
+    int *hint     = (int *)H[1];                      // the root
+    int  leftHint = 1;
+    if (*(unsigned char *)((char *)hint + 0x19) == 0) // a non-empty tree
+    {
+        for (;;)
+        {
+            leftHint = ((unsigned int)hint[3] > key) ? 0 : 1;
+            hint = (int *)(leftHint ? hint[0] : hint[2]);
+            if (*(unsigned char *)((char *)hint + 0x19) != 0)   // the sentinel
+                break;
+        }
+    }
+
+    int it[2];
+    it[0] = (int)head;
+    it[1] = (int)hint;
+
+    if (leftHint)                                     // key < hint->key
+    {
+        if (head == 0)
+            F3InvalidParam();
+        if (hint == (int *)H[0])                      // the parent is the leftmost
+        {
+            FileSubsysHeaderTreeInsertNode(tree, it, 1, hint, value);
+            op[0] = (DWORD)it[0];
+            op[1] = (DWORD)it[1];
+            op[2] = 1;
+            return out;
+        }
+        FileSubsysHeaderTreeIterPrev(it);             // step back to the predecessor
+        if ((unsigned int)((int *)it[1])[3] >= key)   // the predecessor covers the key
+        {
+            op[0] = (DWORD)it[0];
+            op[1] = (DWORD)it[1];
+            op[2] = 0;
+            return out;
+        }
+        FileSubsysHeaderTreeInsertNode(tree, it, leftHint, hint, value);
+        op[0] = (DWORD)it[0];
+        op[1] = (DWORD)it[1];
+        op[2] = 1;
+        return out;
+    }
+
+    if ((unsigned int)hint[3] >= key)                 // the parent already covers the key
+    {
+        op[0] = (DWORD)head;
+        op[1] = (DWORD)hint;
+        op[2] = 0;
+        return out;
+    }
+
+    FileSubsysHeaderTreeInsertNode(tree, it, leftHint, hint, value);
+    op[0] = (DWORD)it[0];
+    op[1] = (DWORD)it[1];
+    op[2] = 1;
     return out;
+}
+
+
+// FileSubsysHeaderTextTreeInsert  (sub_1_146BBD0, 0x146BBE0 - 0x146BDAE) -- the
+// header map's insert-at-hint (thiscall + retn 0x10: the tree in ECX, the out
+// pair, the iterator tag, the hint node and the {key, slot, header} block on
+// the stack).  Byte-for-byte the 462-byte twin of FileSubsysRecordTreeInsert
+// (0x146D060).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// FileSubsysHeaderTreeInsertNode / FileSubsysHeaderTreeIterPrev /
+// FileSubsysHeaderTreeIterNext / FileSubsysHeaderTreeIterEqual /
+// FileSubsysHeaderTreeInsertKeyValue + __invalid_parameter_noinfo).
+//
+//  void *FileSubsysHeaderTextTreeInsert(int *tree, int *out, int tag, int hint,
+//                                       int *value)
+//  Writes the resulting {tag, node} iterator into `out` and returns it.  The
+//  same fast paths as FileSubsysRecordTreeInsert -- an empty tree links the new
+//  node as the root; a leftmost hint whose key is smaller links it as the new
+//  leftmost; a sentinel (end) hint whose key is larger than the tree's rightmost
+//  links it as the new rightmost; an interior hint whose key is larger steps its
+//  iterator back and links at the stepped-back predecessor (or at the hint) when
+//  that predecessor still sorts before the key; an interior hint whose key is
+//  smaller steps forward and links at the hint when the forward step reaches the
+//  end or the successor still sorts after the key.  Everything else falls
+//  through to the full find-or-insert FileSubsysHeaderTreeInsertKeyValue, whose
+//  {iterator, inserted} result is copied into `out` with the inserted flag
+//  dropped.  Every branch validates the iterator tag against the tree's +0x00
+//  head word first (F3InvalidParam on a null / foreign tag).
+static int *FileSubsysHeaderTextTreeInsert(int *tree, int *out, int tag, int hint,
+                                          int *value)
+{
+    int *H    = (int *)tree[6];
+    int  head = tree[0];
+    unsigned int key = (unsigned int)value[0];
+
+    if ((unsigned int)tree[7] == 0)                   // an empty tree
+        return (int *)FileSubsysHeaderTreeInsertNode(tree, out, 1, H, value);
+
+    if (tag == 0 || tag != head)
+        F3InvalidParam();
+
+    if ((int *)hint == (int *)H[0])                   // the hint is the leftmost
+    {
+        if (key < (unsigned int)((int *)hint)[3])
+            return (int *)FileSubsysHeaderTreeInsertNode(tree, out, 1, (int *)hint, value);
+    }
+    else
+    {
+        if (tag == 0 || tag != head)                  // the original re-validates here
+            F3InvalidParam();
+
+        if ((int *)hint == H)                         // the hint is the sentinel
+        {
+            int *rightmost = (int *)H[2];
+            if ((unsigned int)rightmost[3] < key)
+                return (int *)FileSubsysHeaderTreeInsertNode(tree, out, 0, rightmost, value);
+        }
+        else
+        {
+            unsigned int nodeKey = (unsigned int)((int *)hint)[3];
+            if (nodeKey > key)
+            {
+                int it[2];
+                int *pred;
+                it[0] = tag;
+                it[1] = hint;
+                FileSubsysHeaderTreeIterPrev(it);     // step back to the predecessor
+                pred = (int *)it[1];
+                if ((unsigned int)pred[3] < key)      // the predecessor still sorts before
+                    return FileSubsysHeaderLinkAtNode(tree, out, pred, (int *)hint, value);
+            }                                        // else: the find-or-insert below covers it
+            else if (nodeKey < key)
+            {
+                int it[2];
+                int endIt[2];
+                it[0]    = tag;
+                it[1]    = hint;
+                endIt[0] = head;
+                endIt[1] = (int)H;
+                FileSubsysHeaderTreeIterNext(it);
+                // link at the hint when the forward step ran off the end of the
+                // tree, or when the successor still sorts after the key
+                if (FileSubsysHeaderTreeIterEqual(it, endIt) ||
+                    key < (unsigned int)((int *)it[1])[3])
+                    return FileSubsysHeaderLinkAtNode(tree, out, (int *)hint, (int *)it[1], value);
+            }
+        }
+    }
+
+    //  The full find-or-insert path (the lower-bound descent + link).
+    {
+        int pair[3];
+        int *r = (int *)FileSubsysHeaderTreeInsertKeyValue(tree, pair, value);
+        out[0] = r[0];
+        out[1] = r[1];
+        return out;
+    }
 }
 
 
@@ -7989,15 +9074,17 @@ static int *FileSubsysRecordFindOrInsert(int *tree, int *key)
     if (parent == (int *)tree[6] || *key < parent[3])
     {
         int tpl[14];                    // var_74 -- the record template
-        int rec[14];                    // var_38 -- the cloned stack record
+        int block[15];                  // var_3C -- the {key, record} value block
+        int *rec = block + 1;           // var_38 -- the cloned stack record
         FileSubsysRecordInit(tpl);
+        block[0] = *key;                // var_3C -- the block's leading key word
         FileSubsysVectorInitSized(rec, tpl);
         FileSubsysVectorInitSized(rec + 6, tpl + 6);
         RefSharedSlot((F3SharedBuffer **)(rec + 12), (F3SharedBuffer **)(tpl + 12));
         rec[13] = tpl[13];
 
-        int pair[2];
-        FileSubsysRecordTreeInsert(pair, comparator, (int)parent, rec + 1);
+        int pair[3];
+        FileSubsysRecordTreeInsert(tree, pair, comparator, (int)parent, block);
         int outComparator = pair[0];
         int outNode = pair[1];
 
@@ -8054,8 +9141,8 @@ static int *FileSubsysHeaderFindOrInsert(int *tree, int *key)
         RefSharedSlot((F3SharedBuffer **)&block[1], &tmpSlot);
         block[2] = headerSentinel;
 
-        int pair[2];
-        FileSubsysHeaderTextTreeInsert(pair, comparator, (int)parent, block);
+        int pair[3];
+        FileSubsysHeaderTextTreeInsert(tree, pair, comparator, (int)parent, block);
         int outComparator = pair[0];
         int outNode = pair[1];
 

@@ -4059,7 +4059,9 @@ static int XmlCheckCurrentSection(F3XmlStream *stream)
     return (int)ResolveXmlString((DWORD *)(section + 8));
 }
 
-//  sub_17DC140 (0x17DC140 - 0x17DC151): resolve the current node's name string.
+//  XmlCurrentNodeName (sub_17DC140, 0x17DC140 - 0x17DC151): resolve the
+//  current node's name string (IDA-renamed; engine/gamemain_filesys.cpp carries
+//  the same function over its config-node cursor view).
 static const char *XmlCurrentNodeName(F3XmlStream *stream)
 {
     DWORD section = stream->section;
