@@ -92,14 +92,15 @@ requested name onto an archive is stubbed:
 | `VfsCollectionTreeInit` | `sub_180F350` | 116 B | partial — sentinel built, nothing ever inserted |
 | `VfsCollectionVecInit` | `sub_180F3D0` | 116 B | partial — same |
 | `CreateStreamingManager84` | `sub_18A9970` | 48 B | **done** — real 84-byte `CVirtualFileSystem` (ctor + vt[1] AddRef); `InitFrontendData` uses the page-sized `CreateStreamingManager` wrapper |
-| `VirtualFileSystemReindexArchives` hash-merge tail | (inside `sub_18A9C60`) | — | stub — the archive wrapper's `vt[6]` was null; now that `Win32FileSystemGetFileList` (`sub_18AB010`) is real, this can land |
+| `VirtualFileSystemReindexArchives` hash-merge tail | (inside `sub_18A9C60`) | 1313 B + 1712 B cluster | **done** — the whole routine is ported (`engine/gamemain_vfs.cpp`), including the name-index cluster (`VfsNameKeyReserve` 0x5B2750 / `VfsNameKeyEnsureRoom` 0x5B2F30 / `VfsNameKeyAppend` 0x5B2890 / `VfsNameKeyLowerBound` 0x5B42E0 / `VfsNameKeySlot` 0x5B29C0 / `VfsNameKeySort` 0x5B43B0 / `VfsNameKeyMerge` 0x5B4490 / `VfsEntryVectorSwap` 0x5B2940 / `VfsArchiveNameJoin` 0x5B20E0 …) |
 | `CFileDataInputStream` member `sub_1893DA0` | `sub_1893DA0` | 262 B | stub |
 | bank header/lookup | `sub_626AA0` | 405 B | implemented as `BankCacheTreeInsertHinted` + the bank-cache tree cluster (`BankCacheTreeInsert` 0x626510 / `BankCacheTreeLocateOrInsert` 0x626910 / `BankCacheTreeIterNext` 0x61E430 / `BankCacheTreeIterPrev` 0x61E610 / `BankCacheTreeIterEq` 0x61E160 / `BankCacheTreeRotateLeft` 0x620380 / `BankCacheTreeRotateRight` 0x61DFC0) |
 
 `ResolveDirManifest` (`sub_180A240`), `MemoryFileReadFromSource`
 (`sub_18A9440`), `CreateFileSystemFromPath` (`sub_18AB910`),
-`Win32FileSystemGetFileList` (`sub_18AB010`) and
-`VirtualFileSystemAddArchive` (`sub_18AA190`) are all implemented — the
+`Win32FileSystemGetFileList` (`sub_18AB010`),
+`VirtualFileSystemAddArchive` (`sub_18AA190`) and
+`VirtualFileSystemReindexArchives` (`sub_18A9C60`) are all implemented — the
 plumbing exists, the *resolution* does not.
 
 ### Gap C — the Lua engine bindings are all no-ops
@@ -194,8 +195,13 @@ The shortest path from "black" to "a resolved bank":
    `InitFrontendData` path takes the page-sized `CreateStreamingManager`
    wrapper instead (0x300 allocation so the original's `manager+0x161` flag
    write stays in the block).
-5. The `VirtualFileSystemReindexArchives` hash-merge tail — unblocked now that
-   `Win32FileSystemGetFileList` (`sub_18AB010`) is real.
+5. ~~The `VirtualFileSystemReindexArchives` hash-merge tail — unblocked now that
+   `Win32FileSystemGetFileList` (`sub_18AB010`) is real.~~ **Done** —
+   `VirtualFileSystemReindexArchives` (`engine/gamemain_vfs.cpp`) is fully
+   ported: the name join + `GetWideStringHash` per record, the sorted-index
+   lower bound with the flags-priority overwrite rule, and the
+   sort + reserve + merge + swap tail over the 8-byte {hash, key} name index.
+   Covered by the `NameIndexProbe` in `test_engine.cpp`.
 
 Success criterion: `CreateFileW` opens an `art\gui\gui_models.bnk.dat` (or any
 `.dat`) during a run, and `VirtualFileSystemAddArchive` (`sub_18AA190`, already

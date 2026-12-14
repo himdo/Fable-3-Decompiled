@@ -110,4 +110,88 @@ void *NameMapInsertHinted(void *obj, void *out, void *tag, void *node, void *val
 // forwards here.
 void *NameMapTreeFindOrInsert(void *obj, unsigned int key);
 
+
+// sub_5AA380 (0x5AA390 - 0x5AA3FD) -- the name-map tree hint search as a
+// MSVC debug _Rb_tree lower_bound (the 48-byte-node sibling of
+// NameMapSmallLowerBound below).  __userpurge in the original (the tree
+// object in ESI, the out block and the key pointer on the stack);
+// declared object-first per the project convention.  Runs the internal
+// NameMapTreeHintSearch descent, validates the returned {tag, node}
+// iterator tag against the tree's +0x00 head word (F3InvalidParam), and
+// writes the {head, node} iterator into the 2-dword `out` (returning it):
+// the end iterator (the sentinel at tree + 0x18) when the hint node is
+// the sentinel or the key sorts strictly below it, the hint node
+// otherwise.  Sole caller Win32DeviceStatusNameFor (0x18C4040 -- the
+// CWin32Device LHVFS_REQSTAT status-name lookup), which uses it to tell
+// "this status code has a display name" from "format the bare code"
+// before falling back to NameMapTreeFindOrInsert.
+void *NameMapTreeLowerBound(void *obj, void *out, unsigned int key);
+
+
+// sub_5AAFD0 (0x5AAFD0 - 0x5AB0AE) -- the error-handler small-map range
+// erase (the 24-byte-node sibling of NameMapEraseRange over the
+// LHVFS::CWin32Device +0x24 per-level handler tree).  Same signature and
+// calling convention as NameMapEraseRange (thiscall + `retn 0x14` = 5 stack
+// args, declared object-first): erases every node from `start` through
+// `end`, decrementing the count, and writes the end iterator {head, end}
+// into the 2-dword `out` (returning `out`).  Fast path: `start` at the
+// sentinel's leftmost and `end` at the sentinel frees the whole root subtree
+// (NameMapSmallFreeSubtree) and self-loops the sentinel.  The node layout is
+// the 24-byte small-map one (colour +0x14, sentinel flag +0x15, no in-tree
+// payload).  Sole callers NameMapClearHandlerTree (0x5AA080) and its twin at
+// 0x5AA880, both reached through the device deleting dtor (the
+// Win32DeviceClearTrees helper).  The +0x24 map carries the three default
+// per-level handlers in this build, but the reset still erases the whole
+// range at once, so only the fast path runs; see engine/namemap.cpp.
+void *NameMapSmallEraseRange(void *obj, void *out, void *bound0, void *start,
+                             void *bound1, void *end);
+
+
+// sub_5AA320 (0x5AA320 - 0x5AA36F) -- clear a 48-byte-node name-map tree
+// object (the MSVC _Rb_tree header + sentinel pair) back to empty: the
+// whole-range NameMapEraseRange (start = the sentinel's leftmost, end =
+// the sentinel, so the fast path runs), then LHFree on the sentinel and
+// on the +0x00 head block and the +0x18 / +0x1C zero.  The original is a
+// __fastcall over ECX (the tree object); declared object-first here.
+// Sole caller Win32DeviceClearTrees (the LHVFS::CWin32Device deleting
+// dtor's +0x44 status-name map reset).
+void NameMapClearStatusTree(void *obj);
+
+
+// sub_5AA080 (0x5AA080 - 0x5AA0CB) -- the 24-byte-node small sibling of
+// NameMapClearStatusTree: the same whole-range NameMapSmallEraseRange +
+// the sentinel / head-block frees + the +0x18 / +0x1C zero over the
+// payload-free small-map node.  The original is a __usercall with the
+// tree in ESI; declared object-first here.  Sole caller
+// Win32DeviceClearTrees (the device deleting dtor's +0x24 per-level
+// error-handler map reset).
+void NameMapClearHandlerTree(void *obj);
+
+
+// sub_5A9FE0 (0x5A9FE0 - 0x5AA07E) -- the error-handler small-map
+// find-or-insert (the MSVC debug std::map<u32, handler>::operator[]).
+// __usercall + `retn 0` in the original (the tree in EDI, the key pointer
+// in EDX); declared object-first with the key by value.  Hint-searches the
+// insert parent, validates the iterator tag against the tree's +0x00 head
+// word (F3InvalidParam), default-constructs the {key, 0} pair when the
+// parent is the sentinel or the key sorts below it and inserts it through
+// the hinted insert (sub_5AA660), then returns the node's payload word
+// (node + 0x10).  Callers: CreateWin32DeviceSingleton (0x18C41B0 -- the
+// three default per-level handler installs under keys 0 / 2 / 1) and
+// Win32DeviceReportHandler (0x18C4460 -- the CWin32Device vt[6] handler
+// dispatch).  See engine/namemap.cpp.
+void *NameMapSmallFindOrInsert(void *obj, unsigned int key);
+
+
+// sub_5AA0E0 (0x5AA0E0 - 0x5AA16A) -- the error-handler small-map hint
+// search (the MSVC debug _Rb_tree lower_bound).  __userpurge + `retn 8` in
+// the original (the tree in EDI, the out block and the key pointer on the
+// stack); declared object-first.  Writes the {head, node} iterator into the
+// 2-dword `out` (returning it): the end iterator (the sentinel) when the
+// hint node is the sentinel or the key sorts strictly below it, the hint
+// node otherwise.  Sole caller Win32DeviceReportHandler (0x18C4460), which
+// uses it to tell "a handler is installed for this level" from "the level
+// is unmapped" before falling back to the key-0 default handler.
+void *NameMapSmallLowerBound(void *obj, void *out, unsigned int key);
+
 #endif  // F3_NAMEMAP_H

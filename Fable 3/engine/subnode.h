@@ -85,4 +85,12 @@ void *SubNodeInsertHinted(void *obj, void *out, void *tag,
 // (called from InitBankContainer 0x7201B0 for the container's +0x74 tree).
 void *InitSubNodeTree(void *obj);
 
+// sub_72A780 (0x72A780 - 0x72A7FD) / sub_448670 (0x448670 - 0x4486BF) --
+// the 4-byte-element payload-vector copy / reserve helpers (the statics in
+// subnode.cpp, made non-static for the BankFileSystemClone leaf family in
+// engine/gamemain_filesys.cpp -- the 28-byte payload record vectors of the
+// CBankFileSystem clone ctor, sub_1804D50).
+void *SubNodeVectorCopy(void *dest, void *src);
+int   SubNodeVectorReserve(char *v, unsigned int n);
+
 #endif  // F3_SUBNODE_H

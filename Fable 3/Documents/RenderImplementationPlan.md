@@ -61,9 +61,14 @@ entire run**, every one with a *relative* path that failed — `build_version.tx
       sub_18B17E0 is now implemented as `Win32DeviceFillStatusNames` (a
       1204-entry `g_Win32DeviceStatusNames` table loop) over the new name-map
       `NameMapTreeFindOrInsert` (sub_5AA1A0) + `NameMapTreeHintSearch`
-      (sub_5AAB20), so the device's +0x44 status map is filled; only the
+      (sub_5AAB20), so the device's +0x44 status map is filled; the
       sub_5A9FE0 find-or-insert chain (sub_5AA660) behind the +0x24 handler
-      map stays a stub.
+      map is implemented too (`NameMapSmallFindOrInsert` 0x5A9FE0 +
+      `NameMapSmallInsertHinted` / `NameMapSmallLowerBound`), and
+      `CreateWin32DeviceSingleton` now installs the three default per-level
+      handlers (levels 0 / 1 -> `Win32DeviceLogErrorHandler` 0x18B1620,
+      level 2 -> `Win32DeviceHandlerReturnOne` 0x18B15B0) that the vt[6]
+      `Win32DeviceReportHandler` 0x18C4460 dispatch resolves.
 - [x] **`sub_18A4670`** — 0x18A4670, 194 B — the 304-byte `CFileSystem` singleton
       (`dword_20B5FB4`) behind critical section `stru_2122E08`; calls
       `VfsWorkerSpawnThread` and returns its +0x14 COM base sub-object. **implemented**
@@ -191,10 +196,20 @@ what the engine asks for and what is on disk: `data/startup.vfsconfig` requests
       archive-vector cluster (0x18A9B10 / 0x5B2360 / 0x5B3DE0 / 0x5B25F0 /
       0x5B3C20 / 0x5B4680 / 0x5B2D20 / 0x5B5510 / 0x5B4620 / 0x5B4810 /
       0x5B5310 / 0x5B3B40 / 0x5B2BF0 / 0x5B3480 / 0x5B4180 / 0x5B3700) and
-      `VirtualFileSystemReindexArchives` (0x18A9C60), whose hash-merge tail stays
-      a documented stub because the archive wrapper's vt[6] is still null.
+      `VirtualFileSystemReindexArchives` (0x18A9C60).
       Covered by the `AddArchiveProbe` in `test_engine.cpp` (GameThread never
       reaches `InitFrontendData`). **done**
+- [x] **`VirtualFileSystemReindexArchives`** — 0x18A9C60, 1313 B — the
+      `LHVFS::CVirtualFileSystem` +0x38 name-index rebuild the AddArchive
+      reindex flag dispatches. Fully ported in `engine/gamemain_vfs.cpp`:
+      the name join (`VfsArchiveNameJoin` 0x5B20E0) + `GetWideStringHash` per
+      manifest record, the sorted-index lower bound (`VfsNameKeyLowerBound`
+      0x5B42E0) with the flags-priority in-place overwrite rule, the scratch
+      push (`VfsNameKeyAppend` 0x5B2890) and the sort + reserve + merge + swap
+      tail (`VfsNameKeySort` 0x5B43B0 / `VfsNameKeyEnsureRoom` 0x5B2F30 /
+      `VfsNameKeyMerge` 0x5B4490 / `VfsEntryVectorSwap` 0x5B2940) over the
+      8-byte {hash, key} name index. Covered by the `NameIndexProbe` in
+      `test_engine.cpp`. **done**
 
 Group total: **2,608 B / 8 IDA functions** plus the slot-10 method (now real).
 
@@ -213,9 +228,11 @@ Group total: **2,608 B / 8 IDA functions** plus the slot-10 method (now real).
       `Win32FileReadRequest` (engine/gamemain_filesys.cpp), now installed for real
       as `g_Win32FileVtable[4]`; the only remaining consequence of it is the
       `E_INVALIDARG` (0x80004005) `Win32FileRead` returns from its own dead mode
-      branch. The mode 0/1 async branch (`LHAlloc(408)` + `sub_189C0B0`) stays a
-      documented remaining stub -- +0x3C holds the ctor caller's return address in
-      this build, so the selector is always >= 2.
+      branch. The mode 0/1 async branch (`LHAlloc(408)` + `sub_189C0B0`) is
+      **implemented** as `Win32AsyncReadRequestCtor` (with its `sub_189BD00`
+      range splitter `Win32RequestSetRange` and its `sub_5C4CB0` deleting dtor);
+      the branch itself stays unreachable in this build because +0x3C holds the
+      ctor caller's return address, so the selector is always >= 2.
 - [x] **`Win32FileCreateScatterRequest`** — 0x18A3BA0, 386 B — `IFile` vtable slot [5]. **implemented** (`engine/gamemain_filesys.cpp`; the two scatter-request ctors sub_189C2F0 / sub_18A18F0 remain documented stubs)
 - [x] **`Win32FileSystemCreateDirectory`** — 0x18AB770, 190 B —
       `g_Win32FileSystemVtable` slot [5]. **implemented** as

@@ -641,7 +641,7 @@ void *InitSubNodeTree(void *obj)
 //  (start = end = the buffer, capacity end = buffer + 4*n) and 1 is
 //  returned.
 // ============================================================
-static int SubNodeVectorReserve(char *v, unsigned int n)
+int SubNodeVectorReserve(char *v, unsigned int n)   // non-static: shared with the BankFileSystemClone leaf family (gamemain_filesys.cpp)
 {
     *(DWORD *)(v + 0x0C) = 0;
     *(DWORD *)(v + 0x10) = 0;
@@ -679,7 +679,7 @@ static int SubNodeVectorReserve(char *v, unsigned int n)
 //  and memmove_s-copies the source array into it, writing the new end
 //  into the destination's +0x10 slot.  Returns the destination.
 // ============================================================
-static void *SubNodeVectorCopy(void *dest, void *src)
+void *SubNodeVectorCopy(void *dest, void *src)   // non-static: shared with the BankFileSystemClone leaf family (gamemain_filesys.cpp)
 {
     char *d = (char *)dest;
     char *s = (char *)src;

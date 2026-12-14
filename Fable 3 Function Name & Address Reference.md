@@ -70,13 +70,13 @@ stub. The two binaries are listed separately:
 
 
 
-- **Fable3.exe** — Section A (named): 1102, Section B (unnamed): 11 — total 1113
+- **Fable3.exe** — Section A (named): 1103, Section B (unnamed): 11 — total 1114
 
 - **FableLauncher.exe** — Section A (named): 1, Section B (unnamed): 96 — total 97
 
-- **Grand total**: 1210 documented functions
+- **Grand total**: 1211 documented functions
 
-- With a full address range: 1126
+- With a full address range: 1127
 
 - `start only` (no end address): 57
 
@@ -284,6 +284,18 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `NameMapEraseRange` | `sub_5AB5F0` | `0x5AB5F0 – 0x5AB6BF` | `Fable 3/engine/namemap.cpp:475`<br>`Fable 3/engine/namemap.h:34` |
 
+| `NameMapClearStatusTree` | `NameMapClearStatusTree` (renamed from `sub_5AA320`) | `0x5AA320 – 0x5AA36F` | `Fable 3/engine/namemap.cpp:1631`<br>`Fable 3/engine/namemap.h:141` |
+
+| `NameMapClearHandlerTree` | `NameMapClearHandlerTree` (renamed from `sub_5AA080`) | `0x5AA080 – 0x5AA0CB` | `Fable 3/engine/namemap.cpp:1659`<br>`Fable 3/engine/namemap.h:151` |
+
+| `Win32DeviceClearTrees` | no single address — the `Win32DeviceDeletingDtor` (0x5A9D50) pair (`NameMapClearStatusTree` + `NameMapClearHandlerTree`) | `0x5A9D50 – 0x5A9D8E` | `Fable 3/engine/gamemain_filesys.cpp:3774` |
+
+| `Win32DeviceReportHandler` | `Win32DeviceReportHandler` (renamed from `sub_18C4460`; implemented) | `0x18C4460 – 0x18C450F` | `Fable 3/engine/gamemain_filesys.cpp:3849` |
+
+| `NameMapSmallLowerBound` | `NameMapSmallLowerBound` (renamed from `sub_5AA0E0`; implemented) | `0x5AA0E0 – 0x5AA16A` | `Fable 3/engine/namemap.cpp:2094`<br>`Fable 3/engine/namemap.h:178` |
+
+| `NameMapSmallFindOrInsert` | `NameMapSmallFindOrInsert` (renamed from `sub_5A9FE0`; implemented) | `0x5A9FE0 – 0x5AA07E` | `Fable 3/engine/namemap.cpp:2148`<br>`Fable 3/engine/namemap.h:166` |
+
 | `NameMapRightmost` | `sub_5ABA20` | `0x5ABA20 – 0x5ABA3C` | `Fable 3/engine/namemap.cpp:84` |
 
 | `NameMapLeftmost` | `sub_5ABA40` | `0x5ABA40 – 0x5ABA5B` | `Fable 3/engine/namemap.cpp:65` |
@@ -321,6 +333,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `Win32FileSystemDeletingDtor` | `Win32FileSystemDeletingDtor` (renamed from `sub_5AF660`) | `0x5AF660` (start only) | `Fable 3/engine/gamemain.cpp:6366` |
 
 | `ReleaseRecordRange` | `sub_5B17B0` | `0x5B17B0 – 0x5B17F5` | `Fable 3/engine/gamemain.cpp:21362` |
+| `MemoryFileDeletingDtor` | `sub_5B5660` | `0x5B5670 – 0x5B5693` | IDA only — no C++ counterpart: the LHVFS::CMemoryFile vt[11] deleting dtor (`call` the sub_18A8D70 body, then the heap free on the flag), folded into `MemoryFileRelease` (`engine/gamemain_filesys.cpp:736`) in this build |
+
 | `SharedRefAssign_0` | `sub_5B56A0` | `0x05B56A0 – 0x05B56CB` | `Fable 3/engine/gamemain_filesys.cpp:159` |
 
 
@@ -337,7 +351,11 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `Win32CompletedRequestCtor` | `sub_5C1380` | `0x05C1380 – 0x05C13C4` | `Fable 3/engine/gamemain_filesys.cpp:568` |
 
+| `Win32CompletedRequestIsReady` | `sub_5C13E0` | `0x5C13F0 – 0x5C13F6` | `Fable 3/engine/gamemain_filesys.cpp:423` |
+
 | `Win32CompletedRequestGetSize` | `sub_5C1420` | `0x05C1420 – 0x05C1424` | `Fable 3/engine/gamemain_filesys.cpp:404` |
+
+| `RequestUnsupported` | `sub_5C1440` | `0x5C1450 – 0x5C1456` | `Fable 3/engine/gamemain_filesys.cpp:367` |
 
 | `Win32CompletedRequestDeletingDtor` | `sub_5C1520` | `0x05C1520 – 0x05C154B` | `Fable 3/engine/gamemain_filesys.cpp:434` |
 
@@ -1760,7 +1778,9 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `CXMLWriteStreamDtor` | not stated — likely `sub_17DB830` | `0x17DB830` (start only) | `Fable 3/engine/gamemain.h:267` |
 
-| `ReopenXmlFileBlock` | `sub_17DBD50` | `0x17DBD50 – 0x17DBD9C` | `Fable 3/engine/gamemain.cpp:22020` |
+| `ReopenXmlFileBlock` | `sub_17DBD50` | `0x17DBD50 – 0x17DBD9C` | `Fable 3/engine/gamemain_filesys.cpp:12234` |
+
+| `XmlParseEntryBlock` | `sub_17E69D0` | `0x17E69D0 – 0x17E6A42` | `Fable 3/engine/gamemain_xml.cpp:358` |
 
 | `CLegacyMemoryFileSlot8Stub` | not stated — likely `sub_17FD6F0` | `0x17FD6F0 – 0x17FD6F3` | `Fable 3/engine/gamemain.cpp:6683` |
 
@@ -1947,6 +1967,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `HeapStressTest` | not stated — likely `sub_18986E0` | `0x18986E0 – 0x189888C` | `Fable 3/engine/gamethread.cpp:1842` |
 | `CompositeRequestGetByteTotal` | `sub_18A1F10` | `0x18A1F10 – 0x18A1F14` | `Fable 3/engine/gamemain_filesys.cpp:370` |
 
+
 | `CompositeRequestCtor` | `sub_18A2610` | `0x18A2610 – 0x18A2679` | `Fable 3/engine/gamemain_filesys.cpp:493` |
 
 | `CompositeRequestAppendRequest` | `sub_18A26C0` | `0x18A26C0 – 0x18A2788` | `Fable 3/engine/gamemain_filesys.cpp:529` |
@@ -1969,9 +1990,27 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `Win32FileCreateScatterRequest` | `Win32FileCreateScatterRequest` (renamed from `sub_18A3BA0`) | `0x18A3BA0 – 0x18A3D22` | `Fable 3/engine/gamemain_filesys.cpp:1416` |
 
-| `Win32ScatterRequestCtor` | `Win32ScatterRequestCtor` (renamed from `sub_189C2F0`; [remaining stub] in code) | `0x189C2F0 – 0x189C638` | `Fable 3/engine/gamemain_filesys.cpp:1370` |
+| `Win32ScatterRequestCtor` | `Win32ScatterRequestCtor` (renamed from `sub_189C2F0`; implemented) | `0x189C2F0 – 0x189C638` | `Fable 3/engine/gamemain_filesys.cpp:2095` |
 
-| `BasicScatterRequestCtor` | `BasicScatterRequestCtor` (renamed from `sub_18A18F0`; [remaining stub] in code) | `0x18A18F0 – 0x18A1A6D` | `Fable 3/engine/gamemain_filesys.cpp:1387` |
+| `ScatterPageListReserve` | `ScatterPageListReserve` (renamed from `sub_1_5C4E80`; modelled inline, not a 1:1 transcription) | `0x5C4E90 – 0x5C4F3B` | `Fable 3/engine/gamemain_filesys.cpp:1992` |
+
+| `ScatterPageListPushBack` | `ScatterPageListPushBack` (renamed from `sub_1_5C4F60`; modelled inline, not a 1:1 transcription) | `0x5C4F70 – 0x5C4FD8` | `Fable 3/engine/gamemain_filesys.cpp:2023` |
+
+| `BasicScatterRequestCtor` | `BasicScatterRequestCtor` (renamed from `sub_18A18F0`; implemented) | `0x18A18F0 – 0x18A1A6D` | `Fable 3/engine/gamemain_filesys.cpp:2441` |
+
+| `BasicScatterRequestDeletingDtor` | `BasicScatterRequestDeletingDtor` (renamed from `sub_1_5C2CF0`; implemented, inlines the sub_18A18A0 teardown) | `0x5C2D00 – 0x5C2D23` | `Fable 3/engine/gamemain_filesys.cpp:2508` |
+
+| `SubRequestListReserve` | `SubRequestListReserve` (renamed from `sub_1_5C2DC0`; modelled inline, not a 1:1 transcription) | `0x5C2DD0 – 0x5C2E87` | `Fable 3/engine/gamemain_filesys.cpp:2258` |
+
+| `SubRequestListPushBack` | `SubRequestListPushBack` (renamed from `sub_1_5C2EC0`; modelled inline, not a 1:1 transcription) | `0x5C2ED0 – 0x5C2F3E` | `Fable 3/engine/gamemain_filesys.cpp:2314` |
+
+| `SubRequestListClear` | `SubRequestListClear` (renamed from `sub_1_5C31F0`; modelled inline, not a 1:1 transcription) | `0x5C3200 – 0x5C3257` | `Fable 3/engine/gamemain_filesys.cpp:2389` |
+
+| `Win32AsyncReadRequestCtor` | `Win32AsyncReadRequestCtor` (renamed from `sub_189C0B0`) | `0x189C0B0 – 0x189C2E2` | `Fable 3/engine/gamemain_filesys.cpp:1782` |
+
+| `Win32RequestSetRange` | `Win32RequestSetRange` (renamed from `sub_189BD00`) | `0x189BD00 – 0x189C046` | `Fable 3/engine/gamemain_filesys.cpp:1595` |
+
+| `Win32RequestDeletingDtor` | `Win32RequestDeletingDtor` (renamed from `sub_5C4CB0`; [BYTE-IDENTICAL] 3-byte naked asm) | `0x5C4CB0 – 0x5C4CB3` | `Fable 3/engine/gamemain_filesys.cpp:479` |
 
 
 | `Win32FileWrite` | `Win32FileWrite` (renamed from `sub_18A3D30`) | `0x18A3D30 – 0x18A3FA2` | `Fable 3/engine/gamemain.cpp:6648` |
@@ -1989,6 +2028,10 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `InitEngineTime` | not stated — likely `sub_18A89A0` | `0x18A89A0 – 0x18A8A2F` | `Fable 3/engine/worker.cpp:125` |
 
 | `MemoryFileReleaseStreamMember` | not stated — likely `sub_18A8C30` | `0x18A8C30 – 0x18A8C91` | `Fable 3/engine/gamemain.cpp:6727` |
+
+| `MemoryFileDtor` | `sub_18A8D60` | `0x18A8D70 – 0x18A8E08` | `Fable 3/engine/gamemain_filesys.cpp:697` |
+
+| `RequestUnsupported` (the twin body) | `sub_18A1F10` | `0x18A1F20 – 0x18A1F26` | `Fable 3/engine/gamemain_filesys.cpp:367` (the same `RequestUnsupported` function, wired into `g_CompositeRequestVtable[8]` too) |
 
 | `MemoryFileCtor` | `sub_18A92A0` | `0x18A92A0 – 0x18A932A` | `Fable 3/engine/gamemain.cpp:5787` |
 

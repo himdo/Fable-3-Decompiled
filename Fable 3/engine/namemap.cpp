@@ -1186,3 +1186,1066 @@ void *NameMapTreeFindOrInsert(void *obj, unsigned int key)
 
     return node + 0x10;                       // the wide-string payload
 }
+
+// ============================================================
+//  NameMapTreeLowerBound  (sub_5AA380 - 0x5AA3FD)  -- the name-map
+//  tree hint search as a lower_bound (the MSVC debug
+//  std::map<u32, wstring>::lower_bound; the 48-byte-node sibling of
+//  NameMapSmallLowerBound)
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  NameMapTreeHintSearch / __invalid_parameter_noinfo and the
+//  __security_cookie frame).
+//
+//  void *NameMapTreeLowerBound(void *obj, void *out, unsigned int key)
+//  -- __userpurge in the original (the tree in ESI, the out block and the
+//  key pointer on the stack), declared object-first per the project
+//  convention.
+//
+//  Runs the same NameMapTreeHintSearch descent NameMapTreeFindOrInsert
+//  uses (remembering every node whose key is >= `key` on the way down),
+//  validates the iterator tag against the tree's +0x00 head word
+//  (F3InvalidParam), then collapses the hint to the end iterator (the
+//  tree's +0x18 sentinel) when the hint is the sentinel or when `key`
+//  sorts strictly below the hint's key -- and writes the resulting
+//  {head, node} iterator into `out`, returning it.  A hit therefore
+//  comes back as the node itself; a miss comes back as the end iterator.
+//  Both the descent's `>=` and this last `key <` test are UNSIGNED
+//  (the original's `cmp [eax+0Ch], esi / jnb` and `cmp ecx, [eax+0Ch] /
+//  jb`) -- which matters for the status map, whose LHVFS_REQSTAT keys
+//  (0xA0000001 and up) are negative as signed ints.
+//  Sole caller Win32DeviceStatusNameFor (0x18C4040, engine/
+//  gamemain_filesys.cpp), which reads the +0x5C sentinel and the +0x44
+//  head word around it and formats the bare "%u" code when the lookup
+//  lands on the sentinel.
+// ============================================================
+void *NameMapTreeLowerBound(void *obj, void *out, unsigned int key)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    DWORD hintIt[2];
+
+    NameMapTreeHintSearch(obj, hintIt, key);
+    char *tag  = (char *)hintIt[0];
+    char *node = (char *)hintIt[1];
+
+    if (tag == 0 || tag != (char *)*(void **)m)
+        F3InvalidParam();
+
+    if (node == sent || key < *(DWORD *)(node + 0x0C))
+        node = sent;                           // the end iterator
+
+    ((DWORD *)out)[0] = (DWORD)*(void **)m;    // the head tag word
+    ((DWORD *)out)[1] = (DWORD)node;
+    return out;
+}
+
+// ============================================================
+//  The error-handler small name map -- the 24-byte-node red-black
+//  tree the LHVFS::CWin32Device keeps at object +0x24 (the per-level
+//  error-handler map Win32DeviceReportHandler looks the handler up in).
+//  It is the small sibling of the 48-byte bank name table above: the
+//  same MSVC debug _Rb_tree erase / rotate / iterator / free-subtree
+//  algorithm, with the node layout shifted and -- unlike the bank table
+//  -- no in-tree wide-string payload to destroy on free.
+//
+//  Small-node layout (24 bytes):
+//    +0x00  left    (void *)
+//    +0x04  parent  (void *)
+//    +0x08  right   (void *)
+//    +0x14  colour  (BYTE: 0 = red, 1 = black)
+//    +0x15  sentinel flag (BYTE: nonzero marks the head / sentinel node)
+//
+//  Small tree-object layout (0x20 bytes, as the 48-byte one):
+//    +0x00  head     (a node pointer, carried into the out-iterator)
+//    +0x18  sentinel (the RB head: left = leftmost, parent = root,
+//                    right = rightmost, sentinel flag +0x15 set)
+//    +0x1C  count    (node count)
+//
+//  The +0x24 map carries the three default per-level handlers now
+//  (CreateWin32DeviceSingleton 0x18C41B0 installs levels 0 / 2 / 1 through
+//  NameMapSmallFindOrInsert, and Win32DeviceReportHandler 0x18C4460 -- the
+//  device vt[6] -- looks them up through NameMapSmallLowerBound).
+//  NameMapClearHandlerTree still erases the whole range at once
+//  (start = the sentinel's leftmost, end = the sentinel), so
+//  NameMapSmallEraseRange keeps its whole-range fast path there (its sole
+//  callers are NameMapClearHandlerTree 0x5AA080 and its twin at 0x5AA880,
+//  both reached through the device deleting dtor) and the node-by-node
+//  generic path (NameMapSmallEraseNode) stays unreachable.
+// ============================================================
+
+// sub_1_5AC060 (0x5AC060 - 0x5AC0BC) -- the small _Rb_tree left rotation
+// (thiscall + `retn 4`; the node pointer X on the stack).  The small
+// sibling of NameMapRotateLeft: identical, but the sentinel-flag byte sits
+// at +0x15.  [NOT byte-identical] placement-dependent (no E8 calls, but the
+// body cannot be placed at the original range).
+static void NameMapSmallRotateLeft(void *obj, void *x)
+{
+    char *m = (char *)obj;
+    char *sent = (char *)*(void **)(m + 0x18);  // sentinel head node
+    char *X = (char *)x;
+    char *Y = (char *)*(void **)(X + 8);
+    char *YL = (char *)*(void **)Y;
+    *(void **)(X + 8) = YL;
+    if (*(BYTE *)(YL + 0x15) == 0)              // YL is a real node
+        *(void **)(YL + 4) = X;
+    char *Xp = (char *)*(void **)(X + 4);
+    *(void **)(Y + 4) = Xp;
+    if (X == *(void **)(sent + 4)) {            // X was the root
+        *(void **)(sent + 4) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+        return;
+    }
+    if (X == *(void **)Xp) {                    // X was a left child
+        *(void **)Xp = Y;
+    } else {
+        *(void **)(Xp + 8) = Y;
+    }
+    *(void **)Y = X;
+    *(void **)(X + 4) = Y;
+}
+
+// sub_1_5AC0C0 (0x5AC0C0 - 0x5AC120) -- the small _Rb_tree right rotation
+// (thiscall + `retn 4`).  The small sibling of NameMapRotateRight.  [NOT
+// byte-identical] placement-dependent.
+static void NameMapSmallRotateRight(void *obj, void *x)
+{
+    char *m = (char *)obj;
+    char *sent = (char *)*(void **)(m + 0x18);  // sentinel head node
+    char *X = (char *)x;
+    char *Y = (char *)*(void **)X;
+    char *YR = (char *)*(void **)(Y + 8);
+    *(void **)X = YR;
+    if (*(BYTE *)(YR + 0x15) == 0)              // YR is a real node
+        *(void **)(YR + 4) = X;
+    char *Xp = (char *)*(void **)(X + 4);
+    *(void **)(Y + 4) = Xp;
+    if (X == *(void **)(sent + 4)) {            // X was the root
+        *(void **)(sent + 4) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+        return;
+    }
+    if (X == *(void **)Xp) {                    // X was a left child
+        *(void **)Xp = Y;
+    } else {
+        *(void **)(Xp + 8) = Y;
+    }
+    *(void **)(Y + 8) = X;
+    *(void **)(X + 4) = Y;
+}
+
+// sub_1_5ACA50 (0x5ACA50 - 0x5ACA7C) -- the small sentinel-aware rightmost
+// descent (the node pointer in EAX).  The small sibling of
+// NameMapRightmost.  [NOT byte-identical] placement-dependent.
+static void *NameMapSmallRightmost(void *node)
+{
+    char *cur = (char *)node;
+    for (;;)
+    {
+        char *right = (char *)*(void **)(cur + 8);
+        if (*(BYTE *)(right + 0x15) != 0)       // sentinel
+            break;
+        cur = right;
+    }
+    return cur;
+}
+
+// sub_1_5AC960 (0x5AC960 - 0x5AC9D1) -- the small MSVC debug _Rb_tree
+// in-order successor for a `{tag, node}` iterator (the iterator pointer in
+// ESI).  The small sibling of NameMapIterNext: advances the node word (+4)
+// to the in-order successor (the leftmost of the right subtree, or the walk
+// up while the node is its ancestor's right child).  [NOT byte-identical]
+// placement-dependent + the E8 call to __invalid_parameter_noinfo.
+static void NameMapSmallIterNext(void *iter)
+{
+    char *it = (char *)iter;
+    if (*(void **)it == 0)
+        F3InvalidParam();
+    char *np = it + 4;
+    char *node = (char *)*(void **)np;
+    if (*(BYTE *)(node + 0x15) != 0)            // sentinel
+    {
+        F3InvalidParam();
+        return;
+    }
+    char *right = (char *)*(void **)(node + 8);
+    if (*(BYTE *)(right + 0x15) != 0) {         // no right subtree: walk up
+        char *anc = (char *)*(void **)(node + 4);
+        for (; *(BYTE *)(anc + 0x15) == 0; anc = (char *)*(void **)(anc + 4))
+        {
+            if (*(void **)np != *(void **)(anc + 8))
+                break;
+            *(void **)np = anc;
+        }
+        *(void **)np = anc;
+    } else {                                     // leftmost of the right subtree
+        char *cur = right;
+        for (;;)
+        {
+            char *left = (char *)*(void **)cur;
+            if (*(BYTE *)(left + 0x15) != 0)
+                break;
+            cur = left;
+        }
+        *(void **)np = cur;
+    }
+}
+
+// sub_1_5ACA10 (0x5ACA10 - 0x5ACA5B) -- the small recursive free-subtree
+// (one stack arg: the root node).  The small sibling of NameMapFreeSubtree
+// -- the same walk (recurse the right child, descend the left child, free
+// each non-sentinel node) but there is no in-tree payload to destroy, so
+// each node is freed straight through the heap.  [NOT byte-identical]
+// placement-dependent + the E8 calls to itself, LHFree and the heap slot.
+static void NameMapSmallFreeSubtree(void *node)
+{
+    char *cur = (char *)node;
+    char *n = (char *)node;
+    while (*(BYTE *)(n + 0x15) == 0)            // n is a real node
+    {
+        NameMapSmallFreeSubtree(*(void **)(n + 8));   // right subtree (recursive)
+        n = (char *)*(void **)n;                       // descend the left child
+        LHFree(cur);                                   // free the old node
+        cur = n;
+    }
+}
+
+// sub_1_5ABCC0 (0x5ABCC0 - 0x5AC022) -- the small MSVC debug _Rb_tree
+// single-node erase (thiscall + `retn 0xC` = 3 stack args).  The small
+// sibling of NameMapEraseNode: the same splice / successor / rebalance, but
+// the colour / sentinel-flag bytes sit at +0x14 / +0x15, the leftmost
+// descent is inlined, the rightmost goes through NameMapSmallRightmost, and
+// the freed node carries no payload.  [NOT byte-identical] placement-dependent.
+static void *NameMapSmallEraseNode(void *obj, void *out, void *tag, void *node)
+{
+    char *m    = (char *)obj;
+    char *sent = (char *)*(void **)(m + 0x18);  // sentinel head node
+
+    if (*(BYTE *)((char *)node + 0x15) != 0)
+        NameMapThrowOutOfRange();               // throws; does not return
+
+    char *N = (char *)node;                     // the original node
+
+    // Advance the {tag, node} iterator to its in-order successor.
+    {
+        void *it[2];
+        it[0] = tag;
+        it[1] = node;
+        NameMapSmallIterNext(it);
+        node = it[1];                           // node <- successor
+    }
+
+    char *eax = 0, *ecx = 0, *edx = 0, *esi = 0, *edi = 0;
+    unsigned char dl = 0;
+
+    ecx = (char *)*(void **)N;                  // N->left
+    if (*(BYTE *)(ecx + 0x15) != 0) {           // N->left is the sentinel
+        edi = (char *)*(void **)(N + 8);        // edi = N->right
+        goto splice;
+    }
+    edx = (char *)*(void **)(N + 8);            // N->right
+    if (*(BYTE *)(edx + 0x15) != 0) {           // N->right is the sentinel
+        edi = ecx;                              // edi = N->left
+        goto splice;
+    }
+    eax = (char *)node;                         // S (the advanced node)
+    edi = (char *)*(void **)(eax + 8);          // edi = S->right
+    if (eax == N)                               // degenerate: S == N
+        goto splice;
+    goto relink_s;
+
+splice:
+    esi = (char *)*(void **)(N + 4);            // esi = N->parent
+    if (*(BYTE *)(edi + 0x15) == 0)             // splicing in a real child
+        *(void **)(edi + 4) = esi;
+    if (*(void **)(sent + 4) == N)
+        *(void **)(sent + 4) = edi;
+    else if (*(void **)(esi) == N)
+        *(void **)(esi) = edi;
+    else
+        *(void **)(esi + 8) = edi;
+    if (*(void **)(sent) == N) {
+        if (*(BYTE *)(edi + 0x15) != 0)
+            *(void **)(sent) = esi;
+        else {
+            char *cur = edi;                    // the inlined leftmost descent
+            for (;;)
+            {
+                char *left = (char *)*(void **)cur;
+                if (*(BYTE *)(left + 0x15) != 0)
+                    break;
+                cur = left;
+            }
+            *(void **)(sent) = cur;
+        }
+    }
+    if (*(void **)(sent + 8) == N) {
+        if (*(BYTE *)(edi + 0x15) != 0)
+            *(void **)(sent + 8) = esi;
+        else
+            *(void **)(sent + 8) = NameMapSmallRightmost(edi);
+    }
+    goto rebalance;
+
+relink_s:
+    *(void **)((char *)ecx + 4) = eax;          // (N->left)->parent = S
+    ecx = (char *)*(void **)N;
+    *(void **)eax = ecx;                        // S->left = N->left
+    if (eax != *(void **)(N + 8)) {             // S is not N->right
+        esi = (char *)*(void **)(eax + 4);      // esi = S->parent
+        if (*(BYTE *)(edi + 0x15) == 0)
+            *(void **)(edi + 4) = esi;          // (S->right)->parent
+        *(void **)(esi) = edi;                  // (S->parent)->left = S->right
+        *(void **)(eax + 8) = *(void **)(N + 8);
+        *(void **)((char *)*(void **)(N + 8) + 4) = eax;
+    } else {
+        esi = eax;                              // esi = S
+    }
+    {
+        char *Np = (char *)*(void **)(N + 4);   // N->parent
+        if (*(void **)(sent + 4) == N)
+            *(void **)(sent + 4) = eax;
+        else if (*(void **)(Np) == N)
+            *(void **)(Np) = eax;
+        else
+            *(void **)(Np + 8) = eax;
+        *(void **)(eax + 4) = Np;
+    }
+    {
+        unsigned char c = *(BYTE *)(N + 0x14);
+        *(BYTE *)(N + 0x14) = *(BYTE *)(eax + 0x14);
+        *(BYTE *)(eax + 0x14) = c;
+    }
+    goto rebalance;
+
+rebalance:
+    if (*(BYTE *)(N + 0x14) != 1)               // N was red: no fixup
+        goto free_node;
+    if (edi == *(void **)(sent + 4))            // splice point is the root
+        goto rebalance_done;
+    for (;;)
+    {
+        if (*(BYTE *)(edi + 0x14) != 1)         // splice point is red
+            goto rebalance_done;
+        eax = (char *)*(void **)esi;
+        if (edi != eax)                         // edi is the right child
+            goto edi_right;
+        eax = (char *)*(void **)(esi + 8);
+        if (*(BYTE *)(eax + 0x14) == 0) {       // sibling is red
+            *(BYTE *)(eax + 0x14) = 1;
+            *(BYTE *)(esi + 0x14) = 0;
+            NameMapSmallRotateLeft(obj, esi);
+            eax = (char *)*(void **)(esi + 8);
+        }
+        if (*(BYTE *)(eax + 0x15) != 0)         // sibling is the sentinel
+            goto next;
+        edx = (char *)*(void **)eax;            // sibling->left
+        if (*(BYTE *)(edx + 0x14) == 1) {       // left is black
+            edx = (char *)*(void **)(eax + 8);  // sibling->right
+            if (*(BYTE *)(edx + 0x14) != 1)     // right is red
+                goto final_left;
+            goto both_black;
+        }
+final_left:
+        dl = *(BYTE *)(esi + 0x14);
+        *(BYTE *)(eax + 0x14) = dl;
+        *(BYTE *)(esi + 0x14) = 1;
+        eax = (char *)*(void **)(eax + 8);
+        *(BYTE *)(eax + 0x14) = 1;
+        NameMapSmallRotateLeft(obj, esi);
+        goto rebalance_done;
+edi_right:
+        if (*(BYTE *)(eax + 0x14) == 0) {       // sibling is red
+            *(BYTE *)(eax + 0x14) = 1;
+            *(BYTE *)(esi + 0x14) = 0;
+            NameMapSmallRotateRight(obj, esi);
+            eax = (char *)*(void **)esi;
+        }
+        if (*(BYTE *)(eax + 0x15) != 0)         // sibling is the sentinel
+            goto next;
+        edx = (char *)*(void **)eax;
+        if (*(BYTE *)(edx + 0x14) == 1) {
+            edx = (char *)*(void **)eax;
+            if (*(BYTE *)(edx + 0x14) != 1)
+                goto final_right;
+            goto both_black;
+        }
+final_right:
+        edx = (char *)*(void **)eax;
+        if (*(BYTE *)(edx + 0x14) == 1) {
+            edx = (char *)*(void **)(eax + 8);
+            *(BYTE *)(edx + 0x14) = 1;
+            *(BYTE *)(eax + 0x14) = 0;
+            NameMapSmallRotateLeft(obj, eax);
+            eax = (char *)*(void **)esi;
+        }
+        dl = *(BYTE *)(esi + 0x14);
+        *(BYTE *)(eax + 0x14) = dl;
+        *(BYTE *)(esi + 0x14) = 1;
+        eax = (char *)*(void **)eax;
+        *(BYTE *)(eax + 0x14) = 1;
+        NameMapSmallRotateRight(obj, esi);
+        goto rebalance_done;
+both_black:
+        *(BYTE *)(eax + 0x14) = 0;
+next:
+        edi = esi;                              // walk up one level
+        esi = (char *)*(void **)(esi + 4);
+        if (edi == *(void **)(sent + 4))
+            goto rebalance_done;
+    }
+rebalance_done:
+    *(BYTE *)(edi + 0x14) = 1;
+free_node:
+    LHFree(N);                                  // the small node has no payload
+    {
+        unsigned int count = *(DWORD *)(m + 0x1C);
+        if (count > 0)
+            *(DWORD *)(m + 0x1C) = count - 1;
+    }
+    *(void **)((char *)out + 4) = node;
+    *(void **)(out) = *(void **)(m);
+    return out;
+}
+
+// sub_1_5AAFD0 (0x5AAFD0 - 0x5AB0AE) -- the small name-map range erase
+// (the MSVC debug std::map::erase(first, last) / _Erase range over the
+// +0x24 error-handler tree).  The small sibling of NameMapEraseRange
+// (0x5AB5F0): the same bound validation and whole-range fast path, but the
+// free goes through NameMapSmallFreeSubtree and the generic path through
+// NameMapSmallIterNext / NameMapSmallEraseNode.  The original is a
+// __userpurge (the tree in EAX); the rebuild takes it object-first.  [NOT
+// byte-identical] placement-dependent (the E8 calls to F3InvalidParam,
+// NameMapSmallFreeSubtree, NameMapSmallIterNext and NameMapSmallEraseNode).
+void *NameMapSmallEraseRange(void *obj, void *out, void *bound0, void *start,
+                             void *bound1, void *end)
+{
+    char *m        = (char *)obj;
+    char *sent     = (char *)*(void **)(m + 0x18);
+    void *head     = *(void **)(m);
+    char *leftmost = (char *)*(void **)sent;
+    DWORD v14[2];
+
+    if (bound0 == 0 || bound0 != head)
+        F3InvalidParam();
+    if (start != leftmost)
+        goto generic;
+    if (bound1 == 0 || bound1 != head)
+        F3InvalidParam();
+    if (end != sent)
+        goto generic;
+
+    // Fast path: erase the whole tree (free the root subtree).
+    NameMapSmallFreeSubtree(*(void **)(sent + 4));
+    *(void **)(sent + 4) = sent;
+    *(DWORD *)(m + 0x1C) = 0;
+    *(void **)sent = sent;
+    *(void **)(sent + 8) = sent;
+    *(void **)((char *)out + 4) = sent;
+    *(void **)(out) = head;
+    return out;
+
+generic:
+    for (;;) {
+        if (bound0 == 0 || bound0 != bound1)
+            F3InvalidParam();
+        if (start == end) {
+            *(void **)(out) = head;
+            *(void **)((char *)out + 4) = start;
+            return out;
+        }
+        void *oldStart = start;
+        {
+            void *it[2];
+            it[0] = bound0;
+            it[1] = start;
+            NameMapSmallIterNext(it);
+            start = it[1];
+        }
+        NameMapSmallEraseNode(obj, v14, bound0, oldStart);
+    }
+}
+
+// ============================================================
+//  NameMapClearStatusTree  (0x5AA320 - 0x5AA36F)  -- empty a 48-byte-node
+//  name-map tree object: the whole-range NameMapEraseRange (start = the
+//  sentinel's leftmost, end = the sentinel -- the fast path, which frees
+//  the root subtree and self-loops the sentinel), then the two block frees
+//  (the +0x18 sentinel node, then the +0x00 head block) with the +0x18 /
+//  +0x1C zero in between, exactly in the original's order.
+//
+//  The original is a __fastcall (ECX = the tree object); the rebuild takes
+//  it object-first.  [NOT byte-identical] placement-dependent (the E8 calls
+//  to NameMapEraseRange and the high-VA heap-table slot dword_4_2075AE4
+//  for the two LHFree dispatches).
+// ============================================================
+void NameMapClearStatusTree(void *obj)
+{
+    char *m        = (char *)obj;
+    void *head     = *(void **)(m);          // +0x00 the tree's head word
+    void *sentinel = *(void **)(m + 0x18);   // +0x18 the sentinel node
+    DWORD out[2];                            // the erased end iterator
+
+    NameMapEraseRange(m, out, head, *(void **)sentinel, head, sentinel);
+
+    LHFree(sentinel);
+    *(void **)(m + 0x18) = 0;
+    *(void **)(m + 0x1C) = 0;
+    LHFree(head);
+}
+
+// ============================================================
+//  NameMapClearHandlerTree  (0x5AA080 - 0x5AA0CB)  -- the 24-byte-node
+//  small sibling of NameMapClearStatusTree: the same whole-range
+//  NameMapSmallEraseRange + the sentinel / head-block frees + the +0x18 /
+//  +0x1C zero, over the payload-free small-map node (the colour at +0x14,
+//  the sentinel flag at +0x15).
+//
+//  The original is a __usercall with the tree in ESI (and no stack frame
+//  set-up beyond the erase range's own); the rebuild takes it object-first.
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapSmallEraseRange and the high-VA heap-table slot for the two
+//  LHFree dispatches).
+// ============================================================
+void NameMapClearHandlerTree(void *obj)
+{
+    char *m        = (char *)obj;
+    void *head     = *(void **)(m);          // +0x00 the tree's head word
+    void *sentinel = *(void **)(m + 0x18);   // +0x18 the sentinel node
+    DWORD out[2];                            // the erased end iterator
+
+    NameMapSmallEraseRange(m, out, head, *(void **)sentinel, head, sentinel);
+
+    LHFree(sentinel);
+    *(void **)(m + 0x18) = 0;
+    *(void **)(m + 0x1C) = 0;
+    LHFree(head);
+}
+// ============================================================
+//  NameMapSmallIterPrev  (0x5AC8F0 - 0x5AC969)  -- the small MSVC
+//  debug _Rb_tree in-order predecessor for a `{tag, node}` iterator
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo).
+//
+//  The small sibling of NameMapIterPrev (0x5AC7C0): the same walk with
+//  the sentinel flag at +0x15.  Moves the iterator's node word (+4)
+//  backwards: the rightmost node of the node's left subtree when that
+//  subtree exists, otherwise the ancestor chain top for which the node
+//  sits in a left subtree (climbing while the current node is its
+//  parent's left child); decrementing the sentinel (the end iterator)
+//  yields the tree's rightmost node.
+// ============================================================
+static void NameMapSmallIterPrev(void *iter)
+{
+    char *it = (char *)iter;
+    if (*(void **)it == 0)
+        F3InvalidParam();
+    char *node = (char *)*(void **)(it + 4);
+
+    if (*(BYTE *)(node + 0x15) != 0)                    // the sentinel: --end()
+    {
+        node = (char *)*(void **)(node + 8);            // the rightmost
+        *(void **)(it + 4) = node;
+        if (*(BYTE *)(node + 0x15) != 0)
+            F3InvalidParam();
+        return;
+    }
+
+    char *left = (char *)*(void **)node;
+    if (*(BYTE *)(left + 0x15) == 0)
+    {
+        char *cur = left;
+        for (;;)
+        {
+            char *right = (char *)*(void **)(cur + 8);
+            if (*(BYTE *)(right + 0x15) != 0)           // the rightmost
+                break;
+            cur = right;
+        }
+        *(void **)(it + 4) = cur;
+        return;
+    }
+
+    // The node is the leftmost: climb the ancestor chain.
+    char *anc = (char *)*(void **)(node + 4);
+    if (*(BYTE *)(anc + 0x15) == 0)
+    {
+        for (;;)
+        {
+            if (*(void **)(it + 4) != *(void **)anc)    // not a left child
+                break;
+            *(void **)(it + 4) = anc;
+            anc = (char *)*(void **)(anc + 4);
+            if (*(BYTE *)(anc + 0x15) != 0)             // the sentinel
+                break;
+        }
+    }
+    if (*(BYTE *)(*(char **)(it + 4) + 0x15) != 0)
+        F3InvalidParam();
+    *(void **)(it + 4) = anc;
+}
+
+// ============================================================
+//  NameMapSmallIterEqual  (0x5AADD0 - 0x5AADFC)  -- the small MSVC
+//  debug _Rb_tree iterator comparison
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo).
+//
+//  int NameMapSmallIterEqual(void *a, void *b)  -- the small sibling
+//  of NameMapIterEqual (0x5AAD40).  Both tags must be non-null and
+//  equal (`__invalid_parameter_noinfo` otherwise); the result is
+//  whether the two node words match.
+// ============================================================
+static int NameMapSmallIterEqual(void *a, void *b)
+{
+    if (*(void **)a == 0 || *(void **)a != *(void **)b)
+        F3InvalidParam();
+    return *(void **)((char *)a + 4) == *(void **)((char *)b + 4) ? 1 : 0;
+}
+
+// ============================================================
+//  NameMapSmallInsertNode  (0x5AB100 - 0x5AB3CA)  -- the small
+//  name-map node insert + red-black rebalance
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapSmallRotateLeft / NameMapSmallRotateRight / LHAlloc / the
+//  stdext::length_error throw chain + the __security_cookie prologue).
+//
+//  void *NameMapSmallInsertNode(void *obj, void *out, int leftHint,
+//                               void *parent, void *value)
+//  -- the original is a __usercall with `retn 0x10` (4 stack args, the
+//  insert parent threaded in EAX); declared parent-4th per the project
+//  convention (the same shape as NameMapInsertNode).  The small sibling
+//  of NameMapInsertNode (0x5AB750).
+//
+//  `value` is the {key, value} pair the node is built from: +0x00 the
+//  u32 key, +0x04 the payload word (the handler function pointer for the
+//  +0x24 error-handler map).  Refuses the insert with
+//  std::length_error("map/set<T> too long") once the count reaches
+//  0x1FFFFFFE; otherwise allocates the 24-byte node, constructs it red
+//  with the sentinel as both children and `parent` as its parent, bumps
+//  the count, links it -- as the root / leftmost / rightmost when the
+//  parent is the sentinel, else as the parent's left child when
+//  `leftHint` is nonzero or right child otherwise -- then runs the MSVC
+//  insert fixup (the all-red uncle recolor-and-climb, otherwise the near
+//  nephew rotated into line and the grandparent rotated, the root
+//  recoloured black).  Writes the {head, node} iterator into `out` and
+//  returns it.
+// ============================================================
+static void *NameMapSmallInsertNode(void *obj, void *out, int leftHint,
+                                    void *parent, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    char *par  = (char *)parent;
+
+    if (*(DWORD *)(m + 0x1C) >= 0x1FFFFFFEu)
+        throw std::length_error("map/set<T> too long");
+
+    char *node = (char *)LHAlloc(24);
+    if (node != 0)
+    {
+        *(void **)node          = sent;
+        *(void **)(node + 4)    = par;
+        *(void **)(node + 8)    = sent;
+        *(DWORD *)(node + 0x0C) = *(DWORD *)value;               // the key
+        *(DWORD *)(node + 0x10) = *(DWORD *)((char *)value + 4); // the value
+        *(BYTE *)(node + 0x14)  = 0;                             // red
+        *(BYTE *)(node + 0x15)  = 0;                             // a real node
+    }
+
+    *(DWORD *)(m + 0x1C) = *(DWORD *)(m + 0x1C) + 1;           // ++count
+
+    if (par == sent)
+    {
+        *(void **)(sent + 4) = node;                           // the new root
+        *(void **)sent       = node;                           // the new leftmost
+        *(void **)(sent + 8) = node;                           // the new rightmost
+    }
+    else if (leftHint != 0)
+    {
+        *(void **)par = node;                                  // parent->left
+        if (par == *(void **)sent)
+            *(void **)sent = node;                             // the new leftmost
+    }
+    else
+    {
+        *(void **)(par + 8) = node;                            // parent->right
+        if (par == *(void **)(sent + 8))
+            *(void **)(sent + 8) = node;                       // the new rightmost
+    }
+
+    // The MSVC red-black insert fixup.
+    char *X = node;
+    while (*(BYTE *)(*(char **)(X + 4) + 0x14) == 0)           // the parent is red
+    {
+        char *p  = *(char **)(X + 4);                          // the parent
+        char *gp = *(char **)(p + 4);                          // the grandparent
+        int isLeft = (*(void **)gp == p) ? 1 : 0;
+        char *uncle = isLeft ? *(char **)(gp + 8) : *(char **)gp;
+
+        if (*(BYTE *)(uncle + 0x14) == 0)                      // the uncle is red
+        {
+            *(BYTE *)(p     + 0x14) = 1;                       // the parent black
+            *(BYTE *)(uncle + 0x14) = 1;                       // black
+            *(BYTE *)(gp    + 0x14) = 0;                       // the grandparent red
+            X = gp;                                            // climb and repeat
+            continue;
+        }
+        if (isLeft)
+        {
+            if (X == *(void **)(p + 8))                        // an inner nephew
+            {
+                X = p;
+                NameMapSmallRotateLeft(obj, X);
+            }
+            p  = *(char **)(X + 4);
+            gp = *(char **)(p + 4);
+            *(BYTE *)(p  + 0x14) = 1;                          // the parent black
+            *(BYTE *)(gp + 0x14) = 0;                          // the grandparent red
+            NameMapSmallRotateRight(obj, gp);
+        }
+        else
+        {
+            if (X == *(void **)p)                              // an inner nephew
+            {
+                X = p;
+                NameMapSmallRotateRight(obj, X);
+            }
+            p  = *(char **)(X + 4);
+            gp = *(char **)(p + 4);
+            *(BYTE *)(p  + 0x14) = 1;
+            *(BYTE *)(gp + 0x14) = 0;
+            NameMapSmallRotateLeft(obj, gp);
+        }
+    }
+    *(BYTE *)(*(char **)(*(char **)(m + 0x18) + 4) + 0x14) = 1;    // the root is black
+
+    *(void **)((char *)out + 4) = node;
+    *(void **)(out) = *(void **)m;
+    return out;
+}// ============================================================
+//  NameMapSmallInsertKeyValue  (0x5AAEE0 - 0x5AAFCA)  -- the small
+//  name-map full find-or-insert (the MSVC debug map::insert(value))
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapSmallInsertNode / NameMapSmallIterPrev + the
+//  __security_cookie prologue).
+//
+//  void *NameMapSmallInsertKeyValue(void *obj, void *out, void *value)
+//  -- __userpurge + `retn 8` in the original (the out block in EDI, the
+//  tree and the {key, value} pair on the stack), declared object-first.
+//  The small sibling of NameMapInsertKeyValue (0x5AB4F0).
+//
+//  `out` is the 12-byte {iterator, inserted} pair.  Descends from the
+//  root while the current node is real, tracking the insert parent and
+//  the side the key belongs on; an empty tree leaves the sentinel as the
+//  parent.  A key sorting left of a parent that is the tree's leftmost
+//  links the new node as that parent's left child; otherwise the iterator
+//  steps back to the parent's predecessor and the insert is refused when
+//  that predecessor's key is already >= the key.  Every accepted insert
+//  goes through NameMapSmallInsertNode (inserted = 1).
+// ============================================================
+static void *NameMapSmallInsertKeyValue(void *obj, void *out, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    DWORD  *opIt = (DWORD *)out;
+    BYTE   *opIn = (BYTE *)((char *)out + 8);
+    char *hint = *(char **)(sent + 4);                     // the root
+    int key    = *(int *)value;
+    int leftHint = 1;
+
+    if (*(BYTE *)(hint + 0x15) == 0)                       // a non-empty tree
+    {
+        char *cur = hint;
+        for (;;)
+        {
+            hint = cur;
+            leftHint = (key < *(int *)(cur + 0x0C)) ? 1 : 0;
+            cur = *(char **)(leftHint ? cur : cur + 8);
+            if (*(BYTE *)(cur + 0x15) != 0)                // the sentinel: done
+                break;
+        }
+    }
+
+    {
+        char *tag = *(char **)m;
+        void *it[2];
+        it[0] = tag;
+        it[1] = hint;
+
+        if (leftHint != 0)                                 // key < hint->key
+        {
+            if (tag == 0)
+                F3InvalidParam();
+            if (hint == *(char **)sent)                    // the parent is the leftmost
+            {
+                NameMapSmallInsertNode(m, it, 1, hint, value);
+                opIt[0] = *(DWORD *)it;
+                opIt[1] = *(DWORD *)((char *)it + 4);
+                *opIn   = 1;
+                return out;
+            }
+            NameMapSmallIterPrev(it);                      // step back to the predecessor
+            if (*(int *)((char *)it[1] + 0x0C) >= key)
+            {
+                opIt[0] = *(DWORD *)it;
+                opIt[1] = *(DWORD *)((char *)it + 4);
+                *opIn   = 0;
+                return out;
+            }
+            NameMapSmallInsertNode(m, it, leftHint, hint, value);
+            opIt[0] = *(DWORD *)it;
+            opIt[1] = *(DWORD *)((char *)it + 4);
+            *opIn   = 1;
+            return out;
+        }
+
+        if (*(int *)(hint + 0x0C) >= key)                  // the parent already covers the key
+        {
+            opIt[0] = (DWORD)tag;
+            opIt[1] = (DWORD)hint;
+            *opIn   = 0;
+            return out;
+        }
+        NameMapSmallInsertNode(m, it, leftHint, hint, value);
+        opIt[0] = *(DWORD *)it;
+        opIt[1] = *(DWORD *)((char *)it + 4);
+        *opIn   = 1;
+        return out;
+    }
+}
+
+// ============================================================
+//  NameMapSmallInsertHinted  (0x5AA660 - 0x5AA828)  -- the small
+//  name-map hinted insert
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapSmallInsertNode / NameMapSmallInsertKeyValue /
+//  NameMapSmallIterNext / NameMapSmallIterPrev /
+//  NameMapSmallIterEqual + the __security_cookie prologue).
+//
+//  void *NameMapSmallInsertHinted(void *obj, void *out, void *tag,
+//                                 void *node, void *value)
+//  -- __stdcall + `retn 0x10` in the original (5 stack args), declared
+//  object-first.  The small sibling of NameMapInsertHinted (0x5AA950).
+//
+//  Same shape as NameMapInsertHinted: the empty tree links the node as
+//  the root, a leftmost hint whose key is smaller links it as the new
+//  leftmost, an end hint whose key is larger than the tree's rightmost
+//  links it as the new rightmost; an interior hint steps its iterator
+//  back / forward and links at the node itself only when the forward
+//  step reaches the end (the node is the maximum).  Everything else
+//  falls through to the full find-or-insert NameMapSmallInsertKeyValue,
+//  whose pair result is copied into `out` with the inserted flag
+//  dropped.  Every branch validates the iterator tag against the tree
+//  head first (F3InvalidParam on a null / foreign tag).
+// ============================================================
+static void *NameMapSmallInsertHinted(void *obj, void *out, void *tag,
+                                      void *node, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    DWORD  *opIt = (DWORD *)out;
+    char *np   = (char *)node;
+    int key    = *(int *)value;
+
+    if (*(DWORD *)(m + 0x1C) == 0)                         // an empty tree
+        return NameMapSmallInsertNode(m, out, 1, sent, value);
+
+    if (tag == 0 || tag != *(void **)m)
+        F3InvalidParam();
+
+    if (np == *(char **)sent)                              // the hint is the leftmost
+    {
+        if (key < *(int *)(np + 0x0C))
+            return NameMapSmallInsertNode(m, out, 1, np, value);
+        goto full_search;
+    }
+
+    if (tag == 0 || tag != *(void **)m)
+        F3InvalidParam();
+
+    if (np == sent)                                        // the hint is the end
+    {
+        char *rightmost = *(char **)(sent + 8);
+        if (*(int *)(rightmost + 0x0C) < key)
+            return NameMapSmallInsertNode(m, out, 0, rightmost, value);
+        goto full_search;
+    }
+
+    if (tag == 0 || tag != *(void **)m)
+        F3InvalidParam();
+
+    {
+        int nodeKey = *(int *)(np + 0x0C);
+        if (nodeKey > key)
+        {
+            void *it[2];
+            it[0] = tag;
+            it[1] = np;
+            NameMapSmallIterPrev(it);
+            if (*(int *)((char *)it[1] + 0x0C) >= key)
+                goto full_search;
+            // The predecessor's right child is free: link below it, otherwise
+            // link as the hint's own left child (the original's two arms at
+            // 0x5AA755 / 0x5AA757).
+            if (*(BYTE *)(*(char **)((char *)it[1] + 8) + 0x15) != 0)
+                return NameMapSmallInsertNode(m, out, 0, it[1], value);
+            return NameMapSmallInsertNode(m, out, 1, np, value);
+        }
+        if (nodeKey < key)
+        {
+            void *it[2];
+            void *endIt[2];
+            it[0]    = tag;
+            it[1]    = np;
+            endIt[0] = *(void **)m;
+            endIt[1] = sent;
+            NameMapSmallIterNext(it);
+            if (NameMapSmallIterEqual(it, endIt))          // the node is the maximum
+                goto link_at_node;
+            if (key >= *(int *)(np + 0x0C))
+                goto full_search;
+        }
+    }
+
+link_at_node:
+    // The hint's right child free: link below it as the right child, else as
+    // its left child (the original's arms at 0x5AA7CA / 0x5AA7CC).
+    if (*(BYTE *)(*(char **)(np + 8) + 0x15) != 0)
+        return NameMapSmallInsertNode(m, out, 0, np, value);
+    return NameMapSmallInsertNode(m, out, 1, np, value);
+
+full_search:
+    {
+        void *pair[3];
+        void *r = NameMapSmallInsertKeyValue(m, pair, value);
+        opIt[0] = *(DWORD *)r;
+        opIt[1] = *(DWORD *)((char *)r + 4);
+        return out;
+    }
+}// ============================================================
+//  NameMapSmallLowerBound  (0x5AA0E0 - 0x5AA16A)  -- the small name-map
+//  hint search (the MSVC debug _Rb_tree lower_bound)
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  __invalid_parameter_noinfo, and the body cannot be placed at the
+//  original address range).
+//
+//  void *NameMapSmallLowerBound(void *obj, void *out, unsigned int key)
+//  -- __userpurge + `retn 8` in the original (the tree in EDI, the out
+//  block and the key pointer on the stack), declared object-first.
+//
+//  Descends from the root (the sentinel's +0x04 parent) while the
+//  current node is real: when the node's key (+0x0C) is >= the search
+//  key it remembers the node and follows its left child, otherwise the
+//  right child.  The last remembered node is the hint; the search
+//  returns the end iterator (the sentinel) when the hint is the sentinel
+//  or when the key sorts strictly below it, and the hint otherwise.
+//  Writes the {head, node} iterator into `out` and returns it.
+// ============================================================
+void *NameMapSmallLowerBound(void *obj, void *out, unsigned int key)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    char *node = *(char **)(sent + 4);                     // the root
+    char *hint = sent;
+
+    if (*(BYTE *)(node + 0x15) == 0)                       // a non-empty tree
+    {
+        for (;;)
+        {
+            if ((int)key <= (int)*(DWORD *)(node + 0x0C))
+            {
+                hint = node;
+                node = *(char **)node;                     // the left child
+            }
+            else
+                node = *(char **)(node + 8);               // the right child
+            if (*(BYTE *)(node + 0x15) != 0)               // the sentinel: done
+                break;
+        }
+    }
+
+    char *tag = *(char **)m;
+    if (tag == 0)
+        F3InvalidParam();
+
+    if (hint == sent || (int)key < (int)*(DWORD *)(hint + 0x0C))
+        hint = sent;                                       // the end iterator
+
+    ((DWORD *)out)[0] = (DWORD)tag;
+    ((DWORD *)out)[1] = (DWORD)hint;
+    return out;
+}
+
+// ============================================================
+//  NameMapSmallFindOrInsert  (0x5A9FE0 - 0x5AA07E)  -- the small
+//  name-map find-or-insert (the MSVC debug map::operator[])
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapSmallInsertHinted / __invalid_parameter_noinfo).
+//
+//  void *NameMapSmallFindOrInsert(void *obj, unsigned int key)
+//  -- __usercall + `retn 0` in the original (the tree in EDI, the key
+//  pointer in EDX), declared object-first with the key by value.
+//
+//  Hint-searches the insert parent (the same descent as
+//  NameMapSmallLowerBound), validates the tag against the tree's +0x00
+//  head word (F3InvalidParam), and when the parent is the sentinel or
+//  the key sorts below it default-constructs the {key, 0} pair and
+//  inserts it through NameMapSmallInsertHinted, adopting the returned
+//  {head, node} iterator.  Returns the payload word of the node for
+//  `key` (node + 0x10) -- the error-handler function pointer for the
+//  LHVFS::CWin32Device +0x24 per-level handler map.
+// ============================================================
+void *NameMapSmallFindOrInsert(void *obj, unsigned int key)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    char *node = *(char **)(sent + 4);                     // the root
+    char *hint = sent;
+
+    if (*(BYTE *)(node + 0x15) == 0)                       // a non-empty tree
+    {
+        for (;;)
+        {
+            if ((int)key <= (int)*(DWORD *)(node + 0x0C))
+            {
+                hint = node;
+                node = *(char **)node;                     // the left child
+            }
+            else
+                node = *(char **)(node + 8);               // the right child
+            if (*(BYTE *)(node + 0x15) != 0)               // the sentinel: done
+                break;
+        }
+    }
+
+    char *tag = *(char **)m;
+    if (tag == 0)
+        F3InvalidParam();
+
+    if (hint != sent && (int)key >= (int)*(DWORD *)(hint + 0x0C))
+    {
+        node = hint;                      // the hint already covers the key: no insert
+    }
+    else
+    {
+        DWORD pair[2];
+        DWORD outIt[2];
+        pair[0] = key;
+        pair[1] = 0;                                       // the null handler
+        NameMapSmallInsertHinted(m, outIt, tag, hint, pair);
+        tag  = (char *)outIt[0];
+        node = (char *)outIt[1];
+    }
+
+    if (tag == 0)
+        F3InvalidParam();
+    else
+        tag = *(char **)tag;                               // the head block stores the tree
+
+    if (node == *(char **)(tag + 0x18))                    // the sentinel
+        F3InvalidParam();
+
+    return node + 0x10;                                    // the payload word
+}

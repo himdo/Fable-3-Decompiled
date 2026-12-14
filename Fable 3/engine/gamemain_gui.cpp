@@ -7340,7 +7340,7 @@ static void *PauseTextCacheAcquire(int mgr, void **out, int *key)
 //  userpurge in the original (the block in ESI, src + len on the stack).
 //  [NOT byte-identical] placement-dependent (the relative calls to LHAlloc /
 //  memcpy_s / memset and the high-VA heap table at 0x2075AE4).
-static void SharedBufferAssignWideCopy(F3SharedBuffer *blk, const void *src, unsigned int len)
+void SharedBufferAssignWideCopy(F3SharedBuffer *blk, const void *src, unsigned int len)
 {
     unsigned int aligned = (2u * len + 5u) & 0xFFFFFFFCu;
 
@@ -9396,7 +9396,7 @@ char *BuildReloadedObject(char *buffer, void *entry, unsigned int bitscanValue,
 //  original is thiscall (this = the 32-byte block in ECX); declared
 //  object-first here.  [NOT byte-identical] placement-dependent (the
 //  LHAlloc call).
-static DWORD *SelfRefBlockInit(DWORD *block)
+DWORD *SelfRefBlockInit(DWORD *block)   // non-static: shared with BankFsStreamExpand (gamemain_filesys.cpp)
 {
     DWORD *out = (DWORD *)LHAlloc(24);
     if (out != 0)
@@ -10508,7 +10508,7 @@ static DWORD *VecCursorRange(DWORD *pairIn, DWORD *out, int count)
 //  declared object-first; returns the out.  [NOT byte-identical]
 //  placement-dependent (the E8 invalid-parameter / _memmove_s calls + the
 //  stack realignment prologue).  IDA: sub_473510 -> VecFrontCompact.
-static DWORD *VecFrontCompact(DWORD *vec, DWORD *out, int a3, int mid, int a5, char *Source)
+DWORD *VecFrontCompact(DWORD *vec, DWORD *out, int a3, int mid, int a5, char *Source)   // non-static: shared with the BankFileSystemClone leaf family (gamemain_filesys.cpp)
 {
     (void)a3;
     (void)a5;
@@ -10637,7 +10637,7 @@ static DWORD *VecPushBack(DWORD *vec, int *val)
 //  arg_0, the vector block as arg_4).  [NOT byte-identical] placement-
 //  dependent (the E8 calls + the __security_cookie prologue).  IDA:
 //  sub_72BD10 -> SubNodePayloadSync.
-static int SubNodePayloadSync(DWORD *object, DWORD *vec)
+int SubNodePayloadSync(DWORD *object, DWORD *vec)   // non-static: shared with the BankFileSystemClone leaf family (gamemain_filesys.cpp)
 {
     //  the vector reset (the fill re-bound to the start -- the original's
     //  duplicated start/end guards fall through)
@@ -13319,8 +13319,8 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  wide-outblock record over the caller's 64-byte out block.  The bank
 //  lookup (sub_1806060, implemented in engine/gamemain_filesys.cpp) is itself
 //  real and its BankFileSystemOpen chain (sub_1805950 + its ~12 leaf helpers)
-//  is implemented (only the 1,655 B CBankFileSystem clone ctor sub_1804D40
-//  stays a [STUB]); the record-array append (RecordArrayAppend, sub_56FB30)
+//  and the 1,655 B CBankFileSystem clone ctor sub_1804D40 (with the clone's
+//  leaf family) are implemented; the record-array append (RecordArrayAppend, sub_56FB30)
 //  is implemented for the happy path (the overflow growth chain stays
 //  [remaining stub]).  In this build the archive slot is null and the
 //  bank handle is 0, so the whole slot-10 dispatch block is dormant (identical

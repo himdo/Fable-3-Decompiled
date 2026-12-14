@@ -1069,6 +1069,13 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   cdb_session60.log`, BUILD OK).  The vt[4] dispatch now succeeds: the crash
   moved downstream to `BankFileSystemOpen+0x94` (crash #19), proving
   `LookupBnk+0x6f` reached the bank open chain with the device as entry.
+- **Follow-up (sub_5ACCC0 implemented):** the vt[4] slot is no longer a stub.
+  `Win32DeviceHandlerDetach` now delegates to `ReqBucketMergeAll` (0x5ACCC0)
+  and the whole 0x5ACCC0 - 0x5ADD40 request-bucket list cluster is ported into
+  `engine/gamemain_filesys.cpp` (`ReqListMerge` 0x5ADB90, `ReqListSplice`
+  0x5AD380, `ReqBucketInit` 0x5AD220, `ReqBucketCountAdd` 0x5AD750), so the
+  crash-#18 note's "unimplemented with its helpers" caveat is history.  See the
+  `Win32DeviceHandlerDetach` row of `README.md`'s byte-identity table.
 
 ## Crash #19 -- BankEntrySize dispatches the device's NULL vt[7] slot (2026-12-10)
 - **Symptom:** `0xC0000005: Attempt to execute non-executable address
@@ -1720,6 +1727,14 @@ and post-#16 worker-thread faults only showed up on long idle passes.
 - **Fix:** `engine/gamemain_vfs.cpp` -- slot 7 now routes through a new
   `F3VfsStub1` (the object-first 1-parameter stub, `retn 4`), matching the
   one-push stdcall vt[7] dispatch convention `BankEntrySize` and the guard use.
+- **Follow-up:** sub_18A9870 is implemented (`VirtualFileSystemClearOutSlot`,
+  `engine/gamemain_vfs.cpp`) and owns slot 7 for real.  It is the original's
+  13-byte body -- thiscall over ECX, two stack arguments, `retn 8`, storing 0
+  into the first stack argument and returning it -- byte-identical to
+  `Win32FileSystemClearOutSlot` (0x18AAB50) and sub_180A040.  Under the
+  one-push dispatch the object itself plays the out slot the original zeroes,
+  so the guard's frame reads stay balanced and the `*out = 0` store still
+  completes; `F3VfsStub1` is gone.
 - **Verification:** the `BankFileSystemOpen+0x9d` fault is gone; entry
   breakpoints on the `MountAnimsBank` / `SpeechBankMountCallback` paths show
   `BankFileSystemOpen` entered with a valid out slot (EDX) and the VFS as the

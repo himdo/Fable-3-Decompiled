@@ -373,6 +373,12 @@ extern DWORD *InitXmlFileBlock(DWORD *block);
 
 extern void CloseXmlFileBlock(DWORD *block);
 
+// sub_17E69D0 -- parse an XML entry (the VFS file entry handed over by
+// ReopenXmlFileBlock) into the freshly allocated 8-byte file block through the
+// LHXML CXMLDocumentParser: returns 1 when the parse produced a tree to splice
+// into the block, 0 otherwise (defined in gamemain_xml.cpp).
+extern char XmlParseEntryBlock(void *block, void *entry, DWORD flags);
+
 extern void CXMLReadStreamCtor(F3XmlStream *obj);
 
 extern char OpenXmlFile(F3XmlStream *obj, const char *fileName);
@@ -432,8 +438,8 @@ extern void *VfsEntryLoad(void *collection, void **out, int a2, F3WString *path)
 //  LookupBnk (sub_1806060, engine/gamemain_filesys.cpp) -- the bank lookup:
 //  opens `nameBuf` through the query object's vt[4] (the file-system open,
 //  thiscall + retn 0Ch), drives the bank open chain (BankFileSystemOpen /
-//  sub_1805950, implemented -- only its CBankFileSystem clone ctor sub_1804D40
-//  stays a [STUB]) over the entry it yields with the empty
+//  sub_1805950, with its CBankFileSystem clone ctor sub_1804D40 and the
+//  clone's leaf family, all implemented) over the entry it yields with the empty
 //  wide string as the key, releases the entry and returns the OUT SLOT (the
 //  callers read the handle back through it).  Defined in
 //  engine/gamemain_filesys.cpp.
@@ -449,6 +455,60 @@ extern F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffe
 
 extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src, unsigned int offset, unsigned int count);
 
+// SharedBufferAssignWideCopy (sub_1_404C30, 0x404C40 - 0x404CBD, defined in
+// engine/gamemain_gui.cpp) -- the wide counted-buffer assign that COPIES src:
+// free the old payload, allocate (2*len + 5) & ~3 bytes, retarget the capacity
+// / length fields, copy 2*len bytes, null-terminate at code unit len and zero
+// the tail padding.  (Distinct from common.h's SharedBufferAssignWide at
+// 0x404CC0, which only space-fills.)  userpurge in the original (the block in
+// ESI, src + len on the stack); declared as a plain three-arg free function per
+// the project convention.  Exported cross-file for the wide shared-slot format
+// logger FormatSharedSlotWide (sub_19FFEC0, engine/gamemain_filesys.cpp).
+extern void SharedBufferAssignWideCopy(F3SharedBuffer *blk, const void *src,
+                                       unsigned int len);
+
+// FormatSharedSlotWide (sub_19FFEC0, 0x19FFED0 - 0x1A00010, defined in
+// engine/gamemain_filesys.cpp) -- the wide varargs formatter of the WIDE
+// (WCHAR) shared-slot family: vswprintf_s the (fmt, ...) pair into a wide
+// buffer and, when the result fits, replace `*slot` with a fresh 16-byte
+// counted buffer holding a copy of it (the old block released first through
+// its +0x0C refcount).  `slot` is the InitSharedSlotWide /
+// ReleaseSharedSlotWide family slot; the original is cdecl varargs returning
+// the temporary buffer it frees at the end (0 on the stack-buffer path).
+// Callers: FrontendLogError (0x61A840) and Win32DeviceStatusNameFor
+// (0x18C4040), both in engine/gamemain_filesys.cpp.
+extern F3SharedBuffer **FormatSharedSlotWide(F3SharedBuffer **slot,
+                                             const wchar_t *fmt, ...);
+
+// GetWin32DeviceSlot (0x18C4270 - 0x18C42BA, defined in
+// engine/gamemain_filesys.cpp) -- the process-wide LHVFS::CWin32Device
+// singleton accessor: on first use set the 0x212C1AC flag bit, run
+// CreateWin32DeviceSingleton and register ReleaseWin32DeviceSingleton with
+// atexit; then store the global object into the caller's out slot, take a
+// reference on it through its vt[1] (AddRef) and return the out slot (every
+// caller reads the object back with `*GetWin32DeviceSlot(&s)`).
+extern void **GetWin32DeviceSlot(void **out);
+
+// Win32DeviceStatusNameFor (sub_18C4030, 0x18C4040 - 0x18C4129, defined in
+// engine/gamemain_filesys.cpp) -- the LHVFS::CWin32Device LHVFS_REQSTAT
+// status-name resolver: look `code` up in the device's +0x44 status-name map
+// and write its display name into the caller's `out` wide record, formatting
+// the bare "%u" code when the map has no entry.  The original is thiscall +
+// `retn 8` (the device in ECX, the out record and the code on the stack);
+// declared object-first per the project convention.  Returns `out`; every path
+// leaves the record initialised through +0x18.
+extern void *Win32DeviceStatusNameFor(void *obj, F3WString *out,
+                                      unsigned int code);
+
+// FrontendLogError (sub_61A840, 0x61A840 - 0x61A8F8, defined in
+// engine/gamemain_filesys.cpp) -- the level-0 front-end error handler
+// InitFrontendData installs on the CWin32Device (0x61B12C): GetLastError, the
+// device's LHVFS_REQSTAT display name for that code, then the "%s (%u) #%08x"
+// wide log message through FormatSharedSlotWide.  cdecl with the path hash in
+// the single stack argument (the Win32DeviceReportHandler vt[6] dispatch calls
+// every installed handler as `int f(int)`); returns 0.
+extern int FrontendLogError(int hash);
+
 // VirtualFileSystemAddArchive (sub_18AA190, engine/gamemain_vfs.cpp) --
 // LHVFS::CVirtualFileSystem's vtable slot 10 (offset 0x28), the archive
 // registration: append the archive handle under `name` (flags) to the
@@ -460,6 +520,26 @@ extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src, uns
 extern long VirtualFileSystemAddArchive(void *self, void *archive,
                                         F3WString *name, int flags,
                                         int reindex);
+
+// VirtualFileSystemRemoveArchive (sub_18A99A0, engine/gamemain_vfs.cpp) --
+// LHVFS::CVirtualFileSystem's vtable slot 11 (offset 0x2C), the archive
+// un-registration: erase the archive handle's entry from the object's
+// +0x20 archive vector (shift-down + tail destroy) and clear the +0x50
+// "node map built" byte so the next resolve / file-list dispatch rebuilds
+// the name index.  Returns 0x80004005 when the archive is not registered;
+// 0 after erasing it.  The original is a thiscall + `retn 4`; declared
+// object-first per the project convention.
+extern long VirtualFileSystemRemoveArchive(void *self, void *archive);
+
+//  FileManifestCtor / RecordVectorReserve / FileManifestPushRecord (defined in
+//  engine/gamemain_filesys.cpp) -- the 32-byte CFileManifest helpers: the
+//  constructor over the caller's LHAlloc(32) block (sub_5AF390), the record
+//  vector's reserve (sub_5AF760) and the record vector's push_back over the
+//  manifest owner block (manifest + 8, sub_5AF900).  Made non-static for
+//  VirtualFileSystemGetFileList (sub_18AA4C0) in engine/gamemain_vfs.cpp.
+extern void *FileManifestCtor(void *obj);
+extern void *RecordVectorReserve(void *owner, unsigned int count);
+extern void *FileManifestPushRecord(void *owner, F3WString *record);
 
 //  BuildReloadedObject (sub_18A65B0, defined in engine/gamemain_gui.cpp) --
 //  the 72-byte reloaded-object / LHVFS::CBasicStream build over the
@@ -516,6 +596,24 @@ extern void *OpenMemoryFile(void **out, void *src, int flag);
 extern int   ObjectFlagCodec(DWORD *object, int *buffer);
 extern DWORD *SelfWrapperInit(DWORD *block);
 extern int   SelfRefCollectionIterate(DWORD *block);
+
+// The remaining cross-module helpers the BankFileSystemClone leaf family
+// (engine/gamemain_filesys.cpp, the CBankFileSystem clone ctor sub_1804D50)
+// drives:
+//   SubNodePayloadSync   (0x72BD10, engine/gamemain_gui.cpp) -- the +0x74
+//       payload sync over the decoded 24-byte vector block.
+//   VecFrontCompact      (0x473510, engine/gamemain_gui.cpp) -- the
+//       fill-rebound-to-the-start vector compaction (the empty-source
+//       append clear in SubNodeVectorAppend).
+//   ZlibAllocCb / ZlibFreeCb (0x18A4F10 / 0x18A4EF0, engine/gamemain_banks.cpp)
+//       -- the CZlibCompressor allocator callbacks installed by the
+//       LHVFS::CCompressingStream ctor (sub_18A6720).
+extern int    SubNodePayloadSync(DWORD *object, DWORD *vec);
+extern DWORD *SelfRefBlockInit(DWORD *block);
+extern DWORD *VecFrontCompact(DWORD *vec, DWORD *out, int a3, int mid,
+                              int a5, char *source);
+extern void  *ZlibAllocCb(void *ctx, unsigned int count, unsigned int size);
+extern void   ZlibFreeCb(void *ctx, void *ptr);
 
 // SetSlotWide (engine/gamemain_gui.cpp, 0x1A00310) -- the wide (WCHAR)
 // shared-slot setter: nulls the slot, bumps the wide live-slot count
@@ -760,6 +858,8 @@ extern int VfsAllocCacheInit(void);
 extern void *VfsAllocCacheIdentity(void *obj);
 
 extern int VfsCacheQueryInit(int unused);
+
+extern int GetRwLockCriticalSection(void);
 
 extern void *AudioNodeListInit(void *node);
 

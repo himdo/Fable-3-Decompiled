@@ -332,6 +332,37 @@ extern void CloseXmlFileBlock(DWORD *block)
 }
 
 
+//  XmlParseEntryBlock  (0x17E69D0 - 0x17E6A42)  -- parse an XML *entry* (the
+//  VFS file-entry object ReopenXmlFileBlock hands over) into a freshly
+//  allocated 8-byte file block through the LHXML CXMLDocumentParser.
+//  thiscall + `retn 8`: the 8-byte file block in ECX, the entry + the stream
+//  flags (obj->flags, 0x8000 for the CXMLReadStream ctors) on the stack.
+//  The original builds three stack locals -- the 28-byte LHXML::CXMLDocumentParser
+//  (CXMLParserCtor sub_17E5370 installs the 0x1BC5B80 LHXML::CXMLParser vftable
+//  and interns the "Source" name slots, then the vftable is overridden with
+//  0x1BC5C54 = LHXML::CXMLDocumentParser's), a 24-byte vector block, and a
+//  24-byte CXMLWriteStream (sub_17DB800) -- runs the parse driver
+//  (sub_17E56C0(parser, entry, flags), which NULL-checks the entry with
+//  "NULL file pointer. Aborting."), and then, when the parser recorded no
+//  error (parser+0x14 == 0, otherwise the driver's own eax decides) and a
+//  serialized tree exists (sub_17DB2E0 = `[ecx+8]`, the write stream's file
+//  block), splices that tree into the target block with sub_17E6940
+//  (XmlFileBlockAdopt: tear the target's old tree/buffer down with sub_17E70C0,
+//  move the holder's node into block[0] and its buffer into block[1], clear the
+//  holder) and returns 1.  The write stream and the vector block are torn down
+//  on the way out (CXMLWriteStreamDtor sub_17DB830 / VecBlockFree28A).
+//  [remaining stub] the LHXML parse engine itself (sub_17E5370 / sub_17E56C0)
+//  is out of scope, so no tree is ever produced: like OpenXmlFile, the parse is
+//  reported to have succeeded whenever the block was allocated, and the stream's
+//  section search consequently finds nothing (see SearchXmlSection).
+extern char XmlParseEntryBlock(void *block, void *entry, DWORD flags)
+{
+    (void)entry;
+    (void)flags;
+    return (block != 0) ? 1 : 0;
+}
+
+
 // sub_17DAA00 + sub_17DC290 (0x17DC290 - 0x17DC2B0): the CXMLReadStream ctor
 extern void CXMLReadStreamCtor(F3XmlStream *obj)
 {

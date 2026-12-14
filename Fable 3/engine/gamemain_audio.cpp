@@ -691,7 +691,9 @@ static void *AudioEngineCtor(void *obj, int a2, int a3, int a4)
 //  (thiscall, offset 0x4 -- the +0x4 / vtable[1] thiscall slot), and return its
 //  result (the CRITICAL_SECTION pointer as an int).
 //  [NOT byte-identical] refs the high-VA global dword_1DDCCD8.
-static int GetRwLockCriticalSection(void)
+//  Shared with the VfsCacheQuery chain (VfsCacheQueryStateCtor 0x1496E90 in
+//  engine/gamemain_vfs.cpp calls it through the 0x146D560 getter).
+extern int GetRwLockCriticalSection(void)
 {
     DWORD obj = g_dword_1DDCCD8;   // 0x1DDCCD8 -- dword_1DDCCD8
     return ((int (*)(DWORD))(*(DWORD *)obj + 4))(obj);

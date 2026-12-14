@@ -2662,8 +2662,8 @@ static DWORD RecordArrayWalk(DWORD *this_, DWORD *outSlot)
 //  the query object's vt[4] and handed to the bank open chain.  Declared here
 //  (defined in engine/gamemain_filesys.cpp) so the SpeechCallback cluster can
 //  call it.  Its BankFileSystemOpen chain (sub_1805950 + ~12 leaf helpers) is
-//  implemented in engine/gamemain_filesys.cpp; only the 1,655 B CBankFileSystem
-//  clone ctor (sub_1804D40) stays a [STUB].
+//  implemented in engine/gamemain_filesys.cpp; the 1,655 B CBankFileSystem
+//  clone ctor (sub_1804D40) and its leaf family are implemented too.
 extern void *LookupBnk(void *out, void *queryObj, void *nameBuf, int flags);
 
 extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
@@ -2692,8 +2692,8 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  success path is never reached) -- it is reproduced faithfully but would
 //  crash on a null manager handle exactly like the original.
 //  [remaining stubs]: FileSubsysMountCollection (the LookupBnk chain /
-//  BankFileSystemOpen is implemented -- only its CBankFileSystem clone ctor
-//  sub_1804D40 stays a stub; the record-array growth chain is implemented).
+//  BankFileSystemOpen / the CBankFileSystem clone ctor sub_1804D40 and its
+//  leaf family are implemented; the record-array growth chain is implemented).
 //  [NOT byte-identical] placement-dependent (the E8 calls to F3WStringFromAnsi /
 //  GetVfsArchiveCollection / VfsEntryLoad / LookupBnk / RecordAllocBlock /
 //  RecordCollectionOp / GetArchiveSlot / RecordArrayWalk + the vtable dispatches
@@ -4675,13 +4675,13 @@ static char TokenBlockEquals16(const DWORD *block, const DWORD *other)
 //  ZlibAllocCb / ZlibFreeCb  (sub_1_18A4F00 / sub_1_18A4EE0, 0x18A4F10 /
 //  0x18A4EF0) -- the CZlibCompressor's allocator callbacks: LHAlloc(count *
 //  size) and the heap-table free (dword_2075B24+0x10, i.e. LHFree).
-static void *ZlibAllocCb(void *ctx, unsigned int count, unsigned int size)
+void *ZlibAllocCb(void *ctx, unsigned int count, unsigned int size)   // non-static: shared with the BankFileSystemClone leaf family (gamemain_filesys.cpp)
 {
     (void)ctx;
     return LHAlloc(count * size);
 }
 
-static void ZlibFreeCb(void *ctx, void *ptr)
+void ZlibFreeCb(void *ctx, void *ptr)   // non-static: shared with the BankFileSystemClone leaf family (gamemain_filesys.cpp)
 {
     (void)ctx;
     LHFree(ptr);
@@ -6229,18 +6229,667 @@ static char LoadAudioObjectFromDocument(void *doc, void *file, void *errSlot)
 }
 
 
-//  AudioNameDictSlot  (sub_1_496020, 0x496030 - 0x49612E) -- the name-dictionary
-//  slot getter (thiscall: the dict object at 0x1DDC7F8 in ECX, the counter word
-//  address on the stack, retn 4): the std::map-style find-or-insert over the
-//  CCharString keys (the sub_1_496B80 iterator init + the sub_1_4969E0 node
-//  insert, with the RefSharedSlot key refcount dance under the Addend
-//  critical section) returning the found element's slot (the node + 16).
-//  [STUB] -- out of scope here: only reachable on the LoadAudioObjectFromDocument
-//  success path, which the stubbed loader never takes in this build.
-static F3SharedBuffer **AudioNameDictSlot(DWORD *counterWord)
+// =============================================================
+//  The slot-tree family -- the engine's std::map<unsigned, F3SharedBuffer *>
+//  red-black tree (SlotTreeFindOrAdd 0x496030, SlotTreeInsertOrLocate
+//  0x4969F0, SlotTreeDescend 0x496B90, SlotTreeIterEqual 0x496F80,
+//  SlotTreeLocateOrInsert 0x4976B0, SlotTreeInsert 0x4978E0,
+//  SlotTreeRotateLeft 0x498D60, SlotTreeRotateRight 0x498DC0,
+//  SlotTreeIterPrev 0x499640, SlotTreeIterNext 0x4996D0; the matching ctor is
+//  sub_1_496980 / 0x496990 and is NOT ported here).
+//
+//  Same shape as the BankCacheTree family above, but the nodes are 24 bytes
+//  and the payload is a single refcounted F3SharedBuffer * slot:
+//
+//  Slot-tree object (e.g. the audio dictionary at 0x1DDC7F8, 32 bytes):
+//    +0x00  head    -- the 4-byte back-reference block (block[0] = the tree
+//                     object; the ctor LHAlloc(4)s it and stores it here).  It
+//                     is carried into every out-iterator and re-checked by the
+//                     __invalid_parameter_noinfo guards.
+//    +0x18  H       -- the 24-byte sentinel head block
+//    +0x1C  count   -- the node count
+//
+//  Head block H (24 bytes): +0x00 leftmost, +0x04 root, +0x08 rightmost (all
+//  self when empty), +0x14 the colour byte, +0x15 the sentinel flag (1 -- it
+//  terminates every walk).
+//
+//  Tree node (24 bytes, LHAlloc(24)):
+//    +0x00 left    +0x04 parent    +0x08 right   (the head block is the nil)
+//    +0x0C key     -- unsigned; the tree is ordered so the LEFT subtree holds
+//                     the keys >= the node's own key
+//    +0x10 value   -- the F3SharedBuffer * slot (RefSharedSlot'd on insert)
+//    +0x14 colour byte (0 = red, 1 = black), +0x15 sentinel flag (0)
+//
+//  Iterators are adjacent {tag, node} dword pairs: the tag must equal the
+//  tree's +0x00 head block, and the node word is rewritten in place by the
+//  advance helpers.
+// =============================================================
+
+//  SlotTreeRotateLeft  (sub_1_498D50, 0x498D60 - 0x498DAE) -- red-black
+//  rotate-left.  [NOT byte-identical] placement-dependent (the relative calls
+//  + the H root-slot indirection).
+//
+//  void SlotTreeRotateLeft(void *obj, void *x)   -- thiscall + retn 4
+//
+//  y = x->right takes x's place (including the H[1] root slot and the
+//  parent-child relink) and x becomes y's left child.
+// =============================================================
+static void *SlotTreeRotateLeft(void *obj, void *x)
 {
-    (void)counterWord;
-    return 0;
+    char *X = (char *)x;
+    char *Y = *(char **)(X + 8);              // y = x->right
+    char *yl = *(char **)Y;                   // y->left
+
+    *(char **)(X + 8) = yl;                   // x->right = y->left
+    if (*(BYTE *)(yl + 0x15) == 0)
+        *(char **)(yl + 4) = X;               // y->left->parent = x
+
+    char *xp = *(char **)(X + 4);             // x->parent
+    *(char **)(Y + 4) = xp;                   // y->parent = x->parent
+
+    char *H = *(char **)((char *)obj + 0x18);
+    if (X == *(char **)(H + 4))               // x was the root
+    {
+        *(char **)(H + 4) = Y;
+        *(char **)Y = X;                      // y->left = x
+        *(char **)(X + 4) = Y;                // x->parent = y
+    }
+    else
+    {
+        char *P = xp;
+        if (X == *(char **)P)                 // x was the left child
+            *(char **)P = Y;
+        else
+            *(char **)(P + 8) = Y;            // x was the right child
+        *(char **)Y = X;
+        *(char **)(X + 4) = Y;
+    }
+    return Y;
+}
+
+//  SlotTreeRotateRight  (sub_1_498DB0, 0x498DC0 - 0x498E12) -- red-black
+//  rotate-right.  [NOT byte-identical] placement-dependent (as above).
+//
+//  void SlotTreeRotateRight(void *obj, void *x)   -- thiscall + retn 4
+//
+//  Mirror of SlotTreeRotateLeft (y = x->left).
+// =============================================================
+static void *SlotTreeRotateRight(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = *(char **)X;                    // y = x->left
+    char *yr = *(char **)(Y + 8);             // y->right
+
+    *(char **)X = yr;                         // x->left = y->right
+    if (*(BYTE *)(yr + 0x15) == 0)
+        *(char **)(yr + 4) = X;               // y->right->parent = x
+
+    *(char **)(Y + 4) = *(char **)(X + 4);    // y->parent = x->parent
+
+    char *H = *(char **)((char *)obj + 0x18);
+    if (X == *(char **)(H + 4))               // x was the root
+    {
+        *(char **)(H + 4) = Y;
+        *(char **)(Y + 8) = X;                // y->right = x
+        *(char **)(X + 4) = Y;                // x->parent = y
+    }
+    else
+    {
+        char *P = *(char **)(X + 4);
+        if (X == *(char **)(P + 8))           // x was the right child
+            *(char **)(P + 8) = Y;
+        else
+            *(char **)P = Y;                  // x was the left child
+        *(char **)(Y + 8) = X;
+        *(char **)(X + 4) = Y;
+    }
+    return Y;
+}
+
+//  SlotTreeInsert  (sub_1_4978D0, 0x4978E0 - 0x497B30) -- the workhorse insert:
+//  allocate the 24-byte node, link it under `parent` (or rebuild the H
+//  triple when the tree was empty), run the red-black insert fix-up, force the
+//  root colour, and write {head, node} to the out-iterator.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+//  RefSharedSlot / the rotate helpers / BankCacheTreeTooLong).
+//
+//  void *SlotTreeInsert(void *obj, void *out, int side, void *parent,
+//                       void *entry)
+//  Original: thiscall + retn 0x10.  `side` picks the child slot when the
+//  parent is a real node (1 = left, 0 = right); `entry` is the {key, value}
+//  pair -- the node key is entry[0] and the node's value slot is
+//  RefSharedSlot'd over entry[1].  The fix-up loop keeps the disasm's
+//  "i = parent" trick before each rotate pair.
+// =============================================================
+static void *SlotTreeInsert(void *obj, void *out, int side,
+                            void *parent, void *entry)
+{
+    char *m = (char *)obj;
+    char *H = *(char **)(m + 0x18);
+
+    if (*(DWORD *)(m + 0x1C) >= 0x1FFFFFFEu)
+        BankCacheTreeTooLong();               // std::length_error, same message
+
+    char *node = (char *)LHAlloc(24);
+    if (node != 0)
+    {
+        *(char **)node = H;                   // left = the head block
+        *(char **)(node + 4) = (char *)parent;
+        *(char **)(node + 8) = H;             // right = the head block
+        *(int *)(node + 0xC) = *(int *)entry; // the key
+        RefSharedSlot((F3SharedBuffer **)(node + 0x10),
+                      (F3SharedBuffer **)((char *)entry + 4));
+        *(BYTE *)(node + 0x14) = 0;
+        *(BYTE *)(node + 0x15) = 0;
+    }
+
+    *(DWORD *)(m + 0x1C) += 1;
+
+    H = *(char **)(m + 0x18);
+    if (parent == (void *)H)
+    {
+        *(char **)(H + 4) = node;             // root
+        *(char **)H = node;                   // leftmost
+        *(char **)(H + 8) = node;             // rightmost
+    }
+    else if (side != 0)
+    {
+        *(char **)parent = node;              // parent->left
+        if (parent == *(void **)H)
+            *(void **)H = node;               // the leftmost grew
+    }
+    else
+    {
+        *(char **)((char *)parent + 8) = node; // parent->right
+        if (parent == *(void **)(H + 8))
+            *(void **)(H + 8) = node;         // the rightmost grew
+    }
+
+    // ---- the insert fix-up (the disasm's rebalance loop) ----
+    char *i = node;
+    while (*(BYTE *)(*(char **)(i + 4) + 0x14) == 0)   // the parent is red
+    {
+        char *P = *(char **)(i + 4);           // the parent
+        char *G = *(char **)(P + 4);           // the grandparent
+        if (P == *(char **)G)                  // P == G->left
+        {
+            char *uncle = *(char **)(G + 8);
+            if (*(BYTE *)(uncle + 0x14) != 0)  // uncle is black: rotate pair
+            {
+                if (i == *(char **)(P + 8))    // i == P->right
+                {
+                    i = P;                     // the original's trick: the
+                    SlotTreeRotateLeft(obj, P);// recolour targets G below
+                }
+                *(BYTE *)(*(char **)(i + 4) + 0x14) = 1;
+                *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x14) = 0;
+                SlotTreeRotateRight(obj, *(char **)(*(char **)(i + 4) + 4));
+            }
+            else                               // uncle is red: recolor + climb
+            {
+                *(BYTE *)(P + 0x14) = 1;
+                *(BYTE *)(uncle + 0x14) = 1;
+                *(BYTE *)(*(char **)(P + 4) + 0x14) = 0;
+                i = *(char **)(P + 4);
+            }
+        }
+        else                                   // P == G->right
+        {
+            char *uncle = *(char **)G;
+            if (*(BYTE *)(uncle + 0x14) != 0)
+            {
+                if (i == *(char **)P)          // i == P->left
+                {
+                    i = P;
+                    SlotTreeRotateRight(obj, P);
+                }
+                *(BYTE *)(*(char **)(i + 4) + 0x14) = 1;
+                *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x14) = 0;
+                SlotTreeRotateLeft(obj, *(char **)(*(char **)(i + 4) + 4));
+            }
+            else
+            {
+                *(BYTE *)(P + 0x14) = 1;
+                *(BYTE *)(uncle + 0x14) = 1;
+                *(BYTE *)(*(char **)(P + 4) + 0x14) = 0;
+                i = *(char **)(P + 4);
+            }
+        }
+    }
+    *(BYTE *)(*(char **)(*(char **)(m + 0x18) + 4) + 0x14) = 1;  // the root
+
+    *(void **)((char *)out + 4) = node;        // out[1] = the new node
+    *(void **)out = *(void **)m;               // out[0] = the head block
+    return out;
+}
+
+//  SlotTreeIterNext  (sub_1_4996C0, 0x4996D0 - 0x499733) -- advance a slot-tree
+//  in-order iterator to its successor (in place).  [NOT byte-identical]
+//  placement-dependent (the __invalid_parameter_noinfo IAT-slot calls).
+//
+//  void SlotTreeIterNext(void *iter)   -- thiscall, plain retn
+//
+//  With a real right child the successor is the leftmost node of that right
+//  subtree; otherwise it climbs the parent chain while the node is the parent's
+//  right child.
+// =============================================================
+static void SlotTreeIterNext(void *iter)
+{
+    void **it = (void **)iter;
+    if (it[0] == 0)
+        F3InvalidParam();
+    char *node = (char *)it[1];
+    if (*(BYTE *)(node + 0x15) != 0)          // the node is the head block
+    {
+        F3InvalidParam();
+        return;
+    }
+
+    char *right = *(char **)(node + 8);
+    if (*(BYTE *)(right + 0x15) == 0)         // a real right child
+    {
+        char *cur = right;
+        while (*(BYTE *)(*(char **)cur + 0x15) == 0)
+            cur = *(char **)cur;
+        it[1] = cur;                          // successor = leftmost(right)
+        return;
+    }
+
+    char *up = *(char **)(node + 4);          // climb while it is a right child
+    while (*(BYTE *)(up + 0x15) == 0)
+    {
+        if (it[1] != *(void **)(up + 8))
+            break;
+        it[1] = up;
+        up = *(char **)(up + 4);
+    }
+    it[1] = up;
+}
+
+//  SlotTreeIterPrev  (sub_1_499630, 0x499640 - 0x4996C9) -- advance a slot-tree
+//  in-order iterator to its predecessor (in place).  [NOT byte-identical]
+//  placement-dependent (as above).
+//
+//  void SlotTreeIterPrev(void *iter)   -- thiscall, plain retn
+//
+//  Mirror of SlotTreeIterNext; the head-block iterator takes the original's
+//  straight H[2] assignment (and the sentinel re-check) verbatim.
+// =============================================================
+static void SlotTreeIterPrev(void *iter)
+{
+    void **it = (void **)iter;
+    if (it[0] == 0)
+        F3InvalidParam();
+    char *node = (char *)it[1];
+
+    if (*(BYTE *)(node + 0x15) != 0)          // the node is the head block
+    {
+        char *h = *(char **)(node + 8);       // H[2] = the rightmost
+        it[1] = h;
+        if (*(BYTE *)(h + 0x15) == 0)
+            return;
+        F3InvalidParam();
+        return;
+    }
+
+    char *left = *(char **)node;
+    if (*(BYTE *)(left + 0x15) != 0)          // no left subtree: climb
+    {
+        char *up = *(char **)(node + 4);
+        while (*(BYTE *)(up + 0x15) == 0)
+        {
+            if (it[1] != *(void **)up)        // cur != up->left
+                break;
+            it[1] = up;
+            up = *(char **)(up + 4);
+        }
+        if (*(BYTE *)((char *)it[1] + 0x15) != 0)
+        {
+            F3InvalidParam();
+            return;
+        }
+        it[1] = up;
+        return;
+    }
+
+    char *cur = left;
+    while (*(BYTE *)(*(char **)(cur + 8) + 0x15) == 0)
+        cur = *(char **)(cur + 8);
+    it[1] = cur;                              // predecessor = rightmost(left)
+}
+
+//  SlotTreeIterEqual  (sub_1_496F70, 0x496F80 - 0x496FA9) -- iterator equality.
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot call).
+//
+//  int SlotTreeIterEqual(void *iterA, void *iterB)   -- thiscall + retn 4
+//
+//  Both tags must match (and be non-zero); the result is the node comparison.
+// =============================================================
+static int SlotTreeIterEqual(void *iterA, void *iterB)
+{
+    void **a = (void **)iterA;
+    void **b = (void **)iterB;
+    if (a[0] == 0 || a[0] != b[0])
+        F3InvalidParam();
+    return a[1] == b[1];
+}
+
+//  SlotTreeLocateOrInsert  (sub_1_4976A0, 0x4976B0 - 0x49779A) -- the
+//  self-contained locate-or-insert used by the "already at the right spot"
+//  exits of SlotTreeInsertOrLocate: it re-descends from the root, then either
+//  reports the located node or inserts under the last visited one.
+//  [NOT byte-identical] placement-dependent (the E8 calls to SlotTreeInsert /
+//  SlotTreeIterPrev / __invalid_parameter_noinfo).
+//
+//  void *SlotTreeLocateOrInsert(void *obj, void *out, void *entry)
+//  Original: thiscall + retn 8.  The out triple is {anchor, node, found}: the
+//  first two are copied straight out of the {anchor, node} walk and the third
+//  byte is 1 when a new node was created, 0 when an equal key was located.
+// =============================================================
+static void *SlotTreeLocateOrInsert(void *obj, void *out, void *entry)
+{
+    char *m = (char *)obj;
+    char *o = (char *)out;
+    char *e = (char *)entry;
+    unsigned int key = *(unsigned int *)e;
+    int lessFlag = 1;                          // the v12 side flag
+    int goLeft = 1;                            // the v6 flag
+
+    char *H = *(char **)(m + 0x18);
+    char *last = H;
+    char *cur = *(char **)(H + 4);             // the root
+
+    if (*(BYTE *)(cur + 0x15) == 0)            // a real tree: descend
+    {
+        for (;;)
+        {
+            last = cur;
+            goLeft = (key < *(unsigned int *)(cur + 0xC));
+            lessFlag = goLeft;
+            cur = goLeft ? *(char **)cur : *(char **)(cur + 8);
+            if (*(BYTE *)(cur + 0x15) != 0)
+                break;
+        }
+    }
+
+    char *anchor = *(char **)m;
+    char *parent = last;                       // the insert parent (EDI in the
+                                               // original -- it keeps the pre
+                                               // -IterPrev node)
+    if (goLeft)                                // the key sorts left of `last`
+    {
+        char *leftmost = *(char **)H;          // H[0] = the leftmost node
+        if (anchor == 0)
+            F3InvalidParam();
+        if (last == leftmost)
+        {
+            void *inserted[2];
+            SlotTreeInsert(obj, inserted, 1, last, e);
+            *(char **)o = *(char **)inserted;
+            *(char **)(o + 4) = *(char **)((char *)inserted + 4);
+            *(BYTE *)(o + 8) = 1;              // created
+            return o;
+        }
+        {
+            void *iter[2];                     // {anchor, last}
+            iter[0] = anchor;
+            iter[1] = last;
+            SlotTreeIterPrev(iter);            // last steps to the predecessor
+            last = (char *)iter[1];            // (the located-node check only)
+        }
+    }
+
+    if (*(unsigned int *)(last + 0xC) >= key)  // an equal key sits there
+    {
+        *(char **)o = anchor;                  // out[0] = the anchor
+        *(char **)(o + 4) = last;              // out[1] = the node
+        *(BYTE *)(o + 8) = 0;                  // located, not created
+        return o;
+    }
+
+    {
+        void *inserted[2];
+        SlotTreeInsert(obj, inserted, lessFlag, parent, e);
+        *(char **)o = *(char **)inserted;
+        *(char **)(o + 4) = *(char **)((char *)inserted + 4);
+        *(BYTE *)(o + 8) = 1;
+    }
+    return o;
+}
+
+//  SlotTreeInsertOrLocate  (sub_1_4969E0, 0x4969F0 - 0x496B8A) -- the
+//  find-or-insert dispatcher the caller pre-walks for: given the walk result
+//  {anchor, node} it links the new node in the right child slot, or hands the
+//  "already located / one step off" cases to SlotTreeLocateOrInsert.
+//  [NOT byte-identical] placement-dependent (the E8 calls to SlotTreeInsert /
+//  the iterator helpers / SlotTreeLocateOrInsert / the high-VA count word).
+//
+//  void *SlotTreeInsertOrLocate(void *obj, void *out, void *anchor, void *node,
+//                               void *entry)
+//  Original: thiscall + retn 0x10.  `anchor` is the tree's head block (the
+//  iterator tag) and must equal the tree's +0x00 word; `entry` is the
+//  {key, value-slot} pair.  The out pair is {anchor, node}.
+// =============================================================
+static void *SlotTreeInsertOrLocate(void *obj, void *out, void *anchorArg,
+                                    void *nodeArg, void *entry)
+{
+    char *m = (char *)obj;
+    char *o = (char *)out;
+    char *a = (char *)anchorArg;
+    char *n = (char *)nodeArg;
+    char *e = (char *)entry;
+    unsigned int key = *(unsigned int *)e;
+
+    if (*(DWORD *)(m + 0x1C) == 0)             // the empty tree
+    {
+        SlotTreeInsert(obj, o, 1, *(char **)(m + 0x18), e);
+        return o;
+    }
+
+    char *H = *(char **)(m + 0x18);
+    if (a == 0 || a != *(char **)m)
+        F3InvalidParam();
+
+    if (n == *(char **)H)                      // n is the leftmost node
+    {
+        if (key < *(unsigned int *)(n + 0xC))
+        {
+            SlotTreeInsert(obj, o, 1, n, e);
+            return o;
+        }
+        goto locate;
+    }
+
+    H = *(char **)(m + 0x18);
+    if (a == 0 || a != *(char **)m)
+        F3InvalidParam();
+
+    if (n == H)                                // n is the head block itself
+    {
+        char *rightmost = *(char **)(H + 8);
+        if (*(unsigned int *)(rightmost + 0xC) >= key)
+            goto locate;
+        {
+            void *res;
+            res = SlotTreeInsert(obj, o, 0, rightmost, e);
+            return res;
+        }
+    }
+
+    {
+        int less = (*(unsigned int *)(n + 0xC) < key);
+        int atOrAbove = (*(unsigned int *)(n + 0xC) <= key);
+
+        if (atOrAbove)
+        {
+            // n->key <= key: only a strict less may still insert.
+            if (!less)
+                goto locate;
+            {
+                void *iter[2];                 // {anchor, node}
+                iter[0] = a;
+                iter[1] = n;
+                SlotTreeIterNext(iter);
+                char *moved = (char *)iter[1];
+                if (moved != *(char **)H && key >= *(unsigned int *)(moved + 0xC))
+                    goto locate;
+                if (*(BYTE *)(*(char **)((char *)moved + 8) + 0x15) == 0)
+                {
+                    SlotTreeInsert(obj, o, 1, moved, e);
+                    return o;
+                }
+                return SlotTreeInsert(obj, o, 0, n, e);
+            }
+        }
+
+        // n->key > key: step back to the predecessor first.
+        {
+            void *iter[2];                     // {anchor, node}
+            iter[0] = a;
+            iter[1] = n;
+            SlotTreeIterPrev(iter);
+            char *moved = (char *)iter[1];
+            if (*(unsigned int *)(moved + 0xC) >= key)
+            {
+                // (the original re-tests the untouched node here and, since it
+                //  is still > key, always lands on the locate exit)
+                goto locate;
+            }
+            if (*(BYTE *)(*(char **)((char *)moved + 8) + 0x15) != 0)
+                return SlotTreeInsert(obj, o, 0, moved, e);
+            return SlotTreeInsert(obj, o, 1, n, e);
+        }
+    }
+
+locate:
+    {
+        void *res[2];
+        SlotTreeLocateOrInsert(obj, res, e);
+        *(char **)o = *(char **)res;
+        *(char **)(o + 4) = *(char **)((char *)res + 4);
+    }
+    return o;
+}
+
+//  SlotTreeDescend  (sub_1_496B80, 0x496B90 - 0x496BC6) -- the root descent of
+//  the slot-tree walk: follow the left child while the node's key is >= the
+//  probe key (the tree keeps the >= keys on the left), else take the right
+//  child, and stop at the head block (its +0x15 sentinel byte).  Writes
+//  {head block, last} to the out pair and returns it.
+//  [BYTE-IDENTICAL] -- a leaf with no calls and no high-VA refs, so the
+//  original's 54-byte body is reproduced instruction-for-instruction (EDX
+//  carries the walk's "last" node, ESI is pushed only to keep the stack arg
+//  addressing stable, exactly as the original does).
+//
+//  void *SlotTreeDescend(void *obj, void *out, void *key)   -- thiscall + retn 8
+// =============================================================
+static __declspec(naked) void *SlotTreeDescend(void *obj, void *out, void *key)
+{
+    __asm
+    {
+        mov edx, [ecx+18h]                 // H = obj[6]
+        mov eax, [edx+4]                   // the root
+        cmp byte ptr [eax+15h], 0
+        jnz short slot_done                // an empty tree: last stays H
+        push esi
+        mov esi, [esp+0Ch]                 // the key pointer (hoisted out of
+        mov esi, [esi]                     // the loop by the original too)
+    slot_walk:                             // the loop-back target is the cmp
+        cmp [eax+0Ch], esi
+        jnb short slot_left                // node key >= key -> the left child
+        mov eax, [eax+8]                   // the right child
+        jmp short slot_next
+    slot_left:
+        mov edx, eax                       // last = cur
+        mov eax, [eax]                     // the left child
+    slot_next:
+        cmp byte ptr [eax+15h], 0
+        jz short slot_walk
+        pop esi
+    slot_done:
+        mov eax, [esp+4]                   // out
+        mov ecx, [ecx]                     // the tree's head block
+        mov [eax+4], edx                   // out[1] = last
+        mov [eax], ecx                     // out[0] = the head block
+        retn 8
+    }
+}
+
+// 0x1DDC7F8 -- the audio-document dictionary object (the slot-tree at the heart
+//  of AudioDocumentRegister: +0x00 the head block, +0x18 the sentinel head,
+//  +0x1C the node count).  Built by the map ctor sub_1_496980 / 0x496990 (not
+//  ported), so it stays zeroed here; the only reader is the dead
+//  LoadAudioObjectFromDocument success path.
+static DWORD g_dword_1DDC7F8[8] = { 0 };
+
+//  SlotTreeFindOrAdd  (sub_1_496020, 0x496030 - 0x49612E) -- the dictionary
+//  element getter: descend for `key`, insert an empty-valued node when the key
+//  is absent or sorts before the located node, and return the node's
+//  F3SharedBuffer * value slot (node + 0x10).  Sole ported caller:
+//  AudioDocumentRegister (0x145E440) over the 0x1DDC7F8 dictionary and the
+//  &g_dword_1D6A6E4 document counter; the original has 36 call sites (one
+//  template instantiation per map type).
+//  [NOT byte-identical] placement-dependent (the E8 calls to SlotTreeDescend /
+//  RefSharedSlot / SlotTreeInsertOrLocate / SharedBufferFree / the Interlocked
+//  IAT slots + the high-VA g_Addend).
+//
+//  F3SharedBuffer ** __thiscall SlotTreeFindOrAdd(void *obj, void *key)
+//  Original: thiscall + retn 4 (the tree object in ECX, the key word on the
+//  stack).  The insert path builds the {key, value-slot} pair on the stack --
+//  the value slot starts empty through RefSharedSlot(&slot, &null) and is
+//  released again afterwards, which is what drives the g_Addend
+//  increment/decrement dance (the two decrements balance the explicit bump plus
+//  the one RefSharedSlot performs).
+// =============================================================
+static F3SharedBuffer **SlotTreeFindOrAdd(void *obj, void *key)
+{
+    char *m = (char *)obj;
+    struct { unsigned int key; F3SharedBuffer *slot; } entry;
+    char *walk[2];
+
+    SlotTreeDescend(m, walk, key);
+    char *anchor = (char *)walk[0];
+    char *node = (char *)walk[1];
+    char *H = *(char **)(m + 0x18);
+
+    if (anchor == 0 || anchor != *(char **)m)
+        F3InvalidParam();
+
+    if (node == H || *(unsigned int *)key < *(unsigned int *)(node + 0xC))
+    {
+        F3SharedBuffer *emptySlot = 0;
+        char *res[2];
+        char *inserted;
+
+        entry.slot = 0;
+        entry.key = *(unsigned int *)key;
+        InterlockedIncrement(&g_Addend);
+        RefSharedSlot(&entry.slot, &emptySlot);    // the new node's value slot
+
+        inserted = (char *)SlotTreeInsertOrLocate(m, res, anchor, node, &entry);
+        anchor = (char *)res[0];
+        node = (char *)res[1];
+
+        if (entry.slot != 0)
+        {
+            if (InterlockedDecrement(&entry.slot->refcount) <= 0)
+                SharedBufferFree(entry.slot);
+        }
+        InterlockedDecrement(&g_Addend);
+        InterlockedDecrement(&g_Addend);
+        (void)inserted;
+    }
+
+    if (anchor != 0)
+        anchor = *(char **)anchor;             // the head block's owner word
+    else
+        F3InvalidParam();
+
+    if (node == *(char **)(anchor + 0x18))     // the head block again
+        F3InvalidParam();
+
+    return (F3SharedBuffer **)(node + 0x10);   // the value slot
 }
 
 
@@ -6286,8 +6935,9 @@ static void RegisterAudioDocumentCommand(void *documentIndex, void *doc)
 //  CDocument build (CDocumentCtor + CDocumentSetTablesVfsRef(g_dword_1DDC7E4))
 //  and the AudioObject load (LoadAudioObjectFromDocument).  On success: the
 //  wide name -> wide shared slot (SetSlotWide, the SSO-vs-heap data pick) ->
-//  ANSI slot (AnsiFromWideSlot) -> the name-dictionary element slot
-//  (AudioNameDictSlot over 0x1DDC7F8 / &g_dword_1D6A6E4) -> CopySharedSlot of
+//  ANSI slot (AnsiFromWideSlot) -> the dictionary element slot
+//  (SlotTreeFindOrAdd over the 0x1DDC7F8 tree / &g_dword_1D6A6E4) ->
+//  CopySharedSlot of
 //  the ANSI slot into it -> both slot releases -> the RegisterAudioDocumentCommand
 //  stage (which steals the CDocument's tables block) -> the pre-increment
 //  counter value returned as the document index -> CDocumentDtor.  The failure
@@ -6325,7 +6975,8 @@ static int AudioDocumentRegister(void *file, F3WString *wideName)
         F3SharedBuffer *ansiSlot = 0;
         F3SharedBuffer **ansiSlotPtr = AnsiFromWideSlot(&wideSlot, &ansiSlot);
 
-        F3SharedBuffer **elem = AudioNameDictSlot(&g_dword_1D6A6E4);
+        F3SharedBuffer **elem = SlotTreeFindOrAdd((void *)g_dword_1DDC7F8,
+                                                  &g_dword_1D6A6E4);
         CopySharedSlot(elem, ansiSlotPtr);
 
         ReleaseSharedSlot(&ansiSlot);
@@ -6846,32 +7497,850 @@ static void *CLoadAudioBankDtor(void *obj, char a2)
 static int CLoadAudioBankSize(void) { return 20; }
 
 
-// sub_1465720  (0x1465720 - 0x14658CF) -- the deep file-subsystem mount chain
-// (char a1, int *a2, int a3, char a4) -- [STUB]: out of scope here (the 431-byte
-// chain: sub_1469410 / GetFileSubsystem / sub_146C2D0 / FileSubsysMountCollection /
-// sub_146D270 / sub_146B810 / sub_146C410 / sub_146AE00 / ...).  The at-exit
-// init below forwards its four arguments and returns the chain's char result.
-static char FileSubsystemMountAtExitInit(char a1, int *a2, int a3, char a4)
+// ============================================================
+//  The file-subsystem record mount (sub_1465720) and the intrusive
+//  vector / red-black-map helpers its chain drives.
+//
+//  The 0x145Dxxx - 0x146Dxxx family is a hand-rolled MSVC-STL subset:
+//   - the 24-byte intrusive vector {+0x00 = the 4-byte self-cell
+//     (LHAlloc(4), whose word holds the vector's own address),
+//     +0x0C = begin, +0x10 = end, +0x14 = capacity};
+//   - the 52-byte record = {vector A (+0x00), vector B (+0x18), shared
+//     slot (+0x30), int (+0x34)};
+//   - two {+0x00 = comparator, +0x18 = header sentinel} red-black trees
+//     (0x1DDC88C / 0x1DDC8AC) whose nodes carry the key at +0x0C and the
+//     black/header flag at +0x49 (the record map) or +0x19 (the header map).
+//
+//  NOTE: this database's function NAMES carry an extra -0x10 shift over their
+//  start addresses (sub_1_1465710 == the function at 0x1465720) and the DATA
+//  names carry -0x40 (dword_4_1DDC8E4 == 0x1DDC924); every comment below
+//  quotes both.  The vector cursors / node pointers are carried as plain ints
+//  (the image stores them as DWORD words), so the helpers take int cursors and
+//  cast at the loop boundaries.
+// ============================================================
+
+// 0x1DDC924 (dword_4_1DDC8E4) -- the once flag of the record-mount critical
+// section below (bit 0 = initialised).
+static DWORD g_dword_1DDC924 = 0;
+
+// 0x1DDC90C (stru_4_1DDC8CC) -- the 24-byte critical section the record mount
+// serialises on; deleted by the atexit handler sub_1AD1DE0 (0x1AD1DF0).
+static CRITICAL_SECTION stru_1DDC90C;
+
+// 0x1DDC88C (dword_4_1DDC84C) / 0x1DDC8A4 (dword_4_1DDC864) -- the record map's
+// comparator slot and header slot (+0x18 of the 0x1DDC88C tree).
+static DWORD g_dword_1DDC88C = 0;
+static DWORD g_dword_1DDC8A4 = 0;
+
+// 0x1DDC8AC (dword_4_1DDC86C) / 0x1DDC8C4 (dword_4_1DDC884) -- the header map's
+// comparator slot and header slot.
+static DWORD g_dword_1DDC8AC = 0;
+static DWORD g_dword_1DDC8C4 = 0;
+
+
+// FileSubsysVectorDestroyRange  (sub_1_14695F0, 0x1469600 - 0x1469628) -- the
+// element destroy loop of the intrusive vector family: for every slot in
+// [first, last) whose element is non-null, run the element's vtable slot 2
+// (Release, stdcall).  The cursors are int words in the image.  The original is
+// thiscall + retn 8 (a dead ECX plus the two cursors on the stack); here a
+// plain free function per project convention.
+// [NOT byte-identical] placement-dependent (the relative E8 to the vtable
+// dispatch).
+static void FileSubsysVectorDestroyRange(int first, int last)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4;
-    return 0;
+    for (int **p = (int **)first; p != (int **)last; ++p)
+        if (*p != 0)
+            F3CallVtable(*p, 2);
+}
+
+
+// FileSubsysVectorAssignRange  (sub_1_1468510, 0x1468520 - 0x146855C -- and the
+// byte-identical second instantiation sub_1_1468560, 0x1468570 - 0x14685AC) --
+// copy-assign each source pointer onto the destination slot and AddRef it (the
+// source's vtable slot 1); the destination write is skipped when the cursor is
+// null.  Returns the advanced destination cursor.  The two addresses are the
+// same template over two element strides; one implementation covers both.
+// cdecl, 3 stack args, no callee cleanup.
+// [NOT byte-identical] placement-dependent.
+static int FileSubsysVectorAssignRange(int src, int srcEnd, int dest)
+{
+    int **s = (int **)src;
+    int **d = (int **)dest;
+    while (s != (int **)srcEnd)
+    {
+        if (d != 0)
+        {
+            int *elem = *s;
+            *d = *s;
+            if (elem != 0)
+                F3CallVtable(elem, 1);          // the AddRef
+        }
+        ++s;
+        ++d;
+    }
+    return (int)d;
+}
+
+
+// FileSubsysVectorCopyAssignRange  (sub_1_1466C90, 0x1466CA0 - 0x1466CE3) --
+// the erase-shift loop: for each slot in [src, srcEnd), AddRef the source
+// element (vtable slot 1), Release the destination's old element (vtable
+// slot 2) and overwrite the destination.  Returns the advanced destination
+// cursor (the un-advanced cursor for an empty range).  cdecl, 3 args.
+// [NOT byte-identical] placement-dependent.
+static int FileSubsysVectorCopyAssignRange(int src, int srcEnd, int dest)
+{
+    int **s = (int **)src;
+    int **d = (int **)dest;
+    if (s == (int **)srcEnd)
+        return dest;
+    for (; s != (int **)srcEnd; ++s, ++d)
+    {
+        if (*s != 0)
+            F3CallVtable(*s, 1);
+        if (*d != 0)
+            F3CallVtable(*d, 2);
+        *d = *s;
+    }
+    return (int)d;
+}
+
+
+// FileSubsysVectorCopyRange  (sub_1_14683E0, 0x14683F0 - 0x1468435) --
+// FileSubsysVectorCopyAssignRange over [first, last) into the destination
+// cursor, returning the advanced destination (dest + the element count).
+// cdecl, 3 args.  [NOT byte-identical] placement-dependent.
+static int FileSubsysVectorCopyRange(int first, int last, int dest)
+{
+    FileSubsysVectorCopyAssignRange(first, last, dest);
+    return dest + 4 * ((last - first) >> 2);
+}
+
+
+// FileSubsysVectorAllocCopy  (sub_1_1469280, 0x1469290 - 0x14692BC) -- the
+// thiscall + retn 0Ch wrapper the assign path uses: FileSubsysVectorAssignRange
+// over (a1, a2) into a3, forwarding the returned cursor.  cdecl over three
+// stack args here.  [NOT byte-identical] placement-dependent.
+static int FileSubsysVectorAllocCopy(int a1, int a2, int a3)
+{
+    return FileSubsysVectorAssignRange(a1, a2, a3);
+}
+
+
+// FileSubsysVectorEraseAt  (sub_1_14696A0, 0x14696B0 - 0x146976A) -- the vector
+// erase helper: validate the position against [begin, end], write the
+// {self-cell, position} pair to the out iterator, then -- when the position is
+// not `next` -- shift [next, end) down over the erased slot
+// (FileSubsysVectorCopyAssignRange), destroy the now-duplicated tail
+// (FileSubsysVectorDestroyRange) and lower the vector's end.  The original is
+// thiscall + retn 14h over five stack args; the two self-cell arguments (the
+// 3rd and 5th) are dead.  [NOT byte-identical] placement-dependent.
+static int *FileSubsysVectorEraseAt(int *vec, int *out, int pos, int next)
+{
+    out[0] = 0;
+    if (vec == 0 || vec[3] > pos || pos > vec[4])
+        F3InvalidParam();
+    out[0] = vec[0];
+    out[1] = pos;
+    if (vec[3] > next || next > vec[4])
+        F3InvalidParam();
+    if (out[0] == 0 || out[0] != vec[0])
+        F3InvalidParam();
+    if (out[1] != next)
+    {
+        int end = vec[4];
+        FileSubsysVectorCopyAssignRange(next, end, out[1]);
+        int newEnd = out[1] + 4 * ((end - next) >> 2);
+        FileSubsysVectorDestroyRange(newEnd, end);
+        vec[4] = newEnd;
+    }
+    return out;
+}
+
+
+// FileSubsysVectorClear  (sub_1_14698A0, 0x14698B0 - 0x14698EF) -- the vector's
+// clear-to-empty: the duplicated begin <= end range check (the original runs it
+// twice, once per operand load) then FileSubsysVectorEraseAt(begin, end).
+// thiscall.  [NOT byte-identical] placement-dependent.
+static void FileSubsysVectorClear(int *vec)
+{
+    int cap = vec[4];
+    int begin = vec[3];
+    if (begin > cap)
+        F3InvalidParam();
+    if (begin > cap)
+        F3InvalidParam();
+    int out[2];
+    FileSubsysVectorEraseAt(vec, out, begin, cap);
+}
+
+
+// FileSubsysThrowVectorTooLong  (sub_1_1469AE0, 0x1469AF0 - 0x1469B7A) -- the
+// "vector<T> too long" length_error throw (noreturn): the CRT source-string
+// machinery over the literal, the dword_1DDCFC8 hook, the vtable slot-+8
+// destructor and std::_Throw.  [NOT byte-identical] placement-dependent.
+static __declspec(noreturn) void FileSubsysThrowVectorTooLong(void)
+{
+    throw std::length_error("vector<T> too long");
+}
+
+
+// FileSubsysVectorAllocCells  (sub_1_14667D0, 0x14667E0 - 0x146684E) -- the
+// vector's cell allocator: the 0xFFFFFFFF / count < 4 overflow check into the
+// bad_alloc throw, then LHAlloc(4 * count) (a zero count still allocates 0).
+// [NOT byte-identical] placement-dependent.
+static void *FileSubsysVectorAllocCells(unsigned int count)
+{
+    if (count != 0)
+    {
+        if (0xFFFFFFFFu / count < 4u)
+            throw std::bad_alloc();
+    }
+    return LHAlloc(4 * count);
+}
+
+
+// FileSubsysVectorReserve  (sub_1_146AE80, 0x146AE90 - 0x146AEDD) -- the
+// vector's reserve / re-alloc: zero begin/end/capacity, return 0 for a zero
+// count, throw length_error above 0x3FFFFFFF, else allocate `count` cells
+// (FileSubsysVectorAllocCells) and set begin = end = the cells with
+// capacity = cells + 4 * count; returns 1.  The old buffer is NOT freed here.
+// The original is thiscall + retn 4.  [NOT byte-identical] placement-dependent.
+static char FileSubsysVectorReserve(int *vec, unsigned int count)
+{
+    vec[3] = 0;
+    vec[4] = 0;
+    vec[5] = 0;
+    if (count == 0)
+        return 0;
+    if (count > 0x3FFFFFFFu)
+        FileSubsysThrowVectorTooLong();
+    int cells = (int)FileSubsysVectorAllocCells(count);
+    vec[3] = cells;
+    vec[4] = cells;
+    vec[5] = cells + 4 * (int)count;
+    return 1;
+}
+
+
+// FileSubsysVectorCellInit  -- the shared LHAlloc(4) self-cell idiom of the
+// vector constructors (sub_1_146C2D0 / sub_1_146B230): allocate the 4-byte
+// cell and store the owner pointer inside it; returns the cell (0 on OOM).
+static int FileSubsysVectorCellInit(int *owner)
+{
+    int *cell = (int *)LHAlloc(4);
+    if (cell != 0)
+        *cell = (int)owner;
+    return (int)cell;
+}
+
+
+// FileSubsysVectorInitSized  (sub_1_146B230, 0x146B240 - 0x146B2BC) -- the
+// vector constructor from a template vector: allocate + install the self-cell,
+// reserve the template's element count, then copy the template's range in
+// (this[4] = the advanced cursor).  The original is thiscall + retn 4.
+// [NOT byte-identical] placement-dependent.
+static int *FileSubsysVectorInitSized(int *vec, int *tpl)
+{
+    vec[0] = FileSubsysVectorCellInit(vec);
+    if (FileSubsysVectorReserve(vec, (unsigned int)((tpl[4] - tpl[3]) >> 2)) != 0)
+    {
+        int begin = tpl[3];
+        int end = tpl[4];
+        if (begin > end)
+            F3InvalidParam();
+        if (begin > end)
+            F3InvalidParam();
+        vec[4] = FileSubsysVectorAssignRange(begin, end, vec[3]);
+    }
+    return vec;
+}
+
+
+// FileSubsysVectorAssign  (sub_1_146B800, 0x146B810 - 0x146B912) -- the
+// intrusive vector's assign-from-another-vector (thiscall + retn 4).  A
+// self-assign is a no-op.  An empty source clears the vector; a source that
+// fits the used range overwrites in place (FileSubsysVectorCopyRange) and
+// destroys the leftover tail; a source that fits the capacity copy-constructs
+// the head and assigns the rest (FileSubsysVectorAllocCopy); otherwise the
+// buffer is destroyed + freed and re-reserved.  The end word is always left as
+// begin + 4 * the source's element count.
+// [NOT byte-identical] placement-dependent.
+static int *FileSubsysVectorAssign(int *vec, const int *src)
+{
+    if (vec == src)
+        return vec;
+
+    int srcEnd = src[4];
+    int srcBegin = src[3];
+    int count = (srcEnd - srcBegin) >> 2;
+    if (count == 0)
+    {
+        FileSubsysVectorClear(vec);
+        return vec;
+    }
+
+    int myCount = (vec[4] - vec[3]) >> 2;
+    if (count <= myCount)
+    {
+        int p = FileSubsysVectorCopyRange(srcBegin, srcEnd, vec[3]);
+        FileSubsysVectorDestroyRange(p, vec[4]);
+        vec[4] = vec[3] + 4 * ((srcEnd - srcBegin) >> 2);
+        return vec;
+    }
+
+    int capCount = (vec[3] != 0) ? ((vec[5] - vec[3]) >> 2) : 0;
+    if (count <= capCount)
+    {
+        int mid = srcBegin + 4 * myCount;
+        FileSubsysVectorCopyRange(srcBegin, mid, vec[3]);
+        vec[4] = FileSubsysVectorAllocCopy(mid, srcEnd, vec[4]);
+        return vec;
+    }
+
+    if (vec[3] != 0)
+    {
+        FileSubsysVectorDestroyRange(vec[3], vec[4]);
+        LHFree((void *)vec[3]);
+    }
+    if (FileSubsysVectorReserve(vec, (unsigned int)((srcEnd - srcBegin) >> 2)) != 0)
+        vec[4] = FileSubsysVectorAllocCopy(srcBegin, srcEnd, vec[3]);
+    return vec;
+}
+
+
+// FileSubsysRecordInit  (sub_1_146C2C0, 0x146C2D0 - 0x146C326) -- the 52-byte
+// record constructor: vector A's self-cell (+0x00) and its empty range,
+// vector B's self-cell (+0x18) and its empty range, then the shared slot
+// (+0x30) through InitSharedSlot.  Returns the record.  thiscall.
+// [NOT byte-identical] placement-dependent.
+static int *FileSubsysRecordInit(int *rec)
+{
+    rec[0] = FileSubsysVectorCellInit(rec);
+    rec[3] = 0;
+    rec[4] = 0;
+    rec[5] = 0;
+    rec[6] = FileSubsysVectorCellInit(rec + 6);
+    rec[9] = 0;
+    rec[10] = 0;
+    rec[11] = 0;
+    InitSharedSlot((F3SharedBuffer **)(rec + 12));
+    return rec;
+}
+
+
+// FileSubsysRecordDestroy  (sub_1_146ADF0, 0x146AE00 - 0x146AE7C) -- the record
+// destructor: ReleaseSharedSlot over +0x30, then for vector B (+0x18) destroy
+// the elements, LHFree the buffer, zero begin/end/capacity and LHFree the
+// self-cell; then the identical sequence for vector A (+0x00).  thiscall.
+// [NOT byte-identical] placement-dependent.
+static void *FileSubsysRecordDestroy(int *rec)
+{
+    ReleaseSharedSlot((F3SharedBuffer **)(rec + 12));
+
+    int *vecB = rec + 6;
+    int begin = vecB[3];
+    if (begin != 0)
+    {
+        FileSubsysVectorDestroyRange(begin, vecB[4]);
+        LHFree((void *)begin);
+    }
+    int cell = vecB[0];
+    vecB[3] = 0;
+    vecB[4] = 0;
+    vecB[5] = 0;
+    LHFree((void *)cell);
+
+    begin = rec[3];
+    if (begin != 0)
+    {
+        FileSubsysVectorDestroyRange(begin, rec[4]);
+        LHFree((void *)begin);
+    }
+    cell = rec[0];
+    rec[3] = 0;
+    rec[4] = 0;
+    rec[5] = 0;
+    LHFree((void *)cell);
+    return rec;
+}
+
+
+// FileSubsysRecordMapLowerBound  (sub_1_1469400, 0x1469410 - 0x146949A) -- the
+// record map's red-black-tree lower_bound (thiscall + retn 8): the tree is
+// {+0x00 = comparator, +0x18 = header sentinel} and each node is {+0x00 =
+// left, +0x08 = right, +0x0C = key, +0x49 = the black/header flag}.  Walks
+// from the header's leftmost child, descending left while node.key >= *key
+// (remembering the node as the lower-bound candidate) and right otherwise.
+// Writes the {comparator, node} pair to the out slot and returns it.  Same
+// shape as the GUI map's MapLowerBound (0xBB3610) but with the +0x49 flag
+// offset.  [NOT byte-identical] placement-dependent.
+static int *FileSubsysRecordMapLowerBound(int *tree, int *out, int *key)
+{
+    int *header = (int *)tree[6];
+    int *node   = (int *)header[1];
+    int *parent = header;
+    while (*(unsigned char *)((char *)node + 0x49) == 0)
+    {
+        if (node[3] >= *key)            // node.key >= *key -> go left
+        {
+            parent = node;
+            node   = (int *)node[0];
+        }
+        else                            // node.key <  *key -> go right
+            node = (int *)node[2];
+    }
+    int comparator = tree[0];
+    if (comparator == 0)
+        F3InvalidParam();
+    if (parent == header || *key < parent[3])
+    {
+        out[0] = comparator;
+        out[1] = (int)header;
+    }
+    else
+    {
+        out[0] = comparator;
+        out[1] = (int)parent;
+    }
+    return out;
+}
+
+
+// FileSubsysRecordTreeInsert  (sub_1_146D050, 0x146D060 - 0x146D22A) -- the
+// record map's insert-at-hint (thiscall + retn 10h: the out pair, the
+// comparator, the hint node, the {key, value} block).  [remaining stub]: the
+// 462-byte rebalance cluster (sub_1_146CB90 insert-at-hint / sub_1_14663B0 /
+// sub_1_1466190 / sub_1_1465A60 / sub_1_146CE80) is unimplemented, so the out
+// pair is forwarded as {comparator, hint} -- exactly the shape the caller
+// (FileSubsysRecordFindOrInsert) validates and dereferences.
+static int *FileSubsysRecordTreeInsert(int *out, int comparator, int hint, int *value)
+{
+    (void)value;
+    out[0] = comparator;
+    out[1] = hint;
+    return out;
+}
+
+
+// FileSubsysHeaderTextTreeInsert  (sub_1_146BBD0, 0x146BBE0 - 0x146BDAC) -- the
+// header map's insert-at-hint (thiscall + retn 10h, the same 462-byte shape as
+// FileSubsysRecordTreeInsert).  [remaining stub]: the same rebalance cluster.
+static int *FileSubsysHeaderTextTreeInsert(int *out, int comparator, int hint, int *value)
+{
+    (void)value;
+    out[0] = comparator;
+    out[1] = hint;
+    return out;
+}
+
+
+// FileSubsysRecordFindOrInsert  (sub_1_146D260, 0x146D270 - 0x146D360) -- the
+// record map's find-or-insert (thiscall + retn 4, a2 = the int key).  The
+// inlined lower_bound walks the tree; when the key sorts before the candidate
+// node's key (the absent case) it builds a fresh 52-byte record template
+// (FileSubsysRecordInit) whose two vectors and shared slot are cloned into a
+// stack record (FileSubsysVectorInitSized x2 + RefSharedSlot + the +0x34 int
+// word), runs FileSubsysRecordTreeInsert over {comparator, hint}, destroys both
+// temporaries, and validates the {comparator, node} pair.  Returns the found /
+// inserted node's value slot (node + 0x10).
+// [NOT byte-identical] placement-dependent.
+static int *FileSubsysRecordFindOrInsert(int *tree, int *key)
+{
+    int *header = (int *)tree[6];
+    int *node   = (int *)header[1];
+    int *parent = header;
+    while (*(unsigned char *)((char *)node + 0x49) == 0)
+    {
+        if (node[3] >= *key)
+        {
+            parent = node;
+            node   = (int *)node[0];
+        }
+        else
+            node = (int *)node[2];
+    }
+
+    int comparator = tree[0];
+    if (comparator == 0)
+        F3InvalidParam();
+
+    if (parent == (int *)tree[6] || *key < parent[3])
+    {
+        int tpl[14];                    // var_74 -- the record template
+        int rec[14];                    // var_38 -- the cloned stack record
+        FileSubsysRecordInit(tpl);
+        FileSubsysVectorInitSized(rec, tpl);
+        FileSubsysVectorInitSized(rec + 6, tpl + 6);
+        RefSharedSlot((F3SharedBuffer **)(rec + 12), (F3SharedBuffer **)(tpl + 12));
+        rec[13] = tpl[13];
+
+        int pair[2];
+        FileSubsysRecordTreeInsert(pair, comparator, (int)parent, rec + 1);
+        int outComparator = pair[0];
+        int outNode = pair[1];
+
+        FileSubsysRecordDestroy(rec);
+        FileSubsysRecordDestroy(tpl);
+
+        node = (int *)outNode;
+        comparator = outComparator;
+    }
+
+    int *comparatorObj = (comparator != 0) ? *(int **)comparator : 0;
+    if (comparatorObj == 0)
+        F3InvalidParam();
+    if (node == (int *)comparatorObj[6])
+        F3InvalidParam();
+    return (int *)((char *)node + 0x10);
+}
+
+
+// FileSubsysHeaderFindOrInsert  (sub_1_146C400, 0x146C410 - 0x146C4DD) -- the
+// header map's find-or-insert (thiscall + retn 4, a2 = the int key): the same
+// shape as FileSubsysRecordFindOrInsert but over the +0x19-flag tree, and the
+// inserted value block is {+0x00 = the key, +0x04 = the ref'd shared slot,
+// +0x08 = the header sentinel} (InitSharedSlot + RefSharedSlot, both released
+// after FileSubsysHeaderTextTreeInsert).  Returns node + 0x10.
+// [NOT byte-identical] placement-dependent.
+static int *FileSubsysHeaderFindOrInsert(int *tree, int *key)
+{
+    int *header = (int *)tree[6];
+    int *node   = (int *)header[1];
+    int *parent = header;
+    while (*(unsigned char *)((char *)node + 0x19) == 0)
+    {
+        if (node[3] >= *key)
+        {
+            parent = node;
+            node   = (int *)node[0];
+        }
+        else
+            node = (int *)node[2];
+    }
+
+    int comparator = tree[0];
+    int headerSentinel = tree[6];
+    if (comparator == 0)
+        F3InvalidParam();
+
+    if (parent == (int *)headerSentinel || *key < parent[3])
+    {
+        F3SharedBuffer *tmpSlot = 0;
+        int block[3];                       // {key, the ref'd slot, the header}
+        block[0] = *key;
+        InitSharedSlot(&tmpSlot);
+        RefSharedSlot((F3SharedBuffer **)&block[1], &tmpSlot);
+        block[2] = headerSentinel;
+
+        int pair[2];
+        FileSubsysHeaderTextTreeInsert(pair, comparator, (int)parent, block);
+        int outComparator = pair[0];
+        int outNode = pair[1];
+
+        ReleaseSharedSlot((F3SharedBuffer **)&block[1]);
+        ReleaseSharedSlot(&tmpSlot);
+
+        node = (int *)outNode;
+        comparator = outComparator;
+    }
+
+    int *comparatorObj = (comparator != 0) ? *(int **)comparator : 0;
+    if (comparatorObj == 0)
+        F3InvalidParam();
+    if (node == (int *)comparatorObj[6])
+        F3InvalidParam();
+    return (int *)((char *)node + 0x10);
+}
+
+
+// ---- the .bnk header-mount callback chain (0x145DD20 / 0x1464D40 /
+// 0x436CC0 / 0x146C370 / 0x1464110) ----------------------------------------
+
+// FileSubsysSoundSlotGet  (sub_1_145DD10, 0x145DD20 - 0x145DD3C) -- read the
+// installed fallback-VFS / sound object (g_dword_1DDC7F4) into the out slot and
+// AddRef it (vtable slot 1) when non-null; returns the out slot.
+static int *FileSubsysSoundSlotGet(int *out)
+{
+    int obj = (int)g_dword_1DDC7F4;
+    *out = obj;
+    if (obj != 0)
+        F3CallVtable((void *)obj, 1);
+    return out;
+}
+
+
+// FileSubsysDocumentOpen  (sub_1_1464D30, 0x1464D40 - 0x1464E94) -- build the
+// document object for (collection, slot, int) into the out slot.
+// [remaining stub]: the 340-byte document-resolution chain (the archive lookup
+// / stream build) is unimplemented; the out slot is left null.
+static void FileSubsysDocumentOpen(int *out, int collection, F3SharedBuffer **slot, int a4)
+{
+    (void)collection; (void)slot; (void)a4;
+    *out = 0;
+}
+
+
+// FileSubsysWideLabelAssign  (sub_1_436CB0, 0x436CC0 - 0x436D4E) -- the 28-byte
+// wide-label assign: cap = 7, len = 0, the SSO head word cleared, then
+// mbstowcs_s the ANSI source into a 0x801-wchar stack buffer and run
+// F3WStringAssign + F3WStringNormalize over it.  [remaining stub]: the
+// F3WStringAssign / F3WStringNormalize pair (0x435C10 / 0x436BA0) is
+// unimplemented here, so only the header fields are written.  thiscall + retn 4.
+static void FileSubsysWideLabelAssign(F3WString28 *obj, const char *src)
+{
+    obj->cap = 7;
+    obj->pad0 = 0;
+    *(WORD *)obj->sso = 0;
+    (void)src;
+}
+
+
+// FileSubsysVectorAppendAnsi  (sub_1_146C360, 0x146C370 - 0x146C3E2) -- append
+// one element pointer to a vector: when the used range already fills the
+// capacity it takes the sub_1_146BB20 grow path, else it copy-assigns the
+// element in place (AddRef on the source) and bumps the end.  thiscall + retn 4.
+// [remaining stub]: the sub_1_146BB20 grow path is unimplemented.
+static void FileSubsysVectorAppendAnsi(int *vec, int *elem)
+{
+    int begin = vec[3];
+    int capacity = (begin != 0) ? ((vec[5] - begin) >> 2) : 0;
+    int end = vec[4];
+    if (((end - begin) >> 2) >= capacity)
+    {
+        if (begin > end)
+            F3InvalidParam();
+        return;                                     // the grow path (stubbed)
+    }
+    if (end != 0)
+    {
+        int value = *elem;
+        *(int *)end = *elem;
+        if (value != 0)
+            F3CallVtable((void *)value, 1);
+    }
+    vec[4] = end + 4;
+}
+
+
+// FileSubsysHeaderBaseSlot  (sub_1_1464100, 0x1464110 - 0x14641A3) -- the
+// extension stripper: ref the base slot, walk its string backwards for the
+// last '.', and either truncate there (sub_1_1A015C0 + RefSharedSlot) or fall
+// back to SetSharedSlot(out, the empty literal).  [remaining stub]: the
+// sub_1_1A015C0 substring core is unimplemented, so the out slot is left empty.
+static int *FileSubsysHeaderBaseSlot(int *out, int *base)
+{
+    (void)base;
+    *out = 0;
+    return out;
+}
+
+
+// FileSubsysHeaderMount  (sub_1_1465150, 0x1465160 - 0x14652F0) -- the
+// collection-mount callback FileSubsysRecordMount installs: read the installed
+// sound / VFS object (FileSubsysSoundSlotGet, AddRef'd), open the record's
+// (+0x30 slot, +0x34 int) document through that object's vtable slot 10 with an
+// empty wide label, then build the "_headers.bnk" path (FileSubsysHeaderBaseSlot
+// + MakeSettingsFilePath) and repeat, appending the first document to the
+// record's vector B (+0x18) and the second to vector A (+0x00) through
+// FileSubsysVectorAppendAnsi.  Each label buffer is heap-freed once its cap
+// reaches 8, and the three owned objects are released (vtable slot 2) on the
+// way out.  Returns 1.  cdecl, 2 stack args.
+// [NOT byte-identical] placement-dependent (the relative E8 chain + the
+// __security_cookie / __alloca_probe prologue).
+static char FileSubsysHeaderMount(int collection, int record)
+{
+    int *rec = (int *)record;
+    int soundObj = 0;                                   // var_24
+    int docA = 0;                                       // var_28
+    int docB = 0;                                       // var_2C
+    F3SharedBuffer *pathSlot = 0;                       // var_20
+    F3WString28 label;                                  // var_1C (28 bytes)
+    int baseSlot = 0;                                   // the reused a1 slot
+    int okFlag = 0;                                     // the reused a2 slot
+
+    FileSubsysSoundSlotGet(&soundObj);                  // sub_145DD10
+
+    FileSubsysDocumentOpen(&docA, collection, (F3SharedBuffer **)(rec + 12),
+                           rec[13]);                    // sub_1464D30
+    if (docA != 0)
+    {
+        FileSubsysWideLabelAssign(&label, "");          // sub_436CB0 / byte_1BCE523
+        int res = ((int (WINAPI *)(void *, int, F3WString28 *, int, int))
+                   F3_VT((void *)soundObj)[10])((void *)soundObj, docA, &label, 0, 1);
+        okFlag = 1;
+        if (res < 0)
+            okFlag = 0;
+    }
+    if ((okFlag & 1) != 0)
+    {
+        okFlag &= ~1;
+        if (label.cap >= 8)
+            LHFree(*(void **)((char *)&label + 4));
+    }
+    if (okFlag != 0)
+        FileSubsysVectorAppendAnsi(rec + 6, &docA);     // sub_146C360 (this = rec+0x18)
+
+    FileSubsysHeaderBaseSlot(&baseSlot, rec + 12);              // sub_1464100
+    MakeSettingsFilePath(&pathSlot, (F3SharedBuffer **)&baseSlot, "_headers.bnk");
+    ReleaseSharedSlot((F3SharedBuffer **)&baseSlot);
+
+    FileSubsysDocumentOpen(&docB, collection, &pathSlot, 0);    // sub_1464D30
+    if (docB != 0)
+    {
+        FileSubsysWideLabelAssign(&label, "");                   // sub_436CB0
+        int res = ((int (WINAPI *)(void *, int, F3WString28 *, int, int))
+                   F3_VT((void *)soundObj)[10])((void *)soundObj, docB, &label, 0, 1);
+        okFlag = 1;
+        if (res < 0)
+            okFlag = 0;
+    }
+    if ((okFlag & 2) != 0)
+    {
+        if (label.cap >= 8)
+            LHFree(*(void **)((char *)&label + 4));
+    }
+    if (okFlag != 0)
+        FileSubsysVectorAppendAnsi(rec, &docB);         // sub_146C360 (this = rec)
+
+    if (docB != 0)
+        F3CallVtable((void *)docB, 2);
+    ReleaseSharedSlot(&pathSlot);
+    if (docA != 0)
+        F3CallVtable((void *)docA, 2);
+    if (soundObj != 0)
+        F3CallVtable((void *)soundObj, 2);
+    return 1;
+}
+
+
+// FileSubsysMountCsAtExit  (sub_1_1AD1DE0, 0x1AD1DF0 - 0x1AD1DFA) -- the
+// atexit handler the once-init registers: DeleteCriticalSection over
+// stru_1DDC90C.
+static void FileSubsysMountCsAtExit(void)
+{
+    DeleteCriticalSection(&stru_1DDC90C);
+}
+
+
+// FileSubsysMountOnceInit  -- the CRT static-object guard the mount expands at
+// both critical-section use sites: on the first pass set the once flag, run the
+// object's "constructor" (DeleteCriticalSection over stru_1DDC90C, the CRT
+// thunk sub_1A00A70) and register the atexit deletion.  Idempotent afterwards.
+static void FileSubsysMountOnceInit(void)
+{
+    if ((g_dword_1DDC924 & 1) == 0)
+    {
+        g_dword_1DDC924 |= 1;
+        DeleteCriticalSection(&stru_1DDC90C);           // sub_1A00A70 (thiscall thunk)
+        atexit(FileSubsysMountCsAtExit);
+    }
+}
+
+
+// FileSubsysRecordMount  (sub_1_1465710, 0x1465720 - 0x14658CF) -- the
+// file-subsystem record mount: (int key, shared-slot source, int tag, char
+// alsoHeaderMap).
+//   1. the once-init of the mount critical section (twice, as the original
+//      expands the CRT static guard at both use sites), then the section is
+//      taken with CsGuardAcquire;
+//   2. FileSubsysRecordMapLowerBound over the 0x1DDC88C record map with the key
+//      -- the comparator pair is validated against the map head and the mount
+//      only proceeds when the lower_bound landed on the header sentinel (the
+//      key is absent); a hit releases the guard and returns 0;
+//   3. the 52-byte record is built (FileSubsysRecordInit) with the caller's
+//      shared slot copied into +0x30 (CopySharedSlot) and the tag stored at
+//      +0x34; the file subsystem (GetFileSubsystem) mounts the collection
+//      (FileSubsysMountCollection) with the FileSubsysHeaderMount callback over
+//      the record, the produced entry is released through its vtable slot 2,
+//      and the callback runs a second time over the VFS descriptor's first word
+//      (GetVfsDesc whenever the record's vector B is empty);
+//   4. the section is re-taken, FileSubsysRecordFindOrInsert / (when
+//      alsoHeaderMap) FileSubsysHeaderFindOrInsert locate the map entries, the
+//      record's two vectors, shared slot and tag word are moved into them, the
+//      guard is released, FileSubsysRecordDestroy tears the stack record down
+//      and the function returns 1.
+// [NOT byte-identical] placement-dependent (the E8 chain to CsGuardAcquire /
+// CsGuardRelease / GetFileSubsystem / FileSubsysMountCollection / GetVfsDesc /
+// the record-map family + the __security_cookie prologue).
+static char FileSubsysRecordMount(int key, F3SharedBuffer **srcSlot, int tag, char alsoHeaderMap)
+{
+    FileSubsysMountOnceInit();
+
+    F3CsGuard guard;
+    CsGuardAcquire(&guard, &stru_1DDC90C, 0);
+
+    int mapHead = (int)g_dword_1DDC8A4;                 // the 0x1DDC88C tree's header
+    int mapComparator = (int)g_dword_1DDC88C;           // the 0x1DDC88C tree's head word
+
+    int pair[2];
+    FileSubsysRecordMapLowerBound((int *)&g_dword_1DDC88C, pair, &key);
+    if (pair[0] != 0 && pair[0] != mapComparator)
+        F3InvalidParam();
+    if (pair[1] != mapHead)
+    {
+        CsGuardRelease(&guard);                         // the key is already mounted
+        return 0;
+    }
+
+    CsGuardRelease(&guard);
+    {
+        void *fs = GetFileSubsystem(0);                 // sub_1801C20 (the arg is dead)
+        int rec[14];                                    // the 52-byte stack record (+ the tag)
+        FileSubsysRecordInit(rec);
+        CopySharedSlot((F3SharedBuffer **)(rec + 12), srcSlot);
+
+        int outEntry = 0;
+        FileSubsysMountCollection(fs, (void **)&outEntry,
+                                  (unsigned char (__cdecl *)(int, int))FileSubsysHeaderMount,
+                                  (int)rec);            // sub_1801620
+        if (outEntry != 0)
+            F3CallVtable((void *)outEntry, 2);          // the entry's vtable slot 2
+
+        // the record's vector-B empty test: (end - begin) & ~3 == 0 -> GetVfsDesc
+        int diff = rec[10] - rec[9];
+        int *descBase = ((diff & 0xFFFFFFFC) != 0) ? (int *)diff : (int *)GetVfsDesc();
+        FileSubsysHeaderMount(*descBase, (int)rec);
+
+        FileSubsysMountOnceInit();
+        F3CsGuard guard2;
+        CsGuardAcquire(&guard2, &stru_1DDC90C, 0);
+
+        int *entry = (int *)FileSubsysRecordFindOrInsert((int *)&g_dword_1DDC88C, &key);
+        FileSubsysVectorAssign(entry, rec);                    // entry+0x00 <- rec+0x00
+        FileSubsysVectorAssign((int *)((char *)entry + 0x18),  // entry+0x18 <- rec+0x18
+                               rec + 6);
+        CopySharedSlot((F3SharedBuffer **)((char *)entry + 0x30), (F3SharedBuffer **)(rec + 12));
+        *(int *)((char *)entry + 0x34) = tag;
+
+        if (alsoHeaderMap != 0)
+        {
+            int *headerEntry = FileSubsysHeaderFindOrInsert((int *)&g_dword_1DDC8AC, &key);
+            CopySharedSlot((F3SharedBuffer **)headerEntry, srcSlot);
+            *(int *)((char *)headerEntry + 4) = tag;
+        }
+
+        CsGuardRelease(&guard2);
+        FileSubsysRecordDestroy(rec);
+    }
+    return 1;
 }
 
 
 // CLoadAudioBankAtExitInit  (sub_14602D0, 0x14602D0 - 0x14602F5) -- the at-exit
-// init (thiscall + retn 4): the at-exit dispatch -- sub_1465720(a1: (char)this[1],
-// a2: this+3 (the shared-slot address), a3: this[2], a4: 1) (the deep file-
-// subsystem mount chain -- [STUB], out of scope), then the SetFrontendEvent tail
-// call when the frontend event object at this+0x10 is non-null (ecx = this[4]; the
-// original tail-jumps via jmp SetFrontendEvent).  [NOT byte-identical] the
-// original's E8 calls (sub_1465720 + the SetFrontendEvent tail jump) and the
+// init (thiscall + retn 4): the at-exit dispatch -- FileSubsysRecordMount
+// (sub_1465720) with (a1: the +0x04 key word, a2: this+3 (the shared-slot
+// address), a3: this[2], a4: 1), then the SetFrontendEvent tail call when the
+// frontend event object at this+0x10 is non-null (ecx = this[4]; the original
+// tail-jumps via jmp SetFrontendEvent).  [NOT byte-identical] the original's E8
+// calls (FileSubsysRecordMount + the SetFrontendEvent tail jump) and the
 // __security_cookie prologue are not reproduced.
 static int CLoadAudioBankAtExitInit(void *obj)
 {
-    int result = FileSubsystemMountAtExitInit((char)*(DWORD *)((char *)obj + 0x04),
-                                              (int *)((char *)obj + 0x0C),
-                                              (int)*(DWORD *)((char *)obj + 0x08),
-                                              1);
+    int result = FileSubsysRecordMount((int)*(DWORD *)((char *)obj + 0x04),
+                                       (F3SharedBuffer **)((char *)obj + 0x0C),
+                                       (int)*(DWORD *)((char *)obj + 0x08),
+                                       1);
     void *v3 = *(void **)((char *)obj + 0x10);
     if (v3 != 0)
         return SetFrontendEvent(v3);

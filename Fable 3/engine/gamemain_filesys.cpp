@@ -202,6 +202,10 @@ static const DWORD kCCompositeRequestVftable       = 0x01BF7FA4;  // ??_7CCompos
 static const DWORD kCCompositeRequestVftable0      = 0x01BF7FE0;  // ??_7CCompositeRequest@LHVFS@@6B@_0
 static const DWORD kCWin32CompletedRequestVftable  = 0x01BF7EB0;  // ??_7CWin32CompletedRequest@LHVFS@@6B@
 static const DWORD kCWin32CompletedRequestVftable0 = 0x01BF7EEC;  // ??_7CWin32CompletedRequest@LHVFS@@6B@_0
+static const DWORD kCWin32ScatterRequestVftable    = 0x01BF8DF4;  // ??_7CWin32ScatterRequest@LHVFS@@6B@
+static const DWORD kCWin32ScatterRequestVftable0   = 0x01BF8E34;  // ??_7CWin32ScatterRequest@LHVFS@@6B@_0
+static const DWORD kCBasicScatterRequestVftable    = 0x01BF8084;  // ??_7CBasicScatterRequest@LHVFS@@6B@
+static const DWORD kCBasicScatterRequestVftable0   = 0x01BF80C0;  // ??_7CBasicScatterRequest@LHVFS@@6B@_0
 
 
 // The shared LHVFS request AddRef / Release (sub_5BE5F0 / sub_5BE630): the
@@ -355,14 +359,35 @@ static void VectorPushBackElement(void **vec, void *const *value)
 }
 
 
+// sub_5C1450 (0x5C1450 - 0x5C1456) and sub_18A1F20 (0x18A1F20 - 0x18A1F26) --
+// the CWin32CompletedRequest vt[8] and the CCompositeRequest vt[8]: the same 6-byte
+// `mov eax, 80004005h / retn` body, the E_FAIL "not supported" answer.  The
+// CMemoryFile dtor (sub_18A8D70) dispatches this slot over its +0x24 stream
+// member and discards the result, so the value is inert here -- it is wired in
+// so that dispatch reaches a real body instead of a NULL slot.  The two
+// originals are separate addresses with identical bodies; IDA names them
+// RequestUnsupported (0x5C1450) and RequestUnsupportedDup (0x18A1F20).
+// [BYTE-IDENTICAL] both originals are exactly these 6 bytes.
+static __declspec(naked) DWORD RequestUnsupported(void *obj)
+{
+    __asm
+    {
+        mov eax, 80004005h
+        retn
+    }
+}
+
+
 // The LHVFS::CCompositeRequest vtable (the original ??_7CCompositeRequest@
-// LHVFS@@6B@, 0x1BF7FA4).  Slot 1 / 2 are the shared request AddRef / Release
-// and slot 6 is sub_18A1F10 (`return *(this + 0x28)` -- the running byte
-// total); slot 13 is the deleting dtor (sub_5C1B00).  Slot 0 (the shared
-// request QueryInterface, sub_5BE690) and slots 3..12 (sub_18A2500 /
-// sub_18A2450 / sub_18A1F40 / sub_18A1F00 / sub_18A1F20 / sub_18A23A0 /
-// sub_18A2350 and the two 0xFFFFFFFF stubs) are remaining stubs -- nothing in
-// this build dispatches them.
+// LHVFS@@6B@, 0x1BF7FA4).  Slot 1 / 2 are the shared request AddRef / Release,
+// slot 6 is sub_18A1F10 (`return *(this + 0x28)` -- the running byte total),
+// slot 8 is sub_18A1F20 (the E_FAIL body, `RequestUnsupported` above) and
+// slot 13 is the deleting dtor (sub_5C1B00).  Slot 0 (the shared request
+// QueryInterface, sub_5BE690) and the remaining slots 3..12 (sub_18A2500 /
+// sub_18A2450 / sub_18A1F40 / sub_18A1F00 / sub_18A23A0 / sub_18A2350 and the
+// two 0xFFFFFFFF stubs) are remaining stubs -- nothing in this build dispatches
+// them (the composite request only exists on MemoryFileReadFromSource's
+// flag == 0 chunked path, which no caller in this build takes).
 // sub_18A1F10 (0x18A1F10 - 0x18A1F14) -- the CCompositeRequest vt[6]: return
 // the +0x28 word (the running byte total the appended requests accumulate).
 // thiscall (obj in ECX, no stack args), `retn`.  [BYTE-IDENTICAL] no E8 /
@@ -386,18 +411,37 @@ static void *g_CompositeRequestVtable[14] =
     (void *)RequestRelease,                   // [2]  sub_5BE630
     0, 0, 0,                                  // [3..5] sub_18A2500 / sub_18A2450 / sub_18A1F40 (stubs)
     (void *)CompositeRequestGetByteTotal,     // [6]  sub_18A1F10
-    0, 0, 0, 0, 0,                            // [7..11] (stubs)
+    0,                                        // [7]  sub_18A1F00 (E_NOTIMPL, stub)
+    (void *)RequestUnsupported,               // [8]  sub_18A1F20
+    0, 0, 0,                                  // [9..11] (stubs)
     0,                                        // [12] sub_5BE030 (stub)
     (void *)CompositeRequestDeletingDtor      // [13] sub_5C1B00
 };
 
 
+// sub_5C13F0 (0x5C13F0 - 0x5C13F6) -- the CWin32CompletedRequest vt[4]: the
+// "ready" query, and a completed request is always ready -> 1 (thiscall: the
+// object in ECX, no stack args, plain `retn`).  The CMemoryFile dtor
+// (sub_18A8D70) dispatches this slot over its +0x24 stream member and discards
+// the result.  [BYTE-IDENTICAL] the original's exact 6 bytes.
+static __declspec(naked) DWORD Win32CompletedRequestIsReady(void *obj)
+{
+    __asm
+    {
+        mov eax, 1
+        retn
+    }
+}
+
+
 // The LHVFS::CWin32CompletedRequest vtable (the original ??_7CWin32CompletedRequest
-// @LHVFS@@6B@, 0x1BF7EB0).  Slot 1 / 2 are the shared request AddRef / Release
-// and slot 6 is sub_5C1420 (`return *(this + 0x14)` -- the read size the ctor
-// recorded); slot 13 is the deleting dtor (sub_5C1520).  Slot 0 and slots
-// 3..12 (sub_5C13E0 / sub_5C13F0 / sub_5C1400 / sub_5C1430 / sub_5C1450 /
-// sub_5C1440 / sub_5C1460 and the two 0xFFFFFFFF stubs) are remaining stubs.
+// @LHVFS@@6B@, 0x1BF7EB0).  Slot 1 / 2 are the shared request AddRef / Release,
+// slot 4 is sub_5C13F0 (the ready query above), slot 6 is sub_5C1420
+// (`return *(this + 0x14)` -- the read size the ctor recorded), slot 8 is
+// sub_5C1450 (the E_FAIL body, `RequestUnsupported`) and slot 13 is the
+// deleting dtor (sub_5C1520).  Slot 0 and the remaining slots 3..12
+// (sub_5C13E0 / sub_5C1400 / sub_5C1430 / sub_5C1440 / sub_5C1460 and the two
+// 0xFFFFFFFF stubs) are remaining stubs.
 // sub_5C1420 (0x5C1420 - 0x5C1424) -- the CWin32CompletedRequest vt[6]: return
 // the +0x14 word (the byte count the ctor recorded).  thiscall (obj in ECX,
 // no stack args), `retn`.  [BYTE-IDENTICAL] the original's exact 4 bytes.
@@ -418,11 +462,138 @@ static void *g_Win32CompletedRequestVtable[14] =
     0,                                        // [0]  sub_5BE690 (stub)
     (void *)RequestAddRef,                    // [1]  sub_5BE5F0
     (void *)RequestRelease,                   // [2]  sub_5BE630
-    0, 0, 0,                                  // [3..5] (stubs)
+    0,                                        // [3]  sub_5C13E0 (stub)
+    (void *)Win32CompletedRequestIsReady,     // [4]  sub_5C13F0
+    0,                                        // [5]  sub_5C1400 (stub)
     (void *)Win32CompletedRequestGetSize,     // [6]  sub_5C1420
-    0, 0, 0, 0, 0,                            // [7..11] (stubs)
+    0,                                        // [7]  sub_5C1430 (stub)
+    (void *)RequestUnsupported,               // [8]  sub_5C1450
+    0, 0, 0,                                  // [9..11] (stubs)
     0,                                        // [12] sub_5BE030 (stub)
     (void *)Win32CompletedRequestDeletingDtor // [13] sub_5C1520
+};
+
+
+// sub_5C4CB0 (0x5C4CB0 - 0x5C4CB3) -- the LHVFS::CWin32Request deleting dtor
+// (the vtable-A slot 13 the shared RequestRelease dispatches when the request
+// refcount hits zero): a bare `xor eax, eax / retn`.  The request blocks are
+// never handed back to the heap -- the ctor's LHAlloc'd 408-byte block simply
+// outlives the object.  thiscall, plain `retn` (no free flag is read).
+// [BYTE-IDENTICAL] no calls / no absolute refs -- the original's exact 3 bytes.
+static __declspec(naked) DWORD Win32RequestDeletingDtor(void *obj)
+{
+    __asm
+    {
+        xor eax, eax
+        retn
+    }
+}
+
+// sub_189BD00 (0x189BD00 - 0x189C046) -- the CWin32Request IRequestOperation
+// vt[9] range splitter.  Forward-declared for the operation vtable below;
+// implemented next to the CWin32Request ctor further down this file.
+static int WINAPI Win32RequestSetRange(void *view, unsigned int *range);
+
+
+// The LHVFS::CWin32Request vtable pair (the ctor stores 0x1BF8D88 at +0 and
+// 0x1BF8DC4 at +4; the two are 15 and 12 slots in the original).  Both fall
+// outside the rebuilt image, so -- exactly as for g_Win32FileVtable -- the
+// reconstructed object carries these local arrays instead.  The IRequest view
+// keeps only the three COM slots its callers dispatch (RequestRelease runs the
+// slot-13 deleting dtor above); the IRequestOperation view keeps slot 9, the
+// range splitter.  Everything else (sub_189BA60 / sub_189BBC0 / sub_189BA40 /
+// sub_189C030 / sub_189BBA0 / sub_189C040 / sub_189BB70 / sub_189BA10 /
+// sub_5C4C60 / sub_189C010 on the request side, sub_5C12E0 / sub_5C1300 /
+// sub_5C12F0 / sub_189C080 / sub_189BB50 / sub_189BA00 / sub_189CF80 /
+// sub_189B9F0 / sub_189BB10 / sub_189B9E0 on the operation side) stays a
+// documented no-op stub -- nothing in this build dispatches them.
+static void *g_Win32RequestVtable[14] =
+{
+    0,                                        // [0]  sub_5BE690 (stub)
+    (void *)RequestAddRef,                    // [1]  sub_5BE5F0
+    (void *)RequestRelease,                   // [2]  sub_5BE630
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,             // [3..12] (stubs)
+    (void *)Win32RequestDeletingDtor          // [13] sub_5C4CB0
+};
+
+static void *g_Win32RequestOperationVtable[11] =
+{
+    0,                                        // [0]  sub_5C12E0 (stub)
+    0,                                        // [1]  sub_5C1300 (the Release(this-4) thunk)
+    0,                                        // [2]  sub_5C12F0 (the QueryInterface(this-4) thunk)
+    0, 0, 0, 0, 0, 0,                         // [3..8] (stubs)
+    (void *)Win32RequestSetRange,             // [9]  sub_189BD00
+    0                                         // [10] sub_189B9E0 (stub)
+};
+
+
+// The LHVFS::CWin32ScatterRequest vtable pair (Win32ScatterRequestCtor stores
+// 0x1BF8DF4 at +0 and 0x1BF8E34 at +4; the first is the 14-slot IRequest
+// view -- its slots 0/1/2 are the shared RequestQueryInterface / RequestAddRef /
+// RequestRelease and slot 13 the same Win32RequestDeletingDtor as the plain
+// CWin32Request, the second the 11-slot IRequestOperation view whose slot 9 is
+// again Win32RequestSetRange).  Both fall outside the rebuilt image, so --
+// exactly as for g_Win32RequestVtable -- the reconstructed object carries
+// these local arrays instead; the remaining slots stay documented no-op
+// stubs (nothing in this build dispatches them).
+static void *g_Win32ScatterRequestVtable[14] =
+{
+    0,                                        // [0]  sub_5BE690 (stub)
+    (void *)RequestAddRef,                    // [1]  sub_5BE5F0
+    (void *)RequestRelease,                   // [2]  sub_5BE630
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,             // [3..12] (stubs)
+    (void *)Win32RequestDeletingDtor          // [13] sub_5C4CB0
+};
+
+static void *g_Win32ScatterRequestOperationVtable[11] =
+{
+    0,                                        // [0]  sub_5C12E0 (stub)
+    0,                                        // [1]  sub_5C1300 (the Release(this-4) thunk)
+    0,                                        // [2]  sub_5C12F0 (the QueryInterface(this-4) thunk)
+    0, 0, 0, 0, 0, 0,                         // [3..8] (stubs)
+    (void *)Win32RequestSetRange,             // [9]  sub_189BD00
+    0                                         // [10] sub_189B9E0 (stub)
+};
+
+
+// sub_5C2D00 (0x5C2D00 - 0x5C2D23) -- the LHVFS::CBasicScatterRequest deleting
+// dtor (the vt[13] slot the shared RequestRelease runs when the request
+// refcount hits zero).  Forward-declared for the vtable below; implemented
+// next to BasicScatterRequestCtor further down this file.
+static void WINAPI BasicScatterRequestDeletingDtor(void *obj, int freeFlag);
+
+
+// The LHVFS::CBasicScatterRequest vtable pair (BasicScatterRequestCtor stores
+// 0x1BF8084 at +0 and 0x1BF80C0 at +4; the first is the 14-slot IRequest view
+// -- its slots 0/1/2 are the shared RequestQueryInterface / RequestAddRef /
+// RequestRelease and slot 13 the CBasicScatterRequest deleting dtor above --
+// the second the 11-slot IRequestOperation view).  Both fall outside the
+// rebuilt image, so -- exactly as for g_Win32RequestVtable -- the
+// reconstructed object carries these local arrays instead: Win32FileCreateScatterRequest
+// AddRefs / Releases the request through them, so they have to be real
+// vtables here.  Everything else (sub_18A1480 / sub_18A17A0 / sub_18A1460 /
+// sub_18A1420 / sub_18A16B0 / sub_18A1410 / sub_18A15D0 / sub_18A1450 /
+// sub_5BE020 / sub_5BE030 on the request side, sub_5C12E0 / sub_5C1300 /
+// sub_5C12F0 / sub_18A13F0 / sub_18A1420 / sub_18A13E0 / sub_18A13D0 /
+// sub_18A13C0 / sub_18A13B0 / sub_18A13A0 on the operation side) stays a
+// documented no-op stub -- nothing in this build dispatches them.
+static void *g_CBasicScatterRequestVtable[14] =
+{
+    0,                                        // [0]  sub_5BE690 (stub)
+    (void *)RequestAddRef,                    // [1]  sub_5BE5F0
+    (void *)RequestRelease,                   // [2]  sub_5BE630
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,             // [3..12] (stubs)
+    (void *)BasicScatterRequestDeletingDtor   // [13] sub_5C2D00
+};
+
+static void *g_CBasicScatterRequestOperationVtable[11] =
+{
+    0,                                        // [0]  sub_5C12E0 (stub)
+    0,                                        // [1]  sub_5C1300 (the Release(this-4) thunk)
+    0,                                        // [2]  sub_5C12F0 (the QueryInterface(this-4) thunk)
+    0, 0, 0, 0, 0, 0,                         // [3..8] (stubs)
+    0,                                        // [9]  sub_18A13A0 (stub)
+    0                                         // [10] sub_18A1390 (stub)
 };
 
 
@@ -582,6 +753,13 @@ static void *Win32CompletedRequestCtor(void *obj, void *const *dst, int size, in
 }
 
 
+// 0x1B38AA8: ??_7?$CAddRelQueryImp@VIFile@LHVFS@@VCNULLCompose@LHCOMUtils@@V34@
+// V34@@LHCOMUtils@@6B@ -- the CMemoryFile's IFile base vtable (the ctor stores
+// it and immediately overwrites +0 with the CMemoryFile vtable; the dtor puts
+// it back on the way out).
+static const DWORD kAddRelQueryIFileVftable = 0x01B38AA8;
+
+
 // ---- LHVFS::CMemoryFile (76 bytes) -- the in-memory IFile the open-setup
 //  builds over an opened file:
 //    +0x00 vtable  +0x04 refcount  +0x08 / +0x09 flag bytes
@@ -589,23 +767,90 @@ static void *Win32CompletedRequestCtor(void *obj, void *const *dst, int size, in
 //    +0x24 IFile / stream member     +0x28 critical section (24 bytes)
 //    +0x40 / +0x44 / +0x48 tail words
 
-// [remaining stub] the original CMemoryFile dtor: release the +0x24 member,
-// LHFree the buffer, drop the critical section.
+// the three CMemoryFile COM slots (defined below; the vtable the dtor
+// re-stores at step 1 has to be built before them).
+static void WINAPI MemoryFileDtor(void *obj);
+static void WINAPI MemoryFileAddRef(void *obj);
+static void WINAPI MemoryFileRelease(void *obj);
+
+// the CMemoryFile vtable (original 0x1BF7844 `??_7CMemoryFile@LHVFS@@6B@`,
+// 12 slots): this reconstruction keeps only the three COM slots --
+// dtor / AddRef (vt+4) / Release (vt+8).  The original's slots 0..2 are the
+// shared CAddRelQueryImp QueryInterface / AddRef / Release trio (0x5B57A0 /
+// 0x5B5700 / 0x5B5740) and its slots 3..11 are the IFile method set
+// (sub_18A8CA0 read / sub_18A9080 / sub_18A93B0 / sub_18A8ED0 /
+// sub_18A8A50 / sub_18A8E10 / sub_18A8A70 / sub_18A8A30) plus the deleting
+// dtor at slot 11 (sub_5B5660) -- all remaining stubs here, since nothing in
+// this build dispatches them (the CMemoryFile is only AddRef'd / Released).
+static void *g_MemoryFileVtable[8] =
+{
+    (void *)MemoryFileDtor,      // [0]
+    (void *)MemoryFileAddRef,    // [1]
+    (void *)MemoryFileRelease,   // [2]
+    0, 0, 0, 0, 0                // [remaining stub]
+};
+
+
+//  sub_18A8D70 (0x18A8D70 - 0x18A8E08) -- the LHVFS::CMemoryFile
+//  complete-object dtor body (thiscall, the object in ECX, no stack args,
+//  plain `retn`).  Its one caller is the class's deleting dtor (sub_5B5660,
+//  the vtable's vt[11] slot at offset 0x2C, reached from Win32FileRelease):
+//  `call <this body>; if (freeFlag & 1) heap-free(obj)`.  This build folds the
+//  pair into MemoryFileRelease (vt[2] -> MemoryFileDtor + LHFree), so one
+//  function carries both halves here.  The body, faithful to the original:
+//    1. re-store the CMemoryFile vtable at +0 (the original's 0x1BF7844);
+//    2. EnterCriticalSection over the embedded +0x28 section;
+//    3. when the +0x24 stream member is set, dispatch its vt[8] (offset 0x20)
+//       and then its vt[4] (offset 0x10) -- both thiscall, no args, both
+//       results discarded.  The member is a request object in this build, and
+//       those two slots are now the E_FAIL body (`RequestUnsupported`) and the
+//       ready query (`Win32CompletedRequestIsReady`) -- they were 0 slots here
+//       before, so the dispatch would have called through NULL;
+//    4. LeaveCriticalSection;
+//    5. when the +0x14 image buffer is set: print "FREE: #%08x" through
+//       dword_20B5FB0 when dword_20B5FA8 & 1, then free the buffer through
+//       the heap table (dword_2075B24 + 16) -- LHFree here.  The original
+//       re-reads +0x14 after the log call and does NOT null the word;
+//    6. release the +0x40 tail member through its vt[2];
+//    7. DeleteCriticalSection over +0x28;
+//    8. release the +0x24 stream member through its vt[2] -- the original
+//       releases that member twice (once under the section through vt[8] /
+//       vt[4], once here as the owning release);
+//    9. re-store the CAddRelQueryImp<IFile,...> base vtable (0x1B38AA8), the
+//       object's last write, after which the caller frees the block.
+//  [NOT byte-identical] placement-dependent (the EnterCriticalSection /
+//  LeaveCriticalSection / DeleteCriticalSection IAT + E8 calls, the high-VA
+//  vtable / string / heap-table refs and the indirect vtable dispatches).
 static void WINAPI MemoryFileDtor(void *obj)
 {
     DWORD *o = (DWORD *)obj;
+    CRITICAL_SECTION *cs = (CRITICAL_SECTION *)((char *)obj + 0x28);
+
+    o[0] = (DWORD)g_MemoryFileVtable;                              // re-store the vtable
+    EnterCriticalSection(cs);
     if (o[9] != 0)
     {
-        ((void (WINAPI *)(void *))F3_VT((void *)o[9])[2])((void *)o[9]);
-        o[9] = 0;
+        ((void (__thiscall *)(void *))F3_VT((void *)o[9])[8])((void *)o[9]);
+        ((void (__thiscall *)(void *))F3_VT((void *)o[9])[4])((void *)o[9]);
     }
-    if (o[5] != 0)
+    LeaveCriticalSection(cs);
+
+    if (o[5] != 0)                                                 // the +0x14 image buffer
     {
+        if ((g_VerboseLogFlag & 1) != 0 && g_VerboseLogFn != 0)
+            g_VerboseLogFn("FREE: #%08x", (DWORD)o[5]);
         LHFree((void *)o[5]);
-        o[5] = 0;
-        o[3] = 0;
     }
-    DeleteCriticalSection((CRITICAL_SECTION *)(o + 10));
+
+    if (o[16] != 0)                                                // the +0x40 tail member
+        ((void (WINAPI *)(void *))F3_VT((void *)o[16])[2])((void *)o[16]);
+
+    DeleteCriticalSection(cs);
+
+    if (o[9] != 0)                                                 // the owning member release
+        ((void (WINAPI *)(void *))F3_VT((void *)o[9])[2])((void *)o[9]);
+
+    o[0] = kAddRelQueryIFileVftable;                               // back to the IFile base
 }
 
 
@@ -624,18 +869,6 @@ static void WINAPI MemoryFileRelease(void *obj)
         LHFree(obj);
     }
 }
-
-
-// the CMemoryFile vtable (original 0x19A9xxx `??_7CMemoryFile@LHVFS@@6B@`):
-// dtor / AddRef (vt+4) / Release (vt+8); the IFile read/seek method slots
-// are remaining stubs.
-static void *g_MemoryFileVtable[8] =
-{
-    (void *)MemoryFileDtor,      // [0]
-    (void *)MemoryFileAddRef,    // [1]
-    (void *)MemoryFileRelease,   // [2]
-    0, 0, 0, 0, 0                // [remaining stub]
-};
 
 
 // sub_18A92A0 (0x18A92A0 - 0x18A932A) -- the CMemoryFile ctor (the size
@@ -703,12 +936,6 @@ void *NewMemoryFileEx(void **out, int size, int flag)
 // request-out / extra.
 typedef void *(__thiscall *SrcFileReadFn)(void *, void **, void **, int, int,
                                           DWORD, int, void **, int);
-
-
-// 0x1B38AA8: ??_7?$CAddRelQueryImp@VIFile@LHVFS@@VCNULLCompose@LHCOMUtils@@V34@
-// V34@@LHCOMUtils@@6B@ -- the CMemoryFile's IFile base vtable (the ctor stores
-// it and immediately overwrites +0 with the CMemoryFile vtable).
-static const DWORD kAddRelQueryIFileVftable = 0x01B38AA8;
 
 
 // sub_18A9440 (0x18A9440 - 0x18A96E7) -- build the LHVFS::CMemoryFile over an
@@ -1406,33 +1633,291 @@ static int WINAPI Win32FileWrite(void *obj, void **outBuffer, LONG positionLow,
 //  in +0x30 / +0x34 and returns the out slot.
 //
 //  The mode branch (+0x3C) selects the async LHVFS request path when it is 0
-//  or 1 (0x18A3AEC): LHAlloc(408) + sub_189C0B0 (the CWin32Request ctor --
-//  a remaining stub, modelled as returning 0), then the same AddRef /
-//  publish / keep-alive dance as the synchronous tail except that the
-//  publish fallback (no request-out slot) dispatches the +0x1C member's vt[3]
-//  with request + 4 instead of being skipped.
+//  or 1 (0x18A3AEC): LHAlloc(408) + Win32AsyncReadRequestCtor (sub_189C0B0,
+//  the CWin32Request ctor -- see below), then the same AddRef / publish /
+//  keep-alive dance as the synchronous tail except that the publish fallback
+//  (no request-out slot) dispatches the +0x1C member's vt[3] with request + 4
+//  instead of being skipped.
 //  [NOT byte-identical] placement-dependent (the LHAlloc / Win32FileRead /
 //  sub_5C1380 / sub_5C1670 / SharedRefAssign calls and the indirect dispatches).
 
-//  Win32AsyncReadRequestCtor  (0x189C0B0 - 0x189C2E2)  -- the 408-byte
-//  LHVFS::CWin32Request ctor (the async read request): [remaining stub] --
-//  the original stores the CAddRelQueryImp<IRequest,IRequestOperation,...> /
-//  IRequestOperation / CWin32Request vtable pair, AddRefs the file, and
-//  primes the 4K-page request list (its callees sub_5C4E90 / sub_5C4F70 are
-//  also remaining stubs); it returns the constructed object.  Modelled here
-//  as returning 0 (so the request handle stays null) per the
-//  Win32ScatterRequestCtor precedent.
-//  The original takes the file in EDI, the raw block in ESI, and the offset /
-//  size / destination / mode / extra in the stack args.
+// 0x212300B: byte_212300B -- the CWin32Request range-splitter gate.  Win32-
+// RequestSetRange only takes its whole-block fast path while this byte is
+// clear; the original ships it 0xFF, so the fast path stays dormant here too.
+static unsigned char g_RequestPageAlignFlag = 0xFF;   // 0x212300B
+
+// 0x2122E28: dword_2122E28 -- the process-wide CWin32Request id counter the
+// ctor stamps into the new request's +0x184 slot.
+static LONG g_RequestSerial = 0;                      // 0x2122E28
+
+
+//  Win32RequestSetRange  (0x189BD00 - 0x189C046, 838 B)  -- the CWin32Request
+//  IRequestOperation vt[9] range splitter, called by the CWin32Request ctor
+//  with the request's +0x04 view in ECX and the caller's {begin, end}
+//  descriptor in one stack arg (`retn 4`).  It cuts [offset, offset + size)
+//  -- the request's own +0xE8 / +0xEC offset and +0xF0 byte count -- into up
+//  to four block-aligned segments, LHAlloc-ing a bounce buffer for each
+//  unaligned head / tail and counting the segments at +0xD4 (all offsets here
+//  are relative to the +0x04 view, i.e. +4 past the object).  Returns 0, or
+//  E_INVALIDARG (0x80004005) when the view's +0x21 "already running" byte is
+//  set; a zero-length descriptor clears the four segment descriptors instead.
+//  The +0x1D..+0x1F flag bytes clear on entry, the +0x1C / +0x22 bytes are the
+//  per-segment "bounced" latches, and the tail AddRefs the object once when
+//  any of the four segment self-links (+0x34 / +0x48 / +0x5C / +0x70) survived.
+//  [NOT byte-identical] placement-dependent (the LHAlloc calls, the high-VA
+//  g_RequestPageAlignFlag global and the `and esp, -8` stack re-alignment).
+static int WINAPI Win32RequestSetRange(void *view, unsigned int *range)
+{
+    char *v = (char *)view;
+#define SR_D(off)  (*(DWORD *)(v + (off)))
+#define SR_B(off)  (*(BYTE *)(v + (off)))
+    DWORD  blockSize;
+    DWORD  mask;            // ~(blockSize - 1)
+    DWORD  offsetLow;       // the request's +0xE8
+    DWORD  offsetHigh;      // the request's +0xEC
+    DWORD  size;            // the request's +0xF0
+    DWORD  rangeLow  = range[0];
+    DWORD  rangeHigh = range[1];
+
+    if (rangeLow == 0)
+    {
+        // the empty descriptor: clear the four segment descriptors
+        SR_D(0x74) = 0; SR_D(0x78) = 0; SR_D(0x7C) = 0; SR_D(0x80) = 0;
+        SR_D(0x84) = 0; SR_D(0x88) = 0; SR_D(0x8C) = 0; SR_D(0x90) = 0;
+        SR_D(0x94) = 0; SR_D(0x98) = 0;
+        SR_D(0xB0) = 0; SR_D(0xB4) = 0;
+        return 0;
+    }
+    if (SR_D(0x94) != 0)
+        __debugbreak();                         // the original's assert
+    if (SR_B(0x21) != 0)
+        return (int)0x80004005;                 // E_INVALIDARG -- already running
+
+    offsetLow  = SR_D(0xE4);
+    SR_D(0xD0) = 0;                             // the segment count
+    SR_B(0x1D) = 0; SR_B(0x1E) = 0; SR_B(0x1F) = 0;
+    blockSize  = SR_D(0xD8);
+    size       = SR_D(0xEC);
+    offsetHigh = SR_D(0xE8);
+    SR_D(0x94) = rangeLow;
+    mask = ~(blockSize - 1);
+    SR_D(0x98) = rangeHigh;
+
+    if (size != 0 && offsetHigh < 0x8000 && blockSize == 0x800
+        && g_RequestPageAlignFlag == 0)
+    {
+        // the whole-block fast path: one segment covering the aligned range
+        DWORD aligned = offsetLow & mask;
+        DWORD head    = offsetLow - aligned;    // the sub-block head
+        DWORD span    = offsetHigh + head;
+        SR_D(0xB0) = rangeHigh;
+        SR_D(0x70) = (DWORD)(v - 4);            // the object (segment 4)
+        SR_D(0x68) = aligned;
+        SR_D(0xD0) = 1;
+        SR_D(0xCC) = blockSize * (span / blockSize + 1);
+        SR_D(0xAC) = rangeLow;
+        SR_D(0xBC) = head;
+        SR_D(0x6C) = 0;                         // the original's `offsetHigh & 0`
+        size = 0;
+    }
+    else
+    {
+        SR_D(0x70) = 0;
+        if (size != 0)
+        {
+            DWORD head = offsetLow & (blockSize - 1);
+            if (head != 0)
+            {
+                // segment 2: the unaligned head, bounced through a fresh block
+                DWORD aligned = offsetLow & mask;
+                DWORD take    = blockSize - head;
+                DWORD carry;
+                if (size < take)
+                    take = size;
+                SR_D(0x74) = (DWORD)LHAlloc(blockSize);
+                SR_D(0x78) = 0;
+                SR_D(0xC0) = take;
+                SR_D(0xB8) = SR_D(0x78);
+                SR_D(0xB4) = head + SR_D(0x74);
+                carry = ((offsetLow + take) < offsetLow) ? 1u : 0u;
+                offsetLow  += take;
+                offsetHigh += carry;
+                rangeLow   += take;
+                SR_D(0x34) = (DWORD)(v - 4);
+                SR_D(0x2C) = aligned;
+                size      -= take;
+                SR_D(0xD0) += 1;
+                SR_D(0x30) = 0;                 // the original's `offsetHigh & 0`
+                goto secondSegment;
+            }
+        }
+        SR_D(0x34) = 0;
+    }
+
+secondSegment:
+    if (size != 0)
+    {
+        DWORD aligned = mask & size;
+        if (aligned != 0)
+        {
+            // segment 3: the block-aligned middle of the range
+            DWORD probe = rangeLow & 0xFFFFFFFCu;
+            DWORD carry;
+            SR_D(0x7C) = probe;
+            SR_D(0x80) = 0;
+            SR_D(0x9C) = rangeLow;
+            SR_D(0xA0) = rangeHigh;
+            SR_D(0xC4) = aligned;
+            if (SR_D(0x7C) < range[0])
+            {
+                SR_D(0x7C) = (DWORD)LHAlloc(aligned);
+                SR_D(0x80) = 0;
+                SR_B(0x22) = 1;
+            }
+            SR_D(0x48) = (DWORD)(v - 4);
+            SR_D(0x40) = offsetLow;
+            SR_D(0x44) = offsetHigh;
+            carry = ((offsetLow + aligned) < offsetLow) ? 1u : 0u;
+            offsetLow  += aligned;
+            rangeLow   += aligned;
+            size       -= aligned;
+            SR_D(0xD0) += 1;
+            offsetHigh += carry;
+            SR_B(0x1C) = 0;
+        }
+        else
+        {
+            SR_D(0x48) = 0;
+            SR_B(0x1C) = 1;
+        }
+    }
+    else
+    {
+        SR_D(0x48) = 0;
+        SR_B(0x1C) = 1;
+    }
+
+    if (size != 0)
+    {
+        // segment 4: whatever is left, bounced through a fresh block
+        SR_D(0x88) = 0;
+        SR_D(0x84) = (DWORD)LHAlloc(blockSize);
+        SR_D(0xA4) = rangeLow;
+        SR_D(0xD0) += 1;
+        SR_D(0xA8) = rangeHigh;
+        SR_D(0xC8) = size;
+        SR_D(0x5C) = (DWORD)(v - 4);
+        SR_D(0x54) = offsetLow;
+        SR_D(0x58) = offsetHigh;
+    }
+    else
+    {
+        SR_D(0x5C) = 0;
+    }
+
+    if (SR_D(0x34) != 0 || SR_D(0x48) != 0 || SR_D(0x5C) != 0 || SR_D(0x70) != 0)
+        ((void (WINAPI *)(void *))F3_VT(v - 4)[1])(v - 4);   // AddRef the object
+#undef SR_D
+#undef SR_B
+    return 0;
+}
+
+
+//  Win32AsyncReadRequestCtor  (0x189C0B0 - 0x189C2E2, 562 B)  -- the
+//  LHVFS::CWin32Request ctor: build the 408-byte async read-request object.
+//  userpurge -- the owning CWin32File in EDI, the raw LHAlloc'd block in ESI
+//  and six stack args (`retn 18h`): the 64-bit offset (two dwords), the byte
+//  count, the caller's 2-word destination descriptor, the mode and the extra
+//  word.  Returns the object.
+//
+//  The +0x00 / +0x04 vtable pair is stacked five words deep in the original (the
+//  IRequestOperation base, then the CAddRelQueryImp<IRequest,
+//  IRequestOperation,CNULLCompose,CNULLCompose> pair, then the CWin32Request
+//  pair) and the first three stores are dead -- only the last pair survives;
+//  +0x08 is the request refcount (RequestAddRef / RequestRelease).  +0x0C takes
+//  the file (AddRef'd), +0x14 the mode, +0x18 = 0 and +0x1C = 997
+//  (ERROR_IO_PENDING -- the request's initial "issued, not complete" status),
+//  the +0x20 / +0x24..+0x26 flag bytes clear, the +0x78..+0xD4 segment words
+//  and +0xE0 / +0xE4 clear, +0xE8 / +0xEC / +0xF0 take the offset pair and the
+//  byte count, +0xF4 takes strcpy_s "CWin32DeviceRequest Event" (a 0x80-byte
+//  buffer), +0x174 the CreateEventA(NULL, FALSE, FALSE, NULL) completion event,
+//  +0x178..+0x180 clear, +0x184 the process-wide request-id counter
+//  (InterlockedIncrement over dword_2122E28) and +0x188 the extra word.
+//  +0xD8 / +0xDC then mirror the file's +0x08 / +0x10 members (the read handle
+//  and the block size), the file's +0x20 sub-object is AddRef'd twice, the
+//  previous +0xE4 content Released, the new one stored and Released again (one
+//  reference retained), +0x10 takes the file's +0x18 word plus (offset >> 1),
+//  and Win32RequestSetRange (sub_189BD00) cuts the byte range into the segment
+//  list.  +0x18C takes GetTickCount() and +0x190 / +0x194 are both -1 (the
+//  "no completion stamp yet" pair).
+//  [NOT byte-identical] placement-dependent (the _strcpy_s / CreateEventA /
+//  GetTickCount / InterlockedIncrement IAT slots, the high-VA vtable refs, the
+//  high-VA g_RequestSerial global and the indirect vt[1] / vt[2] dispatches).
 static void *Win32AsyncReadRequestCtor(void *file, void *rawObj,
                                        int offsetLow, int offsetHigh,
                                        int nBytes, void *dst, int mode,
                                        int extra)
 {
-    (void)file; (void)rawObj; (void)offsetLow; (void)offsetHigh;
-    (void)nBytes; (void)dst; (void)mode; (void)extra;
-    return 0;   // [remaining stub]
+    DWORD *o  = (DWORD *)rawObj;
+    BYTE  *b  = (BYTE *)rawObj;
+    int    i;
+
+    // the five stacked vtable words -- the first three are dead stores
+    o[1] = kIRequestOperationVftable;
+    o[0] = kAddRelQueryRequestVftable;
+    o[1] = kAddRelQueryRequestVftable0;
+    o[2] = 0;                                    // +0x08 the request refcount
+    o[0] = (DWORD)g_Win32RequestVtable;          // +0x00 (original 0x1BF8D88)
+    o[1] = (DWORD)g_Win32RequestOperationVtable; // +0x04 (original 0x1BF8DC4)
+
+    o[3] = (DWORD)file;                          // +0x0C the owning file
+    if (file != 0)
+        ((void (WINAPI *)(void *))F3_VT(file)[1])(file);        // AddRef
+
+    o[5] = (DWORD)mode;                          // +0x14
+    o[6] = 0;                                    // +0x18
+    o[7] = 997;                                  // +0x1C (ERROR_IO_PENDING)
+    b[0x20] = 0; b[0x24] = 0; b[0x25] = 0; b[0x26] = 0;
+    for (i = 30; i <= 53; ++i)                   // +0x78..+0xD4 the segments
+        o[i] = 0;
+    o[56] = 0; o[57] = 0;                        // +0xE0 / +0xE4
+    o[58] = (DWORD)offsetLow;                    // +0xE8
+    o[59] = (DWORD)offsetHigh;                   // +0xEC
+    o[60] = (DWORD)nBytes;                       // +0xF0
+    strcpy_s((char *)rawObj + 0xF4, 0x80, "CWin32DeviceRequest Event");
+    *(HANDLE *)((char *)rawObj + 0x174) =
+        CreateEventA(NULL, FALSE, FALSE, NULL);  // +0x174 the completion event
+    o[94] = 0; o[95] = 0; o[96] = 0;             // +0x178..+0x180
+    o[97] = (DWORD)InterlockedIncrement(&g_RequestSerial);   // +0x184 the id
+    o[98] = (DWORD)extra;                        // +0x188
+
+    o[54] = ((DWORD *)file)[2];                  // +0xD8 (the file's read handle)
+    o[55] = ((DWORD *)file)[4];                  // +0xDC (the file's block size)
+    {
+        // the file's +0x20 sub-object: AddRef'd twice, swapped into +0xE4 past
+        // the previous content, then Released once (one reference retained)
+        void *sub = (void *)((DWORD *)file)[8];
+        if (sub != 0)
+        {
+            ((void (WINAPI *)(void *))F3_VT(sub)[1])(sub);     // AddRef
+            ((void (WINAPI *)(void *))F3_VT(sub)[1])(sub);     // AddRef
+        }
+        if (o[57] != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)o[57])[2])((void *)o[57]);
+        o[57] = (DWORD)sub;                      // +0xE4
+        if (sub != 0)
+            ((void (WINAPI *)(void *))F3_VT(sub)[2])(sub);     // Release
+    }
+    o[4] = ((DWORD *)file)[6] + ((unsigned int)offsetLow >> 1);   // +0x10
+
+    Win32RequestSetRange((void *)((char *)rawObj + 4), (unsigned int *)dst);
+
+    o[99]  = (DWORD)GetTickCount();              // +0x18C
+    o[100] = (DWORD)-1;                          // +0x190
+    o[101] = (DWORD)-1;                          // +0x194
+    return rawObj;
 }
+
 
 static void *Win32FileReadRequest(void *obj, void **outHandle, void **dst,
                                   int offsetLow, int offsetHigh, DWORD nBytes,
@@ -1520,39 +2005,523 @@ static void *Win32FileReadRequest(void *obj, void **outHandle, void **dst,
 }
 
 
-//  Win32ScatterRequestCtor  (0x189C2F0 - 0x189C638)  -- the 456-byte
-//  LHVFS::CWin32ScatterRequest ctor: [remaining stub] -- the original stores
-//  the CWin32ScatterRequest vtable pair, coalesces contiguous scatter
-//  entries, creates the completion event (CreateEventA) and primes the
-//  4K-page request list (its callees sub_189C0B0 / sub_5C4E90 / sub_5C4F70
-//  are also remaining stubs); it returns the constructed object.  Modelled
-//  here as returning 0 (so the request handle stays null) per the
-//  Win32FileReadRequest async-path precedent.
-//  The original passes the scatter-entry vector in EAX, the extra word in
-//  ECX, the raw block in the first stack slot, the file in the second and
-//  the mode in the third.
-static void *Win32ScatterRequestCtor(void *rawObj, void *entries, int extra,
-                                     void *file, int mode)
+//  The scatter request's 8-byte page list lives at request + 0x198: a 4-byte
+//  LHAlloc'd allocator cell at +0x198 (its first word points back at +0x198
+//  itself) followed by the {begin, end, capEnd} triple at +0x1A4 / +0x1A8 /
+//  +0x1AC.  The elements are plain {lo, hi} pairs (no refcounts) -- one per
+//  4K destination page plus a terminating {0, 0} pair.
+//
+//  sub_5C4E90 (0x5C4E90 - 0x5C4F3B) -- reserve at least `count` element slots
+//  (thiscall: the list base in ESI, the count on the stack): when the buffer
+//  already holds `count` slots it is left alone; otherwise LHAlloc(8 * count)
+//  (sub_5C5720, bad_alloc above 0xFFFFFFFF / 8), plain-copy the live elements
+//  (sub_5C56B0), free the old buffer through the heap table
+//  ([dword_2075AE4 + 0x10] -- the LHFreeCore idiom) and re-point the triple
+//  (the new capacity end is 8 * count past the new buffer).  The original
+//  throws std::length_error (sub_1_5C51D0) above 0x1FFFFFFF slots -- the only
+//  caller passes span / 4096 + 1, so that check is dropped here.
+//
+//  sub_5C4F70 (0x5C4F70 - 0x5C4FD8) -- push_back one {lo, hi} pair (thiscall:
+//  the list base in EDI, the pair pointer on the stack, `retn 4`): while the
+//  live count stays below the capacity it stores the pair at the end word and
+//  advances it; on a full buffer it grows through sub_1_5C5090 -> sub_1_5C5350
+//  with the "new capacity = cap + cap / 2, never below used + 1" rule (the
+//  same policy as VectorPushBackElement above), copies the live elements and
+//  frees the old buffer before storing the pair.
+//
+//  Both are modelled inline here over the {begin, end, capEnd} triple rather
+//  than transcribed through the sub_1_5C5350 insert chain.  [NOT
+//  byte-identical] placement-dependent (the LHAlloc / LHFreeCore calls).
+static void ScatterPageListReserve(void *list, unsigned int count)
 {
-    (void)rawObj; (void)entries; (void)extra; (void)file; (void)mode;
-    return 0;   // [remaining stub]
+    DWORD *L = (DWORD *)list;                 // L[3] begin / L[4] end / L[5] capEnd
+    unsigned int cap  = (L[3] != 0) ? ((L[5] - L[3]) >> 3) : 0u;
+    unsigned int used = (L[3] != 0) ? ((L[4] - L[3]) >> 3) : 0u;
+    void *buf;
+    DWORD *dst;
+    const DWORD *src;
+    unsigned int k;
+
+    if (cap >= count)
+        return;
+    buf = LHAlloc(8u * count);                // sub_1_5C5720
+    dst = (DWORD *)buf;
+    src = (const DWORD *)L[3];
+    for (k = 0; k < used; ++k)                // sub_1_5C56B0: plain copy
+    {
+        if (dst == 0)
+            break;        // the alloc failed: the original still re-points at null
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst += 2;
+        src += 2;
+    }
+    LHFreeCore((void *)L[3]);                 // the [dword_2075AE4+0x10] free slot
+    L[3] = (DWORD)buf;
+    L[4] = (DWORD)buf + 8u * used;
+    L[5] = (DWORD)buf + 8u * count;
 }
 
 
+static void ScatterPageListPushBack(void *list, unsigned int lo, unsigned int hi)
+{
+    DWORD *L = (DWORD *)list;
+    unsigned int cap  = (L[3] != 0) ? ((L[5] - L[3]) >> 3) : 0u;
+    unsigned int used = (L[3] != 0) ? ((L[4] - L[3]) >> 3) : 0u;
+    DWORD *end;
+
+    if (used >= cap)
+    {
+        // grow (sub_1_5C5090 -> sub_1_5C5350): new capacity = cap + cap / 2,
+        // never below used + 1
+        unsigned int newCap = cap + (cap >> 1);
+        void *buf;
+        DWORD *dst;
+        const DWORD *src;
+        unsigned int k;
+        if (newCap < used + 1u)
+            newCap = used + 1u;
+        buf = LHAlloc(8u * newCap);
+        dst = (DWORD *)buf;
+        src = (const DWORD *)L[3];
+        for (k = 0; k < used; ++k)
+        {
+            if (dst == 0)
+                break;
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst += 2;
+            src += 2;
+        }
+        LHFreeCore((void *)L[3]);
+        L[3] = (DWORD)buf;
+        L[4] = (DWORD)buf + 8u * used;
+        L[5] = (DWORD)buf + 8u * newCap;
+    }
+    end = (DWORD *)L[4];
+    if (end != 0)
+    {
+        end[0] = lo;
+        end[1] = hi;
+    }
+    L[4] = (DWORD)end + 8u;
+}
+
+
+//  Win32ScatterRequestCtor  (0x189C2F0 - 0x189C638)  -- the 456-byte
+//  LHVFS::CWin32ScatterRequest ctor (userpurge: the scatter-entry vector in
+//  EAX, the extra word in ECX, the raw block / file / mode on the stack,
+//  `retn 0Ch`).  It first drives the CWin32Request ctor Win32AsyncReadRequestCtor
+//  (sub_189C0B0) over the raw block with a zeroed {0, 0} destination
+//  descriptor (offset 0 / size 0) -- the base half of the object is built in
+//  place and the result discarded -- then installs the CWin32ScatterRequest
+//  vtable pair (kCWin32ScatterRequestVftable / kCWin32ScatterRequestVftable0)
+//  and initialises the +0x198 page list (the self-linked 4-byte allocator cell
+//  plus the zeroed {begin, end, capEnd} triple at +0x1A4..+0x1AC).
+//
+//  It then coalesces the scatter-entry vector -- entries of 16 bytes
+//  ({dst pair, offset, size}, walked from the vector's +0x0C current pointer
+//  to its +0x10 end pointer) -- from the first entry: while each next entry's
+//  offset equals the running end the span grows, and a gap (or an empty
+//  vector) leaves the request unspanned and returns the object as-is.  On a
+//  fully contiguous run it records span = end - firstOffset at +0xF0 (the
+//  CWin32Request byte-count word), adds firstOffset >> 1 to the +0x10
+//  alignment word, stores the first offset at +0x1B8 (with +0x1BC = 0),
+//  CreateEventA(NULL, FALSE, FALSE, NULL) into +0x1C0 (a null event also
+//  returns early), reserves (span >> 12) + 1 page-list slots and pushes one
+//  sign-extended {dst + k * 0x1000, sign} pair per 4K page of every entry
+//  whose size is non-zero, finishing with the terminating {0, 0} pair.  The
+//  original passes the scatter-entry vector in EAX, the extra word in ECX,
+//  the raw block in the first stack slot, the file in the second and the mode
+//  in the third.  [NOT byte-identical] placement-dependent (the LHAlloc /
+//  CreateEventA IAT / helper calls and the high-VA vtable refs).
+static void *Win32ScatterRequestCtor(void *rawObj, void *entries, int extra,
+                                     void *file, int mode)
+{
+    DWORD *o = (DWORD *)rawObj;
+    DWORD *ev;
+    DWORD *cur;
+    DWORD *end;
+    DWORD *it;
+    DWORD firstOffset;
+    DWORD runningEnd;
+    HANDLE completion;
+
+    // the base half: the CWin32Request ctor over the raw block with a zeroed
+    // {0, 0} destination descriptor -- the result is discarded
+    {
+        DWORD dstDesc[2];
+        dstDesc[0] = 0;
+        dstDesc[1] = 0;
+        Win32AsyncReadRequestCtor(file, rawObj, 0, 0, 0, (void *)dstDesc,
+                                  mode, extra);
+    }
+
+    // the scatter vtable pair (the base pair installed by the ctor above is
+    // overwritten)
+    o[0] = kCWin32ScatterRequestVftable;      // +0x00 (original 0x1BF8DF4)
+    o[1] = kCWin32ScatterRequestVftable0;     // +0x04 (original 0x1BF8E34)
+
+    // the +0x198 page list: the self-linked 4-byte allocator cell plus the
+    // zeroed {begin, end, capEnd} triple
+    {
+        void **list = (void **)((char *)rawObj + 0x198);
+        void *cell = LHAlloc(4);
+        if (cell != 0)
+            *((DWORD *)cell) = (DWORD)list;   // the back-pointer
+        *list = cell;
+        ((DWORD *)list)[3] = 0;               // +0x1A4 (begin)
+        ((DWORD *)list)[4] = 0;               // +0x1A8 (end)
+        ((DWORD *)list)[5] = 0;               // +0x1AC (capEnd)
+    }
+
+    // coalesce the contiguous entries; an empty vector or a gap between two
+    // entries leaves the request unspanned
+    ev  = (DWORD *)entries;                   // ev[3] current / ev[4] end
+    cur = (DWORD *)ev[3];
+    end = (DWORD *)ev[4];
+    if (cur == end)
+        return rawObj;
+    firstOffset = cur[2];
+    runningEnd  = cur[2] + cur[3];
+    for (it = cur + 4; it != end; it += 4)
+    {
+        if (it[2] != runningEnd)
+            return rawObj;                    // a gap: stop coalescing
+        runningEnd = it[2] + it[3];
+    }
+
+    // record the coalesced span
+    o[4]   += firstOffset >> 1;               // +0x10 (the alignment word)
+    o[60]   = runningEnd - firstOffset;       // +0xF0 (the span)
+    o[110]  = firstOffset;                    // +0x1B8
+    o[111]  = 0;                              // +0x1BC
+
+    completion = CreateEventA(NULL, FALSE, FALSE, NULL);
+    o[112] = (DWORD)completion;               // +0x1C0
+    if (completion == 0)
+        return rawObj;
+
+    // prime the page list: reserve (span >> 12) + 1 slots, then one
+    // sign-extended {dst + k * 0x1000, sign} pair per 4K page of every entry
+    // with a non-zero size, and the terminating {0, 0} pair
+    {
+        void **list = (void **)((char *)rawObj + 0x198);
+        ScatterPageListReserve((void *)list,
+                               (((runningEnd - firstOffset) >> 12)) + 1u);
+        for (it = cur; it != end; it += 4)
+        {
+            DWORD offset = it[2];
+            DWORD size   = it[3];
+            DWORD pages;
+            DWORD k;
+            if (offset < offset + size)       // a non-zero, non-wrapping size
+            {
+                pages = ((size - 1u) >> 12) + 1u;
+                for (k = 0; k < pages; ++k)
+                {
+                    int v = (int)((DWORD)it[0] + k * 4096u);
+                    ScatterPageListPushBack((void *)list,
+                                            (unsigned int)v,
+                                            (unsigned int)(v >> 31));
+                }
+            }
+        }
+        ScatterPageListPushBack((void *)list, 0u, 0u);
+    }
+    return rawObj;
+}
+
+
+// ---- the 4-byte-element request list.  The CBasicScatterRequest sub-request
+// list is the same std::vector family as the two above, but its elements are
+// single IRequest pointers and the vector base sits at +0x10 of the object with
+// the self-linked 4-byte allocator cell in its first word: [+0x00] the cell,
+// [+0x0C] begin, [+0x10] end and [+0x14] capacity end (the +0x04 / +0x08 words
+// are never touched).  The original is sub_5C2DD0 (reserve), sub_5C2ED0
+// (push_back) and sub_5C3200 (the teardown); the push_back growth rule is the
+// family's usual "cap + cap / 2, never below used + 1" (sub_5C3500).  All three
+// are modelled inline over the {begin, end, capEnd} triple, exactly as for the
+// VectorPushBackElement / ScatterPageList families above.
+
+
+// sub_5C2DD0 (0x5C2DD0 - 0x5C2E87) -- reserve at least `count` request-list
+// slots (the vector base in ESI, the count in one stack arg, `retn 4`).  When
+// the buffer already holds `count` slots it is left alone; otherwise it
+// LHAllocs 4 * count bytes (sub_5C38F0), copy-constructs the live elements into
+// it (sub_5C3CE0 -- a plain store plus an AddRef per element), destroys them in
+// the old buffer (sub_5C31E0 -- a Release per element), frees the old buffer
+// through the heap table ([dword_2075AE4 + 0x10] -- the LHFreeCore idiom) and
+// re-points begin / end / capacity end.  The length_error throw above
+// 0x3FFFFFFF slots is dropped (unreachable).  [NOT byte-identical]
+// placement-dependent (the LHAlloc / LHFreeCore calls).
+static void SubRequestListReserve(void **vec, unsigned int count)
+{
+    void *begin  = vec[3];
+    void *end    = vec[4];
+    void *capEnd = vec[5];
+    unsigned int cap  = (begin != 0)
+        ? ((unsigned int)((char *)capEnd - (char *)begin) >> 2) : 0u;
+    unsigned int used = (begin != 0)
+        ? ((unsigned int)((char *)end - (char *)begin) >> 2) : 0u;
+    void *base;
+    void **dst;
+    void *const *src;
+
+    if (cap >= count)
+        return;
+
+    base = LHAlloc(4u * count);               // sub_5C38F0
+    dst  = (void **)base;
+    src  = (void *const *)begin;
+    while (src != (void *const *)end)         // sub_5C3CE0: store + AddRef
+    {
+        void *item = (void *)*src;
+        if (dst != 0)
+        {
+            *dst = item;
+            if (item != 0)
+                ((void (WINAPI *)(void *))F3_VT(item)[1])(item);
+        }
+        ++src;
+        ++dst;
+    }
+    if (begin != 0)
+    {
+        void **p = (void **)begin;            // sub_5C31E0: Release each
+        void *const *e = (void *const *)end;
+        while (p != e)
+        {
+            if (p[0] != 0)
+                ((void (WINAPI *)(void *))F3_VT(p[0])[2])(p[0]);
+            ++p;
+        }
+        LHFreeCore(begin);                    // the heap-table free slot
+    }
+    vec[5] = (char *)base + 4u * count;       // capacity end
+    vec[4] = (char *)base + 4u * used;        // end
+    vec[3] = base;                            // begin
+}
+
+
+// sub_5C2ED0 (0x5C2ED0 - 0x5C2F3E) -- push_back one request pointer (the value
+// taken by address, `retn 4`).  With room left it stores the pointer at the end
+// word, AddRefs it through its vt[1] and advances the end word; when the buffer
+// is full it goes through the growth path (sub_5C30E0 -> sub_5C3500), modelled
+// here with the family's "new capacity = cap + cap / 2, never below
+// used + 1" rule.  [NOT byte-identical] placement-dependent (the LHAlloc /
+// LHFreeCore calls).
+static void SubRequestListPushBack(void **vec, void *const *value)
+{
+    void *begin  = vec[3];
+    void *end    = vec[4];
+    void *capEnd = vec[5];
+    unsigned int cap  = (begin != 0)
+        ? ((unsigned int)((char *)capEnd - (char *)begin) >> 2) : 0u;
+    unsigned int used = (begin != 0)
+        ? ((unsigned int)((char *)end - (char *)begin) >> 2) : 0u;
+    void *item = (void *)*value;
+
+    if (used < cap)
+    {
+        void **slot = (void **)end;
+        if (slot != 0)
+        {
+            *slot = item;
+            if (item != 0)
+                ((void (WINAPI *)(void *))F3_VT(item)[1])(item);   // AddRef
+        }
+        vec[4] = (char *)end + 4;
+        return;
+    }
+
+    unsigned int newCap = cap + (cap >> 1);
+    if (newCap < used + 1u)
+        newCap = used + 1u;
+    {
+        void *base = LHAlloc(4u * newCap);
+        void **dst;
+        void *const *src;
+        unsigned int k;
+        dst = (void **)base;
+        src = (void *const *)begin;
+        for (k = 0; k < used; ++k)            // sub_5C3CE0: store + AddRef
+        {
+            void *old = (void *)*src;
+            if (dst != 0)
+            {
+                *dst = old;
+                if (old != 0)
+                    ((void (WINAPI *)(void *))F3_VT(old)[1])(old);
+            }
+            ++src;
+            ++dst;
+        }
+        if (dst != 0)
+        {
+            *dst = item;
+            if (item != 0)
+                ((void (WINAPI *)(void *))F3_VT(item)[1])(item);
+        }
+        if (begin != 0)
+        {
+            void **p = (void **)begin;
+            void *const *e = (void *const *)end;
+            while (p != e)
+            {
+                if (p[0] != 0)
+                    ((void (WINAPI *)(void *))F3_VT(p[0])[2])(p[0]);
+                ++p;
+            }
+            LHFreeCore(begin);
+        }
+        vec[3] = base;
+        vec[4] = (char *)base + 4u * (used + 1u);
+        vec[5] = (char *)base + 4u * newCap;
+    }
+}
+
+
+// sub_5C3200 (0x5C3200 - 0x5C3257) -- tear the request list down: Release every
+// live element (its vt[2]), free the buffer through the heap table and clear
+// the {begin, end, capacity end} triple.  [NOT byte-identical] placement-
+// dependent (the LHFreeCore call).
+static void SubRequestListClear(void **vec)
+{
+    void *begin = vec[3];
+    if (begin != 0)
+    {
+        void **p = (void **)begin;
+        void *const *end = (void *const *)vec[4];
+        while (p != end)
+        {
+            if (p[0] != 0)
+                ((void (WINAPI *)(void *))F3_VT(p[0])[2])(p[0]);
+            ++p;
+        }
+        LHFreeCore(begin);
+    }
+    vec[3] = 0;
+    vec[4] = 0;
+    vec[5] = 0;
+}
+
+
+// the CWin32File vt[4] request-wrapped read (Win32FileReadRequest) -- the same
+// thiscall + retn 0x20 shape as SrcFileReadFn above.
+typedef void *(__thiscall *FileReadRequestFn)(void *, void **, void **, int, int,
+                                              DWORD, int, void **, int);
+
+
 //  BasicScatterRequestCtor  (0x18A18F0 - 0x18A1A6D)  -- the 48-byte
-//  LHVFS::CBasicScatterRequest ctor: [remaining stub] -- the original stores
-//  the CAddRelQueryImp / IRequestOperation / CBasicScatterRequest vtable
-//  pair, stores the AddRef'd file, and dispatches the file's vt[4]
-//  (Win32FileReadRequest) once per scatter entry ({dst pair, offset, size}).
-//  Modelled here as returning 0 (the same remaining-stub argument as above).
-//  The original passes the file in EAX, the scatter-entry vector in ECX, the
-//  raw block in the first stack slot, the mode in the second and the extra
-//  word in the third.
+//  LHVFS::CBasicScatterRequest ctor, the no-scatter-support half of
+//  Win32FileCreateScatterRequest (userpurge: the CWin32File in EAX, the
+//  scatter-entry vector in ECX, the raw block / the mode / the extra word on
+//  the stack, `retn 0Ch`).
+//
+//  It stacks the vtable pair five words deep exactly as the CWin32Request ctor
+//  above does -- the IRequestOperation base (0x1BC8550), the
+//  CAddRelQueryImp<IRequest,IRequestOperation,CNULLCompose,CNULLCompose> pair
+//  (0x1BC84DC / 0x1BC84AC) with the +0x08 request refcount zeroed, then the
+//  CBasicScatterRequest pair (g_CBasicScatterRequestVtable /
+//  g_CBasicScatterRequestOperationVtable, the originals 0x1BF8084 / 0x1BF80C0)
+//  -- only the last pair survives.  +0x0C takes the AddRef'd file, +0x10 the
+//  self-linked 4-byte allocator cell of the sub-request list (the zeroed
+//  {begin, end, capEnd} triple at +0x1C..+0x24), +0x28 the mode and +0x2C = 0.
+//  It then reserves one sub-request slot per scatter entry (SubRequestListReserve,
+//  sub_5C2DD0) and drives the file's vt[4] (Win32FileReadRequest) once per
+//  16-byte entry ({dst pair, offset, size}) with
+//  (out handle, &dst pair, offset, 0, size, mode, 0, extra), pushing every
+//  created request into that list -- the push AddRefs it -- and dropping the
+//  caller's own reference straight after.  Returns the object.
+//  [NOT byte-identical] placement-dependent (the LHAlloc / SubRequestList*
+//  helper calls, the high-VA vtable refs and the indirect vt[1] / vt[4]
+//  dispatches; the original's __invalid_parameter_noinfo iterator checks are
+//  dropped).
 static void *BasicScatterRequestCtor(void *file, void *entries, void *rawObj,
                                      int mode, int extra)
 {
-    (void)file; (void)entries; (void)rawObj; (void)mode; (void)extra;
-    return 0;   // [remaining stub]
+    DWORD *o    = (DWORD *)rawObj;
+    DWORD *ev   = (DWORD *)entries;           // ev[3] current / ev[4] end
+    DWORD *it;
+    void **list = (void **)((char *)rawObj + 0x10);
+
+    // the five stacked vtable words -- the first three are dead stores
+    o[1] = kIRequestOperationVftable;                 // +0x04 (0x1BC8550)
+    o[0] = kAddRelQueryRequestVftable;                // +0x00 (0x1BC84DC)
+    o[1] = kAddRelQueryRequestVftable0;               // +0x04 (0x1BC84AC)
+    o[2] = 0;                                         // +0x08 the refcount
+    o[0] = (DWORD)g_CBasicScatterRequestVtable;       // +0x00 (original 0x1BF8084)
+    o[1] = (DWORD)g_CBasicScatterRequestOperationVtable;  // +0x04 (original 0x1BF80C0)
+
+    o[3] = (DWORD)file;                               // +0x0C the owning file
+    if (file != 0)
+        ((void (WINAPI *)(void *))F3_VT(file)[1])(file);        // AddRef
+
+    // the +0x10 sub-request list: the self-linked 4-byte allocator cell plus
+    // the zeroed {begin, end, capEnd} triple
+    {
+        void *cell = LHAlloc(4);
+        if (cell != 0)
+            *((DWORD *)cell) = (DWORD)list;           // the back-pointer
+        list[0] = cell;
+        list[3] = 0;                                  // +0x1C (begin)
+        list[4] = 0;                                  // +0x20 (end)
+        list[5] = 0;                                  // +0x24 (capEnd)
+    }
+    o[10] = (DWORD)mode;                              // +0x28
+    o[11] = 0;                                        // +0x2C
+
+    // one sub-request slot per scatter entry, then the per-entry request-wrapped
+    // read
+    FileReadRequestFn readRequest =
+        (FileReadRequestFn)F3_VT(file)[4];
+    SubRequestListReserve(list, ((unsigned int)((char *)ev[4] - (char *)ev[3])) >> 4);
+    for (it = (DWORD *)ev[3]; it != (DWORD *)ev[4]; it += 4)
+    {
+        void *dstDesc[2];
+        void *request = 0;
+        dstDesc[0] = (void *)it[0];                   // the destination pair
+        dstDesc[1] = (void *)it[1];
+        readRequest(file, &request, dstDesc, (int)it[2], 0, (DWORD)it[3],
+                    mode, 0, extra);
+        SubRequestListPushBack(list, &request);       // the push AddRefs it
+        if (request != 0)
+            ((void (WINAPI *)(void *))F3_VT(request)[2])(request);   // Release
+    }
+    return rawObj;
+}
+
+
+// sub_5C2D00 (0x5C2D00 - 0x5C2D23) -- the LHVFS::CBasicScatterRequest deleting
+// dtor (the vt[13] slot the shared RequestRelease runs when the request
+// refcount hits zero).  It first runs the sub_18A18A0 teardown: swap the vtable
+// pair to the CBasicScatterRequest pair, tear the +0x10 sub-request list down
+// (SubRequestListClear, sub_5C3200), free the +0x10 allocator cell through the
+// heap table, Release the +0x0C file through its vt[2], then swap the pair back
+// to the CAddRelQueryImp base; the object block itself is freed through the
+// same heap-table slot when the caller's free flag is set.  thiscall + retn 4
+// (the free flag on the stack, the callee pops it -- the project's 2-argument
+// stdcall convention).
+// [NOT byte-identical] placement-dependent (the relative call, the high-VA
+// vtable refs and the heap-table frees).
+static void WINAPI BasicScatterRequestDeletingDtor(void *obj, int freeFlag)
+{
+    DWORD *o = (DWORD *)obj;
+
+    // sub_18A18A0
+    o[0] = kCBasicScatterRequestVftable;              // +0x00 (0x1BF8084)
+    o[1] = kCBasicScatterRequestVftable0;             // +0x04 (0x1BF80C0)
+    SubRequestListClear((void **)((char *)obj + 0x10));
+    if (o[4] != 0)
+        LHFreeCore((void *)o[4]);                     // the +0x10 cell
+    if (o[3] != 0)
+        ((void (WINAPI *)(void *))F3_VT((void *)o[3])[2])((void *)o[3]);
+    o[0] = kAddRelQueryRequestVftable;                // +0x00 (0x1BC84DC)
+    o[1] = kAddRelQueryRequestVftable0;               // +0x04 (0x1BC84AC)
+
+    if ((freeFlag & 1) != 0)
+        LHFreeCore(obj);
 }
 
 
@@ -1693,8 +2662,9 @@ static long __stdcall Win32FileQueryInterface(void *obj, const void *riid, void 
 // the base vtable's QueryInterface / AddRef / Release, the IFile methods
 // (sub_18A3730 / sub_18A36C0 / sub_18A37A0 / sub_18A36B0 / sub_18A37C0 /
 // sub_18A3D30 / sub_18A39D0 / sub_18A3BA0 now implemented -- the last two
-// build the LHVFS request machinery; their deep request ctors remain
-// documented stubs), the deleting dtor (sub_5C1550), and the IFile
+// build the LHVFS request machinery; Win32AsyncReadRequestCtor (sub_189C0B0)
+// is implemented too, the scatter-request ctors remain documented stubs),
+// the deleting dtor (sub_5C1550), and the IFile
 // base-class descriptor ([12] RTTI stub).
 static void *g_Win32FileVtable[13] =
 {
@@ -2385,7 +3355,8 @@ static long WINAPI FileManifestRelease(void *obj)
 // (sub_5AFC10 / sub_5AFB70 / sub_5AFBB0 -- the same base trio the wrapper
 // vtable's [0..2] hold, not implemented here); [8..15] the manifest's own
 // methods (sub_18047F0 / sub_1804AE0 / sub_1804750 / sub_18053D0 /
-// sub_1804760 / sub_1804BF0 / sub_5AF450 / sub_18099E0 -- remaining stubs,
+// sub_1804760 / sub_1804BF0 / sub_18099E0 -- remaining stubs (sub_5AF450 is
+// the shared `ManifestFileSystemAlwaysOne` body below),
 // out of scope: they load / query the manifest records).
 static void *g_CFileManifestVtable[16] =
 {
@@ -2407,7 +3378,7 @@ static void *g_CFileManifestVtable[16] =
 //  the base CAddRelQueryImp<IUnknown,...> vtable, immediately overwritten --
 //  folded), and the refcount is zeroed.  [NOT byte-identical]
 //  placement-dependent (the relative E8 call to LHAlloc + the vtable ref).
-static void *FileManifestCtor(void *obj)
+void *FileManifestCtor(void *obj)
 {
     DWORD *m = (DWORD *)obj;
     DWORD *owner = m + 2;                    // the +0x08 owner sub-block
@@ -2787,43 +3758,26 @@ static long WINAPI Win32DeviceRelease(void *obj)
 }
 
 
-//  Win32DeviceClearTrees  -- the deleting dtor's two map resets: the
-//  +0x44 LHVFS_REQSTAT status-name RB map (sub_5AA320, 0x5AA320 -
-//  0x5AA36F: the whole-range erase through NameMapEraseRange, then the
-//  sentinel + head block frees and the +0x5C / +0x60 zero) followed by the
-//  +0x24 error-handler small map (sub_5AA080, 0x5AA080 - 0x5AA0CB: the
-//  same shape through the 24-byte-node erase range sub_5AAFD0).  [NOT
-//  byte-identical] placement-dependent (the relative E8 calls + the LHFree
-//  heap-table slot).  [remaining stub] the small map's 24-byte-node erase
-//  range (sub_5AAFD0) is not implemented -- the map is empty in this build
-//  (see CreateWin32DeviceSingleton), so only the two block frees run.
+//  Win32DeviceClearTrees  -- the deleting dtor's two map resets, in the
+//  original's order: the +0x44 LHVFS_REQSTAT status-name RB map through
+//  NameMapClearStatusTree (0x5AA320 - 0x5AA36F) and then the +0x24
+//  per-level error-handler small map through NameMapClearHandlerTree
+//  (0x5AA080 - 0x5AA0CB), both in engine/namemap.cpp.  Each reset is the
+//  whole-range erase (start = the sentinel's leftmost, end = the sentinel,
+//  so the fast path runs) followed by the sentinel + head-block frees and
+//  the tree object's +0x18 / +0x1C zero, which for the device's two tree
+//  objects are the +0x5C / +0x60 and the +0x3C / +0x40 words.  The +0x24
+//  map carries the three default handlers (see CreateWin32DeviceSingleton),
+//  but the whole-range erase still frees all three nodes in one
+//  NameMapSmallFreeSubtree pass before self-looping the sentinel; the two
+//  block frees then run exactly as the original.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls).
 static void Win32DeviceClearTrees(void *obj)
 {
     char *o = (char *)obj;
 
-    // +0x44: the status-name RB debug map (48-byte nodes).
-    {
-        DWORD tmp[2];
-        void *head = *(void **)(o + 0x44);        // the tree's head word
-        void *sent = *(void **)(o + 0x5C);        // the tree's sentinel node
-        if (head != 0 && sent != 0)
-            NameMapEraseRange(o + 0x44, tmp, head, *(void **)sent, head, sent);
-        LHFree(sent);
-        LHFree(head);
-        *(void **)(o + 0x5C) = 0;
-        *(void **)(o + 0x60) = 0;
-    }
-
-    // +0x24: the per-level error-handler small map (24-byte nodes).
-    {
-        void *head = *(void **)(o + 0x24);
-        void *sent = *(void **)(o + 0x3C);
-        // [remaining stub] sub_5AAFD0 -- the 24-byte-node erase range.
-        LHFree(sent);
-        LHFree(head);
-        *(void **)(o + 0x3C) = 0;
-        *(void **)(o + 0x40) = 0;
-    }
+    NameMapClearStatusTree(o + 0x44);   // the status-name RB debug map
+    NameMapClearHandlerTree(o + 0x24);  // the error-handler small map
 }
 
 
@@ -2846,52 +3800,511 @@ static void *WINAPI Win32DeviceDeletingDtor(void *obj, int freeFlag)
 }
 
 
-//  Win32DeviceReportHandler  (sub_18C4460 - 0x18C4460 - 0x18C450F) -- the
-//  CWin32Device vt[6]: the front-end error-handler dispatch.  Takes the
-//  last error, enters the device's +0x0C critical section, reports it with
-//  XApiErrorReport(lastError, category), then looks `category` up in the
-//  device's +0x24 handler map (the find-or-insert sub_5A9FE0, with the
-//  MSVC debug-tree iterator check sub_5AA0E0) and calls the handler it finds
-//  with the path hash; when nothing is installed it leaves the section and
-//  returns 0.  thiscall + retn 8 (the object in ECX, the category and the
-//  hash on the stack); the rebuild takes all three on the stack.
-//  [remaining stub] the +0x24 handler map stays empty in this build
-//  (CreateWin32DeviceSingleton cannot install the three default handlers
-//  without sub_5A9FE0), so the lookup always misses and the call reduces to
-//  the reported error.  [NOT byte-identical] (the stub body).
-static int WINAPI Win32DeviceReportHandler(void *obj, int category, int hash)
+//  Win32DeviceLogErrorHandler  (0x18B1620 - 0x18B175F) -- the per-level
+//  error-log handler the device installs for levels 0 and 1.  The 319-byte
+//  twin of XApiErrorReport (0x18C42C0): SetLastError, the "ERROR" shared
+//  slot, GetWin32DeviceSlot, a throw-away +0x44 status tree filled from the
+//  device's own +0x44 map, the path-hash lookup through NameMapTreeLowerBound
+//  (sub_5AA380) / NameMapTreeFindOrInsert, then the "%s (%u) #%08x" /
+//  "REQUEST FAILED (%u) #%08x" format through FormatSharedSlotWide
+//  (sub_19FFEC0), the status-tree clear and the two InterlockedDecrement
+//  live-slot counters.  It ends `xor eax,eax; retn` (cdecl, the hash in the
+//  single stack argument).  [remaining stub] only the sub_5AAB50 tree copy is
+//  still unimplemented here -- the sub_5AA380 48-byte lower bound and the
+//  sub_19FFEC0 format logger are now implemented (NameMapTreeLowerBound /
+//  FormatSharedSlotWide, both driven by the FrontendLogError pass below), but
+//  the throw-away +0x44 status tree this handler builds from the device's own
+//  map still needs the tree copy, so the body degrades to the original's
+//  constant 0 return -- which is also what the vt[6] dispatch observes for
+//  levels 0 and 1.  [NOT byte-identical] (the stub body).
+static int Win32DeviceLogErrorHandler(int code)
 {
-    (void)hash;
-    int err = GetLastError();
-    EnterCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
-    XApiErrorReport(err, category);
-    LeaveCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+    (void)code;
     return 0;
 }
 
 
+//  Win32DeviceHandlerReturnOne  (0x18B15B0 - 0x18B15B6) -- the per-level
+//  handler the device installs for level 2: the 3-byte `mov eax,1; retn`
+//  (cdecl) constant-1 thunk, i.e. "this level resolved, nothing to log".
+//  [NOT byte-identical] placement-dependent.
+static int Win32DeviceHandlerReturnOne(int code)
+{
+    (void)code;
+    return 1;
+}
+
+
+//  Win32DeviceReportHandler  (sub_18C4460 - 0x18C4460 - 0x18C450F) -- the
+//  CWin32Device vt[6]: the front-end error-handler dispatch.  Takes the
+//  last error, enters the device's +0x0C critical section, reports it with
+//  XApiErrorReport(lastError, pathHash), then hint-searches the device's
+//  +0x24 per-level handler map with the level (NameMapSmallLowerBound,
+//  sub_5AA0E0) and -- when that lands on a real node -- resolves the handler
+//  through the find-or-insert NameMapSmallFindOrInsert (sub_5A9FE0); an
+//  unmapped level (or a null handler) falls back to the key-0 default
+//  handler the same way.  The section is then left and the handler is
+//  called with the path hash, returning its result (0 when none is
+//  installed).  thiscall + retn 8 (the object in ECX, the level and the
+//  hash on the stack, the callee cleaning both); the rebuild takes all
+//  three on the stack.  [NOT byte-identical] placement-dependent (the
+//  GetLastError / Enter- / LeaveCriticalSection IAT slots and the
+//  relative E8 calls).
+static int WINAPI Win32DeviceReportHandler(void *obj, int level, int hash)
+{
+    // The +0x24 map's payload word is a cdecl `int f(int)` handler thunk.
+    typedef int (*F3DeviceHandler)(int);
+    char *o    = (char *)obj;
+    char *tree = o + 0x24;                     // the per-level handler map
+    int err = GetLastError();
+    F3DeviceHandler handler = 0;
+
+    EnterCriticalSection((CRITICAL_SECTION *)(o + 0x0C));
+    XApiErrorReport(err, hash);
+
+    DWORD it[2];
+    NameMapSmallLowerBound(tree, it, (unsigned int)level);
+    char *tag  = (char *)it[0];
+    char *node = (char *)it[1];
+
+    if (tag == 0 || tag != *(char **)tree)     // the MSVC debug iterator check
+        F3InvalidParam();
+
+    if (node != *(char **)(o + 0x3C))          // a real node: the level is mapped
+        handler = *(F3DeviceHandler *)NameMapSmallFindOrInsert(tree,
+                                                              (unsigned int)level);
+    if (handler == 0)
+        handler = *(F3DeviceHandler *)NameMapSmallFindOrInsert(tree, 0);
+
+    LeaveCriticalSection((CRITICAL_SECTION *)(o + 0x0C));
+    return handler != 0 ? handler(hash) : 0;
+}
+
+
+// =============================================================
+//  the 0x5ACCC0 - 0x5ADD40 request-bucket list cluster
+//
+//  Five functions that together implement the LHVFS "request bucket"
+//  intrusive list container (the sibling sub_5ADF60 clones one, sub_5BB5C0
+//  logs one as "PENDINGLIST,%s," and CBasicRequestManagerThread grows one).
+//  CWin32Device's vt[4] (sub_18B1600) is the only caller of the top-level
+//  merge, so the cluster lives here next to it.
+// =============================================================
+
+//  ElementDtorLoop (0x401620) -- defined in engine/luavm.cpp; re-declared here
+//  the way every other module does it (sub_5ACCC0 uses it to run ReqBucketInit
+//  over its 26-element stack array: push 0x5AD220 / 0x1A / 0x1C / &arr).
+extern "C" void __stdcall ElementDtorLoop(void *p, int stride, int count,
+                                          void (__thiscall *dtor)(void *));
+
+//  the list node (LHAlloc(12)): { next@0x00, prev@0x04, payload@0x08 }.  The
+//  merge compares two nodes' payloads through vtable slot +0x28 (the primary
+//  key) and, on a tie, slot +0x14 (the tie-break) against the threshold.
+typedef struct F3ReqLink
+{
+    struct F3ReqLink *next;
+    struct F3ReqLink *prev;
+    void             *payload;
+} F3ReqLink;
+
+//  the 28-byte request bucket the cluster manipulates:
+//    +0x00  the 4-byte LHAlloc owner cell, whose +0 points back at the bucket
+//           (ReqBucketInit installs it, ReqBucketSwap keeps it consistent);
+//    +0x04 .. +0x13  never touched by this cluster;
+//    +0x14  the 12-byte LHAlloc list sentinel, self-looped at +0 / +4;
+//    +0x18  the live node count.
+typedef struct F3ReqBucket
+{
+    void  *cell;
+    char   pad[16];
+    void  *head;
+    int    count;
+} F3ReqBucket;                     // static assert: sizeof == 28
+
+//  ReqBucketInit  (sub_5AD220, 0x5AD220 - 0x5AD260) -- construct one 28-byte
+//  request bucket: LHAlloc(4) the owner cell (the cell's +0 points back at the
+//  bucket), LHAlloc(12) the list sentinel (self-looped at +0 / +4) and count = 0.
+//  sub_5ACCC0 runs it over its 26-element stack array through ElementDtorLoop
+//  (push 0x5AD220 / 0x1A / 0x1C / &arr).
+//  [NOT byte-identical] placement-dependent (the two relative E8 calls).
+static void ReqBucketInit(void *b)
+{
+    char   *o = (char *)b;
+    void  **c = (void **)LHAlloc(4);
+    void  **h;
+
+    if (c != 0) { *c = o; *(void **)o = c; }
+    else        { *(void **)o = 0; }
+
+    h = (void **)LHAlloc(12);
+    if (h != 0) *(void **)h = h;              // h[0] = h
+    if (&h[1] != 0) h[1] = h;                 // h[1] = h (the &h[1] != 0 test)
+
+    *(void **)(o + 20) = h;
+    *(int *)(o + 24) = 0;
+}
+
+//  ReqBucketCountAdd  (sub_5AD750, 0x5AD750 - 0x5AD85D) -- bucket->count += n
+//  behind the MSVC debug list's "list<T> too long" guard
+//  (0x3FFFFFFF - count < n).  The throw path is unreachable in practice (the
+//  count never approaches 2^30) and the rebuild raises std::length_error
+//  directly instead of rebuilding the original's std::string / aUnknown
+//  message block and its two InterlockedDecrement releases.
+//  [NOT byte-identical] (the throw path; the guard itself is a plain compare).
+static void ReqBucketCountAdd(void *bucket, unsigned n)
+{
+    int *c = (int *)((char *)bucket + 24);
+
+    if (0x3FFFFFFFu - (unsigned)*c < n)
+        throw std::length_error("list<T> too long");
+    *c += (int)n;
+}
+
+//  ReqListSplice  (sub_5AD380, 0x5AD380 - 0x5AD3E7) -- unlink `node` from its
+//  list and re-link it immediately before `pos`, then move `count` units of
+//  size from `src` to `dest` (dest->count += n, src->count -= n) when the two
+//  buckets differ.  The three unused words are the caller's owner-cell /
+//  first-node arguments that the original pushes but never reads here.
+//  [NOT byte-identical] placement-dependent (the E8 call to ReqBucketCountAdd).
+static void *ReqListSplice(void *dest, void *src, int count, void *u1,
+                           void *pos, void *u2, void *node, void *u3,
+                           void *after)
+{
+    F3ReqLink *x = (F3ReqLink *)pos;
+    F3ReqLink *y = (F3ReqLink *)node;
+    F3ReqLink *z = (F3ReqLink *)after;
+
+    if (dest != src)
+    {
+        ReqBucketCountAdd(dest, (unsigned)count);
+        *(int *)((char *)src + 24) -= count;
+    }
+
+    y->prev->next = z;                 // first->prev->next = after
+    z->prev->next = x;                 // after->prev->next = pos
+    x->prev->next = y;                 // pos->prev->next  = node
+    {
+        F3ReqLink *px = x->prev, *py = y->prev, *pz = z->prev;
+        x->prev = pz;
+        z->prev = py;
+        y->prev = px;
+    }
+    return after;
+}
+
+//  ReqListMerge  (sub_5ADB90, 0x5ADB90 - 0x5ADD40) -- merge `src`'s sorted
+//  node list into `dest`'s one node at a time: compare the two cursors'
+//  payloads through vtable slot +0x28 and, on a tie, slot +0x14 against
+//  `threshold` and then against each other; the loser's cursor advances and
+//  the winner's node is spliced into `dest` in front of `dest`'s cursor.
+//  When one list runs dry the whole remaining run of the other is spliced
+//  across in one shot.  The `_M_Nxt != 0` / `_M_Nxt == _My_head` tests are
+//  the MSVC debug-iterator verifies (F3InvalidParam on a null owner cell or a
+//  cursor that is not the bucket's own sentinel).
+//  [NOT byte-identical] placement-dependent (the E8 calls and the indirect
+//  vtable dispatches).
+static void *ReqListMerge(void *dest, void *src, unsigned threshold)
+{
+    F3ReqBucket *d = (F3ReqBucket *)dest;
+    F3ReqBucket *s = (F3ReqBucket *)src;
+    F3ReqLink   *hd, *hs, *nd, *ns;
+
+    if (src == dest)
+        return dest;
+
+    hd = (F3ReqLink *)d->head;
+    hs = (F3ReqLink *)s->head;
+    nd = hd->next;                                // dest's cursor
+    ns = hs->next;                                // src's cursor
+
+    for (;;)
+    {
+        void *itD = d->cell;                      // the debug-iterator owner
+        void *itS = s->cell;
+
+        if (itD == 0) F3InvalidParam();
+        if (nd == hd) break;
+        if (itS == 0) F3InvalidParam();
+        if (ns == hs) break;
+
+        if (itD != 0) itD = *(void **)itD;        // the cell points back at dest
+        else          F3InvalidParam();
+        if (nd == (F3ReqLink *)((F3ReqBucket *)itD)->head) F3InvalidParam();
+
+        if (itS != 0) itS = *(void **)itS;        // the cell points back at src
+        else          F3InvalidParam();
+        if (ns == (F3ReqLink *)((F3ReqBucket *)itS)->head) F3InvalidParam();
+
+        {
+            void *pd = ns->payload;               // the src node's payload
+            void *ps = nd->payload;               // the dest node's payload
+            int   kd = ((int (WINAPI *)(void *))F3_VT(pd)[10])(pd);   // +0x28
+            int   ks = ((int (WINAPI *)(void *))F3_VT(ps)[10])(ps);
+            int   td, ts;
+
+            if (kd < ks) goto take_dest;
+            if (kd > ks) goto take_src;
+
+            td = ((int (WINAPI *)(void *))F3_VT(pd)[5])(pd);          // +0x14
+            ts = ((int (WINAPI *)(void *))F3_VT(ps)[5])(ps);
+            if (td < (int)threshold)
+            {
+                if (ts >= (int)threshold) goto take_dest;
+            }
+            else if (ts < (int)threshold)
+                goto take_src;
+
+            if (td >= ts) goto take_dest;
+            goto take_src;
+        }
+
+    take_dest:
+        if (nd == hd) F3InvalidParam();
+        nd = nd->next;
+        continue;
+
+    take_src:
+        {
+            F3ReqLink *nx = ns->next;
+            if (ns == hs) F3InvalidParam();
+            ReqListSplice(d, s, 1, d->cell, nd, s->cell, ns, s->cell, ns->next);
+            ns = nx;
+        }
+    }
+
+    if (s->cell == 0)
+        F3InvalidParam();
+    if (ns != hs)
+        return ReqListSplice(d, s, s->count, d->cell, hd, s->cell, ns,
+                             s->cell, hs);
+    return hs;
+}
+
+//  the field exchange sub_5ACCC0 performs between the temporary `active`
+//  bucket and stack bucket k: swap cell / sentinel / count, and -- when the
+//  two owner cells differ -- swap their contents too, so each 4-byte block
+//  keeps pointing at the bucket that now owns it.
+static void ReqBucketSwap(void *a, void *b)
+{
+    void *ca = *(void **)a, *cb = *(void **)b;
+    void *ha = *(void **)((char *)a + 20), *hb = *(void **)((char *)b + 20);
+    int   na = *(int *)((char *)a + 24),   nb = *(int *)((char *)b + 24);
+
+    *(void **)a = cb;                  *(void **)b = ca;
+    if (ca != cb)
+    {
+        void *t = *(void **)ca;
+        *(void **)ca = *(void **)cb;
+        *(void **)cb = t;
+    }
+    *(void **)((char *)a + 20) = hb;   *(void **)((char *)b + 20) = ha;
+    *(int *)((char *)a + 24) = nb;     *(int *)((char *)b + 24) = na;
+}
+
+//  the reverse of ReqBucketInit: empty the bucket's list (freeing every node),
+//  free the sentinel and the owner cell and clear both words.  sub_5ACCC0
+//  inlines this over its 26 stack buckets and then over `active`.
+static void ReqBucketDestroy(void *b)
+{
+    F3ReqLink *h = (F3ReqLink *)*(void **)((char *)b + 20);
+    F3ReqLink *on = h->next;
+
+    h->next = h;
+    h->prev = h;
+    *(int *)((char *)b + 24) = 0;
+
+    while (on != h)
+    {
+        F3ReqLink *t = on->next;
+        LHFreeCore(on);
+        on = t;
+    }
+    LHFreeCore(h);
+    LHFreeCore(*(void **)b);
+    *(void **)((char *)b + 20) = 0;
+}
+
+//  ReqBucketMergeAll  (sub_5ACCC0, 0x5ACCC0 - 0x5ACFFD) -- the top-level
+//  "userpurge map merge" CWin32Device's vt[4] delegates to.  Takes the bucket
+//  in ECX and the threshold on the stack, bails out when bucket->count < 2,
+//  then builds a temporary `active` bucket plus a 26-element stack array of
+//  buckets (ReqBucketInit through ElementDtorLoop) and runs:
+//
+//      while (bucket->count != 0)
+//      {
+//          move one node from `bucket` to the front of `active`;   (ReqListSplice)
+//          k = 0;  while (k < count) { if (arr[k].count) merge; swap(arr[k], active); k++ }
+//          if (k == 25) merge arr[24]; else { swap(arr[k], active); if (k != count) count++ }
+//      }
+//      if (count > 1) fold arr[1..count-1] into arr[0..count-2];
+//      splice slot[count]'s list back into the caller's bucket;
+//      destroy the 26 buckets and `active`.
+//
+//  Note the `count` bookkeeping: `count` is zeroed once before the outer loop
+//  and the tail only increments it when k != count -- which never happens
+//  (the inner loop always ends with k == count), so `count` stays 0 and the
+//  per-element merge pass plus the final fold are dead in this build.  The
+//  reachable behaviour is therefore "drain `bucket` one node at a time into
+//  `active`, ping-ponging `active` against arr[0], then hand `active`'s list
+//  back".  Transcribed as-is so the structure matches the original.
+//  [NOT byte-identical] (the 0x304 stack frame, the security cookie and the
+//  relative E8 calls; the rebuild is an ordinary cdecl function).
+static void ReqBucketMergeAll(void *bucket, int threshold)
+{
+    F3ReqBucket slots[27];           // slots[0] = `active`, slots[1..26] = arr[]
+    F3ReqBucket *p = (F3ReqBucket *)bucket;
+    int         count = 0;
+    int         k;
+
+    if (p->count < 2)
+        return;
+
+    ReqBucketInit(&slots[0]);        // the inlined `active` construction
+    ElementDtorLoop(&slots[1], sizeof(F3ReqBucket), 26,
+                    (void (__thiscall *)(void *))ReqBucketInit);
+
+    for (;;)
+    {
+        F3ReqLink *ph;
+        void      *own;
+
+        if (p->count == 0)
+            break;
+
+        // the MSVC debug-iterator verifies over p's owner cell: the cell must
+        // point back at p, and p's first cursor must not be p's own sentinel.
+        ph  = (F3ReqLink *)p->head;
+        own = p->cell;
+        if (own != 0) own = *(void **)own;
+        else          { own = 0; F3InvalidParam(); }
+        if (ph->next != (F3ReqLink *)((F3ReqBucket *)own)->head)
+            F3InvalidParam();
+
+        // move p's first node to the front of `active`
+        ReqListSplice(&slots[0], p, 1,
+                      slots[0].cell, slots[0].head,
+                      p->cell, ph->next, p->cell, ph->next->next);
+
+        k = 0;
+        if ((unsigned)count > 0u)
+        {
+            do
+            {
+                F3ReqBucket *e = &slots[1 + k];
+                if (e->count != 0)
+                    ReqListMerge(e, &slots[0], (unsigned)threshold);
+                ReqBucketSwap(e, &slots[0]);
+                k++;
+            } while (k < count);
+        }
+        if (k == 25)
+            ReqListMerge(&slots[25], &slots[0], (unsigned)threshold);
+        else
+        {
+            ReqBucketSwap(&slots[1 + k], &slots[0]);
+            if (k != count)
+                count++;
+        }
+    }
+
+    if (count > 1)
+    {
+        int i;
+        for (i = 0; i < count - 1; i++)
+            ReqListMerge(&slots[2 + i], &slots[1 + i], (unsigned)threshold);
+    }
+
+    {
+        F3ReqBucket *e  = &slots[count];      // == arr[count - 1]
+        F3ReqLink   *eh = (F3ReqLink *)e->head;
+        if (e != p && e->count != 0)
+            ReqListSplice(p, e, e->count,
+                          p->cell, p->head,
+                          e->cell, eh->next, e->cell, eh);
+    }
+
+    for (k = 25; k >= 0; k--)
+        ReqBucketDestroy(&slots[1 + k]);
+    ReqBucketDestroy(&slots[0]);
+}
+
+
+//  Win32DeviceNameAssign  (sub_1_18B1750, 0x18B1760 - 0x18B17D5) -- the
+//  device vt[3]: the "Win32" device-name assign.  The original is the
+//  thiscall + `retn 4` hybrid (the object on the stack, callee cleanup);
+//  declared object-first stdcall here like every other slot.
+//  Builds the private 28-byte F3WString temporary (the +0x14 = 0 len /
+//  +0x18 = 7 cap / +0x04 word = 0 empty-SSO pre-seed), fills it with
+//  L"Win32" (F3WStringAssign, 5 chars), resets the object's own embedded
+//  wide string to the same empty-SSO layout (+0x18 = 7 / +0x14 = 0 /
+//  +0x04 word = 0 -- the OutBlockInit idiom), copies the temporary into it
+//  with SpeechBankWideAssign(obj, &tmp, 0, 0xFFFFFFFF), frees the
+//  temporary's heap buffer when its cap >= 8 (dead here: cap is 7; the
+//  original dispatches the dword_4_2075AE4 + 0x10 heap-table free slot,
+//  modelled as LHFree) and returns the object.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  F3WStringAssign / SpeechBankWideAssign / LHFree and the high-VA
+//  dword_4_2075AE4 free slot).
+static void *WINAPI Win32DeviceNameAssign(void *obj)
+{
+    F3WString tmp;
+
+    tmp.len = 0;
+    tmp.cap = 7;
+    tmp.u.buf[0] = 0;                      // the empty-SSO pre-seed
+    F3WStringAssign(&tmp, L"Win32", 5);
+
+    F3WString *name = (F3WString *)obj;    // the object's embedded wide string
+    name->cap = 7;
+    name->len = 0;
+    name->u.buf[0] = 0;                    // the original's +0x04 word zero
+    SpeechBankWideAssign(name, &tmp, 0, 0xFFFFFFFFu);
+
+    F3WStringFree(&tmp);                   // the cap >= 8 heap-buffer free
+    return obj;
+}
+
+
 //  Win32DeviceHandlerDetach  (sub_18B1600 - 0x18B1600 - 0x18B1612) -- the
-//  device vt[4]: the original pushes this[2] (the +0x08 handler word that
-//  the vt[5] store sub_18B1520 writes), moves the caller's out-slot pointer
-//  into ECX and delegates to sub_5ACCC0 (the 0x5ACCC0 - 0x5ACFFD userpurge
-//  map merge -- unimplemented, together with its helpers sub_5AD370 /
-//  sub_5ADB80 / sub_5AD210), then returns 0.  sub_5ACCC0 gates its whole
-//  body on [outSlot+0x18] >= 2 and never writes *outSlot, so at the
-//  InitFrontendData / LookupBnk call site the detach is a no-op that leaves
-//  the out slot holding the query object -- LookupBnk then drives the bank
-//  open chain with the device as both query object and entry, exactly as
-//  the original does (its v7 = a2 re-read is the untouched device).  The
-//  handler map at +0x24 stays empty in this build (the CreateWin32DeviceSingleton
-//  insert needs sub_5A9FE0), so this[2] is 0 either way.  [NOT byte-identical]
-//  (the stub body; the original is thiscall + retn 4 over
+//  device vt[4]: the original is `mov ecx,[ecx+8]; push ecx; mov ecx,[esp+8];
+//  call sub_5ACCC0; xor eax,eax; retn 4` -- it pushes this[2] (the +0x08
+//  handler word that the vt[5] store Win32DeviceHandlerStore writes), moves the caller's
+//  out-slot pointer into ECX and delegates to ReqBucketMergeAll (sub_5ACCC0,
+//  above), then returns 0.
+//  The out slot is `&LookupBnk::a2` (the caller's own argument slot), so
+//  ReqBucketMergeAll's `bucket` is that stack slot re-read as a request
+//  bucket: +0x00 is the query object and +0x14 / +0x18 are the caller's next
+//  two stack words.  Its `[bucket+0x18] >= 2` gate therefore depends on the
+//  caller's frame, and it never writes *outSlot -- LookupBnk still drives the
+//  bank open chain with the device as both query object and entry, exactly as
+//  the original does (its v7 = a2 re-read is the untouched device).
+//  [NOT byte-identical] (the original is thiscall + retn 4 over
 //  (out slot, name, mode), the rebuild is the build-wide stdcall-obj-first
 //  convention like Win32FileSystemOpen).
 static int WINAPI Win32DeviceHandlerDetach(void *obj, void *outSlot,
                                            void *nameBuf, int mode)
 {
-    (void)obj; (void)outSlot; (void)nameBuf; (void)mode;
-    // sub_5ACCC0(outSlot, *(void **)((char *)obj + 0x08));  // [STUB]
+    (void)nameBuf; (void)mode;
+    ReqBucketMergeAll(outSlot, *(int *)((char *)obj + 0x08));
     return 0;
+}
+
+
+//  Win32DeviceHandlerStore  (sub_1_18B1510, 0x18B1520 - 0x18B152A) -- the
+//  device vt[5]: the original is `mov eax,[esp+4]; mov [ecx+8],eax; retn 4`
+//  -- the thiscall + `retn 4` hybrid that stores its stack argument into the
+//  +0x08 handler word (the threshold word the vt[4] detach pushes into
+//  ReqBucketMergeAll, where ReqListMerge compares the payload vtable +0x14
+//  results against it) and hands the stored value back.  The ctor
+//  (Win32DeviceCtor) zeroes the word at +0x08.  No caller in this build
+//  dispatches the slot yet -- it is wired into g_Win32DeviceVtable[5] so the
+//  dispatch reaches a real body instead of the NULL stub.  [NOT
+//  byte-identical] (the original is the thiscall ECX + `retn 4` over one
+//  stack argument; declared object-first stdcall here like every other slot).
+static int WINAPI Win32DeviceHandlerStore(void *obj, int value)
+{
+    *(int *)((char *)obj + 0x08) = value;
+    return value;
 }
 
 
@@ -2912,19 +4325,20 @@ static unsigned WINAPI Win32DeviceAlwaysOne(void *obj)
 
 // the device vtable (original `??_7CWin32Device@LHVFS@@6B@` at 0x1BF75E0,
 // 9 slots: the COM base's QueryInterface / AddRef / Release, the vt[3]
-// "Win32" device-name assign (sub_18B1760), the vt[4] handler detach
+// "Win32" device-name assign (Win32DeviceNameAssign, sub_18B1760 -- above),
+// the vt[4] handler detach
 // (sub_18B1600 -- Win32DeviceHandlerDetach above), the vt[5] handler store
-// (sub_18B1520), the vt[6] error report (sub_18C4460), the vt[7] `return 1`
-// stub (sub_18B1510 -- Win32DeviceAlwaysOne above) and the vt[8] deleting
-// dtor -- vt[3] / vt[5] remaining stubs, out of scope).
+// (sub_18B1520 -- Win32DeviceHandlerStore above), the vt[6] error report
+// (sub_18C4460), the vt[7] `return 1` stub (sub_18B1510 --
+// Win32DeviceAlwaysOne above) and the vt[8] deleting dtor).
 static void *g_Win32DeviceVtable[9] =
 {
     (void *)Win32DeviceQueryInterface,   // [0] sub_5A9F40
     (void *)Win32DeviceAddRef,           // [1] sub_5A9EA0
     (void *)Win32DeviceRelease,          // [2] sub_5A9EE0
-    0,                                   // [3] sub_18B1760 [STUB]
+    (void *)Win32DeviceNameAssign,       // [3] sub_18B1760 (the vt[3] dispatch)
     (void *)Win32DeviceHandlerDetach,    // [4] sub_18B1600 (the vt[4] dispatch)
-    0,                                   // [5] sub_18B1520 [STUB]
+    (void *)Win32DeviceHandlerStore,     // [5] sub_18B1520 (the vt[5] dispatch)
     (void *)Win32DeviceReportHandler,    // [6] sub_18C4460 (the vt[6] dispatch)
     (void *)Win32DeviceAlwaysOne,        // [7] sub_18B1510 (the vt[7] size guard)
     (void *)Win32DeviceDeletingDtor      // [8] sub_5A9D50
@@ -4293,20 +5707,17 @@ static void *Win32DeviceCtor(void *obj)
 }
 
 
-//  CreateWin32DeviceSingleton  (0x18C41B0 - 0x18C426C) -- bring up the
+//  CreateWin32DeviceSingleton  (0x18C41B0 - 0x18C426E) -- bring up the
 //  global device: LHAlloc(0x64) + Win32DeviceCtor, install the three
 //  default error handlers into the +0x24 map under the +0x0C critical
-//  section (the keys 0 / 2 / 1 -> sub_18B1620 the log-error report / the
-//  `return 1` stub sub_18B15B0 / sub_18B1620 again), store the object in
-//  the global slot and take a reference on it.  Returns the global slot
+//  section (the keys 0 / 2 / 1 -> Win32DeviceLogErrorHandler 0x18B1620 the
+//  log-error report / Win32DeviceHandlerReturnOne 0x18B15B0 the
+//  `return 1` thunk / Win32DeviceLogErrorHandler again), store the object
+//  in the global slot and take a reference on it.  Returns the global slot
 //  (the original's return value, which every caller ignores).  [NOT
 //  byte-identical] placement-dependent (the E8 calls to LHAlloc /
-//  EnterCriticalSection / LeaveCriticalSection and the high-VA global).
-//  [remaining stub] the three handler installs: each takes the map's
-//  find-or-insert node (sub_5A9FE0, which falls into the MSVC debug
-//  _Rb_tree insert sub_5AA660 / sub_5AB100 -- not implemented) and writes
-//  the handler over the node's +0x10 value word, so the +0x24 map stays
-//  empty in this build and the vt[6] handler dispatch finds nothing.
+//  EnterCriticalSection / LeaveCriticalSection / NameMapSmallFindOrInsert
+//  and the high-VA global).
 static DWORD *CreateWin32DeviceSingleton(void)
 {
     void *obj = LHAlloc(0x64);
@@ -4316,7 +5727,21 @@ static DWORD *CreateWin32DeviceSingleton(void)
 
     if (obj != 0)
     {
+        // The three default per-level handlers, each installed under the
+        // map's critical section through the find-or-insert value slot.
         EnterCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+        *(int *)NameMapSmallFindOrInsert((char *)obj + 0x24, 0) =
+            (int)Win32DeviceLogErrorHandler;
+        LeaveCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+
+        EnterCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+        *(int *)NameMapSmallFindOrInsert((char *)obj + 0x24, 2) =
+            (int)Win32DeviceHandlerReturnOne;
+        LeaveCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+
+        EnterCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
+        *(int *)NameMapSmallFindOrInsert((char *)obj + 0x24, 1) =
+            (int)Win32DeviceLogErrorHandler;
         LeaveCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x0C));
     }
 
@@ -4346,7 +5771,7 @@ static void ReleaseWin32DeviceSingleton(void)
 //  [NOT byte-identical] placement-dependent (the two E8 calls, the atexit
 //  IAT slot, the high-VA 0x212304C / 0x212C1AC globals and the indirect
 //  vt[1] dispatch).
-static void **GetWin32DeviceSlot(void **out)
+void **GetWin32DeviceSlot(void **out)
 {
     if ((g_Win32DeviceFlags & 1) == 0)
     {
@@ -4403,8 +5828,9 @@ extern void **GetRequestManagerSlot(void **out);
 //  path is CWD-resolved by Win32FileSystemBuildRootPath (sub_5AF470) and the
 //  +0x2C 32-byte CFileManifest is built for real by FileManifestCtor
 //  (sub_5AF390).  Callers: CLegacyFileOpen / CLegacyMemoryFileOpen /
-//  sub_17FE480 / sub_17FE8F0 / sub_180B030 / sub_180B120 / sub_18AA770 /
-//  sub_18AA7C0 / sub_18AA930 / sub_19D4FC0.
+//  sub_17FE480 / sub_17FE8F0 / sub_180B030 / sub_180B120 /
+//  VirtualFileSystemCreateDirectory (sub_18AA770) /
+//  VirtualFileSystemNameExists (sub_18AA7C0) / sub_18AA930 / sub_19D4FC0.
 //
 //  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
 //  GetWin32DeviceSlot / GetRequestManagerSlot / Win32FileSystemCtor, the
@@ -4412,7 +5838,9 @@ extern void **GetRequestManagerSlot(void **out);
 //  vt[1] / vt[2] dispatches), so C++ reimplementation.  Functionally
 //  identical: same allocation size, same singleton order, same argument
 //  order, same guard-bit unwind order, same returned value.
-static void *CreateFileSystemWrapper(void **out)
+// Non-static: VirtualFileSystemOpen (sub_18AA930, engine/gamemain_vfs.cpp)
+// delegates the wrapper-routed opens through it.
+void *CreateFileSystemWrapper(void **out)
 {
     void *w = LHAlloc(48);
     void *r = 0;
@@ -5176,29 +6604,249 @@ static int ExeDirSlotIsDirectory(F3SharedBuffer *slot)
 }
 
 
-// sub_6199B0: the fatal-error handler -- a no-op returning 0.
-static int FrontendFatalErrorNoop(void) { return 0; }
+// 0x2075C0C -- the third live-object counter of the shared-buffer family
+// (next to g_Addend 0x2075C48 and g_WideSlotCount 0x2075C4C in
+// common/common.cpp).  Only the two front-end error paths touch it:
+// Win32DeviceStatusNameFor (0x18C4040) bumps it around its "%u"
+// status-code format and Win32DeviceLogErrorHandler (0x18B1620) drops it
+// on the way out, so it stays file-local here.
+static DWORD g_dword_2075C0C = 0;
 
 
-// sub_61A840: the log-error handler -- GetLastError + the "%s (%u) #%08x"
-// log message. The log framework is a remaining stub.
-static int FrontendLogError(void)
+//  FormatSharedSlotWide  (sub_19FFEC0, 0x19FFED0 - 0x1A00010) -- the wide
+//  varargs formatter of the WIDE (WCHAR) shared-slot family: vswprintf_s the
+//  (fmt, ...) pair into a wide buffer and, when the result fits, replace the
+//  slot's block with a fresh 16-byte counted buffer holding a copy of it.
+//
+//  F3SharedBuffer **FormatSharedSlotWide(F3SharedBuffer **slot,
+//                                        const wchar_t *fmt, ...)
+//  -- cdecl varargs; `slot` is the InitSharedSlotWide / ReleaseSharedSlotWide
+//  family slot (the original's a1: `*slot` is the F3SharedBuffer block the
+//  slot holds).  Returns the temporary buffer it frees at the end -- 0 on the
+//  stack-buffer path -- which is all any caller reads.
+//
+//  Body, in the original's order:
+//    - the format length picks the buffer: wcslen(fmt) <= 4096 formats into
+//      an 8192-code-unit stack buffer (the original's 0x402C-byte
+//      __alloca_probe frame), the long path grows a (len + 4096)-code-unit
+//      block through the sub_404A80 / sub_404E30 / sub_405550 wide-buffer
+//      family (modelled here as one LHAlloc(2 * (len + 4096)), freed through
+//      the heap table's free slot -- LHFreeCore -- at the end);
+//    - n = vswprintf_s(buf, cap, fmt, ...); only when n <= cap does the slot
+//      get replaced: a fresh LHAlloc(16) block with data / length / capacity
+//      zeroed, SharedBufferAssignWideCopy over (buf, wcslen(buf)) and the
+//      refcount set to 1 (the CreateSharedBufferWide idiom with a known
+//      length);
+//    - the block the slot held is released first: InterlockedDecrement over
+//      its +0x0C refcount, SharedBufferFree at zero, then the slot nulled;
+//      the new block is stored only when one was actually built (a null or
+//      empty result leaves the slot empty).
+//  [NOT byte-identical] placement-dependent (the __alloca_probe frame, the
+//  relative E8 calls to vswprintf_s / LHAlloc / SharedBufferAssignWideCopy /
+//  SharedBufferFree, the InterlockedDecrement IAT slot and the high-VA heap
+//  table at 0x2075AE4).
+//  [remaining stub] the sub_404A80 / sub_404E30 / sub_404DA0 wide-buffer
+//  grow-shrink family is not implemented, so the > 4096-code-unit format path
+//  allocates its (len + 4096)-code-unit buffer directly instead of growing a
+//  stack block (same capacity, same free).
+//  Exported through engine/gamemain_internal.h for FrontendLogError (0x61A840)
+//  and Win32DeviceStatusNameFor (0x18C4040) below.
+F3SharedBuffer **FormatSharedSlotWide(F3SharedBuffer **slot,
+                                      const wchar_t *fmt, ...)
 {
-    (void)GetLastError();
+    va_list ap;
+    unsigned int fmtLen;
+    wchar_t stackBuf[8192];
+    wchar_t *buf;
+    unsigned int cap;
+    void *temp = 0;
+    int written;
+
+    va_start(ap, fmt);
+    fmtLen = (unsigned int)wcslen(fmt);
+    if (fmtLen <= 4096u)
+    {
+        buf = stackBuf;
+        cap = 0x2000u;                         // 8192 code units
+    }
+    else
+    {
+        cap = fmtLen + 0x1000u;
+        buf = (wchar_t *)LHAlloc(2u * cap);    // sub_405550: LHAlloc(2 * n)
+        temp = (void *)buf;
+    }
+    written = vswprintf_s(buf, cap, fmt, ap);
+    va_end(ap);
+
+    if (written <= (int)cap)
+    {
+        F3SharedBuffer *blk = 0;
+        if (buf != 0 && buf[0] != 0)
+        {
+            blk = (F3SharedBuffer *)LHAlloc(16);
+            if (blk != 0)
+            {
+                blk->data     = 0;
+                blk->length   = 0;
+                blk->capacity = 0;
+                SharedBufferAssignWideCopy(blk, buf, (unsigned int)wcslen(buf));
+                blk->refcount = 1;
+            }
+        }
+        if ((*slot) != 0)
+        {
+            if (InterlockedDecrement(&(*slot)->refcount) <= 0 && (*slot) != 0)
+                SharedBufferFree(*slot);
+            *slot = 0;
+        }
+        if (blk != 0)
+            *slot = blk;
+    }
+
+    if (temp != 0)
+        LHFreeCore(temp);
+    return (F3SharedBuffer **)temp;
+}
+
+
+//  Win32DeviceStatusNameFor  (sub_18C4030, 0x18C4040 - 0x18C4129) -- the
+//  LHVFS::CWin32Device LHVFS_REQSTAT status-name resolver: look the
+//  request-status code up in the device's +0x44 status-name map and write its
+//  display name into the caller's wide record, formatting the bare "%u" code
+//  when the map has no entry for it.
+//
+//  void *Win32DeviceStatusNameFor(void *obj, F3WString *out, unsigned int code)
+//  -- thiscall + `retn 8` in the original (the device in ECX, the out record
+//  and the code on the stack, the callee cleaning both), declared object-first
+//  per the project convention.  Returns `out`.
+//
+//  Both arms read the +0x44 map's head tag word and its +0x5C sentinel first
+//  (the original loads all three words before the search), then run
+//  NameMapTreeLowerBound (sub_5AA380) and validate the returned iterator tag
+//  against the head word (F3InvalidParam).  A hit (the hint node is a real
+//  node) resets the out record to the empty SSO layout and assigns the tree
+//  node's wide-string payload through SpeechBankWideAssign (offset 0 /
+//  count -1 -- the whole string); a miss lands on the sentinel and instead
+//  bumps the 0x2075C0C counter, formats the bare code with
+//  FormatSharedSlotWide(slot, L"%u", code), copies the slot's string over the
+//  out record with F3WStringCopyRaw (GetSharedSlotWide supplying the empty
+//  default when the format produced nothing), releases the temporary block and
+//  drops the counter.  Every path leaves the out record initialised through
+//  +0x18, so the caller can read it and reset it directly.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  NameMapTreeLowerBound / __invalid_parameter_noinfo / FormatSharedSlotWide /
+//  F3WStringCopyRaw / SpeechBankWideAssign and the high-VA 0x2075C0C global).
+void *Win32DeviceStatusNameFor(void *obj, F3WString *out, unsigned int code)
+{
+    char *o    = (char *)obj;
+    char *tree = o + 0x44;                       // the status-name RB map
+    char *sent = *(char **)(o + 0x5C);           // the map's sentinel
+    char *head = *(char **)(o + 0x44);           // the map's head tag word
+    DWORD hintIt[2];
+
+    NameMapTreeLowerBound(tree, hintIt, code);
+
+    if ((char *)hintIt[0] == 0 || (char *)hintIt[0] != head)
+        F3InvalidParam();
+
+    if ((char *)hintIt[1] == sent)
+    {
+        // no entry for this code: log the bare number instead.
+        F3SharedBuffer *blk = 0;
+        InterlockedIncrement(&g_dword_2075C0C);
+        FormatSharedSlotWide(&blk, L"%u", code);
+        F3WStringCopyRaw(out, GetSharedSlotWide(&blk));
+        if (blk != 0 && InterlockedDecrement(&blk->refcount) <= 0)
+            SharedBufferFree(blk);
+        InterlockedDecrement(&g_dword_2075C0C);
+    }
+    else
+    {
+        F3WString *v = (F3WString *)NameMapTreeFindOrInsert(tree, code);
+        out->cap      = 7;                       // the empty-SSO sentinel
+        out->len      = 0;
+        out->u.buf[0] = 0;
+        SpeechBankWideAssign(out, v, 0, 0xFFFFFFFFu);
+    }
+    return out;
+}
+
+
+// sub_6199B0 (0x6199B0 - 0x6199B3): the level-1 fatal-error handler the
+// front end installs -- the 3-byte `xor eax,eax; retn` no-op returning 0.
+// cdecl with the path hash in the (ignored) stack argument, matching the
+// Win32DeviceReportHandler vt[6] dispatch that calls every installed handler
+// as `int f(int)`.  [NOT byte-identical] placement-dependent.
+static int FrontendFatalErrorNoop(int code) { (void)code; return 0; }
+
+
+//  FrontendLogError  (sub_61A840, 0x61A840 - 0x61A8F8) -- the level-0
+//  front-end error handler InitFrontendData installs on the CWin32Device
+//  (0x61B12C): GetLastError, the device's LHVFS_REQSTAT display name for that
+//  code, then the "%s (%u) #%08x" wide log message through
+//  FormatSharedSlotWide.  cdecl with the path hash in the single stack
+//  argument (the Win32DeviceReportHandler vt[6] dispatch calls every
+//  installed handler that way); returns 0.
+//
+//  Shape: GetLastError first (before anything can clobber it), then
+//  InitSharedSlotWide over the local message slot and GetWin32DeviceSlot into
+//  the local device slot -- the device is read back out of its slot before
+//  Win32DeviceStatusNameFor (sub_18C4030) fills the status-name record, exactly
+//  as the original does.  The record's string is then picked SSO-vs-heap (the
+//  +0x18 capacity < 8 test, the same idiom Win32DeviceLogErrorHandler uses)
+//  and formatted into the message slot.  Teardown runs WideRecordReset on the
+//  record (the cap >= 8 LHFree plus cap 7 / len 0 / SSO word 0), releases the
+//  device through its vt[2] and destroys the message slot through
+//  ReleaseSharedSlotWide.
+//  [NOT byte-identical] placement-dependent (the __security_cookie prologue /
+//  epilogue, the relative E8 calls and the high-VA 0x1BE78DC format string).
+int FrontendLogError(int hash)
+{
+    unsigned int  err    = GetLastError();
+    F3SharedBuffer *msg  = 0;                    // the wide message slot
+    void           *device = 0;                  // the CWin32Device singleton
+    F3WString       name;                        // the status-name record
+
+    InitSharedSlotWide(&msg);                    // sub_19FF580
+    GetWin32DeviceSlot(&device);                 // sub_18C4270
+    Win32DeviceStatusNameFor(device, &name, err);
+
+    // the SSO-vs-heap data pick (cap < 8 -> the inline buffer)
+    const wchar_t *text = (name.cap < 8) ? (const wchar_t *)name.u.buf
+                                         : (const wchar_t *)name.u.ptr;
+    FormatSharedSlotWide(&msg, L"%s (%u) #%08x", text, err, hash);
+
+    WideRecordReset(&name);                      // sub_435780
+    if (device != 0)
+        ((void (WINAPI *)(void *))F3_VT(device)[2])(device);   // Release
+    ReleaseSharedSlotWide(&msg);
     return 0;
 }
 
 
-// sub_18B15C0: install the front-end error handler for a level (0 = log,
-// 1 = fatal) under the CWD object's critical section, into the level's
-// global handler slot (sub_5A9FE0).
-static int (*g_frontendErrorHandlers[2])(void) = { 0, 0 };
-
-extern void RegisterFrontendErrorHandler(void *cwdObj, int level, int (*handler)(void))
+//  RegisterFrontendErrorHandler  (sub_18B15C0, 0x18B15C0 - 0x18B15F6) --
+//  install the front-end error handler for a level (0 = log, 1 = fatal,
+//  2 = resolved) under the CWin32Device's +0x0C critical section, into that
+//  level's slot in the +0x24 per-level handler map through the find-or-insert
+//  value slot (sub_5A9FE0 / NameMapSmallFindOrInsert -- the same map
+//  Win32DeviceReportHandler dispatches through and CreateWin32DeviceSingleton
+//  seeds with the three defaults).  thiscall + `retn 8` in the original (the
+//  device in ECX, the level and the handler thunk on the stack), declared
+//  object-first.  The handler is the `int f(int)` thunk Win32DeviceReportHandler
+//  calls with the path hash.  [NOT byte-identical] placement-dependent (the
+//  relative E8 call + the Enter- / LeaveCriticalSection IAT slots).  Replaces
+//  the `g_frontendErrorHandlers[2]` scratch array (written but never read).
+//  The two installed thunks are `FrontendFatalErrorNoop` (sub_6199B0) and
+//  `FrontendLogError` (sub_61A840), both implemented -- see their own notes.
+extern void RegisterFrontendErrorHandler(void *cwdObj, int level,
+                                         int (*handler)(int))
 {
-    (void)cwdObj;
-    if (level >= 0 && level <= 1)
-        g_frontendErrorHandlers[level] = handler;
+    if (cwdObj == 0)
+        return;
+    EnterCriticalSection((CRITICAL_SECTION *)((char *)cwdObj + 0x0C));
+    *(int *)NameMapSmallFindOrInsert((char *)cwdObj + 0x24, (unsigned int)level) =
+        (int)handler;
+    LeaveCriticalSection((CRITICAL_SECTION *)((char *)cwdObj + 0x0C));
 }
 
 
@@ -5671,7 +7319,7 @@ static void *FileManifestInsertAtEnd(void *owner, void **out, void *wrapper,
 //  advanced-position} pair the grow path writes into a stack local (the
 //  vector::insert iterator); both callers ignore it, so 0 is returned.  thiscall
 //  + retn 4 in the original.  [NOT byte-identical] placement-dependent.
-static void *FileManifestPushRecord(void *owner, F3WString *record)
+void *FileManifestPushRecord(void *owner, F3WString *record)
 {
     DWORD *o = (DWORD *)owner;
     DWORD begin = o[3];
@@ -6270,7 +7918,7 @@ static void EntryVectorRelease(void *owner)
 //  original's copy thunk (sub_5B13F0) is folded into the direct call.  The
 //  36-byte sibling of EntryVectorReserve.  thiscall + retn.  [NOT
 //  byte-identical] placement-dependent.
-static void *RecordVectorReserve(void *owner, unsigned int count)
+void *RecordVectorReserve(void *owner, unsigned int count)
 {
     DWORD *o = (DWORD *)owner;
     if (count > 0x71C71C7u)
@@ -6812,26 +8460,49 @@ static void *WINAPI ManifestFileSystemGetManifest(void *obj, void **out,
     return out;
 }
 
-//  ManifestFileSystemResetName  (sub_180A8A0) -- the vt[8]: the +0x14 / +0x18
-//  word reset (0 / 7 -- past the 20-byte block, the original's heap-slop idiom)
-//  and the +4 low-word zero, then the discarded sub_435C10(L"MANIFEST", 8)
-//  wide build.  [remaining stub] the sub_435C10 call is not modelled.
+//  ManifestFileSystemResetName  (sub_180A8A0 - 0x180A8CD) -- the vt[8]:
+//  re-init the +0x04 wide-string member to the fixed name L"MANIFEST".
+//  The object itself is the 20-byte LHAlloc(0x14) CManifestFileSystem block
+//  (vtable / +0x04 refcount / +0x08 file system / +0x0C manifest / +0x10 flag
+//  byte), while sub_435C10 (F3WStringAssign) reads and writes the same
+//  offsets as a 28-byte SSO wide string -- data pointer at +0x04, length at
+//  +0x14, capacity at +0x18 -- so the +0x14 / +0x18 stores land past the
+//  block (the original's heap-slop idiom) and the +0x04 word is zeroed as the
+//  empty-string data pointer.  The 8-character name does not fit the 7-wchar
+//  inline buffer, so F3WStringAssign heap-allocates it and stores the pointer
+//  at +0x04 (the +0x08 / +0x0C members survive); the returned pointer is the
+//  object (the original is a `retn 4` stack-arg function, not a true
+//  thiscall -- declared object-first per the build convention).
+//  [NOT byte-identical] placement-dependent (the E8 call into
+//  F3WStringAssign and the high-VA 0x1BC8294 L"MANIFEST" literal ref).
 static void *WINAPI ManifestFileSystemResetName(void *obj)
 {
-    DWORD *o = (DWORD *)obj;
-    o[6] = 7;                           // +0x18
-    o[5] = 0;                           // +0x14
-    *(WORD *)((char *)obj + 4) = 0;
+    F3WString *name = (F3WString *)obj;
+    name->cap = 7;                      // +0x18 (past the 20-byte block)
+    name->len = 0;                      // +0x14 (past the 20-byte block)
+    name->u.buf[0] = 0;                 // +0x04 (the data pointer / refcount)
+    F3WStringAssign(name, L"MANIFEST", 8);
     return obj;
 }
 
-//  ManifestFileSystemAlwaysOne  (sub_5AF450) -- the vt[9]: the constant-1
-//  query (the original is a no-argument `mov al,1; retn`; declared
-//  object-first per the build convention).
-static unsigned WINAPI ManifestFileSystemAlwaysOne(void *obj)
+//  ManifestFileSystemAlwaysOne  (sub_1_5AF440, 0x5AF450 - 0x5AF452) -- the
+//  constant-1 query slot: the original is a no-argument `mov al,1; retn` that
+//  never reads `this`, declared object-first per the build convention.
+//  Ten vtables share these exact 3 bytes as their slot-9 / slot-11 style
+//  "always one" answer (0x1B6F3B4 NLHAudio::CFallbackVFS, 0x1BC8170 /
+//  0x1BC81C4 / 0x1BC824C / 0x1BC828C / 0x1BC82E4 the LHVFS request + manifest
+//  file-system bases, 0x1BF7764 / 0x1BF779C / 0x1BF77D8 the VFS bases and
+//  0x1BF7A1C), which is why it is a free body rather than a per-class thunk.
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no `0F 8x` long conditional /
+//  no high-VA global or IAT ref -- the original's exact 3 bytes (B0 01 C3),
+//  emitted as naked asm.
+static __declspec(naked) unsigned ManifestFileSystemAlwaysOne(void *obj)
 {
-    (void)obj;
-    return 1;
+    __asm
+    {
+        mov al, 1
+        retn
+    }
 }
 
 static void *g_ManifestFileSystemVtable[11] =
@@ -7123,7 +8794,9 @@ static unsigned BankEntrySize(void *o) { return ((unsigned (WINAPI *)(void *))F3
 //  old object, store the source object into the destination.  Both arguments
 //  are slots (the original dereferences each with a single indirect load).
 //  [NOT byte-identical] placement-dependent (the two E8 vtable dispatches).
-static void VfsEntryAssign(void **dst, void **src)
+// Non-static: VirtualFileSystemOpen (sub_18AA930, engine/gamemain_vfs.cpp)
+// folds the vt[3] resolve result through it.
+void VfsEntryAssign(void **dst, void **src)
 {
     void *s = *src;
     if (s != 0)
@@ -7297,20 +8970,1940 @@ static void *BankRangeAlloc(void **out, void *obj, unsigned __int64 start,
     return out;
 }
 
-//  BankFileSystemClone  (sub_1804D40, 0x1804D50 - 0x18053CB, 1,655 B) --
-//  [STUB] the CBankFileSystem constructor: install the CBankFileSystem vftable,
-//  the wide-name + flag-word copies, the six self-ref sub-block inits, and the
-//  per-entry ObjectFlagCodec decode loop over the header stream.  The deep
-//  body (the entry iteration + the sub_1808xxx / sub_17Dxxx leaf family) is
-//  out of scope -- shared with the sibling sub_18053C0 -- so this returns the
-//  (already-allocated) block, exactly as the real ctor returns `this`.  The
-//  BankFileSystemOpen success path stores whatever it returns into the out
-//  slot, so the observable *out is the LHAlloc(220) block either way.
-//  [NOT byte-identical] -- stub.
-static void *BankFileSystemClone(void *obj, void *a2, void *a3, void *a4,
-                                 int a5, void *a6)
+// ============================================================
+//  BankFileSystemClone leaf family (sub_1804D50's helpers)
+// ============================================================
+//
+//  The CBankFileSystem clone ctor (sub_1804D50, implemented below) drives a
+//  family of std::vector / basic_string template instantiations over the
+//  12 / 28 / 32-byte record vectors plus the F3AString assign / erase / grow
+//  core.  Every helper carries its original IDA address and a
+//  `[NOT byte-identical]` note.  The vt[3] stream-read dispatches follow the
+//  ObjectFlagCodec precedent: the inner object's vtable is a hardcoded
+//  address not present in this build, so the dispatch is inert (result 0 --
+//  the slot is treated as having succeeded).
+
+//  VecTooLongThrow  (sub_18080B0 == sub_1808270 == sub_17DFB00 ==
+//  sub_1808190 -- the four identical "vector<T> too long" copies) -- the
+//  length_error throw of the vector reserve / insert guards.
+//  [NOT byte-identical] placement-dependent (the std::length_error throw).
+static __declspec(noreturn) void VecTooLongThrow(void)
 {
-    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
+    throw std::length_error("vector<T> too long");
+}
+
+// ---- the F3AString family (sub_401BD0 / sub_4022F0 / sub_402C00) ----
+
+//  AStringAlloc  (sub_403400) -- the bad_alloc-guarded LHAlloc: a zero size
+//  allocates 0, the size overflow throws std::bad_alloc, else LHAlloc(n).
+//  [NOT byte-identical] placement-dependent (the std::bad_alloc throw).
+static void *AStringAlloc(unsigned int n)
+{
+    if (n == 0)
+        return LHAlloc(0);
+    if (0xFFFFFFFFu / n == 0)
+        throw std::bad_alloc();             // the original throws stdext::bad_alloc
+    return LHAlloc(n);
+}
+
+//  AStringReserve  (sub_402C00) -- grow the F3AString's capacity so it holds
+//  at least `count` chars: round the capacity up (| 0xF, the (cap/2 + cap)
+//  growth when it fits), allocate count+1, copy `copyLen` leading bytes from
+//  the old data, free the old heap buffer through the heap-table free slot
+//  ([dword_2075AE4 + 0x10] -- the LHFreeCore idiom) and rebind +4 / +20 / +24
+//  with the null-termination at `copyLen`.
+//  [NOT byte-identical] placement-dependent (the AStringAlloc / LHFreeCore /
+//  memcpy_s calls).
+static void AStringReserve(F3AString *s, unsigned int count, unsigned int copyLen)
+{
+    unsigned int cap = count | 0xF;
+    if (cap == 0xFFFFFFFFu)
+        cap = count;
+    else
+    {
+        unsigned int oldCap = s->cap;
+        unsigned int half = oldCap >> 1;
+        if (cap / 3 < half && oldCap <= 0xFFFFFFFEu - half)
+            cap = half + oldCap;
+    }
+    char *nb = (char *)AStringAlloc(cap + 1);
+    if (copyLen != 0)
+    {
+        char *src = (s->cap < 16) ? (char *)s->u.buf : (char *)s->u.ptr;
+        memcpy_s(nb, cap + 1, src, copyLen);
+    }
+    if (s->cap >= 16)
+        LHFreeCore((void *)s->u.ptr);       // the [dword_2075AE4+0x10] free slot
+    s->u.ptr = (DWORD)nb;
+    s->cap = cap;
+    s->len = copyLen;
+    if (cap < 16)
+        s->u.buf[copyLen] = 0;
+    else
+        nb[copyLen] = 0;
+}
+
+//  AStringErase  (sub_4022F0) -- erase `count` chars at `offset` (the
+//  F3AString erase range): the out-of-range offset throws (StringOutOfRangeThrow
+//  -- sub_1519722, the F3InvalidParam stand-in), the count clamps to the
+//  available tail, memmove_s the tail down over the erased range, shrink len
+//  and null-terminate.
+//  [NOT byte-identical] placement-dependent (the _memmove_s call).
+static F3AString *AStringErase(F3AString *s, unsigned int offset, unsigned int count)
+{
+    if (s->len < offset)
+        F3InvalidParam();                   // StringOutOfRangeThrow (sub_1519722)
+    unsigned int avail = s->len - offset;
+    if (count > avail)
+        count = avail;
+    if (count != 0)
+    {
+        char *base = (s->cap < 16) ? (char *)s->u.buf : (char *)s->u.ptr;
+        memmove_s(base + offset, s->cap - offset, base + offset + count, avail - count);
+    }
+    s->len -= count;
+    if (s->cap >= 16)
+        ((char *)s->u.ptr)[s->len] = 0;
+    return s;
+}
+
+//  AStringAssignRange  (sub_401BD0) -- assign `dst` the range
+//  [offset, offset + count) of `src` (count clamped to the available tail;
+//  0xFFFFFFFF = the whole tail): the out-of-range offset / the -1 count throw
+//  (the F3InvalidParam stand-ins), the self-assign erases the tail + head,
+//  the capacity grows through AStringReserve and the range is memcpy_s'd in.
+//  [NOT byte-identical] placement-dependent (the AStringReserve /
+//  AStringErase / _memcpy_s calls).
+static F3AString *AStringAssignRange(F3AString *dst, F3AString *src,
+                                     unsigned int offset, unsigned int count)
+{
+    if (src->len < offset)
+        F3InvalidParam();                   // StringOutOfRangeThrow (sub_1519722)
+    unsigned int avail = src->len - offset;
+    if (count < avail)
+        count = avail;
+    if (dst == src)
+    {
+        AStringErase(dst, offset + count, 0xFFFFFFFFu);
+        AStringErase(dst, 0, offset);
+        return dst;
+    }
+    if (count == 0xFFFFFFFFu)
+        F3InvalidParam();                   // StringTooLongThrow (sub_15196EA)
+    if (dst->cap < count)
+        AStringReserve(dst, count, dst->len);
+    if (count != 0)
+    {
+        const char *srcData = (src->cap < 16) ? (const char *)src->u.buf
+                                              : (const char *)src->u.ptr;
+        char *dstData = (dst->cap < 16) ? (char *)dst->u.buf : (char *)dst->u.ptr;
+        memcpy_s(dstData, dst->cap, srcData + offset, count);
+    }
+    dst->len = count;
+    if (dst->cap >= 16)
+        ((char *)dst->u.ptr)[count] = 0;
+    else
+        dst->u.buf[count] = 0;
+    return dst;
+}
+
+//  AStringResetAssign  (sub_401660) -- reset the F3AString's SSO layout
+//  (len 0 / cap 15 / buf[0] 0), then assign the whole source range.
+//  [NOT byte-identical] placement-dependent (the AStringAssignRange call).
+static F3AString *AStringResetAssign(F3AString *s, F3AString *src)
+{
+    s->len = 0;
+    s->cap = 15;
+    s->u.buf[0] = 0;
+    AStringAssignRange(s, src, 0, 0xFFFFFFFFu);
+    return s;
+}
+
+//  AStringFreeReset  (sub_401690) -- free the heap buffer (cap >= 16) and
+//  reset the SSO layout.  Returns 0 (the original's eax).
+//  [NOT byte-identical] placement-dependent (the LHFreeCore call).
+static int AStringFreeReset(F3AString *s)
+{
+    if (s->cap >= 16)
+        LHFreeCore((void *)s->u.ptr);       // the [dword_2075AE4+0x10] free slot
+    s->cap = 15;
+    s->len = 0;
+    s->u.buf[0] = 0;
+    return 0;
+}
+
+//  AStringFillRange  (sub_17DE1A0) -- fill [offset, offset + count) with the
+//  byte `ch` (the SSO / heap base select).  [NOT byte-identical]
+//  placement-dependent (the fill loop).
+static void AStringFillRange(F3AString *s, unsigned int offset,
+                             unsigned int count, char ch)
+{
+    char *base = (s->cap < 16) ? (char *)s->u.buf : (char *)s->u.ptr;
+    unsigned int i = 0;
+    while (i != count)
+    {
+        base[offset + i] = ch;
+        ++i;
+    }
+}
+
+//  AStringAppendFill  (sub_17DF100) -- append `count` copies of the byte
+//  `ch`: the too-long guards, the capacity grow through AStringReserve, the
+//  fill at the old len, the new len and the null-termination.
+//  [NOT byte-identical] placement-dependent (the AStringReserve /
+//  AStringFillRange calls).
+static F3AString *AStringAppendFill(F3AString *s, unsigned int count, char ch)
+{
+    if (0xFFFFFFFFu - s->len <= count)
+        F3InvalidParam();                   // StringTooLongThrow
+    if (count == 0)
+        return s;
+    unsigned int newLen = count + s->len;
+    if (newLen == 0xFFFFFFFFu)
+        F3InvalidParam();                   // StringTooLongThrow
+    if (s->cap < newLen)
+        AStringReserve(s, newLen, s->len);
+    if (newLen != 0)
+    {
+        AStringFillRange(s, s->len, count, ch);
+        s->len = newLen;
+        if (s->cap >= 16)
+            ((char *)s->u.ptr)[newLen] = 0;
+        else
+            s->u.buf[newLen] = 0;
+    }
+    else
+    {
+        s->len = 0;
+        if (s->cap < 16)
+            s->u.buf[0] = 0;
+        else
+            *(char *)s->u.ptr = 0;
+    }
+    return s;
+}
+
+//  RecordSwap28  (sub_17E0430) -- swap the 28-byte record's dwords +4 ..
+//  +0x18 (word0 untouched) between the two records.
+static void RecordSwap28(DWORD *a, DWORD *b)
+{
+    if (a != b)
+    {
+        int i;
+        for (i = 1; i <= 6; ++i)
+        {
+            DWORD t = a[i];
+            a[i] = b[i];
+            b[i] = t;
+        }
+    }
+}
+
+// ---- the 12-byte record vector (the +0x60 vector) ----
+
+//  VecAlloc12  (sub_1806750) -- the bad_alloc-guarded 12*n allocation.
+//  [NOT byte-identical] placement-dependent (the std::bad_alloc throw).
+static void *VecAlloc12(unsigned int n)
+{
+    if (n != 0 && 0xFFFFFFFFu / n < 12u)
+        throw std::bad_alloc();             // the original throws stdext::bad_alloc
+    return LHAlloc(12u * n);
+}
+
+//  VecCopy12  (sub_18077E0) -- copy the 12-byte records of [src, end) to
+//  dst; returns the advanced dst.  (The original's callers push a fourth
+//  descriptor argument the callee never reads.)
+//  [NOT byte-identical] placement-dependent (the copy loop).
+static void *VecCopy12(void *src, void *end, void *dst)
+{
+    char *s = (char *)src;
+    char *d = (char *)dst;
+    while (s != (char *)end)
+    {
+        if (d != 0)
+            memcpy(d, s, 12);
+        s += 12;
+        d += 12;
+    }
+    return d;
+}
+
+//  VecCopy12Rev  (sub_1807090) -- reverse-order 12-byte record copy: copy
+//  [pos, cut) so that record i lands at dst - (n - i) * 12 ... the original
+//  walks the source down from `cut` writing (dst - a2) + s per record.
+//  Returns dst - 12 * n.  [NOT byte-identical] placement-dependent.
+static int VecCopy12Rev(void *pos, void *cut, void *dst)
+{
+    char *s = (char *)cut;
+    int result = (int)dst - 12 * (((int)cut - (int)pos) / 12);
+    if (pos != cut)
+    {
+        do
+        {
+            s -= 12;
+            memcpy((char *)dst + (s - (char *)cut), s, 12);
+        } while (s != (char *)pos);
+    }
+    return result;
+}
+
+//  VecFill12  (0x1807630) -- fill [dst, end) with the 12-byte record;
+//  returns the advanced dst.  [NOT byte-identical] placement-dependent.
+static void *VecFill12(void *dst, void *end, const void *rec)
+{
+    char *d = (char *)dst;
+    while (d != (char *)end)
+    {
+        memcpy(d, rec, 12);
+        d += 12;
+    }
+    return d;
+}
+
+//  VecFill12N  (sub_1807C70) -- fill `count` records with the 12-byte
+//  record; returns dst + 12 * count.  [NOT byte-identical]
+//  placement-dependent.
+static void *VecFill12N(void *dst, int count, const void *rec)
+{
+    char *d = (char *)dst;
+    while (count-- != 0)
+    {
+        if (d != 0)
+            memcpy(d, rec, 12);
+        d += 12;
+    }
+    return d;
+}
+
+//  VecReserve12  (sub_18088D0) -- reserve `count` 12-byte slots: the
+//  0x15555555 guard (VecTooLongThrow), the capacity check, the fresh
+//  allocation + record copy + the old-buffer free.  Returns 3 * oldUsed
+//  (unused at the call site).  [NOT byte-identical] placement-dependent
+//  (the VecAlloc12 / VecCopy12 / VecTooLongThrow / LHFree calls).
+static unsigned int VecReserve12(DWORD *vec, unsigned int count)
+{
+    if (count > 0x15555555u)
+        VecTooLongThrow();
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 12) : 0;
+    if (capUsed >= count)
+        return capUsed;
+    void *nb = VecAlloc12(count);
+    DWORD end = vec[4];
+    if (begin > end)
+        F3InvalidParam();
+    if (begin > end)
+        F3InvalidParam();                   // the original repeats the guard
+    VecCopy12((void *)begin, (void *)end, nb);
+    unsigned int oldUsed = (vec[4] - vec[3]) / 12;    // recomputed post-copy
+    if (vec[3] != 0)
+        LHFree((void *)vec[3]);
+    vec[3] = (DWORD)nb;
+    vec[5] = (DWORD)nb + 12 * count;
+    vec[4] = (DWORD)nb + 12 * oldUsed;
+    return 3 * oldUsed;
+}
+
+//  VecInsert12  (sub_1808350) -- the 12-byte insert core: thiscall +
+//  `retn 10h` (the vector block in ECX, 4 stack args), declared
+//  object-first; the original's first stack arg (the tag) is dead.  Inserts
+//  `count` copies of *src at the element position `pos` (a pointer into the
+//  buffer): the in-place shift paths when the capacity suffices, the fresh
+//  1.5x allocation + three-range rebuild otherwise.  The original's return
+//  (the fill result / 3 * newUsed) is unused.  [NOT byte-identical]
+//  placement-dependent (the VecAlloc12 / VecCopy12 / VecFill12* / LHFree
+//  calls).
+static void VecInsert12(DWORD *vec, DWORD *tag, DWORD pos,
+                        unsigned int count, const DWORD *src)
+{
+    (void)tag;                      // the original's dead first stack arg
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 12) : 0;
+    if (count == 0)
+        return;
+    DWORD end = vec[4];
+    unsigned int usedBefore = (end - begin) / 12;
+    if (0x15555555u - usedBefore < count)
+        VecTooLongThrow();
+    unsigned int total = usedBefore + count;
+    if (capUsed >= total)
+    {
+        DWORD tmp[3];
+        tmp[0] = src[0];
+        tmp[1] = src[1];
+        tmp[2] = src[2];
+        if ((end - pos) / 12 >= count)
+        {
+            // shift the last count records up, then the rest, then fill
+            vec[4] = (DWORD)VecCopy12((char *)end - 12 * count, (void *)end, (void *)end);
+            VecCopy12Rev((void *)pos, (char *)end - 12 * count, (void *)end);
+            VecFill12((void *)pos, (char *)pos + 12 * count, tmp);
+        }
+        else
+        {
+            VecCopy12((void *)pos, (void *)end, (char *)pos + 12 * count);
+            VecFill12N((void *)vec[4], (int)(count - (vec[4] - pos) / 12), tmp);
+            vec[4] += 12 * count;
+            VecFill12((void *)pos, (char *)vec[4] - 12 * count, tmp);
+        }
+    }
+    else
+    {
+        unsigned int newCap = (capUsed >> 1) + capUsed;
+        if (0x15555555u - (capUsed >> 1) < capUsed)
+            newCap = 0;
+        if (newCap < total)
+            newCap = total;
+        DWORD *nb = (DWORD *)VecAlloc12(newCap);
+        unsigned int posIdx = (pos - begin) / 12;
+        VecFill12N((char *)nb + 12 * posIdx, (int)count, src);
+        VecCopy12((void *)vec[3], (void *)pos, nb);
+        VecCopy12((void *)pos, (void *)vec[4], (char *)nb + 12 * (count + posIdx));
+        DWORD oldBegin = vec[3];
+        unsigned int newUsed = (vec[4] - oldBegin) / 12 + count;
+        if (oldBegin != 0)
+            LHFree((void *)oldBegin);
+        vec[3] = (DWORD)nb;
+        vec[5] = (DWORD)nb + 12 * newCap;
+        vec[4] = (DWORD)nb + 12 * newUsed;
+    }
+}
+
+//  VecGrow12  (sub_1808A50) -- the 12-byte _Grow wrapper: the existing-count
+//  computation + the guards, the single-record insert at `pos`, and the
+//  {descriptor, new cursor} out pair (the cursor bounds-checked against the
+//  descriptor's begin / capacity end).  The out pair is unused.  
+//  [NOT byte-identical] placement-dependent (the VecInsert12 call).
+static void *VecGrow12(DWORD *vec, DWORD **a2, DWORD *tag,
+                       DWORD pos, const DWORD *src)
+{
+    DWORD begin = vec[3];
+    int v7;
+    if ((vec[4] - begin) / 12 != 0)
+    {
+        if (begin > vec[4])
+            F3InvalidParam();
+        if (tag == 0 || tag != (DWORD *)vec[0])
+            F3InvalidParam();
+        v7 = ((int)pos - (int)begin) / 12;
+    }
+    else
+        v7 = 0;
+    VecInsert12(vec, tag, pos, 1, src);
+    DWORD newBegin = vec[3];
+    if (newBegin > vec[4])
+        F3InvalidParam();
+    DWORD *desc = (DWORD *)vec[0];
+    if (desc == 0)
+        F3InvalidParam();
+    DWORD *hdr = (DWORD *)desc[0];
+    DWORD newCur = newBegin + 12 * v7;
+    if (newCur > hdr[4] || newCur < hdr[3])
+        F3InvalidParam();
+    a2[1] = (DWORD *)newCur;
+    a2[0] = desc;
+    return a2;
+}
+
+//  VecPush12  (sub_1808E10) -- push_back the 12-byte record: the in-place
+//  3-dword copy + the end advance when the capacity suffices, the VecGrow12
+//  insert otherwise.  [NOT byte-identical] placement-dependent (the
+//  VecGrow12 call).
+static unsigned int VecPush12(DWORD *vec, const DWORD *rec)
+{
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 12) : 0;
+    DWORD end = vec[4];
+    unsigned int used = (end - begin) / 12;
+    if (used >= capUsed)
+    {
+        if (begin > end)
+            F3InvalidParam();
+        DWORD *pair[2];
+        VecGrow12(vec, pair, (DWORD *)vec[0], end, rec);
+        return used;
+    }
+    if (end != 0)
+    {
+        ((DWORD *)end)[0] = rec[0];
+        ((DWORD *)end)[1] = rec[1];
+        ((DWORD *)end)[2] = rec[2];
+    }
+    vec[4] = end + 12;
+    return used;
+}
+
+// ---- the 28-byte record vectors (the +0x78 / +0x90 vectors) ----
+
+//  VecAlloc28  (sub_17DDE80 == sub_18067C0 -- the two identical 28-byte
+//  allocators) -- the bad_alloc-guarded 28*n allocation.
+//  [NOT byte-identical] placement-dependent (the std::bad_alloc throw).
+static void *VecAlloc28(unsigned int n)
+{
+    if (n != 0 && 0xFFFFFFFFu / n < 28u)
+        throw std::bad_alloc();             // the original throws stdext::bad_alloc
+    return LHAlloc(28u * n);
+}
+
+//  VecMove28A  (sub_17E10B0) -- the swap-based 28-byte record move: for
+//  each (src, dst) pair, reset the destination record's F3AString layout,
+//  assign it the empty temp record, then swap the records' dwords +4 ..
+//  +0x18 (word0 untouched -- RecordSwap28), so the source slot ends up
+//  holding a clean empty record.  Returns the advanced dst.  The trailing
+//  `if (temp.cap >= 16) LHFree` never fires (the temp cap is 15).
+//  [NOT byte-identical] placement-dependent (the AStringAssignRange /
+//  RecordSwap28 calls).
+static void *VecMove28A(void *src, void *srcEnd, void *dst)
+{
+    char *s = (char *)src;
+    char *d = (char *)dst;
+    F3AString emptyRec;                     // the empty swap-target record
+    emptyRec.len = 0;
+    emptyRec.cap = 15;
+    emptyRec.u.buf[0] = 0;
+    while (s != (char *)srcEnd)
+    {
+        if (d != 0)
+        {
+            F3AString *dstRec = (F3AString *)d;
+            dstRec->cap = 15;
+            dstRec->len = 0;
+            dstRec->u.buf[0] = 0;
+            AStringAssignRange(dstRec, &emptyRec, 0, 0xFFFFFFFFu);
+        }
+        RecordSwap28((DWORD *)d, (DWORD *)s);
+        s += 28;
+        d += 28;
+    }
+    return d;
+}
+
+//  VecMove28ARev  (sub_17E13B0) -- the reverse-order 28-byte record swap
+//  walk: for the source walking down from `cut` to `pos`, swap the record
+//  at s with the record at s + (end - cut) (the 28 * count shift delta).
+//  Returns end - 28 * n.  [NOT byte-identical] placement-dependent.
+static int VecMove28ARev(void *pos, void *cut, void *end)
+{
+    char *s = (char *)cut;
+    int n = ((int)cut - (int)pos) / 28;
+    int result = (int)end - 28 * n;
+    if (pos != cut)
+    {
+        int base = (int)end - (int)cut;
+        do
+        {
+            s -= 28;
+            RecordSwap28((DWORD *)(s + base), (DWORD *)s);
+        } while (s != (char *)pos);
+    }
+    return result;
+}
+
+//  VecFree28A  (sub_17E0340) -- free each record's F3AString heap buffer
+//  (cap >= 16) and reset the SSO layout over [begin, end).
+//  [NOT byte-identical] placement-dependent (the LHFree call).
+static void VecFree28A(void *begin, void *end)
+{
+    char *r = (char *)begin;
+    while (r != (char *)end)
+    {
+        F3AString *rec = (F3AString *)r;
+        if (rec->cap >= 16)
+            LHFree((void *)rec->u.ptr);
+        rec->cap = 15;
+        rec->len = 0;
+        rec->u.buf[0] = 0;
+        r += 28;
+    }
+}
+
+//  VecConstruct28A  (sub_17E0A80) -- construct `count` 28-byte records at
+//  dst from the source record: the SSO reset + the whole-range assign per
+//  record.  [NOT byte-identical] placement-dependent (the
+//  AStringAssignRange call).
+static void VecConstruct28A(void *dst, int count, void *src)
+{
+    char *d = (char *)dst;
+    for (int i = count; i != 0; --i)
+    {
+        if (d != 0)
+        {
+            F3AString *rec = (F3AString *)d;
+            rec->cap = 15;
+            rec->len = 0;
+            rec->u.buf[0] = 0;
+            AStringAssignRange(rec, (F3AString *)src, 0, 0xFFFFFFFFu);
+        }
+        d += 28;
+    }
+}
+
+//  VecAssignLoop28A  (sub_17E0960) -- assign the whole source range into
+//  each 28-byte record of [begin, end).  [NOT byte-identical]
+//  placement-dependent (the AStringAssignRange call).
+static void VecAssignLoop28A(void *begin, void *end, void *src)
+{
+    char *r = (char *)begin;
+    while (r != (char *)end)
+    {
+        AStringAssignRange((F3AString *)r, (F3AString *)src, 0, 0xFFFFFFFFu);
+        r += 28;
+    }
+}
+
+//  VecInsert28A  (sub_17E1910) -- the 28-byte insert core: thiscall +
+//  `retn 10h` (the vector block in ECX, 4 stack args), declared
+//  object-first; the original's first stack arg (the tag) is dead.  Inserts
+//  `count` copies of *src at the element position `pos`.  The in-place
+//  paths work on a reset+assign temp copy of the source record (sub_401660)
+//  and free-reset it at the end (sub_401690); the grow path allocates 1.5x
+//  and rebuilds via VecConstruct28A / VecMove28A / VecFree28A.
+//  [NOT byte-identical] placement-dependent (the helper calls).
+static void VecInsert28A(DWORD *vec, DWORD *tag, DWORD pos,
+                         unsigned int count, F3AString *src)
+{
+    (void)tag;                      // the original's dead first stack arg
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 28) : 0;
+    if (count == 0)
+        return;
+    DWORD end = vec[4];
+    unsigned int usedBefore = (end - begin) / 28;
+    if (0x9249249u - usedBefore < count)
+        VecTooLongThrow();
+    unsigned int total = usedBefore + count;
+    if (capUsed >= total)
+    {
+        F3AString tmp;
+        AStringResetAssign(&tmp, src);      // sub_401660
+        if ((end - pos) / 28 >= count)
+        {
+            vec[4] = (DWORD)VecMove28A((char *)end - 28 * count, (void *)end, (void *)end);
+            VecMove28ARev((void *)pos, (char *)end - 28 * count, (void *)end);
+            VecAssignLoop28A((void *)pos, (char *)pos + 28 * count, &tmp);
+        }
+        else
+        {
+            VecMove28A((void *)pos, (void *)end, (char *)pos + 28 * count);
+            VecConstruct28A((void *)vec[4], (int)(count - (vec[4] - pos) / 28), &tmp);
+            vec[4] += 28 * count;
+            VecAssignLoop28A((void *)pos, (char *)vec[4] - 28 * count, &tmp);
+        }
+        AStringFreeReset(&tmp);             // sub_401690
+    }
+    else
+    {
+        unsigned int newCap = (capUsed >> 1) + capUsed;
+        if (0x9249249u - (capUsed >> 1) < capUsed)
+            newCap = 0;
+        if (newCap < total)
+            newCap = total;
+        DWORD *nb = (DWORD *)VecAlloc28(newCap);
+        unsigned int posIdx = (pos - begin) / 28;
+        VecConstruct28A((char *)nb + 28 * posIdx, (int)count, src);
+        VecMove28A((void *)vec[3], (void *)pos, nb);
+        VecMove28A((void *)pos, (void *)vec[4], (char *)nb + 28 * (count + posIdx));
+        DWORD oldBegin = vec[3];
+        unsigned int newUsed = (vec[4] - oldBegin) / 28 + count;
+        if (oldBegin != 0)
+        {
+            VecFree28A((void *)oldBegin, (void *)vec[4]);
+            LHFree((void *)oldBegin);
+        }
+        vec[3] = (DWORD)nb;
+        vec[5] = (DWORD)nb + 28 * newCap;
+        vec[4] = (DWORD)nb + 28 * newUsed;
+    }
+}
+
+//  CursorAdvance28  (sub_1806640 == sub_17DDD80 -- the two identical
+//  cursor advances) -- advance the {descriptor, cursor} pair's cursor by
+//  7 dwords (28 bytes) per count, bounds-checked against the descriptor's
+//  inner begin / capacity-end words.
+//  [NOT byte-identical] placement-dependent (the F3InvalidParam guards).
+static void CursorAdvance28(DWORD **pair, int count)
+{
+    DWORD *desc = pair[0];
+    if (desc == 0)
+        F3InvalidParam();
+    DWORD *hdr = (DWORD *)desc[0];
+    DWORD *newCur = pair[1] + 7 * count;
+    if (newCur > (DWORD *)hdr[4] || newCur < (DWORD *)hdr[3])
+        F3InvalidParam();
+    pair[1] = newCur;
+}
+
+//  VecGrow28A  (sub_17E1D80) -- the 28-byte _Grow wrapper: the existing-
+//  count computation + the guards, the single-record insert at `pos`, and
+//  the {descriptor, advanced cursor} out pair.  The out pair is unused.
+//  [NOT byte-identical] placement-dependent (the VecInsert28A /
+//  CursorAdvance28 calls).
+static void *VecGrow28A(DWORD *vec, DWORD **a2, DWORD *tag,
+                        DWORD pos, F3AString *src)
+{
+    DWORD begin = vec[3];
+    int v7;
+    if ((vec[4] - begin) / 28 != 0)
+    {
+        if (begin > vec[4])
+            F3InvalidParam();
+        if (tag == 0 || tag != (DWORD *)vec[0])
+            F3InvalidParam();
+        v7 = ((int)pos - (int)begin) / 28;
+    }
+    else
+        v7 = 0;
+    VecInsert28A(vec, tag, pos, 1, src);
+    DWORD newBegin = vec[3];
+    if (newBegin > vec[4])
+        F3InvalidParam();
+    DWORD *pair[2];
+    pair[0] = (DWORD *)vec[0];
+    pair[1] = (DWORD *)newBegin;
+    CursorAdvance28(pair, v7);
+    a2[0] = pair[0];
+    a2[1] = pair[1];
+    return a2;
+}
+
+//  VecPush28A  (sub_17E2110) -- push_back the 28-byte name record: the
+//  in-place SSO reset + the whole-range assign + the end advance when the
+//  capacity suffices, the VecGrow28A insert otherwise.
+//  [NOT byte-identical] placement-dependent (the AStringAssignRange /
+//  VecGrow28A calls).
+static unsigned int VecPush28A(DWORD *vec, F3AString *rec)
+{
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 28) : 0;
+    DWORD end = vec[4];
+    unsigned int used = (end - begin) / 28;
+    if (used >= capUsed)
+    {
+        if (begin > end)
+            F3InvalidParam();
+        DWORD *pair[2];
+        VecGrow28A(vec, pair, (DWORD *)vec[0], end, rec);
+        return used;
+    }
+    if (end != 0)
+    {
+        F3AString *dst = (F3AString *)end;
+        dst->cap = 15;
+        dst->len = 0;
+        dst->u.buf[0] = 0;
+        AStringAssignRange(dst, rec, 0, 0xFFFFFFFFu);
+    }
+    vec[4] = end + 28;
+    return used;
+}
+
+//  VecReserve28A  (sub_1809740) -- reserve `count` 28-byte name records:
+//  the 0x9249249 guard, the capacity check, the fresh allocation + the
+//  VecMove28A record move + the VecFree28A / LHFree old-buffer teardown.
+//  Returns the new buffer (unused).  [NOT byte-identical]
+//  placement-dependent (the helper calls).
+static unsigned int VecReserve28A(DWORD *vec, unsigned int count)
+{
+    if (count > 0x9249249u)
+        VecTooLongThrow();
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 28) : 0;
+    if (capUsed >= count)
+        return capUsed;
+    DWORD *nb = (DWORD *)VecAlloc28(count);
+    DWORD end = vec[4];
+    if (begin > end)
+        F3InvalidParam();
+    if (begin > end)
+        F3InvalidParam();                   // the original repeats the guard
+    VecMove28A((void *)begin, (void *)end, nb);
+    unsigned int oldUsed = (vec[4] - vec[3]) / 28;
+    if (vec[3] != 0)
+    {
+        VecFree28A((void *)vec[3], (void *)vec[4]);
+        LHFree((void *)vec[3]);
+    }
+    vec[5] = (DWORD)nb + 28 * count;
+    vec[4] = (DWORD)nb + 28 * oldUsed;
+    vec[3] = (DWORD)nb;
+    return (unsigned int)nb;
+}
+
+//  VecMove28B  (sub_18093D0) -- the payload-record move: per record copy
+//  word0 and SubNodeVectorCopy the payload vector over [src, srcEnd) to
+//  dst.  [NOT byte-identical] placement-dependent (the SubNodeVectorCopy
+//  call).
+static void *VecMove28B(void *src, void *srcEnd, void *dst)
+{
+    char *s = (char *)src;
+    char *d = (char *)dst;
+    if (s == (char *)srcEnd)
+        return d;
+    do
+    {
+        if (d != 0)
+        {
+            *(DWORD *)d = *(DWORD *)s;
+            SubNodeVectorCopy(d + 4, s + 4);
+        }
+        s += 28;
+        d += 28;
+    } while (s != (char *)srcEnd);
+    return d;
+}
+
+static void *SubNodeVectorAppend(void *dest, void *src);   // fwd (defined below)
+
+//  VecMove28BRev  (sub_1809360 -> sub_1809170) -- the reverse-order
+//  payload-record move: walk the source down from `cut`, SubNodeVectorAppend
+//  each payload over the (unreset) destination.  Returns the advanced dst.
+//  [NOT byte-identical] placement-dependent (the SubNodeVectorAppend call).
+static void *VecMove28BRev(void *pos, void *cut, void *end)
+{
+    char *s = (char *)cut;
+    char *d = (char *)end;
+    if (pos == cut)
+        return d;
+    do
+    {
+        s -= 28;
+        d -= 28;
+        *(DWORD *)d = *(DWORD *)s;
+        SubNodeVectorAppend((DWORD *)(d + 4), (DWORD *)(s + 4));
+    } while (s != (char *)pos);
+    return d;
+}
+
+//  VecClearRecord28C  (sub_1807E80) -- the 28-byte payload record's vector
+//  teardown: free the payload buffer (+0x10), zero the +0x10 / +0x14 / +0x18
+//  slots and free the self-ref cell (+0x04).  thiscall in the original
+//  (the record in ECX); declared object-first.
+//  [NOT byte-identical] placement-dependent (the LHFree calls).
+static void VecClearRecord28C(void *rec)
+{
+    DWORD *slots = (DWORD *)((char *)rec + 0x10);
+    DWORD cell = *(DWORD *)((char *)rec + 4);
+    if (slots[0] != 0)
+        LHFree((void *)slots[0]);
+    slots[0] = 0;
+    slots[1] = 0;
+    slots[2] = 0;
+    LHFree((void *)cell);
+}
+
+//  VecFree28B  (sub_18090E0) -- the payload-record vector teardown over
+//  [begin, end): the per-record VecClearRecord28C body.
+//  [NOT byte-identical] placement-dependent (the VecClearRecord28C loop).
+static void VecFree28B(void *begin, void *end)
+{
+    char *r = (char *)begin;
+    while (r != (char *)end)
+    {
+        VecClearRecord28C(r);
+        r += 28;
+    }
+}
+
+//  VecFill28B  (sub_1809650) -- fill `count` payload records at dst from
+//  the source record (word0 copy + SubNodeVectorCopy).  [NOT byte-identical]
+//  placement-dependent (the SubNodeVectorCopy call).
+static void *VecFill28B(void *dst, int count, const void *src)
+{
+    char *d = (char *)dst;
+    for (int i = count; i != 0; --i)
+    {
+        if (d != 0)
+        {
+            *(DWORD *)d = *(const DWORD *)src;
+            SubNodeVectorCopy(d + 4, (char *)src + 4);
+        }
+        d += 28;
+    }
+    return d;
+}
+
+//  VecCopyDwordsRange  (sub_474650 == sub_725970 -- the two identical
+//  4-byte-element range copies) -- memmove_s (end - src) / 4 dwords from
+//  src to dst; returns dst + 4 * n.  [NOT byte-identical]
+//  placement-dependent (the _memmove_s call).
+static void *VecCopyDwordsRange(void *src, void *end, void *dst)
+{
+    unsigned int n = ((char *)end - (char *)src) >> 2;
+    char *d = (char *)dst;
+    if (n != 0)
+        memmove_s(d, 4 * n, src, 4 * n);
+    return d + 4 * n;
+}
+
+//  SubNodeVectorAppend  (sub_72A800) -- append the source 4-byte-element
+//  vector's range onto the destination vector: the empty-source clear (the
+//  sub_4EE110 guards + VecFrontCompact), the in-capacity memmove, the
+//  partial-growth copy or the SubNodeVectorReserve + copy path.  Returns
+//  the destination.  [NOT byte-identical] placement-dependent (the
+//  SubNodeVectorReserve / VecFrontCompact / memmove_s calls).
+static void *SubNodeVectorAppend(void *dest, void *src)
+{
+    if (dest == src)
+        return dest;
+    DWORD *d = (DWORD *)dest;
+    DWORD *s = (DWORD *)src;
+    unsigned int srcCount = (s[4] - s[3]) >> 2;
+    if (srcCount == 0)
+    {
+        // the sub_4EE110 empty-source clear: the guards + VecFrontCompact
+        if (d[3] > d[4])
+            F3InvalidParam();
+        if (d[3] > d[4])
+            F3InvalidParam();
+        DWORD local;
+        VecFrontCompact(d, &local, (int)d[0], (int)d[3], (int)d[0], (char *)d[4]);
+        return dest;
+    }
+    unsigned int myCount = (d[4] - d[3]) >> 2;
+    if (srcCount <= myCount)
+    {
+        VecCopyDwordsRange((void *)s[3], (void *)s[4], (void *)d[3]);
+        d[4] = d[3] + 4 * srcCount;
+        return dest;
+    }
+    unsigned int myCap = d[3] ? ((d[5] - d[3]) >> 2) : 0;
+    if (srcCount <= myCap)
+    {
+        char *partial = (char *)s[3] + 4 * myCount;
+        VecCopyDwordsRange((void *)s[3], partial, (void *)d[3]);
+        d[4] = (DWORD)VecCopyDwordsRange(partial, (void *)s[4], (void *)d[4]);
+        return dest;
+    }
+    if (d[3] != 0)
+        LHFree((void *)d[3]);
+    if (SubNodeVectorReserve((char *)dest, srcCount))
+        d[4] = (DWORD)VecCopyDwordsRange((void *)s[3], (void *)s[4], (void *)d[3]);
+    return dest;
+}
+
+//  VecReserve28B  (sub_1809A60) -- reserve `count` 28-byte payload records:
+//  the 0x9249249 guard, the capacity check, the fresh allocation + the
+//  VecMove28B record move + the VecFree28B / LHFree old-buffer teardown.
+//  Returns the new buffer (unused).  [NOT byte-identical]
+//  placement-dependent (the helper calls).
+static unsigned int VecReserve28B(DWORD *vec, unsigned int count)
+{
+    if (count > 0x9249249u)
+        VecTooLongThrow();
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 28) : 0;
+    if (capUsed >= count)
+        return capUsed;
+    DWORD *nb = (DWORD *)VecAlloc28(count);
+    DWORD end = vec[4];
+    if (begin > end)
+        F3InvalidParam();
+    if (begin > end)
+        F3InvalidParam();                   // the original repeats the guard
+    VecMove28B((void *)begin, (void *)end, nb);
+    unsigned int oldUsed = (vec[4] - vec[3]) / 28;
+    if (vec[3] != 0)
+    {
+        VecFree28B((void *)vec[3], (void *)vec[4]);
+        LHFree((void *)vec[3]);
+    }
+    vec[5] = (DWORD)nb + 28 * count;
+    vec[4] = (DWORD)nb + 28 * oldUsed;
+    vec[3] = (DWORD)nb;
+    return (unsigned int)nb;
+}
+
+//  VecInsert28C  (sub_1809B70) -- the payload-record insert core: thiscall
+//  + `retn 10h` (the vector block in ECX, 4 stack args), declared
+//  object-first; the original's first stack arg (the tag) is dead.  Inserts
+//  `count` copies of *src (the 28-byte {word0, payload vector} record) at
+//  the element position `pos`; the in-place paths work on the tmp record
+//  {word0, SubNodeVectorCopy'd payload} and VecClearRecord28C it at the
+//  end, the grow path allocates 1.5x and rebuilds.  [NOT byte-identical]
+//  placement-dependent (the helper calls).
+static void VecInsert28C(DWORD *vec, DWORD *tag, DWORD pos,
+                         unsigned int count, const DWORD *src)
+{
+    (void)tag;                      // the original's dead first stack arg
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 28) : 0;
+    if (count == 0)
+        return;
+    DWORD end = vec[4];
+    unsigned int usedBefore = (end - begin) / 28;
+    if (0x9249249u - usedBefore < count)
+        VecTooLongThrow();
+    unsigned int total = usedBefore + count;
+    if (capUsed >= total)
+    {
+        DWORD tmp[7];
+        tmp[0] = src[0];
+        if ((end - pos) / 28 >= count)
+        {
+            SubNodeVectorCopy(tmp + 1, (char *)src + 4);
+            vec[4] = (DWORD)VecMove28B((char *)end - 28 * count, (void *)end, (void *)end);
+            VecMove28BRev((void *)pos, (char *)end - 28 * count, (void *)end);
+            for (char *r = (char *)pos; r != (char *)pos + 28 * count; r += 28)
+            {
+                *(DWORD *)r = tmp[0];
+                SubNodeVectorAppend((DWORD *)(r + 4), tmp + 1);
+            }
+        }
+        else
+        {
+            SubNodeVectorCopy(tmp + 1, (char *)src + 4);
+            VecMove28B((void *)pos, (void *)end, (char *)pos + 28 * count);
+            VecFill28B((void *)vec[4], (int)(count - (vec[4] - pos) / 28), tmp);
+            vec[4] += 28 * count;
+            char *stop = (char *)vec[4] - 28 * count;
+            for (char *r = (char *)pos; r != stop; r += 28)
+            {
+                *(DWORD *)r = tmp[0];
+                SubNodeVectorAppend((DWORD *)(r + 4), tmp + 1);
+            }
+        }
+        VecClearRecord28C(tmp);
+    }
+    else
+    {
+        unsigned int newCap = (capUsed >> 1) + capUsed;
+        if (0x9249249u - (capUsed >> 1) < capUsed)
+            newCap = 0;
+        if (newCap < total)
+            newCap = total;
+        DWORD *nb = (DWORD *)VecAlloc28(newCap);
+        unsigned int posIdx = (pos - begin) / 28;
+        VecFill28B((char *)nb + 28 * posIdx, (int)count, src);
+        VecMove28B((void *)vec[3], (void *)pos, nb);
+        VecMove28B((void *)pos, (void *)vec[4], (char *)nb + 28 * (count + posIdx));
+        DWORD oldBegin = vec[3];
+        unsigned int newUsed = (vec[4] - oldBegin) / 28 + count;
+        if (oldBegin != 0)
+        {
+            VecFree28B((void *)oldBegin, (void *)vec[4]);
+            LHFree((void *)oldBegin);
+        }
+        vec[3] = (DWORD)nb;
+        vec[5] = (DWORD)nb + 28 * newCap;
+        vec[4] = (DWORD)nb + 28 * newUsed;
+    }
+}
+
+//  VecGrow28C  (sub_1809E50) -- the payload-record _Grow wrapper: the
+//  existing-count computation + the guards, the single-record insert at
+//  `pos`, and the {descriptor, advanced cursor} out pair (CursorAdvance28).
+//  The out pair is unused.  [NOT byte-identical] placement-dependent.
+static void *VecGrow28C(DWORD *vec, DWORD **a2, DWORD *tag,
+                        DWORD pos, const DWORD *src)
+{
+    DWORD begin = vec[3];
+    int v7;
+    if ((vec[4] - begin) / 28 != 0)
+    {
+        if (begin > vec[4])
+            F3InvalidParam();
+        if (tag == 0 || tag != (DWORD *)vec[0])
+            F3InvalidParam();
+        v7 = ((int)pos - (int)begin) / 28;
+    }
+    else
+        v7 = 0;
+    VecInsert28C(vec, tag, pos, 1, src);
+    DWORD newBegin = vec[3];
+    if (newBegin > vec[4])
+        F3InvalidParam();
+    DWORD *pair[2];
+    pair[0] = (DWORD *)vec[0];
+    pair[1] = (DWORD *)newBegin;
+    CursorAdvance28(pair, v7);
+    a2[0] = pair[0];
+    a2[1] = pair[1];
+    return a2;
+}
+
+//  VecPush28C  (sub_1809F10) -- push_back the 28-byte payload record:
+//  the in-place word0 copy + SubNodeVectorCopy + the end advance when the
+//  capacity suffices, the VecGrow28C insert otherwise.
+//  [NOT byte-identical] placement-dependent (the SubNodeVectorCopy /
+//  VecGrow28C calls).
+static unsigned int VecPush28C(DWORD *vec, const DWORD *rec)
+{
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) / 28) : 0;
+    DWORD end = vec[4];
+    unsigned int used = (end - begin) / 28;
+    if (used >= capUsed)
+    {
+        if (begin > end)
+            F3InvalidParam();
+        DWORD *pair[2];
+        VecGrow28C(vec, pair, (DWORD *)vec[0], end, rec);
+        return used;
+    }
+    if (end != 0)
+    {
+        *(DWORD *)end = rec[0];
+        SubNodeVectorCopy((char *)end + 4, (char *)rec + 4);
+    }
+    vec[4] = end + 28;
+    return used;
+}
+
+// ---- the 32-byte record vector (the +0xA8 vector) ----
+
+//  VecAlloc32  (sub_1806840) -- the bad_alloc-guarded 32*n allocation.
+//  [NOT byte-identical] placement-dependent (the std::bad_alloc throw).
+static void *VecAlloc32(unsigned int n)
+{
+    if (n != 0 && 0xFFFFFFFFu / n < 32u)
+        throw std::bad_alloc();             // the original throws stdext::bad_alloc
+    return LHAlloc(32u * n);
+}
+
+//  RecordCopy32  (sub_18061C0) -- copy 7 of the record's 8 dwords
+//  (+0x00 .. +0x18; the +0x1C word is not copied).
+static void RecordCopy32(void *dst, const void *src)
+{
+    const DWORD *s = (const DWORD *)src;
+    DWORD *d = (DWORD *)dst;
+    int i;
+    for (i = 0; i < 7; ++i)
+        d[i] = s[i];
+}
+
+//  VecCopy32  (sub_18071D0) -- copy the 32-byte records of [src, end) to
+//  dst (7 of the 8 dwords per record); returns the advanced dst.
+//  [NOT byte-identical] placement-dependent (the copy loop).
+static void *VecCopy32(void *src, void *end, void *dst)
+{
+    char *s = (char *)src;
+    char *d = (char *)dst;
+    while (s != (char *)end)
+    {
+        if (d != 0)
+            RecordCopy32(d, s);
+        s += 32;
+        d += 32;
+    }
+    return d;
+}
+
+//  VecCopy32Rev  (sub_18070F0) -- reverse-order 32-byte record copy: walk
+//  the source down from `end`, writing each record to dst - 32*k.  Returns
+//  dst - 32 * n.  [NOT byte-identical] placement-dependent.
+static int VecCopy32Rev(void *src, void *end, void *dst)
+{
+    char *s = (char *)end;
+    int result = (int)dst - 32 * (((int)end - (int)src) >> 5);
+    while (s != (char *)src)
+    {
+        s -= 32;
+        memcpy((char *)dst + (s - (char *)end), s, 32);
+    }
+    return result;
+}
+
+//  VecFill32  (sub_18076E0) -- fill `count` records at dst with the 32-byte
+//  record (the full 8-dword copy); returns the advanced dst.
+//  [NOT byte-identical] placement-dependent.
+static void *VecFill32(void *dst, int count, const void *rec)
+{
+    char *d = (char *)dst;
+    for (int i = count; i != 0; --i)
+    {
+        if (d != 0)
+            memcpy(d, rec, 32);
+        d += 32;
+    }
+    return d;
+}
+
+//  VecFill32Range  (sub_1807660) -- fill [dst, end) with the 32-byte
+//  record (the full 8-dword copy).  [NOT byte-identical] placement-dependent.
+static void VecFill32Range(void *dst, void *end, const void *rec)
+{
+    char *d = (char *)dst;
+    while (d != (char *)end)
+    {
+        memcpy(d, rec, 32);
+        d += 32;
+    }
+}
+
+//  VecReserve32  (sub_1808990) -- reserve `count` 32-byte slots: the
+//  0x7FFFFFF guard, the capacity check, the fresh allocation + record copy
+//  + the old-buffer free.  Returns the old used count (unused).
+//  [NOT byte-identical] placement-dependent (the helper calls).
+static unsigned int VecReserve32(DWORD *vec, unsigned int count)
+{
+    if (count > 0x7FFFFFFu)
+        VecTooLongThrow();
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) >> 5) : 0;
+    if (capUsed >= count)
+        return capUsed;
+    DWORD *nb = (DWORD *)VecAlloc32(count);
+    DWORD end = vec[4];
+    if (begin > end)
+        F3InvalidParam();
+    if (begin > end)
+        F3InvalidParam();                   // the original repeats the guard
+    VecCopy32((void *)begin, (void *)end, nb);
+    unsigned int oldUsed = (vec[4] - vec[3]) >> 5;
+    if (vec[3] != 0)
+        LHFree((void *)vec[3]);
+    vec[4] = (DWORD)nb + 32 * oldUsed;
+    vec[3] = (DWORD)nb;
+    vec[5] = (DWORD)nb + 32 * count;
+    return oldUsed;
+}
+
+//  VecInsert32  (sub_18085A0) -- the 32-byte insert core: thiscall +
+//  `retn 10h` (the vector block in ECX, 4 stack args), declared
+//  object-first; the original's first stack arg (the tag) is dead.  Inserts
+//  `count` copies of *src at the element position `pos`.  [NOT byte-identical]
+//  placement-dependent (the helper calls).
+static void VecInsert32(DWORD *vec, DWORD *tag, DWORD pos,
+                        unsigned int count, const void *src)
+{
+    (void)tag;                      // the original's dead first stack arg
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) >> 5) : 0;
+    if (count == 0)
+        return;
+    DWORD end = vec[4];
+    unsigned int usedBefore = (end - begin) >> 5;
+    if (0x7FFFFFFu - usedBefore < count)
+        VecTooLongThrow();
+    unsigned int total = usedBefore + count;
+    if (capUsed >= total)
+    {
+        DWORD tmp[8];
+        RecordCopy32(tmp, src);
+        if ((end - pos) >> 5 >= count)
+        {
+            vec[4] = (DWORD)VecCopy32((char *)end - 32 * count, (void *)end, (void *)end);
+            VecCopy32Rev((void *)pos, (char *)end - 32 * count, (void *)end);
+            VecFill32Range((void *)pos, (char *)pos + 32 * count, tmp);
+        }
+        else
+        {
+            VecCopy32((void *)pos, (void *)end, (char *)pos + 32 * count);
+            VecFill32((void *)vec[4], (int)(count - ((vec[4] - pos) >> 5)), tmp);
+            vec[4] += 32 * count;
+            VecFill32Range((void *)pos, (char *)vec[4] - 32 * count, tmp);
+        }
+    }
+    else
+    {
+        unsigned int newCap = (capUsed >> 1) + capUsed;
+        if (0x7FFFFFFu - (capUsed >> 1) < capUsed)
+            newCap = 0;
+        if (newCap < total)
+            newCap = total;
+        DWORD *nb = (DWORD *)VecAlloc32(newCap);
+        unsigned int posIdx = (pos - begin) >> 5;
+        VecFill32((char *)nb + 32 * posIdx, (int)count, src);
+        VecCopy32((void *)vec[3], (void *)pos, nb);
+        VecCopy32((void *)pos, (void *)vec[4], (char *)nb + 32 * (count + posIdx));
+        DWORD oldBegin = vec[3];
+        unsigned int newUsed = ((vec[4] - oldBegin) >> 5) + count;
+        if (oldBegin != 0)
+            LHFree((void *)oldBegin);
+        vec[3] = (DWORD)nb;
+        vec[4] = (DWORD)nb + 32 * newUsed;
+        vec[5] = (DWORD)nb + 32 * newCap;
+    }
+}
+
+//  VecGrow32  (sub_1808BE0) -- the 32-byte _Grow wrapper: the existing-
+//  count computation + the guards, the single-record insert at `pos`, and
+//  the {descriptor, new cursor} out pair.  The out pair is unused.
+//  [NOT byte-identical] placement-dependent (the VecInsert32 call).
+static void *VecGrow32(DWORD *vec, DWORD **a2, DWORD *tag,
+                       DWORD pos, const void *src)
+{
+    DWORD begin = vec[3];
+    int v7;
+    if (((vec[4] - begin) >> 5) != 0)
+    {
+        if (begin > vec[4])
+            F3InvalidParam();
+        if (tag == 0 || tag != (DWORD *)vec[0])
+            F3InvalidParam();
+        v7 = ((int)pos - (int)begin) >> 5;
+    }
+    else
+        v7 = 0;
+    VecInsert32(vec, tag, pos, 1, src);
+    DWORD newBegin = vec[3];
+    if (newBegin > vec[4])
+        F3InvalidParam();
+    DWORD *desc = (DWORD *)vec[0];
+    if (desc == 0)
+        F3InvalidParam();
+    DWORD *hdr = (DWORD *)desc[0];
+    DWORD newCur = newBegin + 32 * v7;
+    if (newCur > hdr[4] || newCur < hdr[3])
+        F3InvalidParam();
+    a2[1] = (DWORD *)newCur;
+    a2[0] = desc;
+    return a2;
+}
+
+//  VecPush32  (sub_1808F30) -- push_back the 32-byte record: the in-place
+//  VecFill32(1) copy + the end advance when the capacity suffices, the
+//  VecGrow32 insert otherwise.  [NOT byte-identical] placement-dependent.
+static unsigned int VecPush32(DWORD *vec, const DWORD *rec)
+{
+    DWORD begin = vec[3];
+    unsigned int capUsed = begin ? ((vec[5] - begin) >> 5) : 0;
+    DWORD end = vec[4];
+    unsigned int used = (end - begin) >> 5;
+    if (used >= capUsed)
+    {
+        if (begin > end)
+            F3InvalidParam();
+        DWORD *pair[2];
+        VecGrow32(vec, pair, (DWORD *)vec[0], end, rec);
+        return used;
+    }
+    VecFill32((void *)end, 1, rec);
+    vec[4] = end + 32;
+    return used;
+}
+
+// ---- the stream-read helpers (sub_4C5DA0 / sub_17DFFE0 / sub_18A6D40) ----
+
+//  Swap8Bytes  (sub_4C67F0) -- the 8-byte rearrange of the decoded record:
+//  [0..3] = old [7,6,5,4], [4..7] = old [3,1,2,0] (the original's exact
+//  byte mapping -- not a plain reversal).  Returns the block.
+static void *Swap8Bytes(void *p)
+{
+    BYTE *b = (BYTE *)p;
+    BYTE b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3];
+    BYTE b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7];
+    b[0] = b7; b[1] = b6; b[2] = b5; b[3] = b4;
+    b[4] = b3; b[5] = b1; b[6] = b2; b[7] = b0;
+    return p;
+}
+
+//  StreamReadWord8  (sub_4C5DA0) -- the 8-byte stream decode: dispatch the
+//  inner object's vt[3] slot with the {buffer, 0} byref and the 8-byte
+//  count (the [remaining stub] inert dispatch -- the ObjectFlagCodec
+//  precedent), then -- when the flag byte at [object + 5] is set -- the
+//  Swap8Bytes rearrange of the buffer.  Returns (result == 0).
+//  [NOT byte-identical] placement-dependent (the inert vt[3] + Swap8Bytes).
+static int StreamReadWord8(DWORD *obj, int *buffer)
+{
+    bool flagSet = *(BYTE *)((char *)obj + 5) != 0;
+    int result = 0;                         // the inert vt[3] dispatch (result 0)
+    (void)obj;
+    if (flagSet)
+        Swap8Bytes(buffer);
+    return result == 0;
+}
+
+//  StreamReadUnits  (sub_17DE990) -- the stream unit read: when the flag
+//  byte at [object + 5] is set, read `count` units one at a time through
+//  the inner object's vt[3] slot (the {buffer, 0} byref + the 1-byte count,
+//  the buffer advancing per unit) and return 1; otherwise a single vt[3]
+//  dispatch of `count` units and return (result == 0).  The vt[3] slot is
+//  the [remaining stub] inert dispatch (the ObjectFlagCodec precedent).
+//  [NOT byte-identical] placement-dependent.
+static int StreamReadUnits(void *obj, void *buf, int count)
+{
+    if (*(BYTE *)((char *)obj + 5) != 0)
+    {
+        char *p = (char *)buf;
+        while (count != 0)
+        {
+            --count;
+            // the inert vt[3] dispatch: {p, 0} byref + the 1-byte count
+            ++p;
+        }
+        return 1;
+    }
+    int result = 0;                         // the inert vt[3] dispatch (result 0)
+    (void)obj;
+    (void)buf;
+    return result == 0;
+}
+
+//  BankEntryRecordRead  (sub_17DFFE0) -- decode one bank-entry name record
+//  over the clone header block: the flagA re-check through ObjectFlagCodec
+//  (the buffer = the caller's a1 slot), then the append-fill (n > len) /
+//  erase (n <= len) pair over the F3AString record with n = (block - 1),
+//  then the StreamReadUnits pass over the record's buffer.  Returns the
+//  flagA byte.  stdcall + `retn 8` in the original; declared two-arg.
+//  [NOT byte-identical] placement-dependent (the helper calls).
+static int BankEntryRecordRead(void **hdr, F3AString *rec)
+{
+    BYTE *h = (BYTE *)hdr;
+    if (h[4] != 0)
+        h[4] = (BYTE)ObjectFlagCodec((DWORD *)hdr, (int *)&hdr);
+    unsigned int n = (unsigned int)hdr - 1;
+    unsigned int len = rec->len;
+    if (n > len)
+        AStringAppendFill(rec, n - len, 0);
+    else
+        AStringErase(rec, n, 0xFFFFFFFFu);
+    const char *src = (rec->cap < 16) ? (const char *)rec->u.buf
+                                      : (const char *)rec->u.ptr;
+    StreamReadUnits(hdr, (void *)src, (int)hdr);
+    return h[4];
+}
+
+//  StreamReadByteFlag  (sub_4C7220) -- the 1-byte stream read: when the
+//  flag byte at [object + 4] is set, dispatch the inner object's vt[3] slot
+//  with the {&out, 0} byref + the 1-byte count and store (result == 0) back
+//  into the +0x04 byte; return the read byte.  The vt[3] slot is the
+//  [remaining stub] inert dispatch (the ObjectFlagCodec precedent), so the
+//  flag byte lands 1 and the read byte stays 0.
+//  [NOT byte-identical] placement-dependent (the inert vt[3]).
+static char StreamReadByteFlag(void *obj)
+{
+    char out = 0;
+    BYTE *o = (BYTE *)obj;
+    if (o[4] != 0)
+    {
+        int result = 0;                     // the inert vt[3] dispatch (result 0)
+        (void)obj;
+        o[4] = (BYTE)(result == 0);
+    }
+    return out;
+}
+
+//  CompressingStreamCtor  (sub_18A6720) -- construct the 120-byte
+//  LHVFS::CCompressingStream over an already-allocated block: the
+//  CAddRelQueryImp<IFileStream,...> vftable then the CCompressingStream
+//  vftable, hold + AddRef the source stream, the mode / buffer-size words,
+//  the embedded CZlibCompressor vftable + the ZlibAllocCb / ZlibFreeCb
+//  callbacks, the closed-state byte and the LHAlloc'd buffer (a second
+//  buffer for the mode == 1 inflate path).  Returns the block.
+//  [NOT byte-identical] placement-dependent (the vftable addresses + the
+//  AddRef / LHAlloc calls).
+static void *CompressingStreamCtor(void *src, unsigned int bufSize,
+                                   void *block, int mode)
+{
+    DWORD *o = (DWORD *)block;
+    o[0] = 0x01AF5B9C;    // CAddRelQueryImp<IFileStream,CNULLCompose,CNULLCompose,CNULLCompose>::`vftable'
+    o[1] = 0;
+    o[0] = 0x01BF7970;    // LHVFS::CCompressingStream::`vftable'
+    o[2] = (DWORD)src;
+    if (src != 0)
+        BankEntryAddRef(src);
+    o[3] = (DWORD)mode;
+    o[5] = bufSize;
+    o[6] = 0;
+    o[7] = 0;
+    o[8] = bufSize;
+    o[9] = 0;
+    o[10] = 0;
+    o[11] = 0;
+    o[12] = 0x01BF7A40;   // LHCompression::CZlibCompressor::`vftable'
+    o[13] = 0;
+    o[22] = (DWORD)ZlibAllocCb;
+    o[23] = (DWORD)ZlibFreeCb;
+    o[24] = 0;
+    ((BYTE *)block)[112] = 0;
+    o[4] = (DWORD)LHAlloc(bufSize);
+    if (mode == 1)
+        o[7] = (DWORD)LHAlloc(bufSize);
+    return block;
+}
+
+//  BankFsStreamExpand  (sub_18A6D40) -- the stream expand: over the source
+//  stream and the buffer size / mode, null the out slot for a null stream;
+//  the mode == 1 path queries the 64-bit size (the vt[6] slot), AddRefs the
+//  stream, builds the self-ref block + the header block, reads the two
+//  magic bytes (StreamReadByteFlag) and seeks to the end (the vt[5] slot):
+//  the gzip magic (0x1F 0x8B) falls through to the compressing-stream build,
+//  anything else stores the stream itself (AddRef'd) and releases the
+//  self-ref block.  The mode != 1 path (the clone ctor's 0-mode call) goes
+//  straight to the build: LHAlloc(120) + CompressingStreamCtor, stored into
+//  the out slot with an AddRef.  Returns the out slot.
+//  [NOT byte-identical] placement-dependent (the E8 calls + the vtable
+//  dispatches + the __security_cookie prologue).
+static void *BankFsStreamExpand(void **out, void *stream,
+                                unsigned int bufSize, int mode)
+{
+    if (stream == 0)
+    {
+        *out = 0;
+        return out;
+    }
+    if (mode == 1)
+    {
+        // the size query (the vt[6] slot -- thiscall, the stream in ECX)
+        DWORD *p = *(DWORD **)stream;
+        int sizeLo = ((int (WINAPI *)(void *))p[6])(stream);
+        int sizeHi = 0;                     // the high word (the original's edx -- not captured)
+        BankEntryAddRef(stream);
+        // the header block {stream, flagA, flagB} with the 32-byte self-ref
+        // block embedded at +0x08 (the original's var_2C / var_24 pair)
+        struct BankExpandHeader
+        {
+            void  *stream;     // +0x00 (var_2C)
+            BYTE   flagA;      // +0x04 (var_28)
+            BYTE   flagB;      // +0x05 (var_29)
+            BYTE   pad;
+            DWORD  selfref[8]; // +0x08 (var_24) -- the self-ref block
+        } hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.stream = stream;
+        hdr.flagA = 1;
+        void *cell = LHAlloc(4);
+        if (cell != 0)
+            *(void **)cell = &hdr.selfref[0];
+        else
+            cell = 0;
+        hdr.selfref[0] = (DWORD)cell;
+        SelfRefBlockInit(hdr.selfref);      // sub_4C74F0
+        char b1 = StreamReadByteFlag(&hdr);
+        hdr.flagB = 1;
+        char b2 = StreamReadByteFlag(&hdr);
+        // the seek-to-end (the vt[5] slot -- thiscall, the stream in ECX)
+        ((void (WINAPI *)(void *, int, int, int))p[5])(stream, sizeLo, sizeHi, 0);
+        if (b1 == 0x1F && (BYTE)b2 == 0x8B)
+        {
+            BankHeaderBlockFree(&hdr);      // the gzip path: tear the header down, then build
+        }
+        else
+        {
+            *out = stream;
+            BankEntryAddRef(stream);
+            SelfRefCollectionIterate(hdr.selfref);
+            if (hdr.stream != 0)
+                BankEntryRelease(hdr.stream);
+            return out;
+        }
+    }
+    // the compressing-stream build (mode != 1, or the gzip magic)
+    {
+        void *block = LHAlloc(120);
+        void *result = 0;
+        if (block != 0)
+            result = CompressingStreamCtor(stream, bufSize, block, mode);
+        *out = result;
+        if (result != 0)
+            BankEntryAddRef(result);
+    }
+    return out;
+}
+
+//  the clone header block: the +0x00 stream object (v39) + the +0x04 /
+//  +0x05 flag bytes (v40 / v41) the ObjectFlagCodec / SubNodePayloadSync /
+//  BankEntryRecordRead family reads and rewrites through fixed offsets.
+typedef struct BankCloneHeader
+{
+    void  *stream;     // +0x00 (v39)
+    BYTE   flagA;      // +0x04 (v40) -- the running decode-flag byte
+    BYTE   flagB;      // +0x05 (v41) -- the byte-swap flag (always 1 here)
+} BankCloneHeader;
+
+//  the 24-byte self-ref / record-vector block init (the ctor's five +0x60 /
+//  +0x78 / +0x90 / +0xA8 / +0xC0 blocks): LHAlloc(4) the 4-byte wrapper
+//  cell, the cell's +0x00 word points back at the block (0 on allocation
+//  failure), the block's +0x00 word holds the cell and the +0x0C / +0x10 /
+//  +0x14 words (the vector's begin / end / capacity-end slots) zero.  The
+//  +0x04 / +0x08 words are left untouched, exactly as the original.
+//  [NOT byte-identical] placement-dependent (the LHAlloc call).
+static void BankSelfRefBlockInit(void *block)
+{
+    DWORD *b = (DWORD *)block;
+    void *cell = LHAlloc(4);
+    if (cell != 0)
+        *(void **)cell = block;
+    else
+        cell = 0;
+    b[0] = (DWORD)cell;
+    b[3] = 0;
+    b[4] = 0;
+    b[5] = 0;
+}
+
+//  VecBlockFree28A  (sub_17E1250, 0x17E1260 - 0x17E12AD) -- the 28-byte
+//  F3AString name-vector block teardown: VecFree28A the [begin, end) record
+//  range, free the record buffer, zero the +0x0C / +0x10 / +0x14 begin /
+//  end / capacity-end slots and free the self-ref cell (+0x00).  thiscall in
+//  the original (the vector block in ECX); declared object-first.  The two
+//  dead stack args at the VecFree28A call site are dropped.  [NOT
+//  byte-identical] placement-dependent (the VecFree28A / LHFree calls).
+static void VecBlockFree28A(DWORD *vec)
+{
+    if (vec[3] != 0)
+    {
+        VecFree28A((void *)vec[3], (void *)vec[4]);
+        LHFree((void *)vec[3]);
+    }
+    void *cell = (void *)vec[0];
+    vec[3] = 0;
+    vec[4] = 0;
+    vec[5] = 0;
+    LHFree(cell);
+}
+
+//  VecBlockFree28B  (sub_18096E0, 0x18096F0 - 0x180973D) -- the 28-byte
+//  payload-record vector block teardown: the VecBlockFree28A twin over
+//  VecFree28B.  thiscall in the original (the vector block in ECX);
+//  declared object-first; the two dead stack args at the VecFree28B call
+//  site are dropped.  [NOT byte-identical] placement-dependent (the
+//  VecFree28B / LHFree calls).
+static void VecBlockFree28B(DWORD *vec)
+{
+    if (vec[3] != 0)
+    {
+        VecFree28B((void *)vec[3], (void *)vec[4]);
+        LHFree((void *)vec[3]);
+    }
+    void *cell = (void *)vec[0];
+    vec[3] = 0;
+    vec[4] = 0;
+    vec[5] = 0;
+    LHFree(cell);
+}
+
+//  BankFileSystemDtor  (sub_1804C30, 0x1804C40 - 0x1804D4C, 268 B) -- the
+//  LHVFS::CBankFileSystem destructor over the 220-byte block (the only
+//  caller is the sub_18099E0 scalar-deleting-dtor wrapper, which follows it
+//  with the flag-gated LHFree): store the CBankFileSystem (0x1BC8228) vftable,
+//  tear down the five self-ref / record-vector blocks in address order -- the
+//  +0xC0 / +0xA8 / +0x60 plain blocks (free the +0x0C begin buffer, zero the
+//  +0x0C / +0x10 / +0x14 slots, free the +0x00 self-ref cell) and the +0x90 /
+//  +0x78 heap-record blocks through VecBlockFree28A / VecBlockFree28B --
+//  DeleteCriticalSection the +0x48 section, Release the +0x40 / +0x3C / +0x38
+//  references (the vt[2] dispatches; +0x38 / +0x3C are the ctor's AddRef'd
+//  memory file / sub-file), reset the +0x08 name string to the empty SSO
+//  layout (the cap >= 8 heap-buffer free, len 0 / cap 7 / buf[0] = 0) and
+//  finish on the composed CAddRelQueryImp<IFileSystem,...> (0x1BC814C) base
+//  vftable.  [NOT byte-identical] placement-dependent (the E8 calls + the
+//  vtable refs).
+static void BankFileSystemDtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+
+    o[0] = 0x01BC8228;    // LHVFS::CBankFileSystem::`vftable'
+
+    //  the +0xC0 block: the +0xCC record buffer, the cell, the cursor reset
+    if (o[0x33] != 0)
+        LHFree((void *)o[0x33]);
+    o[0x33] = 0;
+    o[0x34] = 0;
+    o[0x35] = 0;
+    LHFree((void *)o[0x30]);
+
+    //  the +0xA8 block (the same shape)
+    if (o[0x2D] != 0)
+        LHFree((void *)o[0x2D]);
+    o[0x2D] = 0;
+    o[0x2E] = 0;
+    o[0x2F] = 0;
+    LHFree((void *)o[0x2A]);
+
+    //  the +0x90 name-vector block + the +0x78 payload-vector block
+    VecBlockFree28A(o + 0x24);
+    VecBlockFree28B(o + 0x1E);
+
+    //  the +0x60 index-vector block
+    if (o[0x1B] != 0)
+        LHFree((void *)o[0x1B]);
+    o[0x1B] = 0;
+    o[0x1C] = 0;
+    o[0x1D] = 0;
+    LHFree((void *)o[0x18]);
+
+    //  the +0x48 critical section + the three held references
+    DeleteCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x48));
+    BankEntryRelease((void *)o[0x10]);    // +0x40
+    BankEntryRelease((void *)o[0x0F]);    // +0x3C (the ctor's sub-file)
+    BankEntryRelease((void *)o[0x0E]);    // +0x38 (the ctor's memory file)
+
+    //  the +0x08 name string: the SSO reset
+    F3WString *name = (F3WString *)((char *)obj + 8);
+    if (name->cap >= 8)
+        LHFree((void *)name->u.ptr);
+    name->len = 0;
+    name->cap = 7;
+    ((WORD *)&name->u)[0] = 0;
+
+    o[0] = 0x01BC814C;    // CAddRelQueryImp<IFileSystem,CNULLCompose,CNULLCompose,CNULLCompose>::`vftable'
+}
+
+//  BankFileSystemClone  (sub_1804D40, 0x1804D50 - 0x18053CB, 1,655 B) --
+//  the LHVFS::CBankFileSystem constructor over the caller's LHAlloc(220)
+//  block: install the CAddRelQueryImp<IFileSystem,...> + CBankFileSystem
+//  vftables, wide-assign the +0x08 name string from the path (copying the
+//  source's e1 / e2 cache words), copy the three header words (+0x2C ..
+//  +0x34) and hold + AddRef the memory file (+0x38) and the sub-file
+//  (+0x3C), InitializeCriticalSection the +0x48 section, build the five
+//  24-byte self-ref / record-vector blocks (+0x60 / 0x78 / 0x90 / 0xA8 /
+//  0xC0) and null +0xD8.  Then -- over the stream (BankStreamCtor over the
+//  memory file, wrapped in the BankFsStreamExpand compressing stream when
+//  the +0x30 mode word is not 1) -- the SelfWrapperInit self-ref block, the
+//  flag-word decodes (ObjectFlagCodec over the +0xD8 slot when the mode is
+//  4, then the entry count), the four vector reserves (the 12-byte index,
+//  the +0x34-gated 28-byte payload vector, the mode-2 28-byte name vector
+//  and the mode-4 32-byte vector), the per-entry decode loop (the offset /
+//  count words, the SubNodePayloadSync payload block + the 28-byte payload
+//  push, the 12-byte index push) and -- in mode 2 -- the per-entry name
+//  record decode (BankEntryRecordRead + the VecPush28A name push, the
+//  F3WStringFromAnsi wide-name build + hash, and the mode-4 8-word
+//  StreamReadWord8 / ObjectFlagCodec decode + the VecPush32 push).  The
+//  teardown releases the self-ref block and the three stream references.
+//  Returns the (already-allocated) block, exactly as the real ctor returns
+//  `this`.  [NOT byte-identical] placement-dependent (the E8 calls + the
+//  vtable dispatches + the __security_cookie prologue).
+static void *BankFileSystemClone(void *obj, DWORD *words, void *memFile,
+                                 void *subFile, int mode, F3WString *path)
+{
+    DWORD *o = (DWORD *)obj;
+
+    //  the vftable pair + the +0x04 zero (the original's two-step install)
+    o[0] = 0x1BC814C;     // CAddRelQueryImp<IFileSystem,CNULLCompose,CNULLCompose,CNULLCompose>::`vftable'
+    o[1] = 0;
+    o[0] = 0x01BC8228;    // LHVFS::CBankFileSystem::`vftable'
+
+    //  the +0x08 wide-name string: the SSO reset, the whole-range assign
+    //  from the path, then the source's e1 / e2 cache words.
+    F3WString *name = (F3WString *)((char *)obj + 8);
+    name->len = 0;
+    name->cap = 7;
+    ((WORD *)&name->u)[0] = 0;
+    SpeechBankWideAssign(name, path, 0, 0xFFFFFFFFu);
+    name->e1 = path->e1;
+    name->e2 = path->e2;
+
+    //  the header words (+0x2C .. +0x34) + the held references
+    o[11] = words[0];                     // +0x2C (a2[0])
+    o[12] = words[1];                     // +0x30 (a2[1]) -- the mode word
+    o[13] = words[2];                     // +0x34 (a2[2]) -- the payload gate
+    o[14] = (DWORD)memFile;               // +0x38 (a3)
+    if (memFile != 0)
+        BankEntryAddRef(memFile);
+    o[15] = (DWORD)subFile;               // +0x3C (a4)
+    if (subFile != 0)
+        BankEntryAddRef(subFile);
+    o[16] = 0;                            // +0x40
+
+    //  the +0x48 critical section (the unknown_libname_2585 init)
+    InitializeCriticalSection((CRITICAL_SECTION *)((char *)obj + 0x48));
+
+    //  the five 24-byte self-ref / record-vector blocks + the +0xD8 zero
+    BankSelfRefBlockInit((char *)obj + 0x60);
+    BankSelfRefBlockInit((char *)obj + 0x78);
+    BankSelfRefBlockInit((char *)obj + 0x90);
+    BankSelfRefBlockInit((char *)obj + 0xA8);
+    BankSelfRefBlockInit((char *)obj + 0xC0);
+    o[54] = 0;                            // +0xD8
+
+    //  the stream block: BankStreamCtor over the memory file; the null
+    //  memory file / the allocation failure tear down through the bare
+    //  var_A4 release (the original's early-exit tail).
+    void *streamBlock = 0;                // v43 (var_A4)
+    void *streamObj = 0;                  // v37 (var_D4)
+    if (memFile != 0)
+    {
+        void *blk = LHAlloc(0x20);
+        if (blk != 0)
+            streamObj = BankStreamCtor(blk, memFile);
+        else
+            streamObj = 0;
+        streamBlock = streamObj;
+        if (streamObj == 0)
+            streamBlock = 0;
+    }
+    if (streamBlock == 0)
+    {
+        BankEntryRelease(streamBlock);
+        return obj;
+    }
+    BankEntryAddRef(streamBlock);
+
+    //  the slot resolution: the mode-1 path keeps the stream block; every
+    //  other mode wraps it in the BankFsStreamExpand compressing stream.
+    int slotFlag = 0;
+    int expandOut = 0;                    // v49 (var_88)
+    void **slot;
+    if (o[12] == 1)
+        slot = &streamObj;
+    else
+    {
+        slotFlag = 1;
+        slot = (void **)BankFsStreamExpand((void **)&expandOut, streamBlock, 0x10000, 0);
+    }
+    void *v21 = *slot;
+    streamObj = v21;                      // v37 = v21
+    if (v21 != 0)
+        BankEntryAddRef(v21);
+    if (slotFlag && expandOut != 0)
+        BankEntryRelease((void *)expandOut);
+    void *v39 = v21;
+    if (v21 != 0)
+        BankEntryAddRef(v21);
+
+    //  the self-ref block (v42) + the flag bytes + the header decodes
+    DWORD selfref[8];
+    BankCloneHeader hdr;
+    hdr.stream = v39;
+    hdr.flagA = 1;
+    SelfWrapperInit(selfref);
+    hdr.flagB = 1;
+    int word48 = 0;
+    if (o[12] == 4)
+    {
+        if (hdr.flagA)
+            hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, &word48);
+        o[54] = (DWORD)word48;            // +0xD8
+    }
+    int word50 = 0;
+    if (hdr.flagA)
+        hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, &word50);
+    unsigned int count = (unsigned int)word50;
+
+    //  the four vector reserves
+    VecReserve12((DWORD *)((char *)obj + 0x60), count);
+    if (words[2] != 0)
+        VecReserve28B((DWORD *)((char *)obj + 0x78), count);
+
+    //  the per-entry decode loop
+    if (count > 0)
+    {
+        for (unsigned int i = count;; )
+        {
+            int v44 = 0, v45 = 0, v46 = 0, v47 = 0;
+            if (hdr.flagA)
+                hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, &v44);
+            BYTE keep = 1;                        // the v34 high byte
+            if (mode != 2)
+                keep = (v44 != 0) ? 1 : 0;
+            v45 = v44;
+            v46 = 0;
+            v47 = 0;
+            if (hdr.flagA)
+            {
+                hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, &v46);
+                if (hdr.flagA)
+                    hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, &v47);
+            }
+            if (o[13] != 0)
+            {
+                // the 28-byte payload record {v51, the 24-byte payload block}
+                struct PayloadRecord
+                {
+                    DWORD word;         // v51 (var_80)
+                    DWORD cell;         // the self-ref cell (var_7C)
+                    DWORD pad0, pad1;   // the untouched +0x04 / +0x08 words
+                    DWORD begin, end, cap;   // v53 / v54 / v55
+                } prec;
+                prec.word = (DWORD)v47;
+                void *cell = LHAlloc(4);
+                if (cell != 0)
+                    *(void **)cell = &prec.cell;
+                else
+                    cell = 0;
+                prec.cell = (DWORD)cell;
+                prec.begin = 0;
+                prec.end = 0;
+                prec.cap = 0;
+                if (hdr.flagA)
+                {
+                    hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, &v47);
+                    if (hdr.flagA)
+                        hdr.flagA = (BYTE)SubNodePayloadSync((DWORD *)&hdr,
+                                                             (DWORD *)&prec.cell);
+                }
+                if (keep)
+                    VecPush28C((DWORD *)((char *)obj + 0x78), (DWORD *)&prec);
+                if (prec.begin != 0)
+                    LHFree((void *)prec.begin);
+                prec.begin = 0;
+                prec.end = 0;
+                prec.cap = 0;
+                LHFree((void *)prec.cell);
+            }
+            if (keep)
+                VecPush12((DWORD *)((char *)obj + 0x60), (DWORD *)&v45);
+            if (--i == 0)
+                break;
+        }
+    }
+
+    //  the mode-2 name-record section
+    if (mode == 2)
+    {
+        VecReserve28A((DWORD *)((char *)obj + 0x90), count);
+        if (o[12] == 4)
+            VecReserve32((DWORD *)((char *)obj + 0xA8), count);
+        // the name record: the F3AString SSO reset (the original leaves the
+        // d0 word uninitialized -- zeroed here)
+        F3AString rec;
+        rec.d0 = 0;
+        rec.len = 0;
+        rec.cap = 15;
+        rec.u.buf[0] = 0;
+        if (count > 0)
+        {
+            for (unsigned int i = count;; )
+            {
+                rec.u.buf[0] = 0;        // the loop-head reset
+                if (hdr.flagA)
+                    hdr.flagA = (BYTE)BankEntryRecordRead((void **)&hdr, &rec);
+                VecPush28A((DWORD *)((char *)obj + 0x90), &rec);
+                // the wide-name build + the cached hash + the buffer free
+                F3WString wide;
+                const char *srcA = (rec.cap < 16) ? (const char *)rec.u.buf
+                                                  : (const char *)rec.u.ptr;
+                F3WStringFromAnsi(&wide, srcA);
+                GetWideStringHash(&wide);
+                if (wide.cap >= 8)
+                    LHFree((void *)wide.u.ptr);
+                if (words[1] == 4)
+                {
+                    // the 32-byte decode record: two 8-byte StreamReadWord8
+                    // slots + three ObjectFlagCodec words (+ the original's
+                    // uninitialized +0x1C gap word -- zeroed here)
+                    DWORD rec32[8];
+                    rec32[0] = rec32[1] = rec32[2] = rec32[3] = 0;
+                    rec32[4] = rec32[5] = rec32[6] = 0;
+                    rec32[7] = 0;
+                    if (hdr.flagA)
+                    {
+                        hdr.flagA = (BYTE)StreamReadWord8((DWORD *)&hdr, (int *)&rec32[0]);
+                        if (hdr.flagA)
+                        {
+                            hdr.flagA = (BYTE)StreamReadWord8((DWORD *)&hdr, (int *)&rec32[2]);
+                            if (hdr.flagA)
+                            {
+                                hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, (int *)&rec32[4]);
+                                if (hdr.flagA)
+                                {
+                                    hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, (int *)&rec32[5]);
+                                    if (hdr.flagA)
+                                        hdr.flagA = (BYTE)ObjectFlagCodec((DWORD *)&hdr, (int *)&rec32[6]);
+                                }
+                            }
+                        }
+                    }
+                    VecPush32((DWORD *)((char *)obj + 0xA8), rec32);
+                }
+                if (--i == 0)
+                    break;
+            }
+            if (rec.cap >= 16)
+                LHFree((void *)rec.u.ptr);
+        }
+    }
+
+    //  the teardown: the self-ref block release + the three stream
+    //  references (the v39 / v37 pair through vt[2], the stream block
+    //  unconditionally -- the original's tail).
+    SelfRefCollectionIterate(selfref);
+    if (v39 != 0)
+        BankEntryRelease(v39);
+    if (streamObj != 0)
+        BankEntryRelease(streamObj);
+    BankEntryRelease(streamBlock);
     return obj;
 }
 
@@ -7347,8 +10940,9 @@ typedef struct BankOpenHeader
 //  assign (VfsEntrySet).  Returns the out slot.
 //  [NOT byte-identical] placement-dependent (the E8 calls + the vtable
 //  dispatches + the high-VA heap-table slots).  The clone ctor (sub_1804D50)
-//  is a [STUB], so the success path stores the LHAlloc(220) block; every other
-//  path writes 0, exactly as the original does.
+//  is implemented (with its full leaf family), so the success path stores the
+//  constructed CBankFileSystem block; every other path writes 0, exactly as
+//  the original does.
 typedef void *(WINAPI *BankFsOpenFn)(void *self, void **out, F3WString *name, int mode);
 
 static void *BankFileSystemOpen(void **out, void *fileSystem, void *entry,
@@ -7543,7 +11137,7 @@ success:
                     void *v43 = v65;
                     void *v44 = 0;
                     if (v42 != 0)
-                        v44 = BankFileSystemClone(v42, &v55, v37, v65, 1, path);
+                        v44 = BankFileSystemClone(v42, (DWORD *)&v55, v37, v65, 1, path);
                     VfsEntrySet(&v47, v44);
                     BankEntryRelease(v43);
                     goto label85;
@@ -7554,7 +11148,7 @@ success:
                     void *v39 = LHAlloc(220);
                     void *v40 = 0;
                     if (v39 != 0)
-                        v40 = BankFileSystemClone(v39, &v55, v37, v36, flags, path);
+                        v40 = BankFileSystemClone(v39, (DWORD *)&v55, v37, v36, flags, path);
                     VfsEntrySet(&v47, v40);
                 }
             }
@@ -7563,7 +11157,7 @@ success:
                 void *v39 = LHAlloc(220);
                 void *v40 = 0;
                 if (v39 != 0)
-                    v40 = BankFileSystemClone(v39, &v55, v37, v36, flags, path);
+                    v40 = BankFileSystemClone(v39, (DWORD *)&v55, v37, v36, flags, path);
                 VfsEntrySet(&v47, v40);
             }
 label85:
@@ -7624,10 +11218,10 @@ fail:
 //  vt[4] out slot, so the handle comes back over the query object's parameter
 //  (the Win32FileSystemOpen idiom); the query object itself is what reaches
 //  BankFileSystemOpen, while the slot afterwards holds the entry.
-//  The BankFileSystemOpen chain (sub_1805950 + its ~12 leaf helpers) is now
-//  implemented; only the 1,655 B CBankFileSystem clone ctor (sub_1804D40,
-//  BankFileSystemClone) stays a [STUB], so the success path stores the
-//  LHAlloc(220) block.
+//  The BankFileSystemOpen chain (sub_1805950 + its ~12 leaf helpers) and the
+//  1,655 B CBankFileSystem clone ctor (sub_1804D40, BankFileSystemClone, with
+//  its full leaf family) are now implemented, so the success path stores the
+//  constructed CBankFileSystem block.
 //  [NOT byte-identical] placement-dependent (the E8 calls to sub_5AF180's
 //  reset/assign/normalize triple, BankFileSystemOpen and LHFree, the two
 //  vtable dispatches, and the high-VA word_1BDFD50 empty wide-string literal).
@@ -8903,15 +12497,26 @@ extern void *VfsReloadFileEntry(void *collection, void **out, void *entry, void 
 
 
 
-// sub_17DBD50 (0x17DBD50 - 0x17DBD9C) -- re-open the stream's 8-byte file
-// block (close + free the old, allocate + init a fresh one) and (re)read the
-// entry into it through the CXMLDocumentParser (sub_17E69D0).  Returns the
-// parse result (0 / 1).  The LHXML parse engine is a remaining stub, so the
-// parse is reported to have succeeded (the block is freshly allocated) but the
-// tree is never populated -- no section is ever found, matching OpenXmlFile.
+//  ReopenXmlFileBlock  (0x17DBD50 - 0x17DBD9C)  -- re-open the stream's 8-byte
+//  file block (close + free the old one, allocate + init a fresh one) and
+//  (re)read the given VFS entry into it.  In the original this is the
+//  entry-flavoured twin of OpenXmlFile (sub_17DBD00): thiscall (the stream in
+//  ECX, the entry on the stack, `retn 4`); it tears the previous block down
+//  (CloseXmlFileBlock sub_17E68F0 + XmlHeapFree sub_17E65B0), allocates a new
+//  8-byte block (XmlHeapAlloc(8) + InitXmlFileBlock), publishes it into
+//  stream->fileBuf, and tails into the entry parse
+//  XmlParseEntryBlock(block, entry, stream->flags) -- sub_17E69D0, the
+//  CXMLDocumentParser path -- returning its result (0 / 1) unchanged.
+//  [NOT byte-identical] placement-dependent (relative E8 calls to
+//  CloseXmlFileBlock / XmlHeapFree / XmlHeapAlloc / InitXmlFileBlock /
+//  XmlParseEntryBlock).  The LHXML parse engine is a remaining stub, so the
+//  parse is reported to have succeeded (the block is freshly allocated) but the
+//  tree is never populated -- no section is ever found, matching OpenXmlFile.
+//  Eight original call sites (the offer / package loaders, sub_7218E0 /
+//  sub_AB2810 / sub_E43D40 / sub_EEC530 / sub_EED350 / sub_11C4C20 and
+//  FileSubsysLoadVfsConfigFile at 0x1813899); only the last is implemented here.
 extern char ReopenXmlFileBlock(F3XmlStream *stream, void *entry)
 {
-    (void)entry;
     DWORD *old = (DWORD *)stream->fileBuf;
     if (old != 0)
     {
@@ -8920,28 +12525,34 @@ extern char ReopenXmlFileBlock(F3XmlStream *stream, void *entry)
     }
     DWORD *block = (DWORD *)XmlHeapAlloc(8);
     stream->fileBuf = (block != 0) ? InitXmlFileBlock(block) : 0;
-    return (stream->fileBuf != 0) ? 1 : 0;
+    return XmlParseEntryBlock(stream->fileBuf, entry, stream->flags);
 }
 
 
 // sub_1812980 (0x1812980 - 0x1812C0A) -- the VFS config-group builder: builds
 // a 64-byte group node from the "ID" / "Mountable" attributes + the child
 // provider elements (VfsCfgGroupNodeInit + the per-child FileProviderCtorSlot
-// dispatch + sub_18192A0 registration).  Never reached in this build (the
-// VFSConfig root is never found), so it degrades to a no-op returning 0.
-static void *BuildVfsConfigGroup(void *pair, int flag1, int flag2)
+// dispatch + sub_18192A0 registration).  The original is a thiscall + `retn 0Ch`
+// hybrid (the file subsystem in ECX, the {entry, stream} pair + the two flags on
+// the stack); it is declared as a plain cdecl free function here, all callers are
+// project code.  Never reached in this build (the VFSConfig root is never
+// found), so it degrades to a no-op returning 0.
+static void *BuildVfsConfigGroup(void *fs, void *pair, int flag1, int flag2)
 {
-    (void)pair; (void)flag1; (void)flag2;
+    (void)fs; (void)pair; (void)flag1; (void)flag2;
     return 0;
 }
 
 
 // sub_18192A0 (0x18192A0 - 0x181931B) -- register (or erase) a VFS config node
-// in the global node collection (a vector-erase by node handle).  Never reached
-// in this build (the VFSConfig root is never found); no-op.
-static void RegisterVfsConfig(void *node)
+// in the global node collection (a vector-erase by node handle).  The original
+// is a thiscall (`mov ecx,[fs+0x44]`, the +0x24 node vector is the collection
+// member it erases from, with the _invalid_parameter_noinfo bounds asserts);
+// declared cdecl here, all callers are project code.  Never reached in this
+// build (the VFSConfig root is never found); no-op.
+static void RegisterVfsConfig(void *collection, void *node)
 {
-    (void)node;
+    (void)collection; (void)node;
 }
 
 
@@ -8950,11 +12561,22 @@ static void RegisterVfsConfig(void *node)
 // stream on the stack): when the current root element is "VFSConfig" (stream
 // vtable[2]), it reads the "AutoMount" attribute (stream vtable[10], defaulting
 // to true when absent), builds the config group from {entry, stream}
-// (BuildVfsConfigGroup), registers it (RegisterVfsConfig), and advances the
-// stream (vtable[3]); returns 0 on success or E_FAIL (0x80004005) when the
-// group build (or the AutoMount handle bind) fails.  The "VFSConfig" root is
-// never found in this build (the LHXML parse is a remaining stub), so the body
-// is unreachable and it returns 0.
+// (BuildVfsConfigGroup), binds it to the file subsystem's mount slot
+// (group vtable[1], fs+0x48), registers it (RegisterVfsConfig, collection =
+// fs+0x44) and advances the stream (vtable[3]); returns 0 on success or E_FAIL
+// (0x80004005) when the group build is null or the bind returns negative (the
+// bind is skipped entirely when AutoMount reads false -- a false AutoMount with
+// a built group is a success, matching the original's `v8 == 0 || (v7 && vt1 <
+// 0)` test).  The "AutoMount" name is a 28-byte F3AString built through
+// F3AStringReset / F3AStringAssign and handed to vtable[10] as its c_str (the
+// SSO buffer at +0x04, or the heap pointer stored there when cap >= 16), then
+// freed through the `if (cap >= 16) LHFree` dtor idiom.  [NOT byte-identical]
+// placement-dependent (the relative E8 calls to F3AStringAssign / LHFree /
+// BuildVfsConfigGroup / RegisterVfsConfig, the high-VA "VFSConfig" rdata ref at
+// 0x1BC8388 + the IAT thunk, and the four vtable dispatches, which go through
+// the casts below rather than the original's inline thiscalls).
+// The "VFSConfig" root is never found in this build (the LHXML parse is a
+// remaining stub), so the body is unreachable and it returns 0.
 static int VfsLoadConfigRoot(void *fs, void *entry, F3XmlStream *stream)
 {
     void **vt = (void **)*(void **)stream;
@@ -8964,7 +12586,7 @@ static int VfsLoadConfigRoot(void *fs, void *entry, F3XmlStream *stream)
     //  a thiscall cast hands the object in ECX and the callee reads the NAME
     //  slot as its object -- the "VFSConfig" string then gets dereferenced as
     //  the stream and ["VFSConfig"+0x10] (the adjacent "AutoMount" .rdata
-    //  bytes, 0x6E756F4D = "Moun") flows on as sectionInfo (crash #36).
+    //  bytes, 0x6E756F4D = "Moun") flows on as sectionInfo (crash #37).
     //  vt[3] (XmlAdvance) / vt[5] (XmlReadBool) are the naked thiscall slots
     //  and keep their __thiscall casts below / at their own call sites.
     if (((char (*)(void *, const char *))vt[2])(stream, "VFSConfig") != 0)
@@ -8973,11 +12595,16 @@ static int VfsLoadConfigRoot(void *fs, void *entry, F3XmlStream *stream)
         F3AStringReset(&autoMount);
         F3AStringAssign(&autoMount, "AutoMount", 9);      // sub_402F00
         BYTE autoMountVal = 1;
+        //  vt[10] takes the attribute NAME's c_str, not the string object: the
+        //  original loads [str+4] (the SSO buffer / heap pointer) and passes
+        //  that.  Both F3AString cases resolve to the same +0x04 slot.
         if (((char (*)(void *, void *, BYTE *))vt[10])
-                    (stream, &autoMount, &autoMountVal) == 0)
+                    (stream, autoMount.u.buf, &autoMountVal) == 0)
             autoMountVal = 1;
+        if (autoMount.cap >= 16)                          // the dtor idiom
+            F3AStringFree(&autoMount);
         DWORD pair[2] = { (DWORD)entry, (DWORD)stream };
-        void *config = BuildVfsConfigGroup(pair, 1, 1);   // sub_1812980 (stub -> 0)
+        void *config = BuildVfsConfigGroup(fs, pair, 1, 1);   // sub_1812980 (stub -> 0)
         int bindFailed = 0;
         if (config != 0 && autoMountVal != 0)
         {
@@ -8987,7 +12614,7 @@ static int VfsLoadConfigRoot(void *fs, void *entry, F3XmlStream *stream)
         }
         if (config == 0 || bindFailed)
             return 0x80004005;                            // E_FAIL
-        RegisterVfsConfig(config);                        // sub_18192A0 (stub)
+        RegisterVfsConfig((void *)((DWORD *)fs)[0x44 / 4], config);   // sub_18192A0
         ((void(__thiscall *)(void *))vt[3])(stream);      // vtable[3] (advance)
     }
     return 0;

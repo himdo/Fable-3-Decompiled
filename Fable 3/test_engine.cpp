@@ -68,6 +68,19 @@ static void AddArchiveProbe(void)
     AddArchiveDump("dup   ", vfs);
     printf("ADDARCH null  = %ld\n", VirtualFileSystemAddArchive(vfs, 0, &n1, 2, 1));
 
+    // ---- VirtualFileSystemRemoveArchive (sub_18A99A0) ----
+    // Remove the FIRST archive (a head-of-vector erase with a heap-allocated
+    // name -- the shift-down + tail-destroy + temp-string free paths), then
+    // re-remove it (the not-found early-out).  Both dispatches also clear
+    // the +0x50 "node map built" byte (printed here; the ctor set it to 1).
+    printf("ADDARCH +0x50 before = %u\n", ((BYTE *)vfs)[0x50]);
+    printf("RMARCH rm a1  = %ld\n", VirtualFileSystemRemoveArchive(vfs, a1));
+    AddArchiveDump("rm-a1 ", vfs);
+    printf("ADDARCH +0x50 after  = %u\n", ((BYTE *)vfs)[0x50]);
+    printf("RMARCH rm a1b = %ld\n", VirtualFileSystemRemoveArchive(vfs, a1));
+    printf("RMARCH rm a2  = %ld\n", VirtualFileSystemRemoveArchive(vfs, a2));
+    AddArchiveDump("rm-a2 ", vfs);
+
     F3WStringFree(&n1);
     F3WStringFree(&n2);
     LHFree(vfs);
@@ -75,6 +88,200 @@ static void AddArchiveProbe(void)
     LHFree(a2);
     printf("ADDARCH probe done\n");
 }
+
+
+// ---- VirtualFileSystemReindexArchives (sub_18A9C60) name-index probe ----
+// The AddArchive probe's archives are CVirtualFileSystem objects whose vt[6]
+// file-list slot is still a stub, so the reindex always took the "null file
+// list" early-out.  This probe installs a fake archive whose vt[6] hands back
+// a synthesized three-record manifest (each record's e2 at +0x20 being its
+// record index) so the whole tail of VirtualFileSystemReindexArchives runs:
+// the name join + GetWideStringHash, the sorted-index lower bound, the
+// scratch-vector push, the sort + reserve + merge + swap tail, and a second
+// archive registering the SAME name to drive the "already indexed" overwrite
+// branch (once with a higher, once with a lower flag).
+#define IDX_HEAD(v)   ((void **)((char *)(v) + 0x38))
+#define IDX_ENTRY(h)  ((char *)(h)[3])
+
+static void NameIndexDump(const char *tag, void *vfs)
+{
+    void **h = IDX_HEAD(vfs);
+    int n = 0;
+    printf("IDX %s: node=%p begin=%p end=%p capEnd=%p\n",
+           tag, h[0], h[3], h[4], h[5]);
+    for (char *e = IDX_ENTRY(h); e < (char *)h[4]; e += 8, ++n)
+        printf("IDX %s   [%d] hash=%08x key=%08x (record=%d archive=%d)\n",
+               tag, n, *(unsigned *)e, *(unsigned *)(e + 4),
+               (*(unsigned *)(e + 4)) >> 12, (*(unsigned *)(e + 4)) & 0xFFF);
+}
+
+static void *g_probeFileList;
+
+static long WINAPI ProbeArchiveAddRef(void *obj)
+{
+    return InterlockedIncrement((volatile LONG *)((char *)obj + 4));
+}
+
+static long WINAPI ProbeArchiveRelease(void *obj)
+{
+    return InterlockedDecrement((volatile LONG *)((char *)obj + 4));
+}
+
+static void *WINAPI ProbeGetFileList(void *obj, void **out, int mode,
+                                     unsigned int flags)
+{
+    (void)obj; (void)mode; (void)flags;
+    *out = g_probeFileList;
+    return out;
+}
+
+// the fake archive's vtable: AddRef (1) / Release (2) / the file list (6)
+static const void *g_probeArchiveVtable[] =
+{
+    (const void *)ProbeArchiveAddRef,   // 0 (unused)
+    (const void *)ProbeArchiveAddRef,   // 1 -- AddRef
+    (const void *)ProbeArchiveRelease,  // 2 -- Release
+    0, 0, 0,
+    (const void *)ProbeGetFileList,     // 6 -- the file list
+};
+
+// the synthesized file list's vtable: only slot 2 (Release) is dispatched
+static const void *g_probeFileListVtable[] =
+{
+    0, 0, (const void *)ProbeArchiveRelease,   // 2 -- Release
+};
+
+// build one 36-byte manifest record: the SSO reset + the name assign +
+// e1 = 0 + e2 = the record index (the FileManifestRecordInit shape)
+static void ProbeSetRecord(F3WString *rec, const wchar_t *text, unsigned int len,
+                           unsigned int index)
+{
+    rec->cap = 7;
+    rec->len = 0;
+    rec->u.buf[0] = 0;
+    F3WStringAssign(rec, text, len);
+    rec->e1 = 0;
+    rec->e2 = index;
+}
+
+static void NameIndexProbe(void)
+{
+    static const wchar_t *kFirst[3]  = { L"a.txt", L"b.txt", L"c.txt" };
+    static const wchar_t *kSecond[3] = { L"a.txt", L"d.txt", L"e.txt" };
+    F3WString recs[2][3];
+    F3WString listNames[2];
+    F3WString archiveName;
+    void *vfs = LHAlloc(0x54);
+    void *archives[2];
+    int i;
+
+    VirtualFileSystemCtor(vfs);
+    F3WStringReset(&archiveName);
+    F3WStringAssign(&archiveName, L"data1.dat",
+                    (unsigned int)wcslen(L"data1.dat"));
+    F3WStringReset(&listNames[0]);
+    F3WStringAssign(&listNames[0], L"fakeA", 5);
+    F3WStringReset(&listNames[1]);
+    F3WStringAssign(&listNames[1], L"fakeB", 5);
+
+    for (i = 0; i < 2; ++i)
+    {
+        void *arch = LHAlloc(0x10);
+        void *list = LHAlloc(0x20);
+        void *proxy = LHAlloc(4);
+        void **head = (void **)((char *)list + 8);
+        const wchar_t *const *names = (i == 0) ? kFirst : kSecond;
+
+        *(void **)arch = g_probeArchiveVtable;
+        *(DWORD *)((char *)arch + 4) = 1;
+        *(void **)list = g_probeFileListVtable;
+        *(DWORD *)((char *)list + 4) = 0;
+        *(void **)proxy = head;
+        head[0] = proxy;
+        head[1] = 0;
+        head[2] = 0;
+        head[3] = recs[i];
+        head[4] = (char *)(recs[i] + 3);
+        head[5] = (char *)(recs[i] + 3);
+        for (int r = 0; r < 3; ++r)
+            ProbeSetRecord(&recs[i][r], names[r],
+                           (unsigned int)wcslen(names[r]), (unsigned int)r);
+
+        g_probeFileList = list;
+        printf("IDX add#%d = %ld\n", i + 1,
+               VirtualFileSystemAddArchive(vfs, arch, &archiveName, (i == 0) ? 2 : 3, 1));
+        NameIndexDump((i == 0) ? "after1" : "after2", vfs);
+        LHFree(list);
+        LHFree(proxy);
+        archives[i] = arch;
+    }
+
+    NameIndexDump("final", vfs);
+    F3WStringFree(&archiveName);
+    F3WStringFree(&listNames[0]);
+    F3WStringFree(&listNames[1]);
+    LHFree(vfs);
+    printf("IDX probe done\n");
+}
+
+// ---- front-end error handler probe ----
+// InitFrontendData (0x61B0F8) installs the level-0 handler FrontendLogError
+// (sub_61A840) on the LHVFS::CWin32Device and the level-1 no-op
+// FrontendFatalErrorNoop (sub_6199B0), but GameThread never reaches it, so
+// this probe drives the whole chain by hand:
+//   GetWin32DeviceSlot   (0x18C4270 -- brings the device + its 1204-entry
+//                         LHVFS_REQSTAT status-name map up)
+//   Win32DeviceStatusNameFor (sub_18C4030 -- NameMapTreeLowerBound over the
+//                         +0x44 map, both the mapped-code arm and the
+//                         unmapped-code "format the bare %u" arm)
+//   FormatSharedSlotWide (sub_19FFEC0 -- the wide varargs logger)
+//   FrontendLogError     (sub_61A840 -- the handler itself)
+// The three status codes below pick a short mapped name (SSO, cap < 8), a long
+// mapped name (the heap buffer, cap >= 8) and an unmapped code.
+static void FrontendErrorProbe(void)
+{
+    static const unsigned int kCodes[3] = { 2u, 0xA0000001u, 0x00130007u };
+    void *device = 0;
+    int i;
+
+    GetWin32DeviceSlot(&device);                  // sub_18C4270
+    printf("FEERR device = %p\n", device);
+
+    for (i = 0; i < 3; ++i)
+    {
+        F3WString name;
+        const wchar_t *text;
+
+        Win32DeviceStatusNameFor(device, &name, kCodes[i]);
+        text = (name.cap < 8) ? (const wchar_t *)name.u.buf
+                              : (const wchar_t *)name.u.ptr;
+        printf("FEERR status[%08x] cap=%u len=%u name=<%ls>\n",
+               kCodes[i], name.cap, name.len, text);
+
+        // WideRecordReset (sub_435780): drop the heap buffer, back to SSO.
+        if (name.cap >= 8)
+            LHFree((void *)name.u.ptr);
+        name.cap = 7;
+        name.len = 0;
+        name.u.buf[0] = 0;
+    }
+
+    // the formatter the handler logs through, shown verbatim
+    {
+        F3SharedBuffer *slot = 0;
+        InitSharedSlotWide(&slot);
+        FormatSharedSlotWide(&slot, L"%s (%u) #%08x",
+                             L"ERROR_SUCCESS", 0u, 0x1234ABCDu);
+        printf("FEERR msg=<%ls>\n", GetSharedSlotWide(&slot));
+        ReleaseSharedSlotWide(&slot);
+    }
+
+    // the level-0 handler itself (GetLastError + the whole chain above)
+    SetLastError(0x00000006u);                    // ERROR_INVALID_HANDLE
+    printf("FEERR FrontendLogError = %d\n", FrontendLogError(0x1234ABCD));
+    printf("FEERR probe done\n");
+}
+
 
 int main(void)
 {
@@ -99,6 +306,8 @@ int main(void)
     GameThread((void*)42);
     printf("after GameThread: GetWorker() = %p\n", GetWorker());
     AddArchiveProbe();
+    NameIndexProbe();
+    FrontendErrorProbe();
     printf("GAME_THREAD_OK\n");
     if (hMap) CloseHandle(hMap);
     return 0;
