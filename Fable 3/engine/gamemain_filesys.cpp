@@ -4160,8 +4160,19 @@ static void ReqBucketMergeAll(void *bucket, int threshold)
         return;
 
     ReqBucketInit(&slots[0]);        // the inlined `active` construction
-    ElementDtorLoop(&slots[1], sizeof(F3ReqBucket), 26,
-                    (void (__thiscall *)(void *))ReqBucketInit);
+    //  [DEVIATION] the original runs sub_5AD220 over the 26 array elements via
+    //  ElementDtorLoop's thiscall dispatch (the element pointer in ECX).  The
+    //  rebuilt ReqBucketInit is a plain cdecl function that reads its argument
+    //  from the stack: under the thiscall dispatch it read the loop's saved-ESI
+    //  slot instead of the element, so all 26 "inits" wrote the same stale
+    //  block and slots[1..26] kept their null stack garbage -- the teardown
+    //  then dereferenced the null sentinel (crash #41, second form).  A plain
+    //  loop initialises every element correctly and is what the dispatch meant.
+    {
+        int i;
+        for (i = 1; i < 27; i++)
+            ReqBucketInit(&slots[i]);
+    }
 
     for (;;)
     {
@@ -4174,6 +4185,16 @@ static void ReqBucketMergeAll(void *bucket, int threshold)
         // the MSVC debug-iterator verifies over p's owner cell: the cell must
         // point back at p, and p's first cursor must not be p's own sentinel.
         ph  = (F3ReqLink *)p->head;
+        //  [DEVIATION guard] the fake bucket: at the LookupBnk call sites the
+        //  "bucket" is the &queryObj out-slot re-read as a 28-byte bucket, so
+        //  count/head are frame words, not a real list.  A null head with a
+        //  stale count (crash #41: the gate word read a stale heap pointer and
+        //  the head word the zeroed key len) has no list to drain -- stop the
+        //  loop instead of dereferencing the null sentinel.  The real buckets
+        //  (ReqBucketInit'd) always carry a self-looped sentinel, so this test
+        //  never fires for them.
+        if (ph == 0)
+            break;
         own = p->cell;
         if (own != 0) own = *(void **)own;
         else          { own = 0; F3InvalidParam(); }
@@ -11237,22 +11258,21 @@ extern void *LookupBnk(void *out, void *queryObj, void *nameBuf, int flags)
         return outSlot;
     }
 
-    //  the vt[4] ("open") dispatch: thiscall + retn 0Ch over
-    //  (out slot, name, mode 1 = read).  The out slot is the caller's own a2
-    //  argument slot, so the handle replaces the query object there.
-    void *entry = queryObj;
-    ((void (WINAPI *)(void *, void **, F3WString *, int))F3_VT(queryObj)[4])(
-        queryObj, &entry, (F3WString *)nameBuf, 1);
-    if (entry == 0)
-    {
-        *outSlot = 0;
-        return outSlot;
-    }
-
     //  sub_5AF180 over the empty wide string (word_1BDFD50): build the local
     //  36-byte key block (reset the SSO layout, the wide assign, zero the
     //  +28 / +32 words, the '/' -> '\\' separator pass).  The original leaves
     //  the block's +0 word untouched.
+    //  [DEVIATION] built BEFORE the vt[4] dispatch below (the original builds
+    //  it after): MSVC 2008 /O2 materialises the &queryObj out slot as a
+    //  LOCAL copy placed immediately below this block, and the device's vt[4]
+    //  (Win32DeviceHandlerDetach -> ReqBucketMergeAll) re-reads that slot as a
+    //  28-byte request bucket -- its gate words (+0x14 head / +0x18 count)
+    //  land exactly on key.u.ptr / key.len.  With the block uninitialised at
+    //  dispatch time the gate read stale stack words (crash #41: a stale heap
+    //  pointer passed the count >= 2 gate and the merge body faulted writing
+    //  through the VFS vtable as a list node); initialised here the gate sees
+    //  len == 0 < 2 and the detach is the no-op the original takes at this
+    //  call site (FoundCrashes.md crash #18's note).
     F3WString key;
     key.cap = 7;
     key.len = 0;
@@ -11262,9 +11282,27 @@ extern void *LookupBnk(void *out, void *queryObj, void *nameBuf, int flags)
     key.e2 = 0;
     F3WStringNormalizeSeparators(&key);
 
+    //  the vt[4] ("open") dispatch: thiscall + retn 0Ch over
+    //  (out slot, name, mode 1 = read).  The out slot is the caller's own a2
+    //  argument slot (0x1806085: `lea ecx,[esp+40h]` -- the address of the
+    //  a2 PARAMETER), so the handle replaces the query object there.  The
+    //  original saves the pre-dispatch a2 (v4) for the BankFileSystemOpen
+    //  call and re-reads the slot after it (v7 = the entry).
+    void *queryObjSaved = queryObj;
+    ((void (WINAPI *)(void *, void **, F3WString *, int))F3_VT(queryObj)[4])(
+        queryObj, &queryObj, (F3WString *)nameBuf, 1);
+    void *entry = queryObj;
+    if (entry == 0)
+    {
+        *outSlot = 0;
+        return outSlot;
+    }
+
     //  the bank open chain over the opened entry (writes the out slot).
-    BankFileSystemOpen(outSlot, queryObj, entry, (F3WString *)nameBuf, &key,
-                       flags);
+    //  arg2 = the SAVED pre-dispatch query object (the original's v4), not
+    //  the possibly-replaced slot.
+    BankFileSystemOpen(outSlot, queryObjSaved, entry, (F3WString *)nameBuf,
+                       &key, flags);
 
     //  the key block teardown: free the heap buffer when cap >= 8, then reset
     //  the block to the empty SSO layout (the OutBlockDtor idiom).
@@ -11297,8 +11335,29 @@ static void DataFileRegisterEntry(void *file, void *handle, void *nameBuf,
 static void ArchiveMgrAddPath(void *archive, void **deviceSlot,
                               void *bookPath, void *namePtr, int flags)
 {
-    (void)archive; (void)deviceSlot; (void)bookPath;
+    (void)archive; (void)bookPath;
     (void)namePtr; (void)flags;
+    //  [DEVIATION FIX -- crash #45] the original's archive vt[4] dispatch
+    //  (0x61B4E5: archive->vt[4](&var_1C, &var_48, 1), the streaming
+    //  manager's VirtualFileSystemOpen) writes its out slot -- the device
+    //  slot -- with the resolved archive entry (VfsEntryAssign: AddRef the
+    //  new entry, Release the old slot object, store).  Step 10's tail
+    //  release then acts on the ARCHIVE ENTRY, not on the device, so the
+    //  device's accessor reference survives InitFrontendData.  The stub
+    //  never wrote deviceSlot, so step 10 released the device instead:
+    //  together with the two LookupBnk tail releases (which release the
+    //  device itself, the vt[4] detach being a no-op that never replaces
+    //  the a2 slot) that ate the singleton's creation reference, and the
+    //  device hit 0 inside ReleaseLegacyFileSystem's atexit release --
+    //  freeing the block, which was then reused for string data before
+    //  ReleaseWin32DeviceSingleton dispatched through the garbage vtable.
+    //  The archive framework is stubbed in this build (the handle global
+    //  g_dword_1E2D864 is 0), so the out slot takes the null entry the
+    //  stub resolves; step 10's release then acts on 0 and the device
+    //  survives to ReleaseWin32DeviceSingleton, which frees it itself
+    //  (the singleton's own reference) exactly like a healthy original run.
+    if (deviceSlot != 0)
+        *deviceSlot = 0;
 }
 
 
@@ -12111,23 +12170,38 @@ static DWORD *VfsCollectionTreeEraseRange(DWORD *obj, DWORD *out,
 // 44-byte-node tree sub-object at +0x00.
 // [NOT byte-identical] placement-dependent (relative calls to the two range
 // erases / LHFree / the handle's vtable release).
-static void VfsArchiveCollectionDtor(DWORD *obj)
+//  [DEVIATION FIX, crash #44] the original indexes ONE contiguous 0x44-byte
+//  record (1E2D870: tree sub-object, +0x20 vector sub-object, +0x38/+0x40 the
+//  sentinel/handle words) via the thiscall `obj` in ECX.  The rebuild models
+//  the record as SEPARATE statics (g_unk_1E2D870 / g_unk_1E2D890 /
+//  g_dword_1E2D8B0) and the linker does not keep them contiguous: with the
+//  single AtExit call site, MSVC 2008 constant-propagated obj =
+//  &g_unk_1E2D870 and compiled obj[16] as a direct read of the global at
+//  record+0x40 -- which the linker filled with an unrelated static
+//  (g_stru_2122E08, first word 0xFFFFFFFF), not the handle.  The handle
+//  field read 0xFFFFFFFF (non-null) and the vt[1] release dispatched off -1
+//  (c0000005 in the atexit path).  Read the real globals instead of indexing
+//  the record; the +0x18/+0x20 sub-object fields happened to land contiguously
+//  in this build, but the globals name them without an adjacency assumption.
+static void VfsArchiveCollectionDtor(void)
 {
     DWORD out[2];
-    if (obj[16] != 0)                                    // +0x40 = 0x1E2D8B0
-        F3CallVtable((void *)obj[16], 1);                // vtable slot 1 (Release)
-    DWORD *vnode = (DWORD *)obj[14];                     // +0x38 = 0x1E2D8A8
-    VfsCollectionVecEraseRange(obj + 8, out, obj[8], vnode[0], obj[8], (DWORD)vnode);
+    if (g_dword_1E2D8B0 != 0)                            // +0x40 = 0x1E2D8B0
+        F3CallVtable(g_dword_1E2D8B0, 1);                // vtable slot 1 (Release)
+    DWORD *vnode = (DWORD *)g_unk_1E2D890[6];            // +0x38 = 0x1E2D8A8
+    VfsCollectionVecEraseRange(g_unk_1E2D890, out, g_unk_1E2D890[0],
+                               vnode[0], g_unk_1E2D890[0], (DWORD)vnode);
     LHFree((void *)vnode);
-    obj[14] = 0;
-    obj[15] = 0;
-    LHFree((void *)obj[8]);
-    DWORD *tnode = (DWORD *)obj[6];                      // +0x18 = 0x1E2D888
-    VfsCollectionTreeEraseRange(obj, out, obj[0], tnode[0], obj[0], (DWORD)tnode);
+    g_unk_1E2D890[6] = 0;
+    g_unk_1E2D890[7] = 0;
+    LHFree((void *)g_unk_1E2D890[0]);
+    DWORD *tnode = (DWORD *)g_unk_1E2D870[6];            // +0x18 = 0x1E2D888
+    VfsCollectionTreeEraseRange(g_unk_1E2D870, out, g_unk_1E2D870[0],
+                                tnode[0], g_unk_1E2D870[0], (DWORD)tnode);
     LHFree((void *)tnode);
-    obj[6] = 0;
-    obj[7] = 0;
-    LHFree((void *)obj[0]);
+    g_unk_1E2D870[6] = 0;
+    g_unk_1E2D870[7] = 0;
+    LHFree((void *)g_unk_1E2D870[0]);
 }
 
 
@@ -12140,7 +12214,7 @@ static void VfsArchiveCollectionDtor(DWORD *obj)
 // `mov ecx, offset dword_1E2D870; jmp sub_1810F50`).
 static void VfsArchiveCollectionAtExit(void)
 {
-    VfsArchiveCollectionDtor(g_unk_1E2D870);
+    VfsArchiveCollectionDtor();
 }
 
 

@@ -1838,3 +1838,216 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   failed to hit its breakpoints (the run died before reaching those offsets),
   so the offending dispatch is still unnamed.
 - **Status:** open
+- **Follow-up (resolved by crash #42):** the unnamed dispatch is
+  `SpeechBankMount`'s entry vtable slot 4 (the mount dispatch) -- the
+  thiscall typedef pushed 3 arguments against the rebuild's 4-argument
+  stdcall slot function, so the callee cleaned 16 bytes where the call site
+  expected 12: the 4-byte ESP drift.  The typedef is now `__stdcall` with
+  four arguments (crash #42); pass 128 confirms the cookie smash is gone.
+
+## Crash #41 -- ReqBucketMergeAll: the thiscall element-init dispatch and the fake-bucket gate words (2026-12-13)
+- **Symptom:** two forms, same cluster (`ReqBucketMergeAll`, 0x5ACCC0, reached
+  through the CWin32Device vt[4] handler-detach from the `LookupBnk` vt[4]
+  open dispatch):
+  1. all 26 request-bucket "inits" wrote the same stale block and
+     `slots[1..26]` kept null stack garbage -- the merge loop then
+     dereferenced the null sentinel;
+  2. a stale heap pointer passed the `count >= 2` gate and the merge body
+     faulted writing through the VFS vtable as a list node.
+- **Root cause (form 1):** `ReqBucketMergeAll` ran `sub_5AD220` over the 26
+  array elements through `ElementDtorLoop`'s **thiscall** dispatch (the
+  original's convention), but the rebuilt `ReqBucketInit` is a plain **cdecl**
+  function reading its argument off the stack -- under the thiscall dispatch it
+  read the loop's saved-ESI slot instead of the element pointer.
+- **Root cause (form 2):** at the `LookupBnk` call sites the "bucket" is the
+  `&queryObj` out-slot re-read as a 28-byte request bucket, so its gate words
+  (+0x14 head / +0x18 count) are frame words, not a real list.  The local key
+  block was built AFTER the vt[4] dispatch, so the gate read uninitialised
+  stack words (a stale heap pointer passed the count gate).  The original
+  builds the key block after the dispatch too -- but MSVC 2008 /O2
+  materialises the out-slot local immediately below the key block in the
+  rebuild, so the gate words land exactly on `key.u.ptr` / `key.len`.
+- **Fix:** `engine/gamemain_filesys.cpp` -- (a) `ReqBucketMergeAll`'s element
+  init becomes a plain loop (`for (i = 1; i < 27; i++) ReqBucketInit(&slots[i])`),
+  which is what the dispatch meant; (b) a null-head guard stops the merge loop
+  when the fake bucket has no list to drain (the real ReqBucketInit'd buckets
+  always carry a self-looped sentinel, so the test never fires for them);
+  (c) `LookupBnk` builds the key block BEFORE the vt[4] dispatch (documented
+  deviation), so the gate sees `len == 0 < 2` and the detach is the no-op the
+  original takes at this call site.  The dispatch now passes `&queryObj` as
+  its own out-slot and the `BankFileSystemOpen` arg2 is the SAVED pre-dispatch
+  query object (the original's v4 re-read idiom).
+- **Verification:** pass 128 (`run_and_debug.bat cdb_cmds128.txt
+  cdb_session128.log`, BUILD OK) -- neither form fires; the run proceeds
+  through the bank mounts to the GameThread teardown, where the next crash is
+  the SubNodeTreeDtor heap corruption (#43).
+
+## Crash #42 -- SpeechBankMount's thiscall mount dispatch (crash #40's ESP drift) and the UpdateBankCacheEntry keySlot/thisBlock scattering (2026-12-13)
+- **Symptom:** (a) first-chance AV at `cmp [esi+18h],8` with `esi = 1` -- the
+  mount entry's vtable slot 4 received the flag as the name argument; (b) a
+  huge element count reached `BankCacheNodeCopy` from the bank-cache node
+  build.  (a) is also crash #40's unnamed 4-byte ESP drift: the smashed
+  security cookie in `SpeechBankMount`'s `wstr` teardown.
+- **Root cause (a):** the original's slot 4 is a thiscall with three stack
+  arguments (`retn 0Ch`); the rebuild's slot function
+  (`VirtualFileSystemOpen`) is a 4-argument **stdcall** under the project's
+  "self is the first stdcall argument" vtable convention.  The old thiscall
+  typedef pushed three and put the entry in ECX: the callee read the flag (1)
+  as `name` and cleaned 16 bytes where the call site expected 12 -- the 4-byte
+  ESP drift of crash #40 (every `wstr.*` store landed one dword high, the last
+  on the cookie).
+- **Root cause (b):** in `UpdateBankCacheEntry` the key slot (the disasm's
+  var_30) and the 24-byte `BankCacheNodeInit` block (var_2C) are ONE
+  contiguous pair in the original -- the node build's `keyp + 1` payload read
+  must land on the block's range words.  Separate declarations let MSVC 2008
+  /O2 scatter them: `keyp + 1` then read the wrapper pointer as a range start
+  and a huge element count reached `BankCacheNodeCopy`.
+- **Fix:** `engine/gamemain_banks.cpp` -- (a) `SpeechBankMount`'s
+  `EntryMountFn` typedef becomes `__stdcall` with four arguments (self,
+  outSlot, wide, flag), matching the rebuild's slot convention; (b) the
+  keySlot/thisBlock pair becomes a union (`slotPair`) pinning the adjacency,
+  with the block's range words zeroed (the empty-range state the node init
+  expects).
+- **Verification:** pass 128 (`cdb_session128.log`) -- the `esi = 1` AV and
+  the cookie smash are gone; the SpeechBankMount path completes and the run
+  reaches the GameThread teardown.
+
+## Crash #43 -- SubNodeTreeDtor's walk double-advanced: freed nodes re-walked, payload blocks double-freed (2026-12-13)
+- **Symptom:** `Critical error detected c0000374` (heap corruption) on the
+  GameThread at process teardown -- `RtlFreeHeap` <- `free` <-
+  `SubNodeTreeDtor+0x65` (the node's +0x10 payload-block free) <-
+  `SubNodeTreeDtor+0x19` (x2 recursion) <- `CGameEngineDestroy+0x153`
+  (step 5, the +0xC8 bank-cache tree destroy).  Passes 127-130.
+- **Stack:**
+  ```
+  ntdll!RtlFreeHeap  <-  Fable3!free+0x6e
+   <- Fable3!SubNodeTreeDtor+0x65   (LHFree(*(node+0x10)))
+   <- Fable3!SubNodeTreeDtor+0x19   (the recursion into node->right)
+   <- Fable3!SubNodeTreeDtor+0x19
+   <- Fable3!CGameEngineDestroy+0x153
+   <- Fable3!GameThread+0x3a4
+  ```
+  cdb breakpoint trace (passes 130-132): the tree is {A = root, B = A's right
+  child, H = the 44-byte sentinel}.  ENTER/PAYLOADFREE sequence: frame1(A) ->
+  frame2(B) -> frame3(H, sentinel, returns) -> PROCESS B (free #1 of B's
+  payload block) -> frame2's walk then lands on H and **jumps to *H =
+  H->left = the leftmost node A** -> re-recurses into B -> PROCESS B again ->
+  free #2 of the same payload block -> c0000374.  Node A is never processed.
+- **Root cause:** the walk advanced TWICE per iteration.  The body saved
+  `next = *(node+0)` (the +0 left link) and assigned `node = next`, but the
+  loop was written `for (;; node = *(void **)node)` -- the FOR INCREMENT
+  dereferenced the already-advanced node a second time.  After destroying a
+  subtree the walk reached the sentinel H and then jumped to `*H` =
+  H->left = the leftmost node, re-walking freed nodes and double-freeing
+  their payload blocks.  The original (0x625BD5) advances exactly once:
+  `mov ebp,[ebp+0]`, used directly.  Any non-empty tree crashed; the path
+  only became live when the bank-cache node build
+  (`BankCacheTreeInsertHinted`) was implemented and the tree stopped being
+  empty at destroy time.
+- **Fix:** `engine/gamethread.cpp` -- `SubNodeTreeDtor`: the loop becomes
+  `for (;;)` and the single bottom-of-body `node = next` is the only advance
+  (matching the original's single dereference).  The other four
+  `for (;; node = *(void **)node)` walks in the file (the list-reset loops at
+  0x623xx / CGameEngineDestroy steps 3 and 12) keep the increment as their
+  sole advance and are correct as-is.
+- **Verification:** pass 133 (`run_and_debug.bat cdb_cmds128.txt
+  cdb_session133.log`): see below.
+
+## Crash #44 -- the VFS archive-collection record's +0x40 handle field: the rebuild's separate statics are not contiguous (2026-12-13)
+- **Symptom:** first- then second-chance `c0000005` reading `0xFFFFFFFF` at
+  `Fable3!VfsArchiveCollectionDtor+0x12` (`mov ecx,[eax]`, `eax =
+  0xFFFFFFFF`) on the CRT shutdown path: `exit -> doexit ->
+  VfsArchiveCollectionAtExit -> jmp VfsArchiveCollectionDtor`.  Reached for
+  the first time after crash #43's fix let the GameThread teardown finish and
+  the process reach `exit()`.  Pass 133.
+- **Stack:**
+  ```
+  Fable3!VfsArchiveCollectionDtor+0x12   <- mov ecx,[eax], eax = 0xFFFFFFFF
+   <- Fable3!doexit+0x94                 (the atexit handler call)
+   <- Fable3!exit+0x11
+   <- Fable3!__tmainCRTStartup+0x121
+  ```
+- **Root cause:** a static-layout assumption.  The original `sub_1810F50` is
+  a thiscall over ONE contiguous 0x44-byte record at 0x1E2D870 (tree
+  sub-object +0x00, vector sub-object +0x20, sentinel word +0x38, archive
+  handle +0x40 = 0x1E2D8B0), and `sub_1AD39E0` passes the record in ECX.
+  The rebuild models the record as SEPARATE statics (`g_unk_1E2D870[8]`,
+  `g_unk_1E2D890[8]`, `g_dword_1E2D8B0`) and passes `g_unk_1E2D870` as `obj`.
+  With the single AtExit call site, MSVC 2008 constant-propagated
+  `obj = &g_unk_1E2D870` (AtExit compiled to a bare `jmp Dtor`) and compiled
+  `obj[16]` as a direct read of the global at `record + 0x40`.  The vector
+  and tree fields (+0x18/+0x20) happened to land contiguously, but the +0x40
+  slot was filled by an unrelated static from another translation unit --
+  `g_stru_2122E08`, the request-manager `CRITICAL_SECTION` (gamemain_vfs.cpp)
+  whose debug-CRT first word is `-1`.  The handle read `0xFFFFFFFF`
+  (non-null), so the vt[1] release dispatched off `-1` and faulted.  The
+  handle global itself (`g_dword_1E2D8B0`) was 0 all along -- nobody writes
+  anything but 0 while the archive framework is stubbed.
+- **Fix:** `engine/gamemain_filesys.cpp` -- `VfsArchiveCollectionDtor` takes
+  no argument and reads the real globals (`g_dword_1E2D8B0` for the handle,
+  `g_unk_1E2D890[6]` / `g_unk_1E2D870[6]` for the two sentinel words, the
+  record bases for the erase-range calls) instead of indexing the record;
+  `VfsArchiveCollectionAtExit` calls it accordingly.  The deviation comment
+  records the adjacency trap.
+- **Verification:** pass 136 (`run_and_debug.bat cdb_cmds128.txt
+  cdb_session136.log`): the `VfsArchiveCollectionDtor+0x12` access violation
+  is gone; the process runs through the whole atexit chain and stops on the
+  NEXT handler (`ReleaseWin32DeviceSingleton`, crash #45 below).
+
+## Crash #45 -- ReleaseWin32DeviceSingleton dispatched through a freed, reused device block: the stubbed ArchiveMgrAddPath ate the singleton reference (2026-12-13)
+- **Symptom:** access violation, `eip = 0x1C00001C` (garbage "vtable slot"),
+  reached from `Fable3!ReleaseWin32DeviceSingleton+0x11` (the `mov edx,
+  [ecx+8]` vtable-slot read) inside the atexit chain (`doexit+0x94 <-
+  exit+0x11 <- __tmainCRTStartup`).  Found by pass 136 after the crash #44
+  fix let the process reach `exit()` for the first time.
+- **Stack:**
+  ```
+  0x1C00001C                        <- call [ecx+8], ecx = 0x032014E0 (heap junk)
+   <- Fable3!ReleaseWin32DeviceSingleton+0x11
+   <- Fable3!doexit+0x94
+   <- Fable3!exit+0x11
+   <- Fable3!__tmainCRTStartup+0x121
+  ```
+- **Root cause:** a lost device reference chain, three layers deep.
+  (1) Passes 137/138 showed `g_Win32DeviceObject` is freed-and-reused by the
+  time the singleton release runs: the block holds string data ("git-...-sock",
+  "VALID_TARGET_HANDLE") instead of a vtable pointer, and the one release to
+  zero comes from `Win32FileSystemDtor <- Win32FileSystemRelease <-
+  ReleaseLegacyFileSystem <- doexit`.  (2) The full AddRef/Release trace
+  (pass 139, 17 vs 17 events, device 0x02EE22D0) shows every cycle balanced
+  (CFP/CFW/file/FS-A..F) and exactly three non-cycle device releases inside
+  `InitFrontendData`: the two `LookupBnk` tail releases (the vt[4] detach is a
+  no-op that never replaces the a2 slot, so each tail releases the DEVICE --
+  the original's `sub_5ACCC0` behaves identically) plus the step-10 release of
+  `var_1C`.  (3) The original's step-10 tail release (0x61B645) does NOT act on
+  the device: the archive vt[4] dispatch at 0x61B4E5 (`archive->vt[4](&var_1C,
+  &var_48, 1)`, the streaming manager's VirtualFileSystemOpen) WRITES its out
+  slot -- the device slot -- with the resolved archive entry, so the tail
+  releases the archive entry and the device's accessor reference survives.
+  The rebuild's `ArchiveMgrAddPath` stub (`(void)` on every parameter) never
+  wrote `deviceSlot`, so step 10 released the device: together with the two
+  LookupBnk tails that consumed the singleton's creation reference, the device
+  hit 0 inside `ReleaseLegacyFileSystem`'s atexit release, was freed, and the
+  block was reused for string data before `ReleaseWin32DeviceSingleton`
+  (registered first, runs LAST in LIFO order) dispatched through the garbage.
+  The original survived its own equivalent free by heap luck (the freed block
+  kept its swapped CAddRelQueryImp vtable); the rebuild's heap reused the block.
+- **Fix:** `engine/gamemain_filesys.cpp` -- `ArchiveMgrAddPath` writes
+  `*deviceSlot = 0` (the stubbed archive framework resolves no entry, so the
+  out slot takes the null entry the original's VfsEntryAssign would store).
+  Step 10's release then acts on 0, and the device's outstanding references
+  (creation + accessor + the file-C stream-wrap reference, whose
+  CBasicStream block is never deleted because the rebuild's
+  `CBasicStreamRelease` lacks the original's vt[9] deleting-dtor dispatch)
+  keep the count at 1 through the atexit FS releases -- `ReleaseWin32Device-
+  Singleton` itself takes 1 -> 0 and frees the singleton, exactly like a
+  healthy original run.  The deviation comment records the mechanism.
+- **Verification:** pass 143 (`run_and_debug.bat cdb_cmds128.txt
+  cdb_session143.log`): the `ReleaseWin32DeviceSingleton+0x11` access
+  violation is gone -- `g` runs from attach to process exit with NO exception
+  break; the only stop is the natural termination (`doexit+0x113 <-
+  __crtExitProcess <- ExitProcess <- NtTerminateProcess`), i.e. the whole
+  atexit chain (VfsArchiveCollection, the global/legacy file-system releases
+  and the singleton release) completes, and the cdb observation window then
+  times out (a clean pass).  Device count at the singleton release: 1 -> 0,
+  the singleton frees itself.

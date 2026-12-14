@@ -1463,9 +1463,19 @@ long CNetSaveGameDtor(void *obj)
 //  +0x1C..+0x20 entry array through vtable slot 2 and frees the array, zeroes
 //  +0x1C/+0x20/+0x24, frees the +0x10 pointer's object, and frees the node.
 // ============================================================
+//  [DEVIATION FIX, crash #43] the walk advances EXACTLY ONCE per iteration --
+//  to the node's +0 left link, saved in `next` before the frees and assigned
+//  at the bottom (the original's `mov ebp,[ebp+0]` at 0x625BD5, used directly).
+//  An earlier form kept the advance in the FOR INCREMENT (`for (;; node =
+//  *(void **)node)`) on top of the body's `node = next`, so the increment
+//  dereferenced the already-advanced node: after destroying a subtree the walk
+//  landed on the sentinel H and then jumped to *H = H->left = the leftmost
+//  node, re-walking freed nodes and double-freeing their payload blocks
+//  (c0000374 in CGameEngineDestroy step 5).  Any non-empty tree crashed; the
+//  path only became live once the bank-cache node build was implemented.
 static void SubNodeTreeDtor(void *node)
 {
-    for (;; node = *(void **)node)
+    for (;;)
     {
         char *b = (char *)node;
         if (*(BYTE *)(b + 0x29) != 0)

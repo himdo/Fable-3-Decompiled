@@ -1296,17 +1296,30 @@ static DWORD *UpdateBankCacheEntry(void *obj, DWORD *hash_ptr)
             v16[0] = (DWORD)v9;
         }
 
-        // === the this block (the block BankCacheNodeInit fills; this = &thisBlock) ===
-        DWORD thisBlock[6] = { 0, 0, 0, 0, 0, 0 };
-
-        // === the key slot (passed to BankCacheTreeInsertHinted as a5; the
-        // disasm's var_30 slot -- the original stores *hash_ptr there) ===
-        DWORD keySlot = hash;
+        // === the key slot + the this block: the original lays these out as ONE
+        // contiguous pair -- the key slot (the disasm's var_30) sits immediately
+        // BELOW the 24-byte BankCacheNodeInit block (var_2C) -- so the node
+        // build's `keyp + 1` payload read lands on the this block's range words,
+        // which the node init below zeroed (an empty range).  Separate
+        // declarations let MSVC 2008 /O2 scatter them: keySlot+4 then read the
+        // wrapper pointer as a range start and a huge element count reached
+        // BankCacheNodeCopy (crash #42).  The union pins the adjacency. ===
+        union
+        {
+            struct { DWORD keySlot; DWORD thisBlock[6]; } pair;
+            DWORD pad[8];
+        } slotPair;
+        slotPair.pad[7] = 0;
+        slotPair.pair.keySlot = hash;
+        slotPair.pair.thisBlock[0] = 0;
+        slotPair.pair.thisBlock[1] = 0;
+        slotPair.pair.thisBlock[2] = 0;
+        DWORD *thisBlock = slotPair.pair.thisBlock;
 
         BankCacheNodeInit(thisBlock, v16);              // the node init
 
         DWORD outBlock[2] = { 0, 0 };            // the out-block (a1) -- overwritten by the node build
-        BankCacheTreeInsertHinted(sub, outBlock, v7, node, &keySlot);  // the node build
+        BankCacheTreeInsertHinted(sub, outBlock, v7, node, &slotPair.pair.keySlot);  // the node build
 
         v7 = (DWORD *)outBlock[0];
         v25 = (DWORD *)outBlock[1];
@@ -3326,8 +3339,16 @@ static unsigned char SpeechBankMount(int entry, int data)
         F3WStringNormalizeSeparators(&wstr);
         ReleaseSharedSlotWide(&wideSlot);
 
-        // the mount dispatch: the entry's vtable slot 4 (thiscall)
-        typedef void (__thiscall *EntryMountFn)(int self, int **outSlot, F3WString *wide, int flag);
+        // the mount dispatch: the entry's vtable slot 4.  [DEVIATION] the
+        // original is a thiscall with three stack arguments (the slot function
+        // ends `retn 0Ch`); the rebuild's slot function (VirtualFileSystemOpen)
+        // is a 4-argument stdcall under the project's "self is the first stdcall
+        // argument" vtable convention, so the dispatch must push four.  The old
+        // thiscall typedef pushed three and put the entry in ECX: the callee
+        // then read the flag (1) as the `name` argument (the first-chance AV at
+        // `cmp [esi+18h],8` with esi = 1, crash #42) and cleaned 16 bytes where
+        // the call site expected 12 -- the 4-byte ESP drift of crash #40.
+        typedef void (__stdcall *EntryMountFn)(int self, int **outSlot, F3WString *wide, int flag);
         int v11 = 0;
         ((EntryMountFn)F3_VT((void *)entry)[4])(entry, (int **)&v11, &wstr, 1);
 
