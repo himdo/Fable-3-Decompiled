@@ -9324,7 +9324,15 @@ static int WINAPI CBasicStreamGetSize(void *stream)
 //  addresses -- selected by the descriptor's copy-kind word, so one
 //  reimplementation backs every slot.  [NOT byte-identical] placement-dependent
 //  (the relative E8 call to memcpy_s + the `push esi` frame the original uses).
-static void *WINAPI F3StreamMemcpyCopy(void *dest, const void *src, unsigned int size)
+//  CRASH #48 FIX: plain cdecl, NOT WINAPI -- the g_F3StreamCopyFns table is a
+//  cdecl pointer type, so every call site (CBasicStreamRead / CBasicStreamWrite)
+//  pushes the three args and cleans them itself (`add esp,0Ch`).  The WINAPI
+//  (retn 0Ch) form double-cleaned: esp drifted +0xC per copy-loop iteration and
+//  CBasicStreamRead's `dest += span` add -- compiled at [esp+0x1C] for the
+//  caller-cleans convention -- landed on the caller's return-address slot, so
+//  the retn jumped to retaddr+total (InitFrontendData+0x8ca after the 26856-byte
+//  dir.manifest read) and InitFrontendData ran its tail with a dead frame.
+static void *F3StreamMemcpyCopy(void *dest, const void *src, unsigned int size)
 {
     memcpy_s(dest, size, src, size);
     return dest;

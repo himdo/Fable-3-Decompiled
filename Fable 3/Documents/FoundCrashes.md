@@ -2176,4 +2176,98 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   any vt[3]/vt[4] dispatch through them reads heap garbage.  The original's
   completed-request vt[3]/vt[4] are both `mov eax,1; retn` (sub_5C13E0 /
   sub_5C13F0); no live caller dispatches them yet.
-- **Verification:** pending (pass 148: the manifest read must complete).
+- **Verification:** complete -- pass 183 (after the crash #48 fix) ran the
+  full dir.manifest read chain (530 lines, one 0x20000-byte span) through to
+  `RunFrontEnd` and into teardown.
+
+## Crash #48 -- the stream copy thunk's calling convention: stdcall thunk under a cdecl table, double-cleaning 12 bytes per loop iteration (2026-12-15)
+- **Symptom:** pass 148 caught a first-chance `c0000005` "attempt to execute
+  non-executable address" ending `0260` on the GameThread: the step-10 tail
+  device release in `InitFrontendData` (engine/gamemain_filesys.cpp) jumped to
+  a heap address.  The fault endpoint was stable across passes (eip ending
+  0260, eax = the LHAlloc manifest-buffer pointer) and never needed re-tracing.
+- **Investigation (passes 149-182):** the readings evolved three times --
+  (1) an over-released CWin32Device singleton (pass 149: the device block was
+  freed and reused), (2) an esp drift with `ResolveDirManifest` leaking its
+  0x884-byte frame (passes 154-176: esp measured correctly at the vt[7]
+  dispatch and identically at the fault, the epilogue breakpoints never hit),
+  (3) finally the truth (passes 176-182): `CBasicStreamRead`'s normal loop-exit
+  `retn 0Ch` fired at exactly `ResolveDirManifest` body_esp-0x10 -- the correct
+  vt[3] return-address slot -- but the slot held `0x42AFEa` instead of
+  `ResolveDirManifest+0x102` (0x424702).
+- **Root cause:** `F3StreamMemcpyCopy` (engine/gamemain_gui.cpp:9327, the
+  `_memcpy_s` wrapper installed into `g_F3StreamCopyFns` at indices 0/2/6/7/8)
+  was declared `static void *WINAPI ...` -- stdcall, ending `retn 0Ch` -- while
+  the table type is cdecl (`void *(*)(void *, const void *, unsigned int)`).
+  All three call sites (gamemain_gui.cpp:9437 `CBasicStreamRead`, 9508/9519
+  `CBasicStreamWrite`) push three arguments and clean them themselves
+  (`add esp,0Ch`), so every copy-loop iteration double-cleaned 12 bytes.  In
+  `CBasicStreamRead` the source's `dest += span` had compiled to
+  `add dword ptr [esp+1Ch],edi`, and with the drifted esp that instruction
+  wrote the **caller's return-address slot**: the slot accumulated the whole
+  26856-byte dir.manifest span, 0x424702 + 26856 = 0x42AFEa =
+  `InitFrontendData+0x8ca` (the instruction after the `FileSubsysRegisterDir`
+  call -- a numerical coincidence that had briefly looked like a stale slot
+  value).  The `retn 0Ch` then jumped into the middle of that call region, and
+  `InitFrontendData` ran its tail with the dead `ResolveDirManifest` frame as
+  its stack until the step-10 device release read the manifest-buffer pointer
+  as the device and jumped to the non-executable heap address.
+- **Fix:** drop `WINAPI` from `F3StreamMemcpyCopy` (now plain cdecl, matching
+  the table type), with a CRASH #48 FIX comment.  The same fix repairs the
+  write path (`CBasicStreamWrite` has the identical caller-cleans pattern).
+  A rejected alternative was rewriting the loop to a register/offset
+  accumulator -- the defect was the convention mismatch, not the
+  stack-resident pointer.
+- **Verification:** pass 183 (cdb_cmds183.txt / cdb_session183.log) -- the
+  device-release AV is gone and the game runs all the way through
+  `RunFrontEnd` into `CGameEngineCleanup -> DestroyLuaModuleBody ->
+  KoreFinalizeVM`, where the next fault stops it (crash #49).
+
+## Crash #49 -- KoreTableSet's found-row write at a negative row index: KoreFindGlobalRow's -4 free-block miss indexes rows[] in front of the array and lands on intern bucket 0xFFFD (2026-12-15)
+- **Symptom:** pass 183's new stop: first/second-chance `c0000005` at
+  `Fable3!KoreRehashAllocNode+0x97` (`mov ecx,[ebp+4]` reading address 9,
+  ebp = 5 loaded from bucket 0xFFFD of the 65536-entry bucket array), stack
+  `KoreFinalizeVM+0x2e <- DestroyLuaModuleBody+0x32 <- CGameEngineCleanup+0x9e
+  <- GameThread`.  Passes 185/186: the walk cursor was vC = 0xFFFD and the
+  bucket word `esi+0x3FFF4` held 5; a scan of the whole array found that
+  single small value among otherwise-zero/pointer buckets.
+- **Ruled out:** not a convention mismatch (`KoreFinalizeVM`'s call is
+  stack-balanced and return-value-driven exactly like the original sub_5DA690);
+  not a missing null check (the original sub_5D6C10's re-insertion loop also
+  dereferences the bucket unguarded, so a 5 would fault there too); not a stale
+  cached bucket array (pass 187 watchpointed `sub[0]` and `B[0xFFFD]` at the
+  `KoreFinalizeVM` entry: neither fired before the fault, the 5 was already in
+  place, and B was never reallocated during the walk).  Pass 190 showed the
+  intern table is created with 65536 zeroed buckets and never grows
+  (`KoreRehashInterned` never fires), so B is fixed for the whole run and the
+  5 is a single stray write made after the creation-time memset.
+- **Root cause:** a hardware watchpoint on `B[0xFFFD]` (passes 192-194) fired
+  exactly once, on the `rows[row*5+3] = vp[1]` store in `KoreTableSet`'s
+  found-row tail (engine/luavm.cpp, sub_5E7400).  For an integer key
+  `KoreFindGlobalRow` forwards `KoreFindFreeBlock`'s `-4` (chain-exhausted
+  miss) unchanged, and `KoreTableSet` only special-cased `row == -1`, so
+  `row = -4` fell through to the found-row path and indexed `rows[]` with -4:
+  `rows[-4*5+3] = rows[-17]`, 68 bytes *before* the row array.  That Lua
+  table's row array (t[2]) had been heap-allocated immediately after the 64K
+  intern bucket array (measured rows = B + 0x40038), so `rows[-17]` ==
+  `B[0xFFFD]` and the store wrote the value's size word (5) into a live intern
+  bucket; the VM-finalize walk (`KoreFinalizeVM -> KoreRehashAllocNode`)
+  later dereferenced that bucket as a node pointer and faulted on `[5+4]`.  The
+  original shares the same -4 pass-through and the same `row == -1`-only check;
+  it merely gets lucky that its `rows[-17]` lands on harmless memory.
+- **Fix:** in `KoreTableSet`, change `if (row == -1)` to `if (row < 0)` so
+  every negative row -- including `KoreFindFreeBlock`'s -4 -- takes the
+  `KoreTableEnsureRow` insert path instead of indexing `rows[]` negatively,
+  with a CRASH #49 FIX comment.  The earlier `KoreInsertInterned` stale-chain
+  re-read (also labelled CRASH #49) is kept: it matches the original sub_5D6A40
+  and fixes a latent growth-insert bug, but pass 188 showed it is a no-op for
+  this table, which never grows.
+- **Verification:** pass 195/196 -- the KoreRehashAllocNode fault is gone.
+  Pass 195 ran the game from attach straight to a clean `NtTerminateProcess`
+  (CRT `exit`/`doexit`/`__crtExitProcess`) with zero access-violation breaks;
+  pass 196 broke on `Fable3!CGameEngineCleanup` (reached via
+  `GameThread+0x36d <- _callthreadstart`, the exact teardown frame that led to
+  the old AV) and then the process exited cleanly -- no `KoreRehashAllocNode`
+  and no `c0000005` anywhere in the log.  The original `KoreNextGlobalByKey`
+  (sub_5DDBD0, 0x5DDBE3 `cmp eax,-1; jz`) was checked and likewise only
+  special-cases -1, so the enumerator needed no change.

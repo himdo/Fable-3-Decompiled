@@ -4378,6 +4378,14 @@ static int *KoreInsertInterned(int *table, int vmcore, int *buf, int len)
     if ((unsigned int)(table[1] + 1) > (unsigned int)(table[2] + 1) >> 1)
         KoreRehashInterned(table, vmcore);
     ++table[1];
+    // CRASH #49 FIX: the original (sub_5D6A40 at 0x5D6BB2-0x5D6BB8) re-reads
+    // the hash, the mask AND the chain base from the table after the possible
+    // rehash; the rebuild only re-read the mask, so when this insert grew the
+    // table the new record was stored through the stale chain pointer into the
+    // abandoned (smaller) bucket array -- the record never reached the active
+    // table and the stray write corrupted a bucket (the 5 in B[0xFFFD] that
+    // KoreFinalizeVM's KoreRehashAllocNode walk later dereferenced).
+    chain = (int *)table[0];
     mask = table[2];    // re-read (the rehash may have resized the table)
     probe = hash;
     while (chain[probe & mask] != 0)
@@ -5013,7 +5021,15 @@ static int KoreTableSet(int table, int vmcore, int key, int value)
     else if (kp[1] == 0)
         KoreTablePanic(vmcore, "table index is nil");
     int row = KoreFindGlobalRow(table, vmcore, kp);
-    if (row == -1)
+    // CRASH #49 FIX: for an integer key KoreFindGlobalRow forwards
+    // KoreFindFreeBlock's -4 (chain-exhausted miss) unchanged, so `row` can
+    // be negative without being -1.  The found-row tail below indexes rows[]
+    // with `row`; a negative `row` writes in front of the row array and --
+    // when that array sits just past the 64K intern-bucket array -- lands in
+    // a live intern bucket (here rows[-17] == B[0xFFFD]), which the finalize
+    // walk later dereferences as a node and faults.  Send every negative row
+    // down the insert path, not just -1.
+    if (row < 0)
     {
         int r = KoreTableEnsureRow(table, vmcore, key, value);
         if (r >= 0)
