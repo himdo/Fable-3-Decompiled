@@ -495,6 +495,151 @@ static __declspec(naked) DWORD Win32RequestDeletingDtor(void *obj)
 static int WINAPI Win32RequestSetRange(void *view, unsigned int *range);
 
 
+// sub_189BA70 (0x189BA70 - 0x189BA76) -- the CWin32Request vt[3] status
+// getter: return the +0x18 status word (0 = pending, 1 = completed, the
+// 0xA000000x family = the error codes).  thiscall (obj in ECX, no stack
+// args), plain `retn`.  [BYTE-IDENTICAL] the original's exact 4 bytes.
+static __declspec(naked) DWORD Win32RequestGetStatus(void)
+{
+    __asm
+    {
+        mov eax, [ecx+18h]
+        retn
+    }
+}
+
+
+// sub_189BBD0 (0x189BBD0 - 0x189BC4F) -- the CWin32Request vt[4]
+// WaitForCompletion (thiscall, plain `retn`): the original logs under the
+// unk_20B5FAC trace hook, then polls the request's vt[3] status, blocking
+// on the +0x174 completion event (WaitForSingleObjectEx, INFINITE,
+// alertable) until the manager thread's pump completes the read, and
+// returns the status -- Win32FileRead's async path requires 1.
+// [NOT byte-identical] -- the pump (sub_18A47A0), the StartRead segment
+// issuer (sub_189CF90) and the CompletionRoutine are remaining stubs in
+// this build, so nothing ever signals the event and a faithful INFINITE
+// wait would hang the GameThread on the first async read.  The wait
+// degrades to a synchronous completion instead: ReadFile the request's
+// [+0xE8, +0xF0) range from the owning file's +0x08 handle into the
+// destination word the SetRange stored at view+0x94 (the CBasicStream
+// payload-ring block the refill passed as the range descriptor -- the
+// segment bounce machinery converges on a single contiguous copy for the
+// block-aligned reads the only live caller makes) and stamp the +0x18
+// status with 1 (the original's completed value) before returning it.
+static long Win32RequestWaitForCompletionImpl(void *request)
+{
+    DWORD *o = (DWORD *)request;
+    long status = (long)((long (__thiscall *)(void *))F3_VT(request)[3])(request);
+    if (status == 0)
+    {
+        void *file = (void *)o[3];                  // +0x0C the owning file
+        HANDLE h = (file != 0) ? (HANDLE)((DWORD *)file)[2] : 0;   // the +0x08 read handle
+        char *view = (char *)request + 4;
+        void *dest = *(void **)(view + 0x94);       // the SetRange-stored rangeLow
+        DWORD offLow  = o[58];                      // +0xE8
+        DWORD offHigh = o[59];                      // +0xEC
+        DWORD size    = o[60];                      // +0xF0
+        DWORD bytesRead = 0;
+        if (h != 0 && dest != 0 && size != 0)
+        {
+            DWORD pos = SetFilePointer(h, (LONG)offLow, (LONG *)&offHigh, FILE_BEGIN);
+            if (pos != 0xFFFFFFFF || GetLastError() == 0)
+                ReadFile(h, dest, size, &bytesRead, 0);
+        }
+        o[6] = 1;                                   // +0x18 the completed status
+        status = 1;
+    }
+    return status;
+}
+
+// the vt[4] slot body: a naked thiscall shim (MSVC 2008 has no
+// free-function __thiscall) over the cdecl implementation.
+static __declspec(naked) long Win32RequestWaitForCompletion(void)
+{
+    __asm
+    {
+        push    esi
+        mov     esi, ecx
+        push    esi                     // the request -- the impl's argument
+        call    Win32RequestWaitForCompletionImpl
+        add     esp, 4                  // drop the pushed argument (the cdecl
+                                        // body cleans 0 -- without this the
+                                        // `pop esi` below pops the argument
+                                        // slot and `retn` pops the saved ESI
+                                        // (the owning file pointer) as the
+                                        // return address -- the crash-#47
+                                        // follow-on fault)
+        pop     esi
+        retn
+    }
+}
+
+
+// sub_189BB20 (0x189BB20 - 0x189BB5E) -- the IRequestOperation view vt[8]
+// "manager-binding setter" (thiscall + retn 4: the view in ECX, the new
+// manager on the stack): AddRef the new manager when non-null, Release the
+// previous one (the view + 0xDC word -- the request's + 0xE0 manager slot,
+// zeroed by the ctors), store the new one and return 0.  The request-manager
+// publish path (sub_18A4570, the CBasicRequestManager COM base vt[3] --
+// engine/gamemain_vfs.cpp) dispatches it with a null manager to clear the
+// binding, so this slot has to be real.  MSVC 2008 has no free-function
+// __thiscall, so the slot body is a naked thiscall shim over the cdecl
+// implementation.
+static long RequestOperationSetManagerImpl(void *view, void *manager);
+
+static __declspec(naked) long RequestOperationSetManager(void)
+{
+    __asm
+    {
+        push    esi
+        mov     esi, ecx                // the operation view
+        push    dword ptr [esp+8]       // arg_0 -- the new manager
+        push    esi
+        call    RequestOperationSetManagerImpl
+        add     esp, 8                   ; drop the two pushed args (the cdecl
+                                         ; body cleans 0 -- the `retn 4` below
+                                         ; only cleans the thiscall argument)
+        pop     esi
+        retn    4
+    }
+}
+
+static long RequestOperationSetManagerImpl(void *view, void *manager)
+{
+    void **slot = (void **)((char *)view + 0xDC);   // view + 0xDC (request + 0xE0)
+    if (manager != 0)
+        ((void (WINAPI *)(void *))F3_VT(manager)[1])(manager);   // AddRef
+    if (*slot != 0)
+        ((void (WINAPI *)(void *))F3_VT(*slot)[2])(*slot);       // Release
+    *slot = manager;
+    return 0;
+}
+
+// sub_5C1310 / sub_5C1300 (0x5C1310 / 0x5C1300) -- the IRequestOperation
+// view's AddRef / Release COM thunks: each subtracts 4 from its own stdcall
+// argument (the view -- the request object's +4 base) and tail-jumps into
+// the shared RequestAddRef / RequestRelease.  The vt[3] publish path above
+// dispatches both, so they have to be real.
+static long WINAPI RequestOperationAddRefThunk(void *view)
+{
+    return RequestAddRef((char *)view - 4);
+}
+
+static long WINAPI RequestOperationReleaseThunk(void *view)
+{
+    return RequestRelease((char *)view - 4);
+}
+
+// sub_18A13C0 (0x18A13C0 - 0x18A13C3) -- the CBasicScatterRequest operation
+// view vt[8]: the constant-0 stub (stdcall, one stack arg).  The same vt[3]
+// publish path dispatches it, so it has to be real too.
+static long WINAPI CBasicScatterOperationStub8(void *obj)
+{
+    (void)obj;
+    return 0;
+}
+
+
 // The LHVFS::CWin32Request vtable pair (the ctor stores 0x1BF8D88 at +0 and
 // 0x1BF8DC4 at +4; the two are 15 and 12 slots in the original).  Both fall
 // outside the rebuilt image, so -- exactly as for g_Win32FileVtable -- the
@@ -512,16 +657,19 @@ static void *g_Win32RequestVtable[14] =
     0,                                        // [0]  sub_5BE690 (stub)
     (void *)RequestAddRef,                    // [1]  sub_5BE5F0
     (void *)RequestRelease,                   // [2]  sub_5BE630
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,             // [3..12] (stubs)
+    (void *)Win32RequestGetStatus,            // [3]  sub_189BA70 (the +0x18 status getter)
+    (void *)Win32RequestWaitForCompletion,    // [4]  sub_189BBD0 (the degraded completion wait)
+    0, 0, 0, 0, 0, 0, 0, 0,                   // [5..12] (stubs)
     (void *)Win32RequestDeletingDtor          // [13] sub_5C4CB0
 };
 
 static void *g_Win32RequestOperationVtable[11] =
 {
-    0,                                        // [0]  sub_5C12E0 (stub)
-    0,                                        // [1]  sub_5C1300 (the Release(this-4) thunk)
-    0,                                        // [2]  sub_5C12F0 (the QueryInterface(this-4) thunk)
-    0, 0, 0, 0, 0, 0,                         // [3..8] (stubs)
+    0,                                        // [0]  sub_5C12F0 (the QI(this-4) thunk, stub)
+    (void *)RequestOperationAddRefThunk,      // [1]  sub_5C1310 (the AddRef(this-4) thunk)
+    (void *)RequestOperationReleaseThunk,     // [2]  sub_5C1300 (the Release(this-4) thunk)
+    0, 0, 0, 0, 0,                           // [3..7] (stubs)
+    (void *)RequestOperationSetManager,       // [8]  sub_189BB20 (the manager-binding setter)
     (void *)Win32RequestSetRange,             // [9]  sub_189BD00
     0                                         // [10] sub_189B9E0 (stub)
 };
@@ -547,10 +695,11 @@ static void *g_Win32ScatterRequestVtable[14] =
 
 static void *g_Win32ScatterRequestOperationVtable[11] =
 {
-    0,                                        // [0]  sub_5C12E0 (stub)
-    0,                                        // [1]  sub_5C1300 (the Release(this-4) thunk)
-    0,                                        // [2]  sub_5C12F0 (the QueryInterface(this-4) thunk)
-    0, 0, 0, 0, 0, 0,                         // [3..8] (stubs)
+    0,                                        // [0]  sub_5C12F0 (the QI(this-4) thunk, stub)
+    (void *)RequestOperationAddRefThunk,      // [1]  sub_5C1310 (the AddRef(this-4) thunk)
+    (void *)RequestOperationReleaseThunk,     // [2]  sub_5C1300 (the Release(this-4) thunk)
+    0, 0, 0, 0, 0,                           // [3..7] (stubs)
+    (void *)RequestOperationSetManager,       // [8]  sub_189BB20 (the manager-binding setter)
     (void *)Win32RequestSetRange,             // [9]  sub_189BD00
     0                                         // [10] sub_189B9E0 (stub)
 };
@@ -588,12 +737,13 @@ static void *g_CBasicScatterRequestVtable[14] =
 
 static void *g_CBasicScatterRequestOperationVtable[11] =
 {
-    0,                                        // [0]  sub_5C12E0 (stub)
-    0,                                        // [1]  sub_5C1300 (the Release(this-4) thunk)
-    0,                                        // [2]  sub_5C12F0 (the QueryInterface(this-4) thunk)
-    0, 0, 0, 0, 0, 0,                         // [3..8] (stubs)
-    0,                                        // [9]  sub_18A13A0 (stub)
-    0                                         // [10] sub_18A1390 (stub)
+    0,                                        // [0]  sub_5C12F0 (the QI(this-4) thunk, stub)
+    (void *)RequestOperationAddRefThunk,      // [1]  sub_5C1310 (the AddRef(this-4) thunk)
+    (void *)RequestOperationReleaseThunk,     // [2]  sub_5C1300 (the Release(this-4) thunk)
+    0, 0, 0, 0, 0,                           // [3..7] (stubs)
+    (void *)CBasicScatterOperationStub8,      // [8]  sub_18A13C0 (the constant-0 stub)
+    0,                                        // [9]  sub_18A13B0 (stub)
+    0                                         // [10] sub_18A13A0 (stub)
 };
 
 
@@ -1470,7 +1620,11 @@ static int WINAPI Win32FileRead(void *obj, void **outBuffer, LONG positionLow,
              nBytes, 4, 0, a6);
         if (request == 0)
             return (int)0x80004005;          // E_INVALIDARG
-        int done = ((int (WINAPI *)(void *))F3_VT(request)[4])(request);
+        // the vt[4] completion wait is a thiscall + plain `retn` slot
+        // (the original's shape; Win32RequestWaitForCompletion above), so
+        // the dispatch is a thiscall cast -- the object in ECX, no stack
+        // argument, nothing for the callee to clean.
+        int done = ((int (__thiscall *)(void *))F3_VT(request)[4])(request);
         ((void (WINAPI *)(void *))F3_VT(request)[2])(request);   // Release
         if (done != 1)
             return (int)0x80004005;          // E_INVALIDARG
@@ -1919,7 +2073,13 @@ static void *Win32AsyncReadRequestCtor(void *file, void *rawObj,
 }
 
 
-static void *Win32FileReadRequest(void *obj, void **outHandle, void **dst,
+//  WINAPI (the callee cleans the 9 stack words): the Win32FileRead vt[4]
+//  dispatch casts this slot `void (WINAPI *)(...)` with nine arguments --
+//  the original's thiscall + `retn 0x20` cleans its eight stack arguments,
+//  so under the project's self-first convention the body must clean all 36
+//  bytes too.  The plain-cdecl body leaked the 36 bytes per call and the
+//  caller's `request` local read 36 bytes low (the crash-#47 fault).
+static void *WINAPI Win32FileReadRequest(void *obj, void **outHandle, void **dst,
                                   int offsetLow, int offsetHigh, DWORD nBytes,
                                   int mode, void **requestOut, int extra)
 {

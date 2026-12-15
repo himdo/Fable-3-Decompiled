@@ -541,6 +541,15 @@ extern void *FileManifestCtor(void *obj);
 extern void *RecordVectorReserve(void *owner, unsigned int count);
 extern void *FileManifestPushRecord(void *owner, F3WString *record);
 
+//  AudioQueueInsertLockFree (0x5BBFC0, defined in engine/gamemain_audio.cpp)
+//  -- the lock-free audio-queue insert (thiscall in the original: the queue
+//  control block in ECX, the data pointer on the stack; a plain two-argument
+//  free function here per the project convention).  Made non-static for the
+//  CBasicRequestManager COM base vt[3] publish path (sub_18A4570) in
+//  engine/gamemain_vfs.cpp, which pushes operations onto the manager's +0x40
+//  queue block.  Returns 1 on insert, 0 on OOM.
+extern int AudioQueueInsertLockFree(void *obj, DWORD a2);
+
 //  BuildReloadedObject (sub_18A65B0, defined in engine/gamemain_gui.cpp) --
 //  the 72-byte reloaded-object / LHVFS::CBasicStream build over the
 //  caller's LHAlloc'd buffer (the +0x10 / +0x14 words are the original's

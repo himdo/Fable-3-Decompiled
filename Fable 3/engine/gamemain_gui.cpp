@@ -9298,7 +9298,13 @@ static long WINAPI CBasicStreamRelease(void *obj)
     long count = InterlockedDecrement((volatile long *)((char *)obj + 4));
     if (count == 0 && obj != 0)
     {
-        const void **vt = (const void **)obj;
+        //  the vt[9] slot through the vtable POINTER (the original:
+        //  `mov eax,[edx]; mov edx,[eax+24h]; call edx`) -- the first
+        //  port read the word at obj+0x24 itself, i.e. an object field,
+        //  not the vtable slot; the branch only became live when a
+        //  stream's refcount reached 0 (the crash-#47 read fix let the
+        //  manifest stream die), and the field word then faulted.
+        const void **vt = (const void **)F3_VT(obj);
         if (vt[9] != 0)
             ((void *(WINAPI *)(void *, int))vt[9])(obj, 1);
     }

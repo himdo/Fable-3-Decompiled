@@ -3527,21 +3527,95 @@ static long WINAPI CBasicRequestManagerRelease(void *obj)
     return 1;
 }
 
-// The LHVFS::CBasicRequestManager vtable (the original 0x1BF7AF0, 3 slots):
-// vt[0] the deleting dtor, vt[1] the worker thread body, vt[2] sub_1C6E058.
-// [remaining stub] vt[2] (the releasing-deleting dtor pair's second half) --
-// nothing dispatches it in this build.
-static void *g_CBasicRequestManagerVtable[6] =
+// sub_18A4570 (0x18A4570 - 0x18A45CD) -- the embedded COM base vt[3]
+// "publish operation" (thiscall + retn 4: the view in ECX, the operation on
+// the stack): reject while the +0x38 stop byte is set, clear the operation's
+// manager binding through its vt[8] (sub_189BB20, engine/gamemain_filesys.cpp)
+// with the original's (manager == 0) ? view : 0 argument -- null here, the
+// view is the manager + 0x14 base -- AddRef the operation through its vt[1]
+// thunk, and push it onto the +0x40 completion queue (AudioQueueInsertLockFree,
+// sub_5BBFC0, engine/gamemain_audio.cpp), releasing the operation and
+// returning E_INVALIDARG when the queue insert fails.  Returns 0.  The
+// CWin32File publish fallback (Win32FileReadRequest /
+// Win32FileCreateScatterRequest, engine/gamemain_filesys.cpp) dispatches it
+// through the wrapper's +0x24 member when the caller gave no request-out
+// slot.  MSVC 2008 has no free-function __thiscall, so the slot body is a
+// naked thiscall shim over the cdecl implementation.
+static long RequestManagerPublishOperationImpl(void *view, void *operation);
+
+static __declspec(naked) long RequestManagerPublishOperation(void)
+{
+    __asm
+    {
+        push    esi
+        mov     esi, ecx                // the COM-base view (manager + 0x14)
+        push    dword ptr [esp+8]       // arg_0 -- the operation view
+        push    esi
+        call    RequestManagerPublishOperationImpl
+        add     esp, 8                   ; drop the two pushed args (the cdecl
+                                         ; body cleans 0 -- the `retn 4` below
+                                         ; only cleans the thiscall argument)
+        pop     esi
+        retn    4
+    }
+}
+
+static long RequestManagerPublishOperationImpl(void *view, void *operation)
+{
+    char *manager = (char *)view - 0x14;
+    if (*(BYTE *)(manager + 0x38) != 0)                 // the stop byte
+        return (long)0x80004005;                        // E_INVALIDARG
+    // the original's vt[8] argument idiom: (manager == 0) ? view : 0
+    void *bind = (manager != 0) ? 0 : view;
+    long hr = ((long (__thiscall *)(void *, int))
+                   F3_VT(operation)[8])(operation, (int)(INT_PTR)bind);
+    if (hr < 0)
+        return (long)0x80004005;
+    ((void (WINAPI *)(void *))F3_VT(operation)[1])(operation);           // AddRef
+    if (AudioQueueInsertLockFree((void *)(manager + 0x40),
+                                 (DWORD)(UINT_PTR)operation) == 0)
+    {
+        ((void (WINAPI *)(void *))F3_VT(operation)[2])(operation);       // Release
+        return (long)0x80004005;
+    }
+    return 0;
+}
+
+// sub_18A42F0 (0x18A42F0 - 0x18A4304) -- the embedded COM base vt[4]: the
+// constant guard (a2 < 2 -> 0, else E_INVALIDARG); stdcall, two stack args.
+static long WINAPI RequestManagerBaseSlot4(void *obj, unsigned int n)
+{
+    (void)obj;
+    return (n < 2u) ? 0 : (long)0x80004005;
+}
+
+
+// The LHVFS::CBasicRequestManager vtable (the original 0x1BF7AF0): the first
+// three slots are the manager vtable (vt[0] the deleting dtor, vt[1] the
+// worker thread body, vt[2] sub_1C6E058), the rest the embedded COM base
+// vtable (the original 0x1BF7AFC), which is exactly the tail of this array
+// -- the object's +0x14 member points at entry 3 below.  The COM base's
+// vt[3] (the publish operation) is dispatched for real by the CWin32File
+// publish fallback, and the array MUST stay long enough to cover every slot
+// the COM-base view dispatches: the six-entry version read its vt[3] one
+// dword past the array end and picked up the adjacent finalizer vtable's
+// 0x005BBF20 stub literal as the call target (the crash-#46 fault).
+// [remaining stub] vt[2] (the releasing-deleting dtor pair's second half) and
+// the COM base vt[5] (sub_1C6E044) -- nothing dispatches them in this build.
+static void *g_CBasicRequestManagerVtable[9] =
 {
     (void *)CBasicRequestManagerDeletingDtor,    // [0] sub_5BBD20
     (void *)CBasicRequestManagerThread,          // [1] sub_18A47A0
     (void *)0x01C6E058,                          // [2] sub_1C6E058 [STUB]
-    // [3..5] the embedded COM base vtable (the original 0x1BF7AFC), which is
+    // [3..8] the embedded COM base vtable (the original 0x1BF7AFC), which is
     // exactly the tail of this array -- the object's +0x14 member points at
     // entry 3 below.
     (void *)CBasicRequestManagerQueryInterface,  // [3] sub_5BC380
     (void *)CBasicRequestManagerAddRef,          // [4] sub_5BC360
-    (void *)CBasicRequestManagerRelease          // [5] sub_5BC370
+    (void *)CBasicRequestManagerRelease,         // [5] sub_5BC370
+    (void *)RequestManagerPublishOperation,      // [6] sub_18A4570 (the COM base vt[3])
+    (void *)RequestManagerBaseSlot4,             // [7] sub_18A42F0 (the COM base vt[4])
+    (void *)0x01C6E044                           // [8] sub_1C6E044 [STUB] (the COM base vt[5])
 };
 
 

@@ -2051,3 +2051,129 @@ and post-#16 worker-thread faults only showed up on long idle passes.
   and the singleton release) completes, and the cdb observation window then
   times out (a clean pass).  Device count at the singleton release: 1 -> 0,
   the singleton frees itself.
+
+## Crash #46 -- the request-manager COM base's vt[3] read one dword past the six-entry vtable array: the finalizer stub literal 0x005BBF20 taken as the call target (2026-12-14)
+- **Symptom:** pass 144 (the first pass after the 8dd4898 "More Functions"
+  commit wired `Win32FileReadRequest`'s async publish fallback) -- repeated
+  first/second-chance `c0000005` with **eip = 0x005bbf20** executing
+  `3f 3f 3f ...` (a low-memory region below the module's 0xA70000 base),
+  called from `Fable3!Win32FileReadRequest+0x1ac` on the GameThread:
+  `CBasicStreamRead <- CBasicStreamRefillPayload <- Win32FileRead <-
+  Win32FileReadRequest <- ResolveDirManifest <- InitFrontendData <-
+  RunFrontEnd`.  The process survived (the exception dispatched) but the
+  fault repeated every `g`.
+- **Stack:** the faulting instruction is the `call edx` of the publish
+  fallback -- `mov ecx,[ebx+1Ch]` (the CWin32File's +0x1C member, the
+  wrapper's +0x24 request-manager COM-base view), `mov edx,[ecx]`,
+  `mov edx,[edx+0Ch]` (the view's vt[3]), `lea eax,[esi+4]`, `push eax`,
+  `call edx` -- with the view at 0x02E8E03C (= the 304-byte
+  CBasicRequestManager singleton + 0x14) and edx = 0x005bbf20.
+- **Root cause:** a vtable-array over-read.  `GetRequestManagerSlot`
+  stores the manager's +0x14 `IRequestOperationManager` COM-base view, whose
+  vtable is `&g_CBasicRequestManagerVtable[3]` -- the tail of the 6-entry
+  array (QI / AddRef / Release).  `Win32FileReadRequest`'s publish fallback
+  (caller gave no request-out slot: `Win32FileRead` passes requestOut = 0)
+  dispatches the view's **vt[3]**, which is array index [6] -- one dword
+  PAST the array end.  The linker placed `g_CBasicRequestFinalizerVtable`
+  immediately after it in .data, so [6] read the finalizer's slot-0 stub
+  literal `(void *)0x005BBF20` -- an original-image VA with no meaning in
+  the rebuilt image (below the 0xA70000 runtime base, a 0x3f-filled region)
+  -- and jumped there.  The original's COM base vtable (0x1BF7AFC) has six
+  slots: QI / AddRef / Release / **sub_18A4570** (the publish operation) /
+  sub_18A42F0 (the constant guard) / sub_1C6E044 (stub); the rebuild only
+  modelled the first three.
+- **Fix:**
+  - `engine/gamemain_vfs.cpp` -- `g_CBasicRequestManagerVtable` grows to 9
+    entries: [6] the new `RequestManagerPublishOperation` (sub_18A4570:
+    stop-byte guard, the operation's vt[8] manager-binding clear with the
+    original's `(manager == 0) ? view : 0` argument idiom, the operation
+    AddRef, and the push onto the +0x40 completion queue through
+    `AudioQueueInsertLockFree`, Release + E_INVALIDARG on insert failure;
+    naked thiscall shim + cdecl body per the project's no-free-thiscall
+    rule), [7] `RequestManagerBaseSlot4` (sub_18A42F0: `n < 2 ? 0 :
+    E_INVALIDARG`), [8] the 0x01C6E044 stub literal.
+  - `engine/gamemain_filesys.cpp` -- the three IRequestOperation view
+    vtables get their dispatched slots for real: [1] / [2] the
+    `RequestOperationAddRefThunk` / `RequestOperationReleaseThunk`
+    (sub_5C1310 / sub_5C1300: the `(view - 4)` thunks into the shared
+    RequestAddRef / RequestRelease -- sub_18A4570 dispatches both), and [8]
+    the manager-binding setter `RequestOperationSetManager` (sub_189BB20:
+    AddRef the new manager, Release the previous view+0xDC word, store, 0)
+    for the Win32/Win32Scatter views and `CBasicScatterOperationStub8`
+    (sub_18A13C0: constant 0) for the CBasicScatter view -- sub_18A4570
+    dispatches the vt[8] clear through all three.
+  - `engine/gamemain_audio.cpp` + `engine/gamemain_internal.h` --
+    `AudioQueueInsertLockFree` (sub_5BBFC0) becomes non-static and is
+    declared in the internal header for the publish path.
+- **Second fault (pass 145):** with the vtable fixed, the publish path now
+  ran but faulted a second way -- **eip = 0** with `[esp]` = the publish
+  Impl's vt[8]-call return address and EDX still holding the SetManager
+  slot.  Root cause: the two new **naked thiscall shims** (`Request-
+  ManagerPublishOperation` / `RequestOperationSetManager`) pushed the two
+  cdecl-body arguments but their epilogue was `pop esi; retn 4` -- the
+  `retn 4` popped the *pushed argument* (0) as the return address instead
+  of the real one, jumping to 0.  Fix: `add esp, 8` before the
+  `pop esi; retn 4` in both shims (the cdecl body cleans 0; the `retn 4`
+  only cleans the thiscall argument).
+- **Verification:** pending (pass 146: both the 0x5bbf20 fault and the
+  eip-0 fault must clear).
+
+## Crash #47 -- the CWin32File async read chain: the vt[4] cleanup mismatch and the null status/wait slots (2026-12-14)
+- **Symptom:** after crash #46's fix let the request-manager publish path
+  run, pass 146 broke on a first/second-chance `c0000005` at
+  `Fable3!Win32FileRead+0x56` (`mov edx,[eax]` with **eax = 4**) -- the
+  `F3_VT(request)` read after the vt[4] dispatch, on the GameThread:
+  `CBasicStreamRead <- CBasicStreamRefillPayload <- Win32FileRead <-
+  ResolveDirManifest <- InitFrontendData`.  The `request` local had read
+  4 instead of the CWin32Request pointer.
+- **Root cause (two layers, same call):**
+  1. **Cleanup mismatch:** `Win32FileRead`'s async branch dispatches the
+     file's vt[4] (`Win32FileReadRequest`) through a 9-argument `WINAPI`
+     cast (the original's thiscall + `retn 0x20` cleans its 8 stack
+     arguments), but the rebuilt body was a plain cdecl function ending
+     in a bare `retn` -- 36 bytes stayed on the stack per call and every
+     later esp-relative read in `Win32FileRead` ran 36 bytes low: the
+     `request` local picked up an adjacent frame word (4) and the
+     vtable read faulted.
+  2. **Null slots:** with the drift fixed, the next fault would be the
+     request's vt[4] `done` query -- `g_Win32RequestVtable[3..12]` were
+     all null stubs.  The original's vt[3] (sub_189BA70) is the +0x18
+     status getter and vt[4] (sub_189BBD0) is `WaitForCompletion`: poll
+     the status, blocking on the +0x174 completion event until the
+     manager pump completes the read.
+- **Fix:** `engine/gamemain_filesys.cpp` --
+  - `Win32FileReadRequest` becomes `WINAPI` (the body cleans the 36
+    stack bytes the dispatch cast expects);
+  - the `done` dispatch cast becomes `__thiscall` (the vt[4] slot is a
+    thiscall + plain `retn`, the original's shape);
+  - `Win32RequestGetStatus` (sub_189BA70: `mov eax,[ecx+18h]; retn`,
+    byte-identical) into vt[3], and `Win32RequestWaitForCompletion`
+    (sub_189BBD0) into vt[4] as a naked thiscall shim over the cdecl
+    body.  The wait **degrades to a synchronous completion**: the pump
+    (sub_18A47A0), the StartRead segment issuer (sub_189CF90) and the
+    CompletionRoutine are remaining stubs, so nothing ever signals the
+    event and a faithful INFINITE wait would hang the GameThread; the
+    degraded body ReadFiles the request's [+0xE8, +0xF0) range from the
+    owning file's +0x08 handle into the SetRange-stored destination word
+    at view+0x94 (the CBasicStream payload-ring block) and stamps the
+    +0x18 status with 1 (the original's completed value).
+- **Follow-on fault (pass 147):** with the dispatch fixed, the vt[4]
+  wait itself faulted at `eip = 0x02d0ef98` -- the owning **CWin32File
+  object executing as code** (its vtable+refcount bytes decoding as
+  `cmp byte ptr [3003Dh],cl` over an unmapped low address).  The single-
+  step trace pinned it on the naked shim: `Win32RequestWaitForCompletion`
+  pushed ESI and the request argument, called the cdecl impl, then did
+  `pop esi; retn` -- the `pop esi` popped the *argument* slot and `retn`
+  popped the saved ESI (the owning file pointer) as the return address.
+  The same naked-shim cleanup family as crash #46's second fault: the
+  shim needed `add esp, 4` to drop its one pushed argument (the impl
+  cleans 0).  Fixed; `RequestManagerPublishOperation` and
+  `RequestOperationSetManager` (crash #46) already carried their
+  `add esp, 8` and were verified clean.
+- **Noted, not yet fixed:** the mode >= 2 completed-request path
+  (`Win32CompletedRequestCtor`) still installs the raw original-VA vtable
+  literals (0x01BF7EB0 / 0x01BF7EEC), which land in the heap at runtime --
+  any vt[3]/vt[4] dispatch through them reads heap garbage.  The original's
+  completed-request vt[3]/vt[4] are both `mov eax,1; retn` (sub_5C13E0 /
+  sub_5C13F0); no live caller dispatches them yet.
+- **Verification:** pending (pass 148: the manifest read must complete).

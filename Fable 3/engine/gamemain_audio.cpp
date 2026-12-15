@@ -2147,7 +2147,9 @@ static DWORD AudioDelegateNodeFullDrain(void *obj)
 //  [NOT byte-identical] -- the 64-bit CAS / the interlocked count increment / the
 //  relative E8 calls to SpinlockAcquire / SpinlockRelease + LHAlloc; the retry
 //  loop and the cookie frame are C++-visible.
-static int AudioQueueInsertLockFree(void *obj, DWORD a2)
+//  Non-static: the request manager's vt[3] publish path (sub_18A4570,
+//  engine/gamemain_vfs.cpp) drives it over the manager's +0x40 queue block.
+int AudioQueueInsertLockFree(void *obj, DWORD a2)
 {
     DWORD *ctrl = (DWORD *)obj;
     DWORD *lock = (DWORD *)((char *)obj + 0x14);
