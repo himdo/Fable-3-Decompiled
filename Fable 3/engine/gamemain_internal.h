@@ -280,6 +280,23 @@ extern void F3WStringAssignAnsi(F3WString *s, const char *src);
 
 extern void F3WStringNormalize(F3WString *s);
 
+// FileSubsysWideLabelAssign (sub_1_436CB0, 0x436CC0 - 0x436D4E, defined in
+// engine/gamemain_banks.cpp) -- the 28-byte wide-label assign: reset the SSO
+// layout, mbstowcs_s the ANSI source into a 0x801-wchar buffer, then
+// F3WStringAssign + F3WStringNormalize.  Made non-static for
+// RegisterAssetLanguages (sub_718250) in engine/gamemain.cpp.
+extern void FileSubsysWideLabelAssign(F3WString28 *obj, const char *src);
+
+// WideStringConcat (sub_5B12A0, defined in engine/gamemain_filesys.cpp) --
+// build `out` as the concatenation of the two source wide strings.
+// WideStringJoinNormalize (sub_5AF2E0) -- the same concat assigned into `out`
+// and normalized (the '/' -> '\\' pass + the trailing separator).  Made
+// non-static for RegisterAssetLanguages (sub_718250) in engine/gamemain.cpp.
+extern F3WString *WideStringConcat(F3WString *out, const F3WString *s1,
+                                   const F3WString *s2);
+extern F3WString *WideStringJoinNormalize(F3WString *desc, F3WString *out,
+                                          F3WString *src);
+
 extern void F3WStringNormalizeSeparators(F3WString *s);
 
 extern F3SharedBuffer **SetExeDirSlot(F3SharedBuffer **slot);
@@ -379,6 +396,30 @@ extern void CloseXmlFileBlock(DWORD *block);
 // into the block, 0 otherwise (defined in gamemain_xml.cpp).
 extern char XmlParseEntryBlock(void *block, void *entry, DWORD flags);
 
+// sub_17E4930 -- reset an XML file block's string buffer: free the interned
+// chunk array (and each chunk pointer in it), then restore the fresh
+// { capacity, 0, -1, 0, 0, 0, 0 } layout (defined in gamemain_xml.cpp).
+extern void XmlBufferReset(DWORD *buffer);
+
+// sub_17E4560 -- intern `src` into the given handle slot and return the slot
+// (defined in gamemain_xml.cpp).
+extern void *XmlSetCurrentName(DWORD *outHandle, const char *src);
+
+// sub_17E4FA0 -- the LHXML report builder: vscprintf-length + _vsnprintf_s into
+// the growing 0x1E2C750 scratch buffer, then dispatch to the report handler
+// (defined in gamemain_xml.cpp).
+extern int XmlReportFormat(const char *format, ...);
+
+// sub_17E5560 / sub_17E5370 / sub_17E56C0 / sub_17E6940 / sub_17DB2E0 -- the
+// CXMLParser front end behind XmlParseEntryBlock: the manager + hook setup,
+// the parser ctor, the entry parse driver, the file-block adopt and the write
+// stream's serialized-tree accessor (all defined in gamemain_xml.cpp).
+extern void     XmlParserInitManager(F3XmlParser *parser);
+extern void    *CXMLParserCtor(void *parser);
+extern void    *XmlParseEntrySource(F3XmlParser *parser, void *entry, unsigned int chunkSize);
+extern int      XmlFileBlockAdopt(DWORD *holder, DWORD *block);
+extern DWORD   *GetXmlWriteStreamBlock(F3XmlStream *obj);
+
 extern void CXMLReadStreamCtor(F3XmlStream *obj);
 
 extern char OpenXmlFile(F3XmlStream *obj, const char *fileName);
@@ -421,7 +462,26 @@ extern F3CsGuard CsGuardAcquire(F3CsGuard *g, CRITICAL_SECTION *cs, char tryIt);
 
 extern void CsGuardRelease(F3CsGuard *g);
 
+//  The LHVFS stream COM trio + the stream copy-function table live in
+//  engine/gamemain_gui.cpp next to the CBasicStream vtable, but the
+//  LHVFS::CBasicUncachedStream vftable (original 0x1BC81CC) reuses the very
+//  same sub_5B6170 / sub_5B61B0 slots, and the CMemoryFile vt[3] read indexes
+//  the same 0x1DB56C8 copy table -- both are rebuilt in
+//  engine/gamemain_filesys.cpp (BankStreamCtor / StreamReadByteFlag), so all
+//  three are exposed here.
+extern long WINAPI CBasicStreamAddRef(void *obj);
+
+extern long WINAPI CBasicStreamRelease(void *obj);
+
+extern void *(*const g_F3StreamCopyFns[9])(void *, const void *, unsigned int);
+
 extern void F3InvalidParam(void);
+
+// The +0x3D-sentinel-flag map/set iterator advance (sub_1_1467060,
+// engine/gamemain_banks.cpp); drives the 0x1DDC8CC zone map -- used by
+// AudioZoneEmitterFind (engine/gamemain_audio.cpp) and the file-subsystem
+// document-tree walkers.
+extern void FileSubsysZoneTreeIterNext(int *it);
 
 extern void DestroyBankContainer(void *obj);
 
@@ -445,6 +505,13 @@ extern void *VfsEntryLoad(void *collection, void **out, int a2, F3WString *path)
 //  engine/gamemain_filesys.cpp.
 extern void *LookupBnk(void *out, void *queryObj, void *nameBuf, int flags);
 
+//  LookupBnkKeyed (sub_1806110, engine/gamemain_filesys.cpp) -- the keyed
+//  sibling of LookupBnk: the same vt[4] open + BankFileSystemOpen chain +
+//  entry release, but the wide KEY arrives as an argument (no local key block).
+//  Returns the OUT SLOT (the callers read the handle back through it).
+extern void *LookupBnkKeyed(void *out, void *queryObj, void *nameBuf,
+                            F3WString *key, int flags);
+
 extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 
 extern DWORD *GetDword1DC27D4(void);
@@ -454,6 +521,24 @@ extern BYTE  g_unk_1DDC830[0x58];
 extern F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffer **src);
 
 extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src, unsigned int offset, unsigned int count);
+
+// ZlibCompressorInit / ZlibCompressorReset / ZlibCompressorCopy
+// (sub_1_18A4F20 / sub_1_18A4CC0 / sub_1_18A4D60 -- 0x18A4F30 / 0x18A4CD0 /
+// 0x18A4D70, defined in engine/gamemain_banks.cpp) -- the CZlibCompressor
+// trio.  Made non-static for the sub_720310 bank-text materialize
+// (BankRecordMaterialize, engine/gamemain_gui.cpp).
+extern void *ZlibCompressorInit(void *comp);
+extern int   ZlibCompressorReset(void *comp);
+extern void *ZlibCompressorCopy(void *comp, void *out, void *srcData, int srcLen,
+                                void *dstData, int dstLen);
+
+// VfsArchiveNameJoin (sub_5B20E0 - 0x5B217C, defined in engine/gamemain_vfs.cpp)
+// -- build `out` as the join of the `base` archive name and the `record` name
+// (with an empty base the record's own name is copied over with its e1 / e2
+// words).  Made non-static for RegisterAssetLanguages (sub_718250) in
+// engine/gamemain.cpp.
+extern F3WString *VfsArchiveNameJoin(F3WString *out, F3WString *base,
+                                     F3WString *record);
 
 // SharedBufferAssignWideCopy (sub_1_404C30, 0x404C40 - 0x404CBD, defined in
 // engine/gamemain_gui.cpp) -- the wide counted-buffer assign that COPIES src:
@@ -540,6 +625,14 @@ extern long VirtualFileSystemRemoveArchive(void *self, void *archive);
 extern void *FileManifestCtor(void *obj);
 extern void *RecordVectorReserve(void *owner, unsigned int count);
 extern void *FileManifestPushRecord(void *owner, F3WString *record);
+
+// FileManifestNewPushCollection (sub_1_180D770, 0x180D780 - 0x180D7A6, defined
+// in engine/gamemain_filesys.cpp) -- NewFileManifest over the caller's block
+// (the fresh CFileManifest is stored at the block's +0 and AddRef'd), then the
+// collection's +8 record block is pushed into the manifest's record vector.
+// Made non-static for RegisterAssetLanguages (sub_718250) in
+// engine/gamemain.cpp.
+extern void *FileManifestNewPushCollection(void *collection, void **outBlock);
 
 //  AudioQueueInsertLockFree (0x5BBFC0, defined in engine/gamemain_audio.cpp)
 //  -- the lock-free audio-queue insert (thiscall in the original: the queue
@@ -698,7 +791,16 @@ extern F3SharedBuffer **SubstringSharedSlot(F3SharedBuffer **blockLoc, F3SharedB
 
 extern F3SharedBuffer **AssignSharedSlotWide(F3SharedBuffer **dst, F3SharedBuffer **src);
 
-extern void XApiErrorReport(int code, int subCode);
+// XApiErrorReport (sub_18C42C0, 0x18C42C0 - 0x18C43F8, defined in
+// engine/gamemain_package.cpp) -- the XAPI / front-end error-report logger
+// (the Win32DeviceLogErrorHandler 0x18B1620 twin without its leading
+// GetLastError): builds the "ERROR"-defaulted wide message slot, clones the
+// CWin32Device +0x44 status-name map into a stack throw-away tree, logs
+// "%s (%u) #%08x" (code has a display name) or "REQUEST FAILED (%u) #%08x"
+// through FormatSharedSlotWide, then releases the slot and the wide
+// live-slot counter.  cdecl (code, hash); returns the final
+// InterlockedDecrement result.
+extern int XApiErrorReport(int code, int hash);
 
 extern int CLegacyMemoryFileReleaseFileHandle(void *obj);
 
@@ -984,9 +1086,23 @@ extern DWORD *PauseDebugThunk(DWORD *obj, int a2);
 
 extern int EntityInstanceTeardown(DWORD *obj, DWORD *local);
 
+//  sub_6E2F20 (0x6E2F20 - 0x6E2F28) -- the entity-instance release thunk
+//  (defined in gamemain_net.cpp): the +4 slot of the entity (the sub-object)
+//  plus the caller's flag arg, both a documented no-op in this build.  Needed
+//  by GuiInputManagerFlush (sub_BB15D0) in gamemain_gui.cpp, which releases
+//  the live VM entity with the force flag 1.
+extern void EntityInstanceRelease(void *obj, int a2);
+
 extern DWORD PauseDebugThunkRelease(DWORD *obj);
 
 extern DWORD PauseDebugUICtor(DWORD *obj);
+
+//  sub_D2FF40 (0xD2FF40 - 0xD3003A) -- the menu-index membership test
+//  (defined in gamemain_gui.cpp): 0 when the id is one of the 31 ids its
+//  sub_D2FCC0 list carries ({0 .. 0x1F} minus 8), else 1.  Declared here so
+//  the MenuIndexProbe in test_engine.cpp can drive it directly; MenuIndexSelect
+//  (sub_D300E0) is its in-module caller.
+extern int MenuIndexTest(int id);
 
 extern void *g_CApplicationPacketVtable[6];
 

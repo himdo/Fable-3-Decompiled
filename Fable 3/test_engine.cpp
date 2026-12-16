@@ -276,10 +276,72 @@ static void FrontendErrorProbe(void)
         ReleaseSharedSlotWide(&slot);
     }
 
+    // The > 4096-code-unit format arm: the scratch-vector grow chain
+    // (WcharVectorResize sub_1_404A80 -> WcharVectorInsertGrow sub_1_404E30 ->
+    // WcharArrayAlloc sub_405550) that replaces the direct allocation the
+    // formatter used before the family was implemented.  A 4500-code-unit
+    // format needs a 4500 + 4096 = 8596-code-unit buffer; the result must come
+    // back verbatim and the temporary must free cleanly.
+    {
+        static wchar_t longFmt[4501];
+        F3SharedBuffer *slot = 0;
+        const wchar_t *text;
+        int i;
+
+        for (i = 0; i < 4500; ++i)
+            longFmt[i] = (wchar_t)(L'a' + (i % 26));
+        longFmt[4500] = 0;
+
+        InitSharedSlotWide(&slot);
+        FormatSharedSlotWide(&slot, longFmt);
+        text = GetSharedSlotWide(&slot);
+        printf("FEERR long len=%u first=%c last=%c\n",
+               (unsigned int)wcslen(text), text[0], text[wcslen(text) - 1]);
+        ReleaseSharedSlotWide(&slot);
+    }
+
     // the level-0 handler itself (GetLastError + the whole chain above)
     SetLastError(0x00000006u);                    // ERROR_INVALID_HANDLE
     printf("FEERR FrontendLogError = %d\n", FrontendLogError(0x1234ABCD));
+
+    // XApiErrorReport (sub_18C42C0 -- the Win32DeviceLogErrorHandler twin
+    // without its leading GetLastError, so the code comes from the caller):
+    // the mapped-code arm ("%s (%u) #%08x", the long heap-buffer status name)
+    // and the unmapped arm ("REQUEST FAILED (%u) #%08x").  Each call sets its
+    // own L"ERROR" slot through SetSlotWide and releases it again, so the
+    // trailing g_WideSlotCount decrement must come back to the balanced value
+    // and the returned decrement result is that counter's post-decrement value.
+    {
+        DWORD before = g_WideSlotCount;
+        int   rMapped    = XApiErrorReport(0xA0000001u, 0x1234ABCDu);
+        DWORD midCount   = g_WideSlotCount;
+        int   rUnmapped  = XApiErrorReport(0x00130007u, 0x1234ABCDu);
+        printf("FEERR XApiErrorReport ret=%d,%d wideSlots=%u->%u->%u\n",
+               rMapped, rUnmapped, (unsigned int)before,
+               (unsigned int)midCount, (unsigned int)g_WideSlotCount);
+    }
     printf("FEERR probe done\n");
+}
+
+
+// ---- MenuIndexTest probe ----
+// GameThread never reaches the GuiInputManagerUpdate menu-index switch with a
+// populated object, so this is the only coverage for MenuIndexTest (sub_D2FF40)
+// and the grow-only int list its MenuIndexListFill (sub_D2FCC0) seeds: 31 ids
+// ({0 .. 0x1F} minus 8) pushed through the sub_1_D31340 push_back, which
+// rebuilds the buffer at 1.5x (capacity 1, 2, 3, 4, 6, 9, 13, 19, 28, 42 for
+// the 31 ids), then scans it and frees both the buffer and the 4-byte proxy
+// block.  Every id in the list must read back 0 and every id outside it (8,
+// 0x20, 0x21, -1) must read back 1.
+static void MenuIndexProbe(void)
+{
+    static const int kIds[8] = { 0, 7, 8, 9, 31, 32, 33, -1 };
+    int i;
+
+    for (i = 0; i < 8; ++i)
+        printf("MENUIDX id=%d -> %d\n", kIds[i], MenuIndexTest(kIds[i]));
+
+    printf("MENUIDX probe done\n");
 }
 
 
@@ -308,6 +370,7 @@ int main(void)
     AddArchiveProbe();
     NameIndexProbe();
     FrontendErrorProbe();
+    MenuIndexProbe();
     printf("GAME_THREAD_OK\n");
     if (hMap) CloseHandle(hMap);
     return 0;

@@ -43,7 +43,17 @@
 #include <d3d9.h>
 
 
-static F3XmlReportHandler g_dword_1D94CA0 = 0;   // 0x1D94CA0: the report handler
+// sub_17E4E80 (0x17E4E80 - 0x17E4E97): the default LHXML report handler --
+// fprintf(stderr, message).  This is what 0x1D94CA0 holds in the original's
+// .data section, so the module reports to stderr until SetXmlReportHandler
+// swaps it out.
+extern int XmlReportStderr(char *message)
+{
+    return fprintf(stderr, message);
+}
+
+
+static F3XmlReportHandler g_dword_1D94CA0 = (F3XmlReportHandler)XmlReportStderr;   // 0x1D94CA0: the report handler
 
 
 // sub_17E4F80 (0x17E4F80 - 0x17E4F86): the current report handler
@@ -66,6 +76,64 @@ extern int XmlReportNoop(char *message)
 {
     (void)message;
     return 0;
+}
+
+
+// 0x1E2C750 / 0x1E2C754 / 0x1E2C758: the report builder's scratch buffer --
+// the buffer pointer, its capacity, and the one-shot atexit-registration flag.
+static char       *g_xmlReportBuffer   = 0;   // 0x1E2C750
+static unsigned int g_xmlReportCapacity = 0;  // 0x1E2C754
+static unsigned int g_xmlReportInitFlag = 0;  // 0x1E2C758
+
+
+// The CRT helper the report builder measures with: 0x1524977 is the CRT's
+// vscprintf wrapper (IDA calls it `_vprintf_0` -- it measures the formatted text
+// instead of writing it to stdout).  The original then formats through
+// `_vsprintf_s` (0x151BAF2 -> __vsprintf_s_l with a null locale); that symbol is
+// not in this build's CRT import set, so the same job is done with
+// `_vsnprintf_s(..., _TRUNCATE, ...)` (the buffer is allocated to exactly the
+// measured size, so the two agree on every message).
+
+
+// sub_1AD3880 (0x1AD3880 - 0x1AD388D): the atexit handler the report builder
+// registers -- release the 0x1E2C750 scratch buffer at process exit.
+static void XmlReportTeardown(void)
+{
+    LHFree((void *)g_xmlReportBuffer);
+}
+
+
+//  XmlReportFormat  (0x17E4FA0 - 0x17E5031)  -- the LHXML report builder.
+//  Measures the formatted text with _vscprintf, grows the 0x1E2C750 scratch
+//  buffer to fit (LHFree + LHAlloc, tracked by 0x1E2C754), formats into it with
+//  _vsnprintf_s, and hands the buffer to the report handler installed by
+//  SetXmlReportHandler (0x1D94CA0).  The first call also registers the
+//  one-shot XmlReportTeardown with atexit.
+//  [NOT byte-identical] placement-dependent (the relative calls to _vscprintf /
+//  _vsnprintf_s / LHFree / LHAlloc / atexit) + refs the high-VA globals.
+extern int XmlReportFormat(const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    unsigned int size = (unsigned int)_vscprintf(format, args) + 1u;
+
+    if ((g_xmlReportInitFlag & 1u) == 0)
+    {
+        g_xmlReportInitFlag |= 1u;
+        g_xmlReportBuffer   = 0;
+        g_xmlReportCapacity = 0;
+        atexit(XmlReportTeardown);
+    }
+    if (size > g_xmlReportCapacity)
+    {
+        LHFree((void *)g_xmlReportBuffer);
+        g_xmlReportBuffer   = (char *)LHAlloc(size);
+        g_xmlReportCapacity = size;
+    }
+
+    _vsnprintf_s(g_xmlReportBuffer, size, _TRUNCATE, format, args);
+    va_end(args);
+    return GetXmlReportHandler()(g_xmlReportBuffer);
 }
 
 
@@ -100,7 +168,8 @@ static int XmlDecrementPoolCounter(int node, DWORD *buffer)
 // out of the 4096-byte pool chunks (not individually heap-allocated), so
 // freeing them would be an invalid free (LHFree of a pool pointer).  The
 // nodes die with the pool chunks, which are freed by the buffer finalizer
-// (sub_17E4930, itself a documented no-op in this build).
+// (XmlBufferReset, sub_17E4930 -- its chunk array is always empty in this
+// build, so the finalizer itself is a no-op here).
 static void XmlChildChainFree(DWORD *chainSlot);
 
 
@@ -311,9 +380,29 @@ extern DWORD *InitXmlFileBlock(DWORD *block)
 }
 
 
+// sub_17E4930 (0x17E4930 - 0x17E497B): reset a file block's string buffer --
+// free every chunk pointer in the chunk array (buf[4] / buf[6]), free the
+// array itself, then restore the fresh { capacity, 0, -1, 0, 0, 0, 0 } layout
+// (the shape InitXmlFileBlock installs).
+// [NOT byte-identical] placement-dependent (the relative XmlHeapFree calls).
+extern void XmlBufferReset(DWORD *buffer)
+{
+    unsigned int chunks = buffer[6];
+    for (unsigned int i = 0; i < chunks; ++i)
+        XmlHeapFree((void *)((DWORD *)buffer[4])[i]);
+    XmlHeapFree((void *)buffer[4]);
+    buffer[4] = 0;
+    buffer[5] = 0;
+    buffer[6] = 0;
+    buffer[1] = 0;
+    buffer[3] = 0;
+    buffer[2] = 0xFFFFFFFFu;
+}
+
+
 // sub_17E68F0 (0x17E68F0 - 0x17E6939): close the 8-byte file block
-// [NOT byte-identical] placement-dependent (relative calls to XmlBlockTeardown
-// and XmlHeapFree).
+// [NOT byte-identical] placement-dependent (relative calls to XmlBlockTeardown,
+// XmlBufferReset and XmlHeapFree).
 extern void CloseXmlFileBlock(DWORD *block)
 {
     // sub_17E70D0(*block, block[1]): tear down the tree in the block (a node
@@ -322,8 +411,10 @@ extern void CloseXmlFileBlock(DWORD *block)
     DWORD *buf = (DWORD *)block[1];
     if (buf != 0)
     {
-        // sub_17E4930(buf): the buffer finalization (a no-op here)
-        XmlHeapFree((void *)buf[4]);    // the inner payload (0 here)
+        // sub_17E4930(buf): reset the buffer (free the chunk array -- empty in
+        // this build, so the loop never runs -- and restore the fresh layout).
+        XmlBufferReset(buf);
+        XmlHeapFree((void *)buf[4]);    // the inner payload (already 0)
         buf[4] = 0;
         buf[5] = 0;
         buf[6] = 0;
@@ -332,35 +423,434 @@ extern void CloseXmlFileBlock(DWORD *block)
 }
 
 
+// =============================================================
+//  The LHXML CXMLParser / CXMLDocumentParser front end: the 28-byte
+//  element-record vector teardown, the parser vftables, the string manager and
+//  its hooks, the entry parse driver, and the file-block adopt that splices the
+//  serialized tree into the caller's block.
+// =============================================================
+
+
+//  VecFree28A  (sub_17E0340) -- per-TU file-local copy (gamemain_filesys.cpp
+//  owns the primary copy): free each record's F3AString heap buffer (cap >= 16)
+//  and reset the SSO layout over [begin, end).  Needed here by the parser's
+//  28-byte element-record vector block (VecBlockFree28A).
+static void VecFree28A(void *begin, void *end)
+{
+    char *r = (char *)begin;
+    while (r != (char *)end)
+    {
+        F3AString *rec = (F3AString *)r;
+        if (rec->cap >= 16)
+            LHFree((void *)rec->u.ptr);
+        rec->cap = 15;
+        rec->len = 0;
+        rec->u.buf[0] = 0;
+        r += 28;
+    }
+}
+
+
+//  VecBlockFree28A  (sub_17E1260 - 0x17E12AD) -- per-TU file-local copy: the
+//  28-byte record vector block teardown -- VecFree28A the [data, end) record
+//  range, free the record buffer, zero the +0x0C / +0x10 / +0x14 data / end /
+//  capacity-end slots and free the self-ref cell (+0x00).  thiscall in the
+//  original (the vector block in ECX); declared object-first.  [NOT
+//  byte-identical] placement-dependent (the VecFree28A / LHFree calls).
+static void VecBlockFree28A(DWORD *vec)
+{
+    if (vec[3] != 0)
+    {
+        VecFree28A((void *)vec[3], (void *)vec[4]);
+        LHFree((void *)vec[3]);
+    }
+    void *cell = (void *)vec[0];
+    vec[3] = 0;
+    vec[4] = 0;
+    vec[5] = 0;
+    LHFree(cell);
+}
+
+
+// 0x1BC5B80: LHXML::CXMLParser's vftable.  Its three slots are the bare-`ret`
+// nullsubs sub_17E5880 / sub_17E5890 / sub_17E58A0; they are never dispatched
+// in this build (the parser's vftable is replaced by the CXMLDocumentParser one
+// before any parse), so the array is a placeholder.
+static void *g_CXMLParserVtable[3] = { 0, 0, 0 };
+
+// 0x1BC5C54: LHXML::CXMLDocumentParser's vftable (sub_17E64A0 / sub_17E6500 /
+// sub_17E6510).  Same reasoning: a placeholder.
+static void *g_CXMLDocumentParserVtable[3] = { 0, 0, 0 };
+
+// 0x1D94C94: the LHXML memory-manager vftable handed to the string-manager
+// ctor by XmlParserInitManager: { LHAlloc (0x1A035C0), sub_1A03580, LHFree
+// (0x1A032C0), sub_17E4E80 (the stderr report handler) }.  Slots 1 / 3 are not
+// implemented here, so they stay 0.
+static void *g_LHXMLManagerVtable[4] = { (void *)LHAlloc, 0, (void *)LHFree, 0 };
+
+
+// sub_17E4560 (0x17E4560 - 0x17E4573): intern `src` into the given handle slot
+// and return the slot.  A thiscall + `retn 4` in the original (the handle in
+// ECX, the string on the stack).  [NOT byte-identical] placement-dependent
+// (the relative call to InternXmlString).
+extern void *XmlSetCurrentName(DWORD *outHandle, const char *src)
+{
+    InternXmlString(outHandle, src);
+    return outHandle;
+}
+
+
+// sub_17E4EB0 / sub_17E4EC0 (0x17E4EC0 - 0x17E4EC9 / 0x17E4ED0 - 0x17E4ED9):
+// the manager's two +0x10 flag setters -- the parser's cdata / quote-mode byte
+// (CXMLParserCtor clears it, and the pair is installed by XmlParserInitManager).
+static void *XmlManagerSetFlagTrue(void *obj)
+{
+    ((BYTE *)obj)[16] = 1;
+    return obj;
+}
+
+static void *XmlManagerSetFlagFalse(void *obj)
+{
+    ((BYTE *)obj)[16] = 0;
+    return obj;
+}
+
+
+// sub_17E52F0 (0x17E52F0 - 0x17E5366) -- the manager's element-insert hook.
+// [remaining stub] the original resolves the pending element name, skips the
+// all-whitespace text (sub_17E4F30) and emplaces the text record into the
+// 28-byte vector through sub_17DD900 / sub_150ACF0.  The LHXML core (the
+// vector's emplace path) is out of scope here, and nothing calls the hook while
+// the chunk tokenizer is a stub.
+static int XmlManagerInsertElement(int manager, int arg2, int arg3)
+{
+    (void)manager; (void)arg2; (void)arg3;
+    return 0;
+}
+
+
+// sub_17E53E0 (0x17E53E0 - 0x17E54D0) -- the manager's element-pop hook.
+// [remaining stub] the original pops the last 28-byte record, hands its text to
+// the manager's vt[2] (+0x08) callback, shrinks the vector through VecFree28A,
+// and re-interns the enclosing element's name (or dispatches vt[1]).
+static int XmlManagerPopElement(int manager)
+{
+    (void)manager;
+    return 0;
+}
+
+
+// sub_17E54D0 (0x17E54D0 - 0x17E5552) -- the manager's element-push hook.
+// [remaining stub] the original pushes a fresh empty 28-byte record onto the
+// +0x70 vector (F3AStringAssign + VecPush28A) and, when the pending element
+// name resolves empty, dispatches the manager's vt[0].
+static int XmlManagerPushElement(int manager, int arg2, int arg3)
+{
+    (void)manager; (void)arg2; (void)arg3;
+    return 0;
+}
+
+
+// sub_17F32A0 (0x17F32B0 - 0x17F32CC): publish the parser as the manager's
+// owner.  The manager's +0x00 / +0x04 pair is { owner, owner-list }; the second
+// word is only seeded when it still aliases the first (i.e. on first use).
+static void *XmlManagerSetOwner(void *manager, void *owner)
+{
+    DWORD *pair = (DWORD *)manager;
+    if (pair[1] == pair[0])
+    {
+        pair[0] = (DWORD)owner;
+        pair[1] = (DWORD)owner;
+    }
+    else
+    {
+        pair[0] = (DWORD)owner;
+    }
+    return manager;
+}
+
+
+// sub_17F32F0 (0x17F3300 - 0x17F3313): install the manager's element pop /
+// push hooks at +0x34 / +0x38.
+static void *XmlManagerSetElementHooks(void *manager, void *popElement, void *pushElement)
+{
+    ((DWORD *)manager)[13] = (DWORD)popElement;   // +0x34
+    ((DWORD *)manager)[14] = (DWORD)pushElement;  // +0x38
+    return manager;
+}
+
+
+// sub_17F3330 (0x17F3340 - 0x17F334C): install the manager's element-insert
+// hook at +0x3C (the original returns the hook, not the manager).
+static void *XmlManagerSetInsertHook(void *manager, void *insertElement)
+{
+    ((DWORD *)manager)[15] = (DWORD)insertElement;   // +0x3C
+    return insertElement;
+}
+
+
+// sub_17F3360 (0x17F3370 - 0x17F3383): install the manager's two flag setters
+// at +0x48 (clear) / +0x4C (set).
+static void *XmlManagerSetFlagHooks(void *manager, void *clearFlag, void *setFlag)
+{
+    ((DWORD *)manager)[18] = (DWORD)clearFlag;   // +0x48
+    ((DWORD *)manager)[19] = (DWORD)setFlag;     // +0x4C
+    return manager;
+}
+
+
+// sub_17FCFA0 (0x17FCFA0 - 0x17FCFE6) -- create the LHXML string manager.
+// [remaining stub] sub_17FCAC0 (0x17FCAC0 - 0x17FCCD1, 529 B) is the 496-byte
+// manager ctor: it installs the { alloc, realloc, free } triple (the plain
+// malloc / realloc / free triple, since no allocator is passed here) and builds
+// the interned-string hash table, and sub_17F7140 (580 B) fills in the tables.
+// Both are the LHXML core and out of scope here, so the block is allocated and
+// zeroed instead: the manager exists (the hook slots XmlParserInitManager
+// writes are writable), its +0xEC "ready" byte stays 0 so the original's
+// sub_17F7140 re-init / re-destroy path is skipped exactly as it is for a
+// manager whose table build failed, and XmlParseManagerDestroy releases it.
+static void *XmlParseManagerCreate(void *alloc, void *typeName, void *parent)
+{
+    (void)alloc; (void)typeName; (void)parent;
+    char *manager = (char *)XmlHeapAlloc(0x1F0);
+    if (manager != 0)
+        memset(manager, 0, 0x1F0);
+    return manager;
+}
+
+
+// sub_17F5EA0 (0x17F5EA0 - 0x17F6008) -- destroy the manager.
+// [remaining stub] the original drains the pending-node / pending-record free
+// lists through the manager's allocator hook (+0x14), runs the sub_17F3200 /
+// sub_17F43E0 pool teardowns, and releases the manager's own buffers; here the
+// block created by XmlParseManagerCreate is simply released.
+static void XmlParseManagerDestroy(void *manager)
+{
+    if (manager != 0)
+        XmlHeapFree(manager);
+}
+
+
+// sub_17E5560 (0x17E5560 - 0x17E55B4) -- create the parser's string manager and
+// register its five hooks.  thiscall in the original (the parser in ECX);
+// [NOT byte-identical] placement-dependent (the relative calls to
+// XmlParseManagerCreate / the hook installers).
+extern void XmlParserInitManager(F3XmlParser *parser)
+{
+    void *manager = XmlParseManagerCreate(0, (void *)g_LHXMLManagerVtable, 0);
+    parser->manager = manager;
+    XmlManagerSetOwner(manager, parser);
+    XmlManagerSetElementHooks(manager, (void *)XmlManagerPopElement, (void *)XmlManagerPushElement);
+    XmlManagerSetInsertHook(manager, (void *)XmlManagerInsertElement);
+    XmlManagerSetFlagHooks(manager, (void *)XmlManagerSetFlagFalse, (void *)XmlManagerSetFlagTrue);
+}
+
+
+// sub_17E51C0 (0x17E51C0 - 0x17E52E1) -- feed one read chunk to the parser.
+// [remaining stub] sub_17F6050 (the LHXML core tokenizer) does the parsing and
+// the sub_17F3750 / sub_17F38D0 / sub_17F3760 line-position helpers back the
+// error context the original prints (the source line plus a "^" marker under the
+// offending column) when the chunk fails.  Nothing is parsed and no context is
+// reported here.
+static unsigned int XmlParseChunk(F3XmlParser *parser, char *data, unsigned int len, char final)
+{
+    (void)parser; (void)data; (void)len; (void)final;
+    return 0;
+}
+
+
+//  XmlParseEntrySource  (0x17E56C0 - 0x17E57B7)  -- read a VFS entry into the
+//  parser and feed it chunk by chunk.  thiscall + `retn 8`: the parser in ECX,
+//  the entry + the chunk size (the stream's flags, 0x8000) on the stack.
+//  A NULL entry reports "NULL file pointer. Aborting." and bumps the parser's
+//  +0x14 error counter; otherwise the entry's vtable[7] (+0x1C) size is queried
+//  and, when non-zero, the entry is read through vtable[3] (+0x0C) in
+//  chunkSize-sized pieces -- each piece handed to XmlParseChunk with the
+//  "last chunk" flag -- until the size is exhausted or a read fails (the
+//  failure path reports "Failed to read from file. Aborting." and bumps the
+//  counter).  Both the success and the empty-entry paths destroy the string
+//  manager and free the chunk buffer.
+//  [NOT byte-identical] placement-dependent (relative calls to XmlReportFormat /
+//  XmlSetCurrentName / XmlParserInitManager / XmlHeapAlloc / XmlParseChunk /
+//  XmlParseManagerDestroy / XmlHeapFree).
+extern void *XmlParseEntrySource(F3XmlParser *parser, void *entry, unsigned int chunkSize)
+{
+    if (entry == 0)
+    {
+        XmlReportFormat("NULL file pointer. Aborting.\n");   // 0x1BC5BDC
+        parser->errors++;
+        return parser;
+    }
+
+    XmlSetCurrentName(&parser->name, "Unknown");             // sub_17E4560, 0x1BDFDA4
+    XmlParserInitManager(parser);                            // sub_17E5560
+
+    char *buffer = (char *)XmlHeapAlloc(chunkSize);
+    // the entry's total size (vtable slot 7, +0x1C)
+    unsigned int remaining = ((unsigned int (*)(void *))F3_VT(entry)[7])(entry);
+    unsigned int offset = 0;
+    char failed = 0;
+
+    // Only a failed read leaves the loop early (the original's `jnz` to the
+    // "Failed to read" report); exhausting the size falls out to the success
+    // path below, exactly as the original's `test edi,edi / jnz` does.
+    while (remaining != 0)
+    {
+        unsigned int chunk = (remaining < chunkSize) ? remaining : chunkSize;
+        // read `chunk` bytes at `offset` into the { buffer, 0 } out pair
+        // (the entry's vtable slot 3, +0x0C)
+        DWORD out[2];
+        out[0] = (DWORD)buffer;
+        out[1] = 0;
+        if (((int (*)(void *, DWORD *, unsigned int, unsigned int, unsigned int, unsigned int))
+                F3_VT(entry)[3])(entry, out, offset, 0, chunk, 0) != 0)
+        {
+            failed = 1;
+            break;
+        }
+        offset += chunk;
+        remaining -= chunk;
+        XmlParseChunk(parser, buffer, chunk, remaining == 0 ? 1 : 0);
+    }
+
+    if (failed)
+    {
+        XmlReportFormat("Failed to read from file. Aborting.\n");   // 0x1BC5B8C
+        parser->errors++;
+        return parser;
+    }
+
+    XmlParseManagerDestroy(parser->manager);                 // sub_17F5EA0
+    XmlHeapFree(buffer);
+    return parser;
+}
+
+
+// sub_17DB2E0 (0x17DB2E0 - 0x17DB2E4): the CXMLWriteStream's serialized-tree
+// file block -- `[ecx+0x08]`, the stream's fileBuf slot.  NULL until the
+// serializer has produced a tree (XmlSerializeTree populates it).
+extern DWORD *GetXmlWriteStreamBlock(F3XmlStream *obj)
+{
+    return obj->fileBuf;
+}
+
+
+// sub_17E6940 (0x17E6940 - 0x17E699A): adopt the serialized tree held by
+// `holder` (the write stream's file block) into the caller's freshly allocated
+// 8-byte `block`.  thiscall + `retn 4`: the holder in ECX, the target block on
+// the stack.  Tears the target's previous tree + buffer down (XmlBlockTeardown
+// then XmlBufferReset + the two frees), moves the holder's node into block[0]
+// and its buffer into block[1], and clears the holder so the write stream's dtor
+// does not free what the target now owns.
+// [NOT byte-identical] placement-dependent (the relative calls to
+// XmlBlockTeardown / XmlBufferReset / XmlHeapFree).  The original returns the
+// last free's eax; XmlHeapFree is void here, so the teardown result is returned.
+extern int XmlFileBlockAdopt(DWORD *holder, DWORD *block)
+{
+    int result = XmlBlockTeardown((DWORD *)block[0], (DWORD *)block[1]);
+
+    block[0]  = holder[0];
+    holder[0] = 0;
+
+    DWORD *buf = (DWORD *)block[1];
+    if (buf != 0)
+    {
+        XmlBufferReset(buf);
+        XmlHeapFree((void *)buf[4]);
+        buf[4] = 0;
+        buf[5] = 0;
+        buf[6] = 0;
+        XmlHeapFree((void *)buf);
+    }
+
+    block[1]  = holder[1];
+    holder[1] = 0;
+    return result;
+}
+
+
 //  XmlParseEntryBlock  (0x17E69D0 - 0x17E6A42)  -- parse an XML *entry* (the
 //  VFS file-entry object ReopenXmlFileBlock hands over) into a freshly
 //  allocated 8-byte file block through the LHXML CXMLDocumentParser.
 //  thiscall + `retn 8`: the 8-byte file block in ECX, the entry + the stream
 //  flags (obj->flags, 0x8000 for the CXMLReadStream ctors) on the stack.
-//  The original builds three stack locals -- the 28-byte LHXML::CXMLDocumentParser
-//  (CXMLParserCtor sub_17E5370 installs the 0x1BC5B80 LHXML::CXMLParser vftable
-//  and interns the "Source" name slots, then the vftable is overridden with
-//  0x1BC5C54 = LHXML::CXMLDocumentParser's), a 24-byte vector block, and a
-//  24-byte CXMLWriteStream (sub_17DB800) -- runs the parse driver
-//  (sub_17E56C0(parser, entry, flags), which NULL-checks the entry with
-//  "NULL file pointer. Aborting."), and then, when the parser recorded no
-//  error (parser+0x14 == 0, otherwise the driver's own eax decides) and a
-//  serialized tree exists (sub_17DB2E0 = `[ecx+8]`, the write stream's file
-//  block), splices that tree into the target block with sub_17E6940
-//  (XmlFileBlockAdopt: tear the target's old tree/buffer down with sub_17E70C0,
-//  move the holder's node into block[0] and its buffer into block[1], clear the
-//  holder) and returns 1.  The write stream and the vector block are torn down
-//  on the way out (CXMLWriteStreamDtor sub_17DB830 / VecBlockFree28A).
-//  [remaining stub] the LHXML parse engine itself (sub_17E5370 / sub_17E56C0)
-//  is out of scope, so no tree is ever produced: like OpenXmlFile, the parse is
-//  reported to have succeeded whenever the block was allocated, and the stream's
-//  section search consequently finds nothing (see SearchXmlSection).
+//  Builds the two stack locals -- the 52-byte F3XmlParser (CXMLParserCtor
+//  sub_17E5370 installs the 0x1BC5B80 LHXML::CXMLParser vftable and interns the
+//  two empty-string name slots, then the vftable is overridden with 0x1BC5C54 =
+//  LHXML::CXMLDocumentParser's) and the 24-byte CXMLWriteStream (sub_17DB800)
+//  -- runs the parse driver XmlParseEntrySource (sub_17E56C0), and then, when
+//  the parser recorded no error (parser->errors == 0) and a serialized tree
+//  exists (GetXmlWriteStreamBlock, `[ecx+8]`), splices that tree into the target
+//  block with XmlFileBlockAdopt (sub_17E6940) and returns 1; otherwise 0.  The
+//  write stream and the parser's record vector block are torn down on the way
+//  out (CXMLWriteStreamDtor sub_17DB830 / VecBlockFree28A sub_17E1260).
+//  [remaining stub] the LHXML parse engine itself -- the string manager's table
+//  build (sub_17FCAC0 / sub_17F7140), the chunk tokenizer (sub_17F6050 behind
+//  XmlParseChunk) and the manager teardown (sub_17F5EA0) -- produces no tree,
+//  so GetXmlWriteStreamBlock stays NULL and this reports no tree (0) for every
+//  entry, exactly like OpenXmlFile's stubbed parse: the stream's section search
+//  consequently finds nothing (see SearchXmlSection).
 extern char XmlParseEntryBlock(void *block, void *entry, DWORD flags)
 {
-    (void)entry;
-    (void)flags;
-    return (block != 0) ? 1 : 0;
+    F3XmlParser parser;      // the 52-byte CXMLDocumentParser (+ its record vector)
+    F3XmlStream stream;      // the 24-byte CXMLWriteStream
+    char result;
+
+    CXMLParserCtor(&parser);                                    // sub_17E5370
+    parser.vftable = (void *)g_CXMLDocumentParserVtable;        // 0x1BC5C54
+
+    CXMLWriteStreamCtor(&stream);                               // sub_17DB800
+    XmlParseEntrySource(&parser, entry, flags);                 // sub_17E56C0
+
+    if (parser.errors != 0 || GetXmlWriteStreamBlock(&stream) == 0)
+        result = 0;
+    else
+    {
+        XmlFileBlockAdopt((DWORD *)stream.fileBuf, (DWORD *)block);   // sub_17E6940
+        result = 1;
+    }
+
+    CXMLWriteStreamDtor(&stream);                               // sub_17DB830
+    VecBlockFree28A(parser.records);                            // sub_17E1260
+    return result;
 }
+
+
+// sub_17E5370 (0x17E5370 - 0x17E53D7): the LHXML::CXMLParser ctor (thiscall).
+// Installs the 0x1BC5B80 vftable, interns the empty string (byte_1BCE523) into
+// both name handles, clears the +0x10 cdata flag / +0x14 error counter / +0x18
+// spare word, and allocates the 4-byte self-ref cell that heads the +0x1C
+// record vector (the cell points back at +0x1C); both the allocation-failed and
+// the success path zero the vector's data / end / capacity-end words.
+// [NOT byte-identical] placement-dependent (relative calls to InternXmlString /
+// LHAlloc) + the 0x1BC5B80 vftable ref.
+extern void *CXMLParserCtor(void *parserObj)
+{
+    F3XmlParser *parser = (F3XmlParser *)parserObj;
+
+    parser->vftable = (void *)g_CXMLParserVtable;               // 0x1BC5B80
+    InternXmlString(&parser->name,  "");                        // byte_1BCE523
+    InternXmlString(&parser->name2, "");                        // byte_1BCE523
+    parser->flag   = 0;
+    parser->errors = 0;
+    parser->spare  = 0;
+
+    DWORD *cell = (DWORD *)LHAlloc(4);
+    if (cell != 0)
+    {
+        *cell = (DWORD)&parser->records[0];
+        parser->records[0] = (DWORD)cell;
+    }
+    else
+    {
+        parser->records[0] = 0;
+    }
+    parser->records[3] = 0;
+    parser->records[4] = 0;
+    parser->records[5] = 0;
+    return parser;
+}
+
 
 
 // sub_17DAA00 + sub_17DC290 (0x17DC290 - 0x17DC2B0): the CXMLReadStream ctor

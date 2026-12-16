@@ -190,28 +190,395 @@ static void *AudioEngineFaderCtor(void *obj)
 }
 
 
-//  AudioFaderVectorGroupSet  (0x146DA70 - 0x146DA93)  -- __stdcall: the +0x300/+0x310/+0x320
-//  vector-group setter (a1/a2/a3/a4).  The body (sub_1495860 + sub_1495700) is
-//  an unimplemented deep chain in this build -- [remaining stub].
-static int AudioFaderVectorGroupSet(int a1, int a2, int a3, float a4)
+//  kCSetListenerSpaceVftable  (0x01B711C0)  -- ??_7CSetListenerSpace@?1??
+//  SetListenerSpatialData@NComms@NMixer@NLHAudio@@YAXABVVec3@LHMath@@00M@Z@6B@
+//  (the NLHAudio::NMixer::NComms::SetListenerSpatialData(Vec3 const&, Vec3 const&,
+//  Vec3 const&, float) local command class's vftable).
+static const DWORD kCSetListenerSpaceVftable = 0x01B711C0;
+
+
+//  SetListenerSpaceCmd  (0x148DB20 - 0x148DBC4)  -- the CSetListenerSpace command-object
+//  wrapper (cdecl, 4 args: three LHMath::Vec3 const& + a float).  Stages a slot from the
+//  audio-comms command-wrapper allocation cache (g_unk_1DDCCE8, 0x1DDCCE8,
+//  VfsAllocCacheAlloc wait = 1); when one is staged, installs the CSetListenerSpace vftable
+//  (kCSetListenerSpaceVftable, 0x01B711C0) and fills the 44-byte command payload -- the
+//  three vectors' x/y/z components at +0x04/+0x08/+0x0C, +0x10/+0x14/+0x18 and
+//  +0x1C/+0x20/+0x24 (each read with movss from the low word of the 16-byte Vec3), then the
+//  float at +0x28 -- and finally commits the stage (VfsAllocCacheFinalize, unconditional as
+//  in the original).  The original's `jz` skips only the vftable store, so its payload
+//  stores would fault on the 0-staged path; guarded here (same null-guard convention as
+//  SetProcessedCommitNumber / CommitCommand).  [NOT byte-identical] placement-dependent
+//  (relative E8 calls to VfsAllocCacheAlloc / VfsAllocCacheFinalize + the __security_cookie
+//  frame) and refs the high-VA global g_unk_1DDCCE8.
+static void SetListenerSpaceCmd(const float *a1, const float *a2, const float *a3, float a4)
 {
-    (void)a1; (void)a2; (void)a3; (void)a4;
+    DWORD *v1 = (DWORD *)VfsAllocCacheAlloc(g_unk_1DDCCE8, 1);
+    if (v1 != 0) {
+        v1[0] = kCSetListenerSpaceVftable;
+        float *p = (float *)v1;
+        p[1] = a1[0]; p[2] = a1[1]; p[3] = a1[2];
+        p[4] = a2[0]; p[5] = a2[1]; p[6] = a2[2];
+        p[7] = a3[0]; p[8] = a3[1]; p[9] = a3[2];
+        p[10] = a4;
+    }
+    VfsAllocCacheFinalize(g_unk_1DDCCE8);
+}
+
+
+//  kCSetListenerEnvironmentalZoneVftable  (0x01B713F0)  -- ??_7CSetListenerEnvironmentalZone@?1??
+//  SetListenerEnvironmentalZone@NComms@NMixer@NLHAudio@@YAXI@Z@6B@
+//  (the NLHAudio::NMixer::NComms::SetListenerEnvironmentalZone(unsigned) local
+//  command class's vftable).
+static const DWORD kCSetListenerEnvironmentalZoneVftable = 0x01B713F0;
+
+
+//  SetListenerEnvironmentalZoneCmd  (sub_1_148E3D0, 0x148E3E0 - 0x148E407)  --
+//  the CSetListenerEnvironmentalZone command-object wrapper (cdecl, 1 arg: the
+//  zone / emitter handle).  Stages a slot from the audio-comms command-wrapper
+//  allocation cache (g_unk_1DDCCE8, 0x1DDCCE8, VfsAllocCacheAlloc wait = 1);
+//  when one is staged, installs the CSetListenerEnvironmentalZone vftable
+//  (kCSetListenerEnvironmentalZoneVftable, 0x01B713F0) and the handle payload
+//  at +4, then commits the stage (VfsAllocCacheFinalize, unconditional as in
+//  the original).  The original's `jz` skips only the vftable store, so its
+//  payload store would fault on the 0-staged path; guarded here (same
+//  null-guard convention as SetListenerSpaceCmd).  Reached from
+//  AudioFaderAudioTeardown through the dead AudioCommsRwLockGet (0x1495860) +
+//  sub_1_1495840 (0x1495850) thunk frame (the AudioFaderVectorGroupSet
+//  precedent -- both dead, not reproduced).  [NOT byte-identical]
+//  placement-dependent (relative E8 calls to VfsAllocCacheAlloc /
+//  VfsAllocCacheFinalize + the __security_cookie frame) and refs the high-VA
+//  global g_unk_1DDCCE8.
+static void SetListenerEnvironmentalZoneCmd(int zoneHandle)
+{
+    DWORD *v1 = (DWORD *)VfsAllocCacheAlloc(g_unk_1DDCCE8, 1);
+    if (v1 != 0) {
+        v1[0] = kCSetListenerEnvironmentalZoneVftable;
+        v1[1] = (DWORD)zoneHandle;
+    }
+    VfsAllocCacheFinalize(g_unk_1DDCCE8);
+}
+
+
+//  SetListenerEnvironmentalZone  (sub_146DB10, 0x146DB10 - 0x146DB24)  --
+//  __stdcall (retn 4, 1 arg: the zone / emitter handle): the
+//  NLHAudio::NMixer::NComms::SetListenerEnvironmentalZone(unsigned) command
+//  stager -- forwards the handle to SetListenerEnvironmentalZoneCmd.
+//  The original's dead wrapper chain is not reproduced: the AudioCommsRwLockGet
+//  getter (0x1495860: `mov eax, [g_dword_1DDCD34]` -- the RWLock/commit-counter
+//  global) is called into ECX and the SetListenerEnvironmentalZoneThunk
+//  (sub_1_1495840, 0x1495850, __stdcall retn 4) immediately re-pushes the
+//  argument and forwards it to SetListenerEnvironmentalZoneCmd (cdecl), so the
+//  getter result and the thunk frame are both dead (the AudioFaderVectorGroupSet
+//  precedent).  The result is unused -- the sole caller
+//  AudioFaderAudioTeardown's result is discarded by AudioEngineFaderDtor.
+//  [NOT byte-identical] placement-dependent (relative E8 calls to the
+//  getter/thunk chain + the high-VA global g_dword_1DDCD34).
+static int SetListenerEnvironmentalZone(int zoneHandle)
+{
+    (void)g_dword_1DDCD34;   // AudioCommsRwLockGet (0x1495860): the RWLock getter -- result discarded
+    SetListenerEnvironmentalZoneCmd(zoneHandle);
     return 0;
 }
 
 
-//  AudioFaderAudioTeardown  (0x147F9C0 - 0x147F91A)  -- thiscall: the +0x334/-1 audio
-//  teardown (sub_146DB10 via GetVfsDesc + sub_1464490).  [remaining stub]
-static int AudioFaderAudioTeardown(void *obj) { (void)obj; return 0; }
+//  AudioFaderVectorGroupSet  (0x146DA70 - 0x146DA96)  -- __stdcall (retn 0x10): the
+//  CEngineFader +0x300/+0x310/+0x320 float4-vector group + the +0x330 scalar setter, i.e.
+//  it stages the NLHAudio::NMixer::NComms::SetListenerSpatialData(Vec3 const&, Vec3 const&,
+//  Vec3 const&, float) command (SetListenerSpaceCmd, 0x148DB20) over the three vectors and
+//  the scalar.  The original's dead wrapper chain is not reproduced: the AudioCommsRwLockGet
+//  getter (0x1495860: `mov eax, [g_dword_1DDCD74]` -- the concurrency reader-writer-lock
+//  object) is called into ECX and the SetListenerSpaceCmdThunk (0x1495700, __stdcall
+//  retn 0x10) immediately re-pushes the four arguments and forwards them to
+//  SetListenerSpaceCmd (cdecl), so both
+//  the getter result and the thunk frame are dead.  The result is unused -- the sole caller
+//  (AudioEngineFaderDtor, 0x14833E0) discards it.  [NOT byte-identical] placement-dependent
+//  (relative E8 calls to the getter/thunk chain).
+static int AudioFaderVectorGroupSet(int a1, int a2, int a3, float a4)
+{
+    (void)g_dword_1DDCD74;   // AudioCommsRwLockGet (0x1495860): the RWLock getter -- result discarded
+    SetListenerSpaceCmd((const float *)a1, (const float *)a2, (const float *)a3, a4);
+    return 0;
+}
+
+
+//  0x1DDC8CC (dword_4_1DDC88C) / 0x1DDC8E4 (dword_4_1DDC8A4) -- the file-subsystem
+//  zone-map container: the +0x00 tag/cursor word and the +0x18 sorted-list
+//  anchor word.  The document-loader family (sub_1_14652E0 / the
+//  FileSubsysDocumentOpen_0 reset / sub_1_1465450 -- all unimplemented)
+//  fills and resets the map; the anchor's circular node list carries the
+//  zone records (node + 0x10 = the zone: {+0x0C/+0x10 the id pair, +0x04/+0x08
+//  the width/height extents, +0x14/+0x18 the origin, +0x1C the emitter count,
+//  +0x20 the emitter array}).  Modelled zero until the loader lands.
+static DWORD g_dword_1DDC8CC = 0;
+static DWORD g_dword_1DDC8E4 = 0;
+
+
+//  AudioZoneContainsPoint  (sub_1_148B160, 0x148B170 - 0x148B1BC)  -- the zone
+//  hit-test (thiscall + retn 0Ch: the zone in ECX, the id pair and the point on
+//  the stack).  The zone's +0x0C/+0x10 id pair must match (a2, a3), then the
+//  point (a4) must lie inside the zone rect: the point's zone-relative offset
+//  (point minus the zone's +0x14/+0x18 origin) must be >= 0 and <= the
+//  +0x04/+0x08 width/height extents.  Returns 1 / 0.  Called from
+//  AudioZoneEmitterFind through the AudioZoneContainsPointFn cast (the
+//  ECX-argument convention).
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no 0F 8x long conditional / no
+//  high-VA globals -- the body is the original's exact instruction sequence
+//  (mov / cmp / jnz short / movss / subss / xorps / comiss / ja short /
+//  retn 0Ch), emitted as naked asm so it matches the original 76 bytes.
+typedef int (__thiscall *AudioZoneContainsPointFn)(int, int, int, const float *);
+static __declspec(naked) int AudioZoneContainsPoint(int zone, int id1, int id2, const float *point)
+{
+    __asm
+    {
+        mov     eax, [esp+4]
+        cmp     eax, [ecx+0Ch]
+        jnz     short loc_fail
+        mov     edx, [esp+8]
+        cmp     edx, [ecx+10h]
+        jnz     short loc_fail
+        mov     eax, [esp+0Ch]
+        movss   xmm0, [eax]
+        subss   xmm0, [ecx+14h]
+        xorps   xmm2, xmm2
+        comiss  xmm2, xmm0
+        movss   xmm1, [eax+4]
+        subss   xmm1, [ecx+18h]
+        ja      short loc_fail
+        comiss  xmm2, xmm1
+        ja      short loc_fail
+        comiss  xmm0, [ecx+4]
+        ja      short loc_fail
+        comiss  xmm1, [ecx+8]
+        ja      short loc_fail
+        mov     al, 1
+        retn    0Ch
+    loc_fail:
+        xor     al, al
+        retn    0Ch
+    }
+}
+
+
+//  AudioEmitterPolygonHit  (sub_1_148A8D0, 0x148A8E0 - 0x148AB31)  -- the emitter
+//  polygon hit-test (cdecl: a1 = the emitter record, a2 = the zone-relative
+//  point).  The even-odd ray-cast point-in-polygon over the emitter's polygon
+//  (+0x20 = the vertex count, +0x24/+0x28 = the vertex {x, y} pairs): every
+//  edge straddling the point's y contributes the x-intercept at that y
+//  ((py - y1)/(y2 - y1) * (x2 - x1) + x1 -- each edge in the original's exact
+//  two-point form) and the point's x is compared against it, flipping the
+//  inside flag when px > intercept.  The original unrolls the edge walk
+//  four-vertices-at-a-time -- the group-link edge from the previous group's
+//  last vertex (the wrap edge vertex0 -> vertex_{n-1} for the first group,
+//  selected through the running `off` byte-offset word) then the three
+//  in-group edges -- and finishes with a scalar tail loop over the remaining
+//  vertices (each edge cur -> prev); transcribed here with the same
+//  two-pass shape and per-edge intercept forms.
+//  [NOT byte-identical] placement-dependent (the 0F 8x long conditionals and
+//  the float-divide ordering).
+static int AudioEmitterPolygonHit(int emitter, const float *point)
+{
+    int count = *(int *)(emitter + 0x20);
+    int inside = 0;
+    int done = 0;                       // the processed-vertex count
+    int prev = count - 1;               // the previous-vertex index
+    if (count >= 4)
+    {
+        float px = point[0];
+        float py = point[1];
+        int off = 8 * prev;             // the link partner's byte offset
+        float *v = (float *)(emitter + 0x30);
+        do
+        {
+            float yA = v[-2], xA = v[-3];                  // vertex 4k
+            float yB = *(float *)(off + emitter + 0x28);
+            float xB = *(float *)(off + emitter + 0x24);
+            if (((py > yA && yB >= py) || (py > yB && yA >= py))
+                && px > (py - yA) / (yB - yA) * (xB - xA) + xA)
+                inside = !inside;
+
+            float yC = v[0], xC = v[-1];                   // vertex 4k+1
+            if (((py > yC && yA >= py) || (py > yA && yC >= py))
+                && px > (py - yC) / (yA - yC) * (xA - xC) + xC)
+                inside = !inside;
+
+            float yD = v[2], xD = v[1];                    // vertex 4k+2
+            if (((py > yD && yC >= py) || (py > yC && yD >= py))
+                && px > (py - yD) / (yC - yD) * (xC - xD) + xD)
+                inside = !inside;
+
+            float yE = v[4], xE = v[3];                    // vertex 4k+3
+            if (((py > yE && yD >= py) || (py > yD && yE >= py))
+                && px > (py - yE) / (yD - yE) * (xD - xE) + xE)
+                inside = !inside;
+
+            off = (int)v - 24 - emitter;
+            prev = done + 3;
+            done += 4;
+            v += 8;
+        } while (done < count - 3);
+    }
+    if (done < count)
+    {
+        float px = point[0];
+        float py = point[1];
+        int off = 8 * prev;
+        float *v = (float *)(emitter + 8 * done + 0x28);   // y_done
+        int left = count - done;
+        do
+        {
+            float yCur = *v, xCur = v[-1];
+            float yPrev = *(float *)(off + emitter + 0x28);
+            float xPrev = *(float *)(off + emitter + 0x24);
+            if (((py > yCur && yPrev >= py) || (py > yPrev && yCur >= py))
+                && px > (py - yCur) / (yPrev - yCur) * (xPrev - xCur) + xCur)
+                inside = !inside;
+            off = (int)v - 0x28 - emitter;
+            v += 2;
+            --left;
+        } while (left != 0);
+    }
+    return inside;
+}
+
+
+//  AudioZoneEmitterPick  (sub_1_148B490, 0x148B4A0 - 0x148B573)  -- the zone's
+//  emitter picker (cdecl: zone, the id pair, the zone-relative point, the
+//  16-byte out).  The zone's +0x0C/+0x10 id pair must match (a2, a3); then
+//  the first emitter of the +0x20 array (bounded by the +0x1C count) whose
+//  circle -- centre (+0x14/+0x18), radius (+0x1C) -- covers the zone-relative
+//  point (sqrt((e.x - dx)^2 + (e.y - dy)^2) <= radius, dx/dy = point minus
+//  the zone origin) AND passes AudioEmitterPolygonHit over its polygon wins:
+//  out := {e[+4], e[+0], e_f[+8], e_f[+12]} and 1 is returned; 0 on a miss.
+//  [NOT byte-identical] placement-dependent (the E8 call to
+//  AudioEmitterPolygonHit + the sqrtss / float ordering).
+static int AudioZoneEmitterPick(int zone, int id1, int id2, const float *point, int *out)
+{
+    if (id1 != *(int *)(zone + 0x0C) || id2 != *(int *)(zone + 0x10))
+        return 0;
+    float dx = point[0] - *(float *)(zone + 0x14);
+    float dy = point[1] - *(float *)(zone + 0x18);
+    float rel[2];
+    rel[0] = dx;
+    rel[1] = dy;
+    unsigned count = *(unsigned *)(zone + 0x1C);
+    if (count == 0)
+        return 0;
+    int **entries = (int **)*(int *)(zone + 0x20);
+    unsigned i = 0;
+    int entry = 0;
+    for (;;)
+    {
+        entry = (int)*entries;
+        float ex = *(float *)(entry + 0x14) - dx;
+        float ey = *(float *)(entry + 0x18) - dy;
+        if (sqrtf(ex * ex + ey * ey) <= *(float *)(entry + 0x1C)
+            && AudioEmitterPolygonHit(entry, rel))
+            break;
+        ++i;
+        entries = (int **)((char *)entries + 4);
+        if (i >= count)
+            return 0;
+    }
+    out[0] = *(int *)(entry + 4);
+    out[1] = *(int *)(entry + 0);
+    *(float *)(out + 2) = *(float *)(entry + 8);
+    *(float *)(out + 3) = *(float *)(entry + 12);
+    return 1;
+}
+
+
+//  AudioZoneEmitterFind  (sub_1_1464480, 0x1464490 - 0x146453A)  -- the zone-map
+//  emitter query (cdecl: a1 = the zone id word, a2 = the 2-float point, a3 = the
+//  16-byte out).  Walks the 0x1DDC8CC zone map's anchor circular list with the
+//  FileSubsysZoneTreeIterNext iterator pair ({tag, node} on the stack -- the
+//  original's _STL_VERIFY cursor/anchor checks, the F3InvalidParam no-ops,
+//  included); for the first zone whose +0x0C/+0x10 id pair matches
+//  (a1, GetVfsDesc()[17]) and that contains the point
+//  (AudioZoneContainsPoint), picks the emitter (AudioZoneEmitterPick) and
+//  returns its result; 0 when the list wraps without a match.  Callers:
+//  AudioFaderAudioTeardown (the +0x300 listener position against VfsDesc[14],
+//  the result feeding SetListenerEnvironmentalZone, sub_146DB10) and
+//  sub_1_14E6330 (the entity position query feeding sub_1_14E6050).
+//  [NOT byte-identical] placement-dependent (the E8 calls to GetVfsDesc /
+//  AudioZoneContainsPoint / AudioZoneEmitterPick / FileSubsysZoneTreeIterNext
+//  / __invalid_parameter_noinfo + the high-VA globals g_dword_1DDC8CC /
+//  g_dword_1DDC8E4).
+static int AudioZoneEmitterFind(int zoneId, const float *point, int *out)
+{
+    DWORD *vfs = GetVfsDesc();
+    int tag = (int)g_dword_1DDC8CC;
+    int anchor = (int)g_dword_1DDC8E4;
+    int node = *(int *)anchor;
+    for (;;)
+    {
+        anchor = (int)g_dword_1DDC8E4;
+        if (tag == 0 || tag != (int)g_dword_1DDC8CC)
+            F3InvalidParam();
+        if (node == anchor)
+            break;
+        if (tag != 0)
+            tag = *(int *)tag;
+        else
+            F3InvalidParam();
+        if (node == ((int *)tag)[6])
+            F3InvalidParam();
+        int zone = node + 0x10;
+        if (((AudioZoneContainsPointFn)AudioZoneContainsPoint)(zone, zoneId, vfs[17], point))
+            return AudioZoneEmitterPick(zone, zoneId, vfs[17], point, out);
+        int it[2];
+        it[0] = tag;
+        it[1] = node;
+        FileSubsysZoneTreeIterNext(it);
+        tag = it[0];
+        node = it[1];
+    }
+    return 0;
+}
+
+
+//  AudioFaderAudioTeardown  (sub_147F9C0, 0x147F9C0 - 0x147FA6F)  -- thiscall:
+//  the +0x334/-1 audio teardown.  When the +0x334 slot is set (!= -1) it is
+//  committed directly; otherwise the zone map is queried for the emitter at
+//  the +0x300 listener position (AudioZoneEmitterFind over GetVfsDesc()[14],
+//  the 32-byte out block pre-seeded {-1, -1, 0, 0, 0, 0, 0, 0}) and the found
+//  handle (out[1]) is committed -- or -1 on a miss.  The commit is
+//  SetListenerEnvironmentalZone (the sub_146DB10 -> sub_1_1495840 ->
+//  sub_1_148E3D0 chain: the dead AudioCommsRwLockGet getter + the dead thunk
+//  frame folded per the AudioFaderVectorGroupSet precedent; the result is
+//  unused -- the sole caller AudioEngineFaderDtor discards it).  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls).
+static int AudioFaderAudioTeardown(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    if (o[0x334 / 4] != (DWORD)-1)
+    {
+        SetListenerEnvironmentalZone((int)o[0x334 / 4]);
+        return 0;
+    }
+    float point[2];
+    point[0] = *(float *)((char *)obj + 0x300);
+    point[1] = *(float *)((char *)obj + 0x304);
+    int out[8];
+    out[0] = -1;
+    out[1] = -1;
+    out[2] = out[3] = out[4] = out[5] = out[6] = out[7] = 0;
+    if (AudioZoneEmitterFind((int)GetVfsDesc()[14], point, out))
+    {
+        SetListenerEnvironmentalZone(out[1]);
+        return 0;
+    }
+    SetListenerEnvironmentalZone(-1);
+    return 0;
+}
 
 
 //  AudioFaderObjectChainFree  (0x14806C0 - 0x14806DF)  -- thiscall: the +0x2F4 object-chain
-//  free (sub_150B9B0 / sub_150C1E0 per-node teardown).  [remaining stub]
+//  free (MapFirstNode / MapSuccessorEntry per-node teardown).  [remaining stub]
 static int AudioFaderObjectChainFree(void *obj) { (void)obj; return 0; }
 
 
 //  AudioFaderBlockListTeardown  (0x1480CD0 - 0x1480CE5)  -- thiscall: the +0xE0 block-list
-//  per-node teardown (AudioFaderObjectChainFree + sub_150B9B0/sub_150C1E0 per-node teardown).
+//  per-node teardown (AudioFaderObjectChainFree + MapFirstNode/MapSuccessorEntry per-node teardown).
 //  [remaining stub]
 static int AudioFaderBlockListTeardown(void *obj) { (void)obj; return 0; }
 
@@ -416,8 +783,11 @@ static int ReleaseScratchSlot(void *obj)
 //  AudioEngineFaderDtor  (0x14833E0 - 0x1483612)  -- thiscall.  The CEngineFader
 //  teardown: reads the +0x3C1 flag byte -- if non-zero, returns it.  Otherwise
 //  runs the full teardown in the original order:
-//    1. AudioFaderVectorGroupSet(+0x300/+0x310/+0x320 vectors, the +0x330 scalar) /
-//       AudioFaderAudioTeardown(this) / AudioFaderObjectChainFree(this+0x2F4) -- deep stubs
+//    1. AudioFaderVectorGroupSet(+0x300/+0x310/+0x320 vectors, the +0x330 scalar --
+//       implemented: the SetListenerSpaceCmd command staging) /
+//       AudioFaderAudioTeardown(this) -- implemented: the +0x334/-1 audio
+//       teardown over AudioZoneEmitterFind + SetListenerEnvironmentalZoneCmd /
+//       AudioFaderObjectChainFree(this+0x2F4) -- deep stub
 //    2. the +0xE0 block-list free (AudioFaderBlockListTeardown, via the +0xE0 node chain)
 //    3. the +0xD8 node-list teardown (vtable slot 4 dispatch + vtable slot 2
 //       AddRef/Release + unlinking)
@@ -427,7 +797,7 @@ static int ReleaseScratchSlot(void *obj)
 //    6. SetFrontendEvent(+0x33C) when +0x3C0 is set and +0xD8/+0x1C are empty
 //    7. the VfsDescDefaultCtor scratch block + ReleaseScratchSlot's release of the
 //       scratch slot
-//  The remaining stubs (AudioFaderVectorGroupSet / AudioFaderAudioTeardown / AudioFaderObjectChainFree / AudioFaderBlockListTeardown /
+//  The remaining stubs (AudioFaderObjectChainFree / AudioFaderBlockListTeardown /
 //  AudioFaderNodeTeardown / AudioFaderEffectTeardown) are unimplemented deep chains in this build.
 static int AudioEngineFaderDtor(void *obj)
 {

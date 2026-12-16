@@ -753,7 +753,7 @@
   },
   "0x00404a90": {
    "size": 98,
-   "name": "sub_404A90"
+   "name": "WcharVectorResize"
   },
   "0x00404b00": {
    "size": 7,
@@ -797,7 +797,7 @@
   },
   "0x00404db0": {
    "size": 79,
-   "name": "sub_404DB0"
+   "name": "WcharVectorTruncate"
   },
   "0x00404e0d": {
    "size": 3,
@@ -809,7 +809,7 @@
   },
   "0x00404e40": {
    "size": 396,
-   "name": "sub_404E40"
+   "name": "WcharVectorInsertGrow"
   },
   "0x00404fd0": {
    "size": 3,
@@ -845,11 +845,11 @@
   },
   "0x00405130": {
    "size": 35,
-   "name": "sub_405130"
+   "name": "WcharFillN"
   },
   "0x00405160": {
    "size": 138,
-   "name": "sub_405160"
+   "name": "WcharThrowVectorTooLong"
   },
   "0x00405250": {
    "size": 5,
@@ -861,7 +861,7 @@
   },
   "0x004052d0": {
    "size": 42,
-   "name": "sub_4052D0"
+   "name": "ChunkBufferFill"
   },
   "0x00405300": {
    "size": 10,
@@ -881,7 +881,7 @@
   },
   "0x00405350": {
    "size": 138,
-   "name": "sub_405350"
+   "name": "ChunkBufferOverflow"
   },
   "0x00405440": {
    "size": 10,
@@ -905,15 +905,15 @@
   },
   "0x004054c0": {
    "size": 35,
-   "name": "sub_4054C0"
+   "name": "WcharCopyRange"
   },
   "0x004054f0": {
    "size": 27,
-   "name": "sub_4054F0"
+   "name": "WcharFillRange"
   },
   "0x00405510": {
    "size": 32,
-   "name": "sub_405510"
+   "name": "WcharShiftRange"
   },
   "0x00405530": {
    "size": 1,
@@ -921,7 +921,7 @@
   },
   "0x00405560": {
    "size": 121,
-   "name": "sub_405560"
+   "name": "WcharArrayAlloc"
   },
   "0x00405600": {
    "size": 3,
@@ -10821,7 +10821,7 @@
   },
   "0x00436730": {
    "size": 184,
-   "name": "sub_436730"
+   "name": "SpeechBankWideResize"
   },
   "0x004367f0": {
    "size": 85,
@@ -19785,11 +19785,11 @@
   },
   "0x00464050": {
    "size": 115,
-   "name": "sub_464050"
+   "name": "ChunkBufferAlloc"
   },
   "0x004640f0": {
    "size": 75,
-   "name": "sub_4640F0"
+   "name": "ChunkBufferInit"
   },
   "0x00464140": {
    "size": 3,
@@ -48137,7 +48137,7 @@
   },
   "0x004f3100": {
    "size": 31,
-   "name": "sub_4F3100"
+   "name": "ChunkBufferMoveSpanBack"
   },
   "0x004f3120": {
    "size": 34,
@@ -89541,7 +89541,7 @@
   },
   "0x005c7220": {
    "size": 126,
-   "name": "sub_5C7220"
+   "name": "ChunkBufferGrow"
   },
   "0x005c72a0": {
    "size": 4,
@@ -89569,11 +89569,11 @@
   },
   "0x005c74a0": {
    "size": 59,
-   "name": "sub_5C74A0"
+   "name": "ChunkBufferRebase"
   },
   "0x005c74e0": {
    "size": 433,
-   "name": "sub_5C74E0"
+   "name": "ChunkBufferReserve"
   },
   "0x005c76d0": {
    "size": 13,
@@ -89593,7 +89593,7 @@
   },
   "0x005c77a0": {
    "size": 30,
-   "name": "sub_5C77A0"
+   "name": "ChunkBufferMoveSpan"
   },
   "0x005c77f0": {
    "size": 51,
@@ -513337,7 +513337,7 @@
   },
   "0x0146db10": {
    "size": 20,
-   "name": "sub_146DB10"
+   "name": "SetListenerEnvironmentalZone"
   },
   "0x0146db30": {
    "size": 20,
@@ -521765,7 +521765,7 @@
   },
   "0x01495850": {
    "size": 14,
-   "name": "sub_1495850"
+   "name": "SetListenerEnvironmentalZoneThunk"
   },
   "0x01495860": {
    "size": 6,
@@ -636837,7 +636837,7 @@
   },
   "0x01893710": {
    "size": 86,
-   "name": "sub_1893710"
+   "name": "MemoryDataOutputStreamWrite"
   },
   "0x018937a0": {
    "size": 86,
@@ -636869,7 +636869,7 @@
   },
   "0x01893da0": {
    "size": 262,
-   "name": "sub_1893DA0"
+   "name": "PumpStreamChunksToMemoryOutput"
   },
   "0x01893eb0": {
    "size": 254,

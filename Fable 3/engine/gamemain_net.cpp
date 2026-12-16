@@ -426,7 +426,8 @@ extern DWORD PauseDebugRegisterPacket(void *pm, int id, void *lock,
 // sub_42CE40 / sub_67F100 / sub_C0E130 / sub_452E70 / sub_18EAAF0) and writes
 // the flags (+0x10/+0x54-+0x58, and the +0x98/+0xA0 double/byte).  The body
 // depends on ~20 unimplemented callees (sub_6A8760 / GetEngineTime /
-// sub_18FB460 / sub_18F02C0 / sub_18F1120 / sub_7D4650 / sub_67DAF0 /
+// sub_18FB460 / sub_18F02C0 / GuiIsWidescreen (sub_18F1120, module-local in
+// engine/gamemain_gui.cpp) / sub_7D4650 / sub_67DAF0 /
 // unknown_libname_2583 / sub_42CE40 / sub_67F100 / sub_C0E130 / sub_452E70 /
 // sub_18EAAF0 / PauseDebugSetStopState — all out of scope, so the body is NOT
 // reimplemented here.  Faithful port of the wrapper (PauseDebugRecv519) only;
@@ -1549,7 +1550,10 @@ static int NetManagerTeardown(void *obj)
 // sub_6E4030 / the vtable dispatches) is out of scope -- the arguments are
 // accepted and ignored, matching the observable behavior of the no-op stub
 // it replaces (the pause release is never exercised in this build).
-static void EntityInstanceRelease(void *obj, int a2)
+// Exported to the module (gamemain_internal.h): GuiInputManagerFlush
+// (sub_BB15D0, engine/gamemain_gui.cpp) runs the same thunk over the live VM
+// entity with the force flag 1.
+void EntityInstanceRelease(void *obj, int a2)
 {
     (void)obj; (void)a2;
 }

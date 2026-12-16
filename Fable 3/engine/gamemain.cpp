@@ -264,8 +264,9 @@ extern void *g_CXMLStreamVtable[8]       = { 0 };
 // qword_20FC928 / dword_20FC92C: the current display resolution
 // {width, height}, set by the device creation (CreateXloDevice, sub_18F1B30) from the
 // display-mode record. Read by GetCurrentResolution (0x18F1100), the
-// aspect-ratio getters (sub_18F0AA0 / sub_18F1120) and the 5%/95% split
-// helper (sub_18F0AE0).
+// aspect-ratio gates (sub_18F0AA0 / GuiIsWidescreen sub_18F1120 -- the 14:9
+// widescreen test, engine/gamemain_gui.cpp) and the 5%/95% split helper
+// (sub_18F0AE0).
 DWORD g_qword_20FC928[2] = { 0, 0 };
 
 
@@ -1446,28 +1447,165 @@ int GetWideStringHash(F3WString *s)
 }
 
 
-// sub_718250 (0x718250 - 0x718686) -- register one asset file into the
-// language / VFS resource table: a1 = the file's F3WString path, a2 = its
-// package / category name ("speech", "speechdoc", "lipsync", "text", "fonts",
-// "videos", "gui"). Its whole body (the "language\\" shared-slot lookup
-// through sub_717E00, the sub_5B20E0 / sub_180D7B0 string joins, the per-entry
-// sub_5B12A0 / sub_435B20 archive registration, and the trailing per-entry
-// frees) depends on the unimplemented shared-slot / VFS / archive helpers, so
-// it remains a no-op stub here. [remaining stub]
-static long sub_718250(F3WString *a1, const char *a2)
-{ (void)a1; (void)a2; return 0; }
+//  RegisterAssetLanguages  (sub_718250, 0x718250 - 0x718686)  -- register one
+//  standard asset's language variants into the VFS archive collection: a1 =
+//  the asset's F3WString path (e.g. "speech\speech.bnk"), a2 = its lip
+//  component / package name ("speech", "speechdoc", "lipsync", "text",
+//  "fonts", "videos", "gui").  Called once per asset by
+//  RegisterStandardAssets.
+//
+//  The original is cdecl with two stack arguments and a plain `retn`.  It
+//
+//   1. takes the VFS archive collection (GetVfsArchiveCollection, sub_180D9B0)
+//      and builds the "language\\" label block (FileSubsysWideLabelAssign,
+//      sub_436CB0); initialises the two scratch shared slots (the second one
+//      is only init / released), sets the keyed slot to the component name
+//      (SetSharedSlot) and resolves the component's path into the resolved
+//      slot (ResolveLipComponentSlotPath, sub_717D60), then releases the key
+//      slot;
+//   2. when the component resolved, labels the resolved path, joins it under
+//      the "language" label (FileSubsysWideLabelAssign +
+//      WideStringJoinNormalize, sub_5AF2E0), joins the asset onto that
+//      language path and onto the "language\\" prefix (VfsArchiveNameJoin,
+//      sub_5B20E0), and registers the "language\\"-prefixed path through
+//      FileManifestNewPushCollection (sub_180D780); then frees the five
+//      scratch blocks (the "if (cap >= 8) LHFree" + SSO reset idiom);
+//   3. registers the same pair for the "language\\en-uk" fallback
+//      (FileSubsysWideLabelAssign + two VfsArchiveNameJoin + the manifest
+//      registration + three frees);
+//   4. when the culture array is non-empty (g_dword_1DC27EC / g_dword_1DC27F0,
+//      the InitLipCultures 96-byte-per-entry culture name table), walks it per
+//      culture: labels the culture name, builds "language" + name
+//      (WideStringConcat, sub_5B12A0), assigns / normalizes it into the
+//      culture block (SpeechBankWideAssign, sub_435B20 + F3WStringNormalize,
+//      sub_436BA0), frees the concat block, joins the culture path and the
+//      "language\\" prefix onto the asset (VfsArchiveNameJoin), registers
+//      through FileManifestNewPushCollection, and frees the five scratch
+//      blocks;
+//   5. releases the two scratch slots (the second release's result is the
+//      return value -- the original instead returns LHFree's EAX when the
+//      "language\\" block still holds a heap buffer, which is discarded here
+//      as the caller only forwards it) and frees the "language\\" block.
+//
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  shared-slot / wide-string / VFS helpers above, the __security_cookie
+//  prologue, and the high-VA .rdata literals "language\\" / "language" /
+//  "language\\en-uk" and the empty-string fallback).
+static long RegisterAssetLanguages(F3WString *assetPath, const char *component)
+{
+    void           *collection = GetVfsArchiveCollection();   // sub_180D9B0
+    F3WString       langDir;        // the "language\\" label block
+    F3WString       compLabel;      // "language" / "language\\en-uk" / culture label
+    F3WString       langLabel;      // the loop's "language" label block
+    F3WString       resolvedLabel;  // the resolved component path label
+    F3WString       langJoin;       // "language" + resolved path (normalized)
+    F3WString       langAsset;      // langJoin + asset path
+    F3WString       enUkAsset;      // "language\\en-uk" + asset path
+    F3WString       dirAsset;       // "language\\" + asset path
+    F3WString       cultureJoin;    // loop: "language" + culture (normalized)
+    F3WString       cultureAsset;   // loop: cultureJoin + asset path
+    F3SharedBuffer *keySlot = 0;
+    F3SharedBuffer *resolvedSlot = 0;
+    F3SharedBuffer *unusedSlot = 0;
+    long            result;
+
+    // the scratch blocks start in the empty SSO layout (the original's
+    // uninitialized stack blocks are reset before their first use).
+    F3WStringReset(&langDir);
+    F3WStringReset(&compLabel);
+    F3WStringReset(&langLabel);
+    F3WStringReset(&resolvedLabel);
+    F3WStringReset(&langJoin);
+    F3WStringReset(&langAsset);
+    F3WStringReset(&enUkAsset);
+    F3WStringReset(&dirAsset);
+    F3WStringReset(&cultureJoin);
+    F3WStringReset(&cultureAsset);
+
+    FileSubsysWideLabelAssign((F3WString28 *)&langDir, "language\\");
+    InitSharedSlot(&resolvedSlot);
+    InitSharedSlot(&unusedSlot);
+    (void)SetSharedSlot(&keySlot, component, -1);
+    result = ResolveLipComponentSlotPath(&keySlot, &resolvedSlot);
+    ReleaseSharedSlot(&keySlot);
+
+    if (result != 0)
+    {
+        // the resolved component path (the empty string when the slot is null)
+        const char *path = (resolvedSlot != 0) ? resolvedSlot->data : "";
+        FileSubsysWideLabelAssign((F3WString28 *)&resolvedLabel, path);
+        FileSubsysWideLabelAssign((F3WString28 *)&compLabel, "language");
+        WideStringJoinNormalize(&compLabel, &langJoin, &resolvedLabel);
+        VfsArchiveNameJoin(&langAsset, &langJoin, assetPath);
+        VfsArchiveNameJoin(&dirAsset, &langDir, assetPath);
+        FileManifestNewPushCollection(collection, (void **)&dirAsset);   // sub_180D780
+        F3WStringClear(&dirAsset);
+        F3WStringClear(&langAsset);
+        F3WStringClear(&langJoin);
+        F3WStringClear(&compLabel);
+        F3WStringClear(&resolvedLabel);
+    }
+
+    // the "language\en-uk" fallback registration
+    FileSubsysWideLabelAssign((F3WString28 *)&compLabel, "language\\en-uk");
+    VfsArchiveNameJoin(&enUkAsset, &compLabel, assetPath);
+    VfsArchiveNameJoin(&dirAsset, &langDir, assetPath);
+    FileManifestNewPushCollection(collection, (void **)&dirAsset);
+    F3WStringClear(&dirAsset);
+    F3WStringClear(&enUkAsset);
+    F3WStringClear(&compLabel);
+
+    // the per-culture registrations
+    if (g_dword_1DC27F0 != 0)
+    {
+        DWORD count = g_dword_1DC27F0;
+        DWORD index = 0;
+        DWORD offset = 0;
+        do
+        {
+            const char *name = (const char *)(g_dword_1DC27EC + offset);
+            FileSubsysWideLabelAssign((F3WString28 *)&compLabel, name);
+            FileSubsysWideLabelAssign((F3WString28 *)&langLabel, "language");
+            WideStringConcat(&resolvedLabel, &langLabel, &compLabel);
+            // the culture block: assign the concat, normalize, drop the concat
+            cultureJoin.cap = 7;
+            cultureJoin.len = 0;
+            cultureJoin.u.buf[0] = 0;
+            SpeechBankWideAssign(&cultureJoin, &resolvedLabel, 0, 0xFFFFFFFFu);
+            F3WStringNormalize(&cultureJoin);
+            F3WStringClear(&resolvedLabel);
+            VfsArchiveNameJoin(&cultureAsset, &cultureJoin, assetPath);
+            VfsArchiveNameJoin(&dirAsset, &langDir, assetPath);
+            FileManifestNewPushCollection(collection, (void **)&dirAsset);
+            F3WStringClear(&dirAsset);
+            F3WStringClear(&cultureAsset);
+            F3WStringClear(&cultureJoin);
+            F3WStringClear(&langLabel);
+            F3WStringClear(&compLabel);
+            offset += 96;
+            ++index;
+        } while (index < count);
+    }
+
+    ReleaseSharedSlot(&unusedSlot);
+    result = ReleaseSharedSlot(&resolvedSlot);
+    F3WStringFree(&langDir);
+    return result;
+}
 
 
 //  RegisterStandardAssets  (0x718690 - 0x718BCC)  -- register the game's
 // standard asset packages into the language / VFS resource table. Walks a
 // fixed list of
 // (path, package) pairs; for each it builds a temp F3WString (sub_4358A0 =
-// F3WStringFromAnsi), registers it by package (sub_718250), then drops the
+// F3WStringFromAnsi), registers it by package (RegisterAssetLanguages,
+// sub_718250), then drops the
 // string's heap buffer (the "if (cap >= 8) LHFree" idiom -- every path here is
 // > 7 chars, so it is always heap-allocated and freed).
 // [NOT byte-identical] the original is 26 hand-inlined
 // (push-constant / call) blocks referencing high-VA .rdata string constants
 // and E8 calls to F3WStringFromAnsi (sub_4358A0) / sub_718250 / LHFree.
+// (sub_718250 is implemented above as RegisterAssetLanguages.)
 int RegisterStandardAssets(void)
 {
     static const struct F3Asset { const char *path; const char *package; }
@@ -1506,7 +1644,7 @@ int RegisterStandardAssets(void)
     for (unsigned i = 0; i < n; ++i)
     {
         F3WStringFromAnsi(&s, kAssets[i].path);         // sub_4358A0
-        rc = (int)sub_718250(&s, kAssets[i].package);   // register by package
+        rc = (int)RegisterAssetLanguages(&s, kAssets[i].package);   // register by package
         F3WStringFree(&s);                              // if (cap >= 8) LHFree
     }
     return rc;

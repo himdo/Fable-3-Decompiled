@@ -918,26 +918,31 @@ static const DWORD kAddRelQueryIFileVftable = 0x01B38AA8;
 //    +0x40 / +0x44 / +0x48 tail words
 
 // the three CMemoryFile COM slots (defined below; the vtable the dtor
-// re-stores at step 1 has to be built before them).
+// re-stores at step 1 has to be built before them), plus the vt[3] read that
+// the LHVFS::CBasicUncachedStream vt[3] forwards into (StreamReadByteFlag).
 static void WINAPI MemoryFileDtor(void *obj);
 static void WINAPI MemoryFileAddRef(void *obj);
 static void WINAPI MemoryFileRelease(void *obj);
+static int WINAPI MemoryFileRead(void *obj, void **desc, int posLo, int posHi,
+                                 unsigned int count, int end);
 
 // the CMemoryFile vtable (original 0x1BF7844 `??_7CMemoryFile@LHVFS@@6B@`,
-// 12 slots): this reconstruction keeps only the three COM slots --
-// dtor / AddRef (vt+4) / Release (vt+8).  The original's slots 0..2 are the
-// shared CAddRelQueryImp QueryInterface / AddRef / Release trio (0x5B57A0 /
-// 0x5B5700 / 0x5B5740) and its slots 3..11 are the IFile method set
-// (sub_18A8CA0 read / sub_18A9080 / sub_18A93B0 / sub_18A8ED0 /
-// sub_18A8A50 / sub_18A8E10 / sub_18A8A70 / sub_18A8A30) plus the deleting
-// dtor at slot 11 (sub_5B5660) -- all remaining stubs here, since nothing in
-// this build dispatches them (the CMemoryFile is only AddRef'd / Released).
+// 12 slots): this reconstruction keeps the three COM slots --
+// dtor / AddRef (vt+4) / Release (vt+8) -- and slot 3, the IFile read
+// (MemoryFileRead, sub_18A8CA0), which the bank stream chain dispatches.
+// The original's slots 0..2 are the shared CAddRelQueryImp QueryInterface /
+// AddRef / Release trio (0x5B57A0 / 0x5B5700 / 0x5B5740) and its slots
+// 4..11 are the rest of the IFile method set (sub_18A9080 / sub_18A93B0 /
+// sub_18A8ED0 / sub_18A8A50 / sub_18A8E10 / sub_18A8A70 / sub_18A8A30) plus
+// the deleting dtor at slot 11 (sub_5B5660) -- all remaining stubs here,
+// since nothing else in this build dispatches them.
 static void *g_MemoryFileVtable[8] =
 {
     (void *)MemoryFileDtor,      // [0]
     (void *)MemoryFileAddRef,    // [1]
     (void *)MemoryFileRelease,   // [2]
-    0, 0, 0, 0, 0                // [remaining stub]
+    (void *)MemoryFileRead,      // [3] sub_18A8CA0 -- the vt[3] read
+    0, 0, 0, 0                   // [remaining stub]
 };
 
 
@@ -1018,6 +1023,70 @@ static void WINAPI MemoryFileRelease(void *obj)
         MemoryFileDtor(obj);
         LHFree(obj);
     }
+}
+
+
+//  InertReturnPtr  (sub_1_448AC0, 0x448AD0 - 0x448AD3) -- the identity stub
+//  (`mov eax, ecx; retn`): the original calls it on the CMemoryFile's +0x24
+//  member slot between the member's vt[4] query and the result check in
+//  MemoryFileRead, and nothing in the binary references it, so it is a
+//  pure no-op here.  [NOT byte-identical] a naked-asm-free reimplementation.
+static void *InertReturnPtr(void *p)
+{
+    return p;
+}
+
+
+//  MemoryFileRead  (sub_1_18A8CA0, 0x18A8CA0 - 0x18A8D6A, 202 B) -- the
+//  LHVFS::CMemoryFile vt[3] read (thiscall + `retn 14h`: the descriptor, the
+//  64-bit position, the count and the window end).  Reject a null +0x0C
+//  buffer start, a null descriptor buffer or a (the position) + count that
+//  runs past the +0x20 length with E_INVALIDARG (0x80004005) -- a non-zero
+//  position high word fails on its own.  Then take the +0x28 critical
+//  section into the local guard (the original's inline EnterCriticalSection
+//  plus the var_8 held flag) and, when the +0x24 stream member is live,
+//  query its vt[4]: a result other than 1 clears the +0x0C / +0x10 buffer
+//  pair and returns E_INVALIDARG, with the guard released on the way out
+//  (the original leaves the section held on the success path and only calls
+//  LeaveCriticalSection on the fall-through, and its sub_448AD0 identity
+//  call sits between the query and the check).  The copy runs through the
+//  g_F3StreamCopyFns slot `3 * the +0x10 cursor + the descriptor's copy
+//  kind` out of ((the +0x0C buffer) + the position).  Returns 0 on success.
+//  [NOT byte-identical] placement-dependent (the `and esp, -8` frame
+//  alignment, the relative E8 calls to Enter / LeaveCriticalSection /
+//  CsGuardRelease / InertReturnPtr / the copy thunk and the indirect vt[4]
+//  dispatch).
+static int WINAPI MemoryFileRead(void *obj, void **desc, int posLo, int posHi,
+                                 unsigned int count, int end)
+{
+    DWORD *o = (DWORD *)obj;
+    (void)posHi;
+    (void)end;
+    if (o[3] == 0 || desc[0] == 0
+        || (unsigned int)posHi != 0
+        || (unsigned long long)(unsigned int)posLo + count
+           > (unsigned long long)o[8])
+        return 0x80004005;                        // E_INVALIDARG
+
+    F3CsGuard guard;
+    CsGuardAcquire(&guard, (CRITICAL_SECTION *)(o + 10), 0);
+    void *member = (void *)o[9];                  // +0x24 the stream member
+    if (member != 0)
+    {
+        long state = ((long (WINAPI *)(void *))F3_VT(member)[4])(member);
+        InertReturnPtr(&o[9]);                    // sub_448AD0: mov eax,ecx; retn
+        if (state != 1)
+        {
+            o[4] = 0;                             // the +0x10 cursor
+            o[3] = 0;                             // the +0x0C buffer start
+            CsGuardRelease(&guard);
+            return 0x80004005;                    // E_INVALIDARG
+        }
+    }
+    CsGuardRelease(&guard);
+    g_F3StreamCopyFns[3 * o[4] + (unsigned int)(DWORD)desc[1]](
+        desc[0], (char *)o[3] + posLo, count);
+    return 0;
 }
 
 
@@ -1351,11 +1420,16 @@ extern void F3WStringAssign(F3WString *s, const wchar_t *src, unsigned int len);
 
 extern void F3WStringNormalizeSeparators(F3WString *s);
 
-extern void XApiErrorReport(int code, int subCode);
+// XApiErrorReport (sub_18C42C0, engine/gamemain_package.cpp) -- the XAPI /
+// front-end error-report logger: cdecl (code, hash), returns the final
+// InterlockedDecrement result.  See its definition for the walk-through.
+extern int XApiErrorReport(int code, int hash);
 
 // the sub_5AF2E0 join + normalize helper: defined further below in this file,
-// in the wide-string helper chain (needed by the vt[5] create-directory).
-static F3WString *WideStringJoinNormalize(F3WString *desc, F3WString *out,
+// in the wide-string helper chain (needed by the vt[5] create-directory and,
+// non-static, by RegisterAssetLanguages (sub_718250) in engine/gamemain.cpp;
+// declared in gamemain_internal.h).
+extern F3WString *WideStringJoinNormalize(F3WString *desc, F3WString *out,
                                           F3WString *src);
 
 
@@ -3557,10 +3631,27 @@ void *FileManifestCtor(void *obj)
 
 // ---- the wide-string helper chain (sub_436610 / sub_5B12A0 / sub_5AF2E0)
 
-// SpeechBankWideResize  (sub_436730, 0x436730 - 0x4367F6) -- the wide-string
-// grow: allocate a fresh buffer for `newLen` wide chars (the original's 1.5x
-// grow), copy the existing content over, release the outgoing heap buffer,
-// and write the terminator.  The original is __thiscall.  Same body as the
+// SpeechBankWideResize  (sub_436730, 0x436730 - 0x4367E8, 184 B) -- the 36-byte
+// F3WString grow (the shared SSO resize core of the wide-string family).  The
+// original is __thiscall + `retn 8`: the string in ECX plus TWO stack args,
+// (newCap, curLen) -- all 7 call sites (SpeechBankWideAssign / F3WStringAssign /
+// sub_4363D0 / WideStringAppendSlice / sub_436840 / WideStringAppendRaw /
+// WideStringInsert) push the required capacity then the string's CURRENT length,
+// and only ever when cap < newCap, so curLen == s->len here and the helper takes
+// the single argument.
+//   - cap = newLen | 7, grown to oldCap + oldCap>>1 (the 1.5x heuristic) when
+//     newLen|7 <= 0x7FFFFFFE, cap/3 < oldCap>>1 and oldCap fits the addition;
+//   - the fresh buffer is WcharArrayAlloc(cap + 1) (sub_405560, 0x405560 -- the
+//     `new wchar_t[n]` helper: LHAlloc(2*n) + a stdext::bad_alloc overflow throw,
+//     unreachable here), i.e. LHAlloc(2*(cap + 1));
+//   - memcpy_s the curLen chars over from the SSO buffer (old cap < 8) or the
+//     heap pointer (skipped when curLen == 0);
+//   - release the old heap buffer through the heap-manager table slot
+//     (dword_2075AE4 + 16, modelled as LHFree) when the old cap >= 8;
+//   - publish the new pointer / cap / len and NUL-terminate at index curLen.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to the
+// WcharArrayAlloc helper / _memcpy_s / the heap-table free slot, the 1.5x grow
+// branch and the original's two-exit epilogue).  Same body as the
 // gamemain_banks.cpp / gamemain_gui.cpp copies of this file-local helper.
 static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
 {
@@ -3631,8 +3722,10 @@ static F3WString *WideStringAppendSlice(F3WString *dst, const F3WString *src,
 //  sources are
 //  typically 28-byte descriptor blocks, read through the 36-byte F3WString
 //  layout (len at +0x14, cap at +0x18, data at +0x04).  [NOT byte-identical]
-//  placement-dependent (the relative E8 calls).
-static F3WString *WideStringConcat(F3WString *out, const F3WString *s1,
+//  placement-dependent (the relative E8 calls).  Made non-static for
+//  RegisterAssetLanguages (sub_718250) in engine/gamemain.cpp; declared in
+//  gamemain_internal.h.
+extern F3WString *WideStringConcat(F3WString *out, const F3WString *s1,
                                    const F3WString *s2)
 {
     F3WString tmp;
@@ -3661,8 +3754,10 @@ static F3WString *WideStringConcat(F3WString *out, const F3WString *s1,
 //  then F3WStringNormalize `out` (the '/' -> '\\' pass + the trailing
 //  separator), freeing the temp's heap buffer.  The original is thiscall
 //  (the descriptor in ECX, out / src on the stack) and returns out.  [NOT
-//  byte-identical] placement-dependent (the relative E8 calls).
-static F3WString *WideStringJoinNormalize(F3WString *desc, F3WString *out,
+//  byte-identical] placement-dependent (the relative E8 calls).  Made
+//  non-static for RegisterAssetLanguages (sub_718250) in engine/gamemain.cpp;
+//  declared in gamemain_internal.h.
+extern F3WString *WideStringJoinNormalize(F3WString *desc, F3WString *out,
                                           F3WString *src)
 {
     F3WString tmp;
@@ -3963,13 +4058,15 @@ static void *WINAPI Win32DeviceDeletingDtor(void *obj, int freeFlag)
 }
 
 
-// 0x2075C0C -- the third live-object counter of the shared-buffer family
-// (next to g_Addend 0x2075C48 and g_WideSlotCount 0x2075C4C in
-// common/common.cpp).  Only the two front-end error paths touch it:
-// Win32DeviceStatusNameFor (0x18C4040) bumps it around its "%u"
-// status-code format and Win32DeviceLogErrorHandler (0x18B1620) drops it
-// on the way out, so it stays file-local here.
-static DWORD g_dword_2075C0C = 0;
+// The three front-end error paths here all balance against the shared
+// wide live-slot counter g_WideSlotCount (0x2075C4C, common/common.cpp --
+// the same global SetSlotWide / InitSharedSlotWide bump and
+// ReleaseSharedSlotWide drop): Win32DeviceStatusNameFor (0x18C4040)
+// brackets its "%u" status-code format with an increment / decrement pair,
+// and Win32DeviceLogErrorHandler (0x18B1620) plus XApiErrorReport
+// (0x18C42C0, engine/gamemain_package.cpp) drop the counter their own
+// SetSlotWide "ERROR" slot registered.  They share the one global rather
+// than a file-local copy, exactly as the original does.
 
 
 //  Win32DeviceLogErrorHandler  (0x18B1620 - 0x18B175F) -- the per-level
@@ -4058,7 +4155,7 @@ static int Win32DeviceLogErrorHandler(int code)
     // release the message slot's block and drop the wide live-slot counter.
     if (slot != 0 && InterlockedDecrement(&slot->refcount) <= 0)
         SharedBufferFree(slot);
-    InterlockedDecrement(&g_dword_2075C0C);
+    InterlockedDecrement(&g_WideSlotCount);
     return 0;
 }
 
@@ -6864,6 +6961,330 @@ static int ExeDirSlotIsDirectory(F3SharedBuffer *slot)
 }
 
 
+// ============================================================
+//  The wide scratch-vector family (the 0x404Axx / 0x404Dxx / 0x404Exx trio
+//  plus its five allocation / memmove / fill leaves) that FormatSharedSlotWide's
+//  long-format path grows its formatting buffer through.  It is the 2-byte
+//  (wchar_t) twin of the 4-byte SpeechBankVectorGrow object family in
+//  engine/gamemain_banks.cpp -- same {begin, fill, capacityEnd} roles, same
+//  "myvector<T> too long" overflow, same "capacity = cap + cap / 2, never less
+//  than count + 1" growth rule -- with the element stride halved.
+// ============================================================
+
+// F3WcharVec -- the 20-byte wide scratch-vector descriptor: two opaque leading
+// DWORDs the family never reads or writes (FormatSharedSlotWide leaves them
+// uninitialised on its stack frame), then the {begin, fill, capacityEnd} triple
+// at +0x08 / +0x0C / +0x10 -- words [2] / [3] / [4] of the array below.  The
+// element stride is 2 (wchar_t), so every element count here is a byte delta
+// halved with `sar 1`, exactly as in the original.
+typedef DWORD *F3WcharVec;
+
+//  WcharVectorInit  (sub_1_404A70, 0x404A80 - 0x404A8C) -- the wide-vector
+//  empty / construct primitive: zero the F3WcharVec {begin, fill,
+//  capacityEnd} triple (words [2] / [3] / [4], offsets +0x08 / +0x0C /
+//  +0x10) and return the vector pointer unchanged (EAX is untouched -- only
+//  ECX and the three slots are written).  __usercall in the original (the
+//  vector in EAX, the vector returned in EAX).  It is an orphan in the binary:
+//  no call sites and no table / vtable references carry its address, because
+//  every real init inlines the three stores directly (e.g.
+//  FormatSharedSlotWide's scratch-vector setup below), so this standalone copy
+//  is reproduced faithfully as the family's construct-empty leaf.  Unlike the
+//  rest of the family it is NOT `static`: an unused file-local function is
+//  dropped by the compiler, whereas the original carries this body at
+//  0x404A80 in the linked image, so external linkage keeps the byte-identical
+//  body emitted (and objdiff-verifiable) without inventing a call site.
+//  [byte-identical] naked asm -- no E8 / E9 / 0F 8x and no high-VA refs, so the
+//  emitted bytes (33 C9 89 48 08 89 48 0C 89 48 10 C3) match the original.
+__declspec(naked) void *WcharVectorInit(void)
+{
+    __asm {
+        xor     ecx, ecx
+        mov     [eax+8],  ecx
+        mov     [eax+0Ch], ecx
+        mov     [eax+10h], ecx
+        retn
+    }
+}
+
+//  WcharVectorSize  (sub_1_404D90, 0x404DA0 - 0x404DA9) -- the wide-vector
+//  live element count: (fill - begin) >> 1, i.e. the element count the
+//  F3WcharVec family itself computes inline everywhere else
+//  (WcharVectorResize's `size`, WcharVectorInsertGrow's `used`,
+//  WcharVectorTruncate's `count`).  thiscall in the original (the vector in
+//  ECX, the signed element count returned in EAX -- `sar 1`, so an empty
+//  {0, 0} triple reads 0 and an uninitialised frame reads whatever the
+//  pointers happen to differ by).  Another orphan in the binary: no call
+//  sites and no table / vtable references carry its address, exactly like
+//  WcharVectorInit above, so -- for the same reason -- it is NOT `static`:
+//  external linkage keeps the byte-identical body emitted at 0x404DA0 in the
+//  linked image (and objdiff-verifiable) without inventing a call site.
+//  [byte-identical] naked asm -- no E8 / E9 / 0F 8x and no high-VA refs, so the
+//  emitted bytes (8B 41 0C 2B 41 08 D1 F8 C3) match the original.
+__declspec(naked) int WcharVectorSize(void)
+{
+    __asm {
+        mov     eax, [ecx+0Ch]
+        sub     eax, [ecx+8]
+        sar     eax, 1
+        retn
+    }
+}
+
+//  WcharThrowVectorTooLong  (sub_1_405150, 0x405160 - 0x4051C3) -- the vector
+//  capacity-overflow throw: builds the std::length_error("myvector<T> too long")
+//  record (the F3AString message + the stdext machinery + the dword_1DDCF88
+//  report hook + the vftable slot-+8 dtor + std::_Throw).  Emulated with a
+//  plain C++ throw, per this file's convention (see VectorTooLongThrow below).
+static __declspec(noreturn) void WcharThrowVectorTooLong(void)
+{
+    throw 1;   // the original throws std::length_error("myvector<T> too long")
+}
+
+//  WcharArrayAlloc  (sub_405560, 0x405560 - 0x4055D9) -- the `new wchar_t[n]`
+//  helper: n == 0 -> LHAlloc(0); otherwise when 0xFFFFFFFF / n < 2 the
+//  stdext::bad_alloc record is thrown; else LHAlloc(2 * n).  Emulated with a
+//  plain C++ throw.  cdecl, 1 stack arg, returns the buffer.
+//  [NOT byte-identical] placement-dependent (the LHAlloc call and the high-VA
+//  stdext::bad_alloc vftable + the dword_1DDCF88 new-handler hook).
+static wchar_t *WcharArrayAlloc(unsigned int n)
+{
+    if (n != 0 && 0xFFFFFFFFu / n < 2u)
+        throw 1;                       // the original throws stdext::bad_alloc
+    return (wchar_t *)LHAlloc(2u * n);
+}
+
+//  WcharCopyRange  (sub_1_4054B0, 0x4054C0 - 0x4054EF) -- the memmove_s range
+//  helper: count = (a2 - src) / 2 elements, memmove_s [src, src + 2*count) over
+//  [dest, ...) and return dest + 2*count (the advanced cursor); the memmove is
+//  skipped when count == 0 but the cursor is still returned.  userpurge in the
+//  original (dest in ECX, a2 in EAX, src on the stack, the caller cleans 4).
+//  [NOT byte-identical] placement-dependent (the E8 call to _memmove_s).
+static wchar_t *WcharCopyRange(wchar_t *dest, wchar_t *a2, wchar_t *src)
+{
+    int count = ((int)a2 - (int)src) >> 1;
+    wchar_t *cursor = dest + count;
+    if (count != 0)
+        memmove_s(dest, 2 * count, src, 2 * count);
+    return cursor;
+}
+
+//  WcharFillN  (sub_1_405120, 0x405130 - 0x405150) -- the count-fill helper:
+//  write *val into the `count` slots at [dest, dest + count) and return
+//  dest + count.  The loop runs while count != 0 (no positivity guard, unlike
+//  the DWORD twin SpeechBankFillN in engine/gamemain_banks.cpp), so a negative
+//  count would run the full unsigned range in the original.  userpurge in the
+//  original (val in EDX, dest in EDI, count in ESI); no stack args.
+//  [NOT byte-identical] placement-dependent (nothing to call -- the difference
+//  is only the register-based calling convention).
+static wchar_t *WcharFillN(wchar_t *dest, int count, const wchar_t *val)
+{
+    wchar_t *i = dest;
+    int n = count;
+    for (; n != 0; ++i)
+    {
+        *i = *val;
+        --n;
+    }
+    return dest + count;
+}
+
+//  WcharFillRange  (sub_1_4054E0, 0x4054F0 - 0x405510) -- the range-fill
+//  helper: write *val into every slot [start, end) (start == end is a no-op)
+//  and return the end cursor.  userpurge in the original (start in EAX, end in
+//  ECX, val on the stack, the caller cleans 4).
+//  [NOT byte-identical] placement-dependent (the register calling convention).
+static wchar_t *WcharFillRange(wchar_t *start, wchar_t *end, const wchar_t *val)
+{
+    wchar_t *i = start;
+    if (i != end)
+    {
+        wchar_t v = *val;
+        do
+            *i++ = v;
+        while (i != end);
+    }
+    return i;
+}
+
+//  WcharShiftRange  (sub_1_405500, 0x405510 - 0x40552F) -- the memmove_s
+//  shift-back helper: count = (a1 - src) / 2, memmove_s [src, src + 2*count)
+//  down to [a2 - 2*count, ...) and return a2 - 2*count.  userpurge in the
+//  original (a1 in EAX, a2 in ECX, src in EDI); no stack args.
+//  [NOT byte-identical] placement-dependent (the E8 call to _memmove_s).
+static wchar_t *WcharShiftRange(wchar_t *a1, wchar_t *a2, wchar_t *src)
+{
+    int count = ((int)a1 - (int)src) >> 1;
+    wchar_t *shifted = a2 - count;
+    if (count > 0)
+        memmove_s(shifted, 2 * count, src, 2 * count);
+    return shifted;
+}
+
+//  WcharVectorTruncate  (sub_1_404DA0, 0x404DB0 - 0x404DFF) -- the resize
+//  erase arm: move the tail [src, fill) down onto `dest` and re-point the
+//  vector's fill at dest + count, then publish the pair {a3, dest} into the
+//  caller's out block and return it.  stdcall + `retn 18h` in the original
+//  (six stack args); here a plain free function per project convention.
+//  The dst == src case leaves the vector untouched (both out words are still
+//  published).  [NOT byte-identical] placement-dependent (the E8 call to
+//  _memmove_s and the retn 18h frame).
+static DWORD *WcharVectorTruncate(F3WcharVec vec, DWORD *out, int a3,
+                                  wchar_t *dest, int unused, wchar_t *src)
+{
+    (void)unused;
+
+    if (dest != src)
+    {
+        int count = ((int)vec[3] - (int)src) >> 1;   // the tail element count
+        wchar_t *newFill = dest + count;
+        if (count > 0)
+            memmove_s(dest, 2 * count, src, 2 * count);
+        vec[3] = (DWORD)newFill;
+    }
+
+    out[0] = (DWORD)a3;
+    out[1] = (DWORD)dest;
+    return out;
+}
+
+//  WcharVectorInsertGrow  (sub_1_404E30, 0x404E40 - 0x404FCB) -- the vector
+//  grow core: insert `count` slots filled with *val at the fill cursor and
+//  keep the {begin, fill, capacityEnd} triple consistent.  fastcall in the
+//  original (the vector in the first stack arg, the element count in ECX, the
+//  fill-value pointer in EAX, `retn 0Ch`); here a plain free function per
+//  project convention (the `unused` slot is the original's dead second stack
+//  arg, and `fill` is the third -- the caller passes the vector's own fill
+//  pointer, so the two in-place arms below always take the count2 == 0 branch).
+//  The three arms, in the original's order:
+//    - fits in place and (fill - src) / 2 >= count -- the copy-back arm:
+//      WcharCopyRange the [fill - 2*count, fill) window over [fill, ...),
+//      WcharShiftRange the remainder back, WcharFillRange the inserted slots;
+//    - fits in place otherwise -- the grow-in-place arm: WcharCopyRange the
+//      tail [fill, fillPtr) up past the inserted window, WcharFillN the
+//      still-free slots at fillPtr, advance the fill by 2*count and
+//      WcharFillRange the (empty) [fill, oldFill) window;
+//    - capacity too small -- the deep arm: newCap = cap + cap / 2 (clamped
+//      against 0x7FFFFFFF and raised to used + count), WcharArrayAlloc the new
+//      buffer, memmove_s the live range over, WcharFillN the inserted slots,
+//      memmove_s any tail after them, free the old buffer through the
+//      [dword_2075AE4 + 0x10] heap-table slot (LHFreeCore) and rebind all
+//      three words.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  throw / WcharArrayAlloc / memmove_s / fill / copy / shift leaves, the high-VA
+//  heap table dword_2075AE4 whose +0x10 free slot is modelled as LHFreeCore,
+//  and the `retn 0Ch` frame).  The original returns the new buffer on the deep
+//  arm and the fill-value pointer when count == 0; both are discarded by the
+//  callers.
+static wchar_t *WcharVectorInsertGrow(F3WcharVec vec, int unused, wchar_t *fill,
+                                      int count, const wchar_t *val)
+{
+    (void)unused;
+
+    int fillValue = *val;                        // the original's stack slot
+    int begin = (int)vec[2];
+    int capacity = 0;
+    if (begin != 0)
+        capacity = ((int)vec[4] - begin) >> 1;   // the capacity in elements
+    int fillPtr = (int)vec[3];
+
+    if (count == 0)
+        return 0;                                // the dead count == 0 exit
+
+    {
+        int used = (fillPtr - begin) >> 1;       // the live element count
+        if (0x7FFFFFFF - used < count)
+            WcharThrowVectorTooLong();           // noreturn
+
+        if (capacity >= used + count)
+        {
+            int bytes = 2 * count;               // the inserted window, in bytes
+            if ((fillPtr - (int)fill) >> 1 >= count)
+            {
+                // === the copy-back arm (unreachable from FormatSharedSlotWide:
+                // the caller passes the vector's own fill pointer, so the
+                // (fillPtr - fill) / 2 term is 0 and count > 0)
+                vec[3] = (DWORD)WcharCopyRange((wchar_t *)fillPtr, (wchar_t *)fillPtr,
+                                               (wchar_t *)(fillPtr - bytes));
+                (void)WcharShiftRange((wchar_t *)(fillPtr - bytes), (wchar_t *)fillPtr, fill);
+                return WcharFillRange(fill, fill + count, (const wchar_t *)&fillValue);
+            }
+
+            // === the grow-in-place arm (the reachable "fits" branch)
+            (void)WcharCopyRange((wchar_t *)fillPtr, fill, fill + count);
+            (void)WcharFillN((wchar_t *)fillPtr, count - ((fillPtr - (int)fill) >> 1),
+                             (const wchar_t *)&fillValue);
+            vec[3] = (DWORD)(fillPtr + bytes);   // the fill advances by count
+            return WcharFillRange(fill, (wchar_t *)fillPtr, (const wchar_t *)&fillValue);
+        }
+
+        // === the deep-grow arm
+        int half = capacity >> 1;
+        int newCap = 0;
+        if (0x7FFFFFFF - half >= capacity)
+        {
+            newCap = capacity + half;
+            if (newCap < used + count)
+                newCap = used + count;
+        }
+
+        wchar_t *newBuf = WcharArrayAlloc((unsigned int)newCap);
+        int moved = ((int)fill - begin) >> 1;    // the live elements carried over
+        wchar_t *cursor = newBuf + moved;
+        if (moved != 0)
+            memmove_s(newBuf, 2 * moved, (void *)begin, 2 * moved);
+        cursor = WcharFillN(cursor, count, (const wchar_t *)&fillValue);
+        {
+            int tail = ((int)vec[3] - (int)fill) >> 1;   // anything past the window
+            if (tail != 0)
+                memmove_s(cursor, 2 * tail, fill, 2 * tail);
+        }
+        {
+            int newFillIndex = ((int)vec[3] - begin) >> 1;   // the live count
+            newFillIndex += count;
+            if (begin != 0)
+                LHFreeCore((void *)begin);        // the [dword_2075AE4+0x10] free slot
+            vec[4] = (DWORD)(newBuf + newCap);    // the new capacity end
+            vec[3] = (DWORD)(newBuf + newFillIndex);
+            vec[2] = (DWORD)newBuf;
+        }
+        return newBuf;
+    }
+}
+
+//  WcharVectorResize  (sub_1_404A80, 0x404A90 - 0x404AF0) -- the wide
+//  scratch-vector resize dispatch: size = (fill - begin) / 2, and
+//    - newSize > size -- WcharVectorInsertGrow by (newSize - size) slots filled
+//      with *val;
+//    - newSize < size -- WcharVectorTruncate at begin + newSize (the original
+//      pre-loads its 2-word out block's second word with the old begin, which
+//      the callee then overwrites, so the block is dead here);
+//    - newSize == size -- nothing at all, the begin pointer is returned.
+//  fastcall in the original (the vector in EDX, the new size in ECX, the
+//  fill-value pointer in the single stack arg, `retn 4`); here a plain free
+//  function per project convention.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the two
+//  arms and the `and esp, -8` / `retn 4` frame).
+static void *WcharVectorResize(F3WcharVec vec, int newSize, const wchar_t *val)
+{
+    wchar_t *begin = (wchar_t *)vec[2];
+    int size = ((int)vec[3] - (int)begin) >> 1;
+
+    if (newSize > size)
+        return WcharVectorInsertGrow(vec, 0, (wchar_t *)vec[3], newSize - size, val);
+
+    if (newSize < size)
+    {
+        DWORD outPair[2];
+        outPair[0] = 0;
+        outPair[1] = (DWORD)begin;
+        return WcharVectorTruncate(vec, outPair, 0, begin + newSize, 0,
+                                   (wchar_t *)vec[3]);
+    }
+
+    return begin;
+}
+
+
 //  FormatSharedSlotWide  (sub_19FFEC0, 0x19FFED0 - 0x1A00010) -- the wide
 //  varargs formatter of the WIDE (WCHAR) shared-slot family: vswprintf_s the
 //  (fmt, ...) pair into a wide buffer and, when the result fits, replace the
@@ -6880,9 +7301,10 @@ static int ExeDirSlotIsDirectory(F3SharedBuffer *slot)
 //    - the format length picks the buffer: wcslen(fmt) <= 4096 formats into
 //      an 8192-code-unit stack buffer (the original's 0x402C-byte
 //      __alloca_probe frame), the long path grows a (len + 4096)-code-unit
-//      block through the sub_404A80 / sub_404E30 / sub_405550 wide-buffer
-//      family (modelled here as one LHAlloc(2 * (len + 4096)), freed through
-//      the heap table's free slot -- LHFreeCore -- at the end);
+//      block through the wide scratch-vector family above (WcharVectorResize
+//      over an empty {begin, fill, capacityEnd} triple -> the deep-grow arm of
+//      WcharVectorInsertGrow -> WcharArrayAlloc), freed through the heap
+//      table's free slot -- LHFreeCore -- at the end;
 //    - n = vswprintf_s(buf, cap, fmt, ...); only when n <= cap does the slot
 //      get replaced: a fresh LHAlloc(16) block with data / length / capacity
 //      zeroed, SharedBufferAssignWideCopy over (buf, wcslen(buf)) and the
@@ -6896,10 +7318,6 @@ static int ExeDirSlotIsDirectory(F3SharedBuffer *slot)
 //  relative E8 calls to vswprintf_s / LHAlloc / SharedBufferAssignWideCopy /
 //  SharedBufferFree, the InterlockedDecrement IAT slot and the high-VA heap
 //  table at 0x2075AE4).
-//  [remaining stub] the sub_404A80 / sub_404E30 / sub_404DA0 wide-buffer
-//  grow-shrink family is not implemented, so the > 4096-code-unit format path
-//  allocates its (len + 4096)-code-unit buffer directly instead of growing a
-//  stack block (same capacity, same free).
 //  Exported through engine/gamemain_internal.h for FrontendLogError (0x61A840)
 //  and Win32DeviceStatusNameFor (0x18C4040) below.
 F3SharedBuffer **FormatSharedSlotWide(F3SharedBuffer **slot,
@@ -6911,6 +7329,9 @@ F3SharedBuffer **FormatSharedSlotWide(F3SharedBuffer **slot,
     wchar_t *buf;
     unsigned int cap;
     void *temp = 0;
+    DWORD scratchVec[5];        // the 20-byte {opaque, opaque, begin, fill, capEnd}
+                                // scratch vector the original builds on its frame
+    wchar_t fillValue = 0;      // the original's `v11 = 0` fill-character slot
     int written;
 
     va_start(ap, fmt);
@@ -6923,7 +7344,16 @@ F3SharedBuffer **FormatSharedSlotWide(F3SharedBuffer **slot,
     else
     {
         cap = fmtLen + 0x1000u;
-        buf = (wchar_t *)LHAlloc(2u * cap);    // sub_405550: LHAlloc(2 * n)
+        // sub_1_404A80 (WcharVectorResize) over the empty scratch vector:
+        // the deep-grow arm allocates 2 * cap bytes through WcharArrayAlloc,
+        // zero-fills the cap new slots and leaves begin = the new buffer.
+        scratchVec[0] = 0;                     // the two opaque leading words
+        scratchVec[1] = 0;                     // (uninitialised in the original)
+        scratchVec[2] = 0;
+        scratchVec[3] = 0;
+        scratchVec[4] = 0;
+        WcharVectorResize(scratchVec, (int)cap, &fillValue);
+        buf = (wchar_t *)scratchVec[2];
         temp = (void *)buf;
     }
     written = vswprintf_s(buf, cap, fmt, ap);
@@ -6978,7 +7408,7 @@ F3SharedBuffer **FormatSharedSlotWide(F3SharedBuffer **slot,
 //  node) resets the out record to the empty SSO layout and assigns the tree
 //  node's wide-string payload through SpeechBankWideAssign (offset 0 /
 //  count -1 -- the whole string); a miss lands on the sentinel and instead
-//  bumps the 0x2075C0C counter, formats the bare code with
+//  bumps the wide live-slot counter, formats the bare code with
 //  FormatSharedSlotWide(slot, L"%u", code), copies the slot's string over the
 //  out record with F3WStringCopyRaw (GetSharedSlotWide supplying the empty
 //  default when the format produced nothing), releases the temporary block and
@@ -6986,7 +7416,8 @@ F3SharedBuffer **FormatSharedSlotWide(F3SharedBuffer **slot,
 //  +0x18, so the caller can read it and reset it directly.
 //  [NOT byte-identical] placement-dependent (the relative E8 calls to
 //  NameMapTreeLowerBound / __invalid_parameter_noinfo / FormatSharedSlotWide /
-//  F3WStringCopyRaw / SpeechBankWideAssign and the high-VA 0x2075C0C global).
+//  F3WStringCopyRaw / SpeechBankWideAssign and the high-VA g_WideSlotCount
+//  global).
 void *Win32DeviceStatusNameFor(void *obj, F3WString *out, unsigned int code)
 {
     char *o    = (char *)obj;
@@ -7004,12 +7435,12 @@ void *Win32DeviceStatusNameFor(void *obj, F3WString *out, unsigned int code)
     {
         // no entry for this code: log the bare number instead.
         F3SharedBuffer *blk = 0;
-        InterlockedIncrement(&g_dword_2075C0C);
+        InterlockedIncrement(&g_WideSlotCount);
         FormatSharedSlotWide(&blk, L"%u", code);
         F3WStringCopyRaw(out, GetSharedSlotWide(&blk));
         if (blk != 0 && InterlockedDecrement(&blk->refcount) <= 0)
             SharedBufferFree(blk);
-        InterlockedDecrement(&g_dword_2075C0C);
+        InterlockedDecrement(&g_WideSlotCount);
     }
     else
     {
@@ -7609,6 +8040,29 @@ static void *NewFileManifest(void **out)
     if (m != 0)
         ((void (WINAPI *)(void *))F3_VT(m)[1])(m);
     return out;
+}
+
+//  FileManifestNewPushCollection  (sub_1_180D770, 0x180D780 - 0x180D7A6) --
+//  the VFS-collection manifest anchor used by the standard-asset registration
+//  (RegisterAssetLanguages, sub_718250): NewFileManifest over the caller's
+//  block (the fresh 32-byte CFileManifest is stored at the block's +0 and
+//  AddRef'd, replacing whatever the +0 word held), then the collection's +8
+//  record block is pushed into the manifest's record vector (FileManifestPushRecord
+//  over manifest + 8).  The remaining two stack arguments are never read.
+//  The original is a thiscall (the collection in ECX) + `retn 0Ch`; declared
+//  object-first per the project convention.  Made non-static for
+//  engine/gamemain.cpp; declared in gamemain_internal.h.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  NewFileManifest / FileManifestPushRecord + the push / pop frame).
+extern void *FileManifestNewPushCollection(void *collection, void **outBlock)
+{
+    void *m;
+
+    NewFileManifest(outBlock);                       // sub_5AF360
+    m = *outBlock;
+    FileManifestPushRecord((char *)m + 8,            // the manifest's record vector
+                           (F3WString *)((char *)collection + 8));   // sub_5AF900
+    return outBlock;
 }
 
 // ============================================================
@@ -9139,6 +9593,101 @@ static void BankHeaderBlockFree(void *block)
     BankEntryRelease(*(void **)block);
 }
 
+//  BankUncachedStreamRead  (sub_1_18072B0, 0x18072C0 - 0x18072FE) -- the
+//  LHVFS::CBasicUncachedStream vt[3] read (thiscall + `retn 8`): forward the
+//  caller's descriptor to the +0x08 wrapped file's vt[3] together with the
+//  +0x10 / +0x14 position and the +0x18 cached window end -- the file's
+//  Read(desc, posLo, posHi, count, end).  A negative result is
+//  E_INVALIDARG (0x80004005); otherwise the position advances by `count`
+//  (64-bit, the carry into +0x14) and 0 is returned.
+//  [NOT byte-identical] placement-dependent (the indirect vt[3] dispatch).
+static int WINAPI BankUncachedStreamRead(void *stream, void **desc,
+                                         unsigned int count)
+{
+    DWORD *o = (DWORD *)stream;
+    void *file = (void *)o[2];                    // +0x08 the wrapped file
+    if (((int (WINAPI *)(void *, void *, int, int, unsigned int, int))
+         F3_VT(file)[3])(file, desc, (int)o[4], (int)o[5], count, (int)o[6]) < 0)
+        return 0x80004005;                        // E_INVALIDARG
+    *(unsigned long long *)(o + 4) += count;      // the +0x10 / +0x14 position
+    return 0;
+}
+
+//  The remaining LHVFS::CBasicUncachedStream slots (all of them leaf-sized in
+//  the original): the write always rejects, the seek stores the +0x10 / +0x14
+//  position pair, the position getter returns it, the size tail-jumps the
+//  wrapped file's vt[7], the flush is `xor eax,eax; retn`, and the vt[9]
+//  scalar deleting dtor releases the +0x08 member, re-stores the
+//  CAddRelQueryImp<IFileStream,...> base vtable and frees on the flag.
+//  [NOT byte-identical] placement-dependent (the indirect vt[7] / vt[2]
+//  dispatches + the LHFree call).
+static int WINAPI BankUncachedStreamWrite(void *stream, void **desc,
+                                          unsigned int count)
+{
+    (void)stream; (void)desc; (void)count;
+    return 0x80004005;                            // E_INVALIDARG
+}
+
+static int WINAPI BankUncachedStreamSeek(void *stream, int posLo, int posHi)
+{
+    DWORD *o = (DWORD *)stream;
+    o[4] = (DWORD)posLo;                          // +0x10
+    o[5] = (DWORD)posHi;                          // +0x14
+    return 0;
+}
+
+static unsigned __int64 WINAPI BankUncachedStreamGetPos(void *stream)
+{
+    const DWORD *o = (const DWORD *)stream;
+    return (unsigned __int64)o[4] | ((unsigned __int64)o[5] << 32);
+}
+
+static int WINAPI BankUncachedStreamGetSize(void *stream)
+{
+    void *file = (void *)((DWORD *)stream)[2];    // +0x08 the wrapped file
+    return ((int (WINAPI *)(void *))F3_VT(file)[7])(file);
+}
+
+static int WINAPI BankUncachedStreamFlush(void *stream)
+{
+    (void)stream;
+    return 0;
+}
+
+static void *WINAPI BankUncachedStreamDeletingDtor(void *self, int flag)
+{
+    DWORD *o = (DWORD *)self;
+    void *file = (void *)o[2];                    // +0x08 the wrapped file
+    if (file != 0)
+        ((void (WINAPI *)(void *))F3_VT(file)[2])(file);
+    o[0] = 0x01AF5B9C;    // CAddRelQueryImp<IFileStream,CNULLCompose,CNULLCompose,CNULLCompose>::`vftable'
+    if (flag & 1)
+        LHFree(self);
+    return self;
+}
+
+//  The CBasicUncachedStream vftable (original 0x1BC81CC).  Its vt[1] /
+//  vt[2] slots are the very same sub_5B6170 / sub_5B61B0 COM trio the
+//  CBasicStream vftable (0x1BF79AC) uses, so CBasicStreamAddRef /
+//  CBasicStreamRelease (engine/gamemain_gui.cpp) back them here; a real
+//  array replaces the original's raw literal so the bank stream chain can
+//  actually be dispatched (BankStreamCtor used to store the bare
+//  0x1BC81CC address, which is not a vtable in this build).
+static void *g_CBasicUncachedStreamVtable[10] =
+{
+    0,                                              // [0] sub_5B6210 (QueryInterface)
+    (void *)CBasicStreamAddRef,                     // [1] sub_5B6170
+    (void *)CBasicStreamRelease,                    // [2] sub_5B61B0
+    (void *)BankUncachedStreamRead,                 // [3] sub_18072C0
+    (void *)BankUncachedStreamWrite,                // [4] sub_1807270
+    (void *)BankUncachedStreamSeek,                 // [5] sub_1807280
+    (void *)BankUncachedStreamGetPos,               // [6] sub_18072A0
+    (void *)BankUncachedStreamGetSize,              // [7] sub_1807300
+    (void *)BankUncachedStreamFlush,                // [8] sub_18072B0
+    (void *)BankUncachedStreamDeletingDtor          // [9] sub_1807330
+};
+
+
 //  BankStreamCtor  (sub_1807210, 0x1807220 - 0x1807269) -- construct the
 //  32-byte LHVFS::CBasicUncachedStream over an already-allocated block: the
 //  CAddRelQueryImp<IFileStream,...> vftable then the CBasicUncachedStream
@@ -9152,7 +9701,7 @@ static void *BankStreamCtor(void *obj, void *src)
     DWORD *o = (DWORD *)obj;
     o[0] = 0x01AF5B9C;              // CAddRelQueryImp<IFileStream,CNULLCompose,CNULLCompose,CNULLCompose>::`vftable'
     o[1] = 0;
-    o[0] = 0x01BC81CC;              // CBasicUncachedStream::`vftable'
+    o[0] = (DWORD)g_CBasicUncachedStreamVtable;   // CBasicUncachedStream::`vftable' (original 0x1BC81CC)
     o[2] = (DWORD)src;
     if (src != 0)
         BankEntryAddRef(src);
@@ -9238,10 +9787,13 @@ static void *BankRangeAlloc(void **out, void *obj, unsigned __int64 start,
 //  family of std::vector / basic_string template instantiations over the
 //  12 / 28 / 32-byte record vectors plus the F3AString assign / erase / grow
 //  core.  Every helper carries its original IDA address and a
-//  `[NOT byte-identical]` note.  The vt[3] stream-read dispatches follow the
-//  ObjectFlagCodec precedent: the inner object's vtable is a hardcoded
-//  address not present in this build, so the dispatch is inert (result 0 --
-//  the slot is treated as having succeeded).
+//  `[NOT byte-identical]` note.  StreamReadByteFlag's vt[3] stream read is a
+//  real dispatch now (the LHVFS::CBasicUncachedStream vftable is a real
+//  array -- g_CBasicUncachedStreamVtable -- forwarding into MemoryFileRead),
+//  and so is StreamReadUnits' (byte-identical naked asm -- see its entry).
+//  StreamReadWord8's vt[3] dispatch is real too now (over the same +0x00
+//  stream, plus the +0x05-gated Swap8Bytes rearrange -- see its entry); only
+//  ObjectFlagCodec still follows the inert-dispatch precedent.
 
 //  VecTooLongThrow  (sub_18080B0 == sub_1808270 == sub_17DFB00 ==
 //  sub_1808190 -- the four identical "vector<T> too long" copies) -- the
@@ -10548,46 +11100,139 @@ static void *Swap8Bytes(void *p)
     return p;
 }
 
-//  StreamReadWord8  (sub_4C5DA0) -- the 8-byte stream decode: dispatch the
-//  inner object's vt[3] slot with the {buffer, 0} byref and the 8-byte
-//  count (the [remaining stub] inert dispatch -- the ObjectFlagCodec
-//  precedent), then -- when the flag byte at [object + 5] is set -- the
-//  Swap8Bytes rearrange of the buffer.  Returns (result == 0).
-//  [NOT byte-identical] placement-dependent (the inert vt[3] + Swap8Bytes).
+//  StreamReadWord8  (sub_4C5DA0, 0x4C5DA0 - 0x4C5E01, 97 B) -- the 8-byte
+//  stream decode over the {stream, flagA, flagB} header block (the same block
+//  StreamReadByteFlag / StreamReadUnits / ObjectFlagCodec read): the +0x00 word
+//  is the wrapped stream object and that stream's vtable slot 3 (offset 0x0C)
+//  is the `{void *data; unsigned int copyKind}` read, dispatched thiscall with
+//  the {buffer, 0} descriptor and the 8-byte count.  The +0x05 flag byte then
+//  picks the post-read byte order: set -> the Swap8Bytes rearrange of the
+//  8-byte block (the big-endian decode), clear -> the block is left as read.
+//  Both paths return (result == 0), i.e. the read succeeded; the callers store
+//  that back into the +0x04 gate byte, which is what makes the read
+//  read-once (see sub_1_4C2E00 / sub_1_4C3EA0 and the BankEntry decode at
+//  sub_1_1804D50 -- each decode step is `if (hdr->flagA) hdr->flagA =
+//  StreamReadWord8(hdr, &slot);`).
+//  [NOT byte-identical] placement-dependent: the E8 call to Swap8Bytes
+//  (0x4C67F0) is placement-dependent, and the original builds the descriptor
+//  inside its own `sub esp, 8` scratch (pushing the 8-byte count before the
+//  flag branch) while the flag test is a `jz` over a duplicated dispatch --
+//  the same read/swap behaviour is expressed here with one dispatch.
 static int StreamReadWord8(DWORD *obj, int *buffer)
 {
-    bool flagSet = *(BYTE *)((char *)obj + 5) != 0;
-    int result = 0;                         // the inert vt[3] dispatch (result 0)
-    (void)obj;
-    if (flagSet)
-        Swap8Bytes(buffer);
+    void  *desc[2];
+    BYTE  *o = (BYTE *)obj;
+    void  *stream = *(void **)o;            // +0x00 the wrapped stream (the thiscall `this`)
+    bool   swap = (o[5] != 0);              // +0x05 -- the Swap8Bytes byte-order flag
+    desc[0] = buffer;
+    desc[1] = 0;                            // the byte memcpy_s copy thunk
+    int result = ((int (WINAPI *)(void *, void **, unsigned int))
+                  F3_VT(stream)[3])(stream, desc, 8);
+    if (swap)
+        Swap8Bytes((void *)buffer);
     return result == 0;
 }
 
-//  StreamReadUnits  (sub_17DE990) -- the stream unit read: when the flag
-//  byte at [object + 5] is set, read `count` units one at a time through
-//  the inner object's vt[3] slot (the {buffer, 0} byref + the 1-byte count,
-//  the buffer advancing per unit) and return 1; otherwise a single vt[3]
-//  dispatch of `count` units and return (result == 0).  The vt[3] slot is
-//  the [remaining stub] inert dispatch (the ObjectFlagCodec precedent).
-//  [NOT byte-identical] placement-dependent.
-static int StreamReadUnits(void *obj, void *buf, int count)
+//  StreamReadUnits  (sub_17DE990, 0x17DE990 - 0x17DEA0E, 126 B) -- the stream
+//  unit read over the {stream, flagA, flagB} header block (the same block
+//  StreamReadByteFlag / ObjectFlagCodec read): the +0x00 word is the wrapped
+//  stream object (the LHVFS::CBasicUncachedStream BankStreamCtor builds over
+//  the memory file, or the CCompressingStream BankFsStreamExpand wraps it in)
+//  and that stream's vtable slot 3 (offset 0x0C) is the
+//  `{void *data; unsigned int copyKind}` read.  When the +0x05 flag byte is
+//  set the units are read one at a time -- `count` single-unit dispatches,
+//  each into the destination advanced by one byte -- and 1 is reported
+//  unconditionally (the per-unit result is discarded); otherwise a single
+//  dispatch of the whole `count` and (result == 0) is returned.
+//  [BYTE-IDENTICAL] -- no E8 calls / no E9 jumps / no 0F 8x long conditionals
+//  / no high-VA globals (both vt[3] dispatches are the indirect `call eax` /
+//  `call edx` through the stream's own vtable), so the body is the original's
+//  exact instruction sequence: the prologue (sub esp,8 / push ebp /
+//  mov ebp,ecx / cmp byte ptr [ebp+5],0 / jz), the per-unit loop (push esi /
+//  mov esi,[esp+0x18] / push edi / mov edi,[esp+0x18] / test esi,esi / jz /
+//  lea ebx,[ebx+0] -- the original's 6-byte no-op -- then per unit mov
+//  ecx,[ebp+0] / mov [esp+0Ch],edi / mov dword ptr [esp+10h],0 / mov
+//  eax,[ecx] / mov eax,[eax+0Ch] / push 1 / lea edx,[esp+10h] / push edx /
+//  dec esi / call eax / inc edi / test esi,esi / jnz) and its epilogue
+//  (pop edi / pop esi / mov al,1 / pop ebp / add esp,8 / retn 8), plus the
+//  single-dispatch tail (mov ecx,[esp+10h] / mov eax,[esp+14h] /
+//  mov [esp+4],ecx / mov ecx,[ebp+0] / push eax / mov dword ptr [esp+0Ch],0 /
+//  mov edx,[ecx] / mov edx,[edx+0Ch] / lea eax,[esp+8] / push eax / call edx /
+//  neg eax / sbb eax,eax / inc eax / pop ebp / add esp,8 / retn 8), emitted as
+//  naked asm so it matches the original 126 bytes exactly.
+//
+//  int StreamReadUnits(void *obj, void *buf, int count)   -- thiscall +
+//  `retn 8`: the header block in ECX, the destination buffer and the unit
+//  count on the stack, the callee cleaning both.  Call it through the
+//  F3StreamReadUnitsFn thiscall typedef (the BankEntryRecordRead call site
+//  does exactly that: it pushes the header pointer itself as the unit count).
+typedef int (__thiscall *F3StreamReadUnitsFn)(void *obj, void *buf, int count);
+
+static __declspec(naked) int StreamReadUnits(void *obj)
 {
-    if (*(BYTE *)((char *)obj + 5) != 0)
+    __asm
     {
-        char *p = (char *)buf;
-        while (count != 0)
-        {
-            --count;
-            // the inert vt[3] dispatch: {p, 0} byref + the 1-byte count
-            ++p;
-        }
-        return 1;
+        sub     esp, 8
+        push    ebp
+        mov     ebp, ecx                      // ebp = obj (the {stream, flagA, flagB} block)
+        cmp     byte ptr [ebp+5], 0           // the +0x05 per-unit flag byte
+        jz      short f3_sru_single           // clear -> the whole-count dispatch
+        push    esi
+        mov     esi, [esp+0x18]               // arg1 -- the unit count
+        push    edi
+        mov     edi, [esp+0x18]               // arg0 -- the destination buffer
+        test    esi, esi
+        jz      short f3_sru_done             // no units -> the success tail
+    f3_sru_head:
+        //  the original's 6-byte `lea ebx,[ebx+0]` (8D 9B 00000000) no-op --
+        //  emitted raw through _emit so MASM cannot fold it to the 2-byte
+        //  8D 1B form (`lea ebx,[ebx]`), which would shift both short jumps.
+        _emit   8Dh
+        _emit   9Bh
+        _emit   0
+        _emit   0
+        _emit   0
+        _emit   0
+    f3_sru_body:                              // the loop-back target
+        mov     ecx, [ebp+0]                  // ecx = the +0x00 stream object
+        mov     dword ptr [esp+0xc], edi      // desc[0] = the destination
+        mov     dword ptr [esp+0x10], 0       // desc[1] = 0 (the byte copy thunk)
+        mov     eax, [ecx]
+        mov     eax, [eax+0ch]                // the stream's vt[3] read
+        push    1                             // one unit
+        lea     edx, [esp+0x10]               // &desc
+        push    edx
+        dec     esi
+        call    eax                           // the stream's vt[3] (thiscall)
+        inc     edi                           // the buffer advances one byte per unit
+        test    esi, esi
+        jnz     short f3_sru_body
+    f3_sru_done:
+        pop     edi
+        pop     esi
+        mov     al, 1                         // the per-unit path always reports success
+        pop     ebp
+        add     esp, 8
+        retn    8
+    f3_sru_single:
+        mov     ecx, [esp+0x10]               // arg0 -- the destination buffer
+        mov     eax, [esp+0x14]               // arg1 -- the unit count
+        mov     dword ptr [esp+4], ecx        // desc[0] = the buffer
+        mov     ecx, [ebp+0]                  // ecx = the +0x00 stream object
+        push    eax                           // the count
+        mov     dword ptr [esp+0xc], 0        // desc[1] = 0 (the byte copy thunk)
+        mov     edx, [ecx]
+        mov     edx, [edx+0ch]                // the stream's vt[3] read
+        lea     eax, [esp+8]                  // &desc
+        push    eax
+        call    edx                           // the stream's vt[3] (thiscall)
+        neg     eax
+        sbb     eax, eax
+        inc     eax                           // (result == 0)
+        pop     ebp
+        add     esp, 8
+        retn    8
     }
-    int result = 0;                         // the inert vt[3] dispatch (result 0)
-    (void)obj;
-    (void)buf;
-    return result == 0;
 }
 
 //  BankEntryRecordRead  (sub_17DFFE0) -- decode one bank-entry name record
@@ -10610,25 +11255,37 @@ static int BankEntryRecordRead(void **hdr, F3AString *rec)
         AStringErase(rec, n, 0xFFFFFFFFu);
     const char *src = (rec->cap < 16) ? (const char *)rec->u.buf
                                       : (const char *)rec->u.ptr;
-    StreamReadUnits(hdr, (void *)src, (int)hdr);
+    //  the thiscall dispatch (the header block in ECX, the buffer and the
+    //  unit count on the stack) -- exactly the original's call site, which
+    //  pushes the header pointer itself as the unit count.
+    ((F3StreamReadUnitsFn)StreamReadUnits)(hdr, (void *)src, (int)hdr);
     return h[4];
 }
 
-//  StreamReadByteFlag  (sub_4C7220) -- the 1-byte stream read: when the
-//  flag byte at [object + 4] is set, dispatch the inner object's vt[3] slot
-//  with the {&out, 0} byref + the 1-byte count and store (result == 0) back
-//  into the +0x04 byte; return the read byte.  The vt[3] slot is the
-//  [remaining stub] inert dispatch (the ObjectFlagCodec precedent), so the
-//  flag byte lands 1 and the read byte stays 0.
-//  [NOT byte-identical] placement-dependent (the inert vt[3]).
+//  StreamReadByteFlag  (sub_4C7220, 0x4C7220 - 0x4C7283) -- the 1-byte
+//  stream read over the {stream, flagA, flagB} header block: when the +0x04
+//  flag byte is set, dispatch the +0x00 stream's vt[3] read with the
+//  {&out, 0} descriptor and the 1-byte count, store (result == 0) back into
+//  the +0x04 byte and return the read byte (0 when the flag is clear or the
+//  read wrote nothing).  The +0x05 flag byte only picks which stack slot the
+//  original builds the descriptor in (var_1C against var_14), so it carries
+//  no behaviour.  The stream is the LHVFS::CBasicUncachedStream BankStreamCtor
+//  builds over the memory file, so vt[3] forwards into MemoryFileRead.
+//  [NOT byte-identical] placement-dependent (the `__security_cookie`
+//  prologue / epilogue + the indirect vt[3] dispatch).
 static char StreamReadByteFlag(void *obj)
 {
-    char out = 0;
+    char  BankReadDesc[2];                  // the {void *data; unsigned kind} pair
+    char  out = 0;
     BYTE *o = (BYTE *)obj;
     if (o[4] != 0)
     {
-        int result = 0;                     // the inert vt[3] dispatch (result 0)
-        (void)obj;
+        void **desc = (void **)BankReadDesc;
+        void  *stream = *(void **)o;        // +0x00 the wrapped stream (the thiscall `this`)
+        desc[0] = &out;
+        desc[1] = 0;                        // the byte memcpy_s copy thunk
+        int result = ((int (WINAPI *)(void *, void **, unsigned int))
+                      F3_VT(stream)[3])(stream, desc, 1);
         o[4] = (BYTE)(result == 0);
     }
     return out;
@@ -10713,6 +11370,7 @@ static void *BankFsStreamExpand(void **out, void *stream,
         memset(&hdr, 0, sizeof(hdr));
         hdr.stream = stream;
         hdr.flagA = 1;
+        hdr.flagB = 1;                      // set before the first read, as in the original (var_29)
         void *cell = LHAlloc(4);
         if (cell != 0)
             *(void **)cell = &hdr.selfref[0];
@@ -10721,7 +11379,6 @@ static void *BankFsStreamExpand(void **out, void *stream,
         hdr.selfref[0] = (DWORD)cell;
         SelfRefBlockInit(hdr.selfref);      // sub_4C74F0
         char b1 = StreamReadByteFlag(&hdr);
-        hdr.flagB = 1;
         char b2 = StreamReadByteFlag(&hdr);
         // the seek-to-end (the vt[5] slot -- thiscall, the stream in ECX)
         ((void (WINAPI *)(void *, int, int, int))p[5])(stream, sizeLo, sizeHi, 0);
@@ -11552,6 +12209,64 @@ extern void *LookupBnk(void *out, void *queryObj, void *nameBuf, int flags)
     key.u.buf[0] = 0;
 
     //  Release the entry handle (its vt[2]).
+    if (entry != 0)
+        ((void (WINAPI *)(void *))F3_VT(entry)[2])(entry);
+
+    return outSlot;
+}
+
+
+//  LookupBnkKeyed  (sub_1806110, 0x1806110 - 0x180617A)  -- the keyed sibling
+//  of LookupBnk: the SAME vt[4] ("open") dispatch over the query object and the
+//  SAME BankFileSystemOpen chain, but the wide KEY arrives as the caller's own
+//  argument (the 4th parameter) instead of being built here from the empty wide
+//  literal (so there is no key block, no sub_5AF170 build and no key teardown).
+//  A null query object, or a vt[4] open that yields no entry, writes 0 into the
+//  out slot; otherwise the entry handle is Released (its vt[2] -- the original
+//  re-reads the a2 slot after the chain, the same tail-release idiom as
+//  LookupBnk) and the caller's OUT SLOT is returned (never the handle itself).
+//  As in LookupBnk the vt[4] out slot is the address of the function's own a2
+//  argument slot, so the entry handle comes back over the query object's
+//  parameter while the pre-dispatch query object is what reaches
+//  BankFileSystemOpen as its `fileSystem` argument.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  BankFileSystemOpen and the two vtable dispatches).
+//  IDA renamed sub_1_1806100 -> LookupBnkKeyed.
+extern void *LookupBnkKeyed(void *out, void *queryObj, void *nameBuf,
+                            F3WString *key, int flags)
+{
+    void **outSlot = (void **)out;
+    void  *entrySlot = queryObj;             // the vt[4] out slot (the a2 slot)
+
+    //  a2 == 0 -> nothing to open through: the out slot is null.
+    if (queryObj == 0)
+    {
+        *outSlot = 0;
+        return outSlot;
+    }
+
+    void *queryObjSaved = queryObj;          // the pre-dispatch query object
+
+    //  the vt[4] ("open") dispatch: thiscall + retn 0Ch over
+    //  (out slot, name, mode 1 = read).
+    ((void (WINAPI *)(void *, void **, F3WString *, int))F3_VT(queryObj)[4])(
+        queryObj, &entrySlot, (F3WString *)nameBuf, 1);
+
+    void *entry = entrySlot;
+    if (entry == 0)
+    {
+        *outSlot = 0;
+        return outSlot;
+    }
+
+    //  the bank open chain over the opened entry (writes the out slot); the key
+    //  is the CALLER's block, not a locally built one.
+    BankFileSystemOpen(outSlot, queryObjSaved, entry, (F3WString *)nameBuf,
+                       key, flags);
+
+    //  Release the entry handle (its vt[2]); the original re-reads the a2 slot
+    //  after the chain (0x1806163) rather than keeping the register copy.
+    entry = entrySlot;
     if (entry != 0)
         ((void (WINAPI *)(void *))F3_VT(entry)[2])(entry);
 

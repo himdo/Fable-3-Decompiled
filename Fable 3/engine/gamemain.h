@@ -191,6 +191,29 @@ typedef struct F3XmlStream
     BYTE     pad[3];      // +0x15..+0x17
 } F3XmlStream;             // 24 bytes
 
+//  The 52-byte LHXML::CXMLParser / CXMLDocumentParser stack object that
+//  XmlParseEntryBlock (sub_17E69D0) builds.  CXMLParserCtor (sub_17E5370)
+//  installs the 0x1BC5B80 CXMLParser vftable and XmlParseEntryBlock overrides
+//  it with the 0x1BC5C54 CXMLDocumentParser one.
+//
+//  records[0..5] (the 24-byte block at +0x1C) is the 28-byte element-record
+//  vector: records[0] is the self-ref cell CXMLParserCtor allocates with
+//  LHAlloc(4) (the cell points back at +0x1C), records[3..5] are the
+//  { data, end, capacity-end } triple that VecBlockFree28A (sub_17E1260)
+//  tears down on the way out of XmlParseEntryBlock.
+typedef struct F3XmlParser
+{
+    void   *vftable;      // +0x00
+    void   *manager;      // +0x04: the LHXML string manager (sub_17FCFA0)
+    DWORD   name;         // +0x08: the current element-name handle
+    DWORD   name2;        // +0x0C: the second (pending) name handle
+    BYTE    flag;         // +0x10: the cdata / quote-mode byte (sub_17E4EB0 / sub_17E4EC0)
+    BYTE    pad0[3];      // +0x11..+0x13
+    DWORD   errors;       // +0x14: the parser error counter
+    DWORD   spare;        // +0x18
+    DWORD   records[6];   // +0x1C: the 28-byte element-record vector block
+} F3XmlParser;            // 52 bytes
+
 // ============================================================
 //  Accessibility settings (defined in gamemain.cpp next to the
 //  CXMLReadStream / shared-slot helpers it is built from).

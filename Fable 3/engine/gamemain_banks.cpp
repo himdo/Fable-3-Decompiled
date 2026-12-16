@@ -402,7 +402,8 @@ static int WINAPI FileDataInputStreamGiveUp(void *self, void *dst, int count)
 // the ones the stream actually dispatches (StreamBufferRead drives 7/8/9 and
 // the ctor drives the legacy file's 9/7 directly); slots 0 and 4-6 belong to
 // the deep stream-object chain (sub_5C6F50 / sub_1893FB0 / sub_1893560 /
-// sub_18938C0) whose sub_1893DA0 member is still a remaining stub.
+// sub_18938C0); the chain's sub_1893DA0 member is implemented as
+// PumpStreamChunksToMemoryOutput (engine/gamemain_gui.cpp).
 //
 // Convention: every slot takes the object as its first argument and is WINAPI
 // (stdcall) -- see the FileDataInputStreamRefill note -- so StreamBufferRead
@@ -537,8 +538,8 @@ static void *FileDataInputStreamCtor(void *stream, void *legacyFile, int size)
 // the StreamWindowAdvance
 // window-advance helper (0x1891170).  The wide-load step (WideLoadStream, 0x1922280)
 // is implemented
-// here -- its deep dispatch chain (BuildWideLoadBlock -- implemented, with its
-// deep stream-object chain sub_1893DA0 [remaining stub] / StreamBufferRead /
+// here -- its deep dispatch chain (BuildWideLoadBlock -- implemented over the
+// stream pump sub_1893DA0 / StreamBufferRead /
 // ReadMarkerFloat / WideLoadElementDispatch / WideLoadElementDispatch2 / WideLoadElementDispatch4 / WideLoadElementDispatch3 / OwnerListDestroy)
 // keeps the stream-consuming path dormant.  The stream-object finalize
 // step (FileDataInputStreamDtor, 0x18917A0) is implemented.  The stream object is
@@ -3274,11 +3275,18 @@ static F3SharedBuffer **NormalizeSpeechPath(F3SharedBuffer **a1,
 //  (ReportLuaScriptError, sub_6281C0 -- engine/luavm.cpp: the value-depth
 //  snapshot, the "@"-prefixed chunk-name build over the 0x1DBE290
 //  script-directory slot + the path slot, the Sub604CF0 run/format leaf
-//  [remaining stub], the KoreFormatValue / KoreHashTableInsert dispatches
-//  and the sub_407440 depth restore) and releases the slot.  The report's
-//  own result is discarded; the function returns ReleaseSharedSlot's result.
-//  [NOT byte-identical] placement-dependent (the E8 calls to SetSharedSlot /
-//  ReportLuaScriptError / ReleaseSharedSlot + the __security_cookie prologue).
+//  (sub_604CF0 -- a documented remaining stub in luavm.cpp), the
+//  KoreFormatValue / KoreHashTableInsert dispatches and the sub_407440 depth
+//  restore) and releases the slot.  The report's own result is discarded; the
+//  function returns ReleaseSharedSlot's result.
+//  The original carries no /GS cookie here: its 59 bytes are
+//  `push ecx` / push the -1 + the literal / `lea ecx,[esp+8]` (the msg slot is
+//  the pushed-ecx slot itself) / the three E8 calls / `pop ecx` / `retn`.
+//  [NOT byte-identical] placement-dependent -- the only variable parts are the
+//  three relative E8 calls (SetSharedSlot 0x1A01CC0 / ReportLuaScriptError
+//  0x6281C0 / ReleaseSharedSlot 0x1A01320); the /GL link additionally inlines
+//  SetSharedSlot + ReleaseSharedSlot away, so the emitted body is not a
+//  re-encoding of the original's.
 static long SpeechBankMountReportError(size_t Size, int a2, int a3, F3SharedBuffer **a4)
 {
     F3SharedBuffer *msg = 0;   // var_4
@@ -3419,10 +3427,37 @@ static unsigned char SpeechBankRecordMountCallback(int entry, int data)
 }
 
 
-// SpeechBankWideResize  (sub_436730, 0x436730 - 0x4367F6) -- the wide-string grow:
-// allocate a fresh buffer for `newLen` wide chars (the original's 1.5x grow),
-// copy the existing content over, release the outgoing heap buffer, and write the
-// terminator.  The original is __thiscall.
+// SpeechBankWideResize  (sub_436730, 0x436730 - 0x4367E8, 184 B) -- the 36-byte
+// F3WString grow (the shared SSO resize core of the whole wide-string family).
+// The original is __thiscall + `retn 8`: the string in ECX plus TWO stack args,
+// (newCap, curLen) -- every one of its 7 call sites (SpeechBankWideAssign
+// 0x435B84 / F3WStringAssign 0x435C85 / sub_4363D0 0x4364A9 /
+// WideStringAppendSlice 0x436676 / sub_436840 0x436873 / WideStringAppendRaw
+// 0x436A9B / WideStringInsert 0x726780) pushes the required capacity first and
+// then the string's CURRENT length, and each only calls it when cap < newCap,
+// so curLen == s->len on every path and the helper takes the single argument.
+// Body, in the original's order:
+//   - cap = newLen | 7; when newLen|7 <= 0x7FFFFFFE and cap/3 < oldCap>>1 and
+//     oldCap <= 0x7FFFFFFE - (oldCap>>1) the capacity becomes oldCap + oldCap>>1
+//     instead (the 1.5x growth heuristic -- the 0xAAAAAAAB magic multiply is the
+//     compiler's /3); above 0x7FFFFFFE the capacity stays exactly newLen;
+//   - the fresh buffer comes from WcharArrayAlloc(cap + 1) (sub_405560,
+//     0x405560 -- the `new wchar_t[n]` helper: LHAlloc(2*n), with a
+//     stdext::bad_alloc throw when 2*n would overflow -- unreachable here),
+//     i.e. LHAlloc(2*(cap + 1));
+//   - memcpy_s(cap + 1 code units of room, the SSO inline buffer when the old
+//     cap < 8 else the heap pointer, 2*curLen source bytes) -- skipped entirely
+//     when curLen == 0;
+//   - release the outgoing heap buffer through the heap-manager table slot
+//     (dword_2075AE4 + 16, modelled as LHFree) when the old cap >= 8;
+//   - publish the new pointer / cap / len (+0x04 / +0x18 / +0x14) and NUL-terminate
+//     at index curLen -- inside the new buffer when cap >= 8, otherwise in the
+//     string's own SSO array (the +0x04 word, which s->u.ptr aliases).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to the
+// WcharArrayAlloc helper / _memcpy_s / the heap-table free slot, the 1.5x
+// grow branch and the original's two-exit epilogue).
+// Same body as the gamemain_filesys.cpp / gamemain_gui.cpp copies of this
+// file-local helper.
 static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
 {
     unsigned int cap = newLen | 7u;
@@ -4509,6 +4544,20 @@ static void *MapNodeUnlinkPair(void *mapbase, void *comparator, void *object)
     return MapNodeUnlink(mapbase, (char *)object + keyOff);
 }
 
+//  MapSuccessorEntry  (sub_1_150C1D0, 0x150C1E0 - 0x150C201) -- the entry-level
+//  in-order successor (thiscall + retn 8): the comparator's vt[4] yields the key
+//  offset (the map node sits at object+keyOff, mirroring MapNodeUnlinkPair);
+//  advance to the node's in-order successor via MapNodeSuccessor and return the
+//  successor node's owning entry (node word 4) -- the nil sentinel's word 4 when
+//  the entry was last.  [NOT byte-identical] -- placement-dependent (the
+//  relative E8 call to MapNodeSuccessor).
+static void *MapSuccessorEntry(void *mapbase, void *comparator, void *entry)
+{
+    int keyOff = ((int (WINAPI *)(void *))F3_VT(comparator)[4])(comparator);
+    void *succ = MapNodeSuccessor(mapbase, (char *)entry + keyOff);
+    return (void *)((DWORD *)succ)[4];
+}
+
 //  MapBufferFree  (sub_1_150C6E0, 0x150C6F0 - 0x150C713) -- free both map
 //  sentinel nodes (thiscall).
 static void *MapBufferFree(void *mapbase)
@@ -4842,8 +4891,10 @@ static int ZlibFlushInflate(void *sub)
 
 //  ZlibCompressorInit  (sub_1_18A4F20, 0x18A4F30 - 0x18A4F4F) -- install the
 //  CZlibCompressor vftable (0x1BF7A40), clear the state word and install the
-//  allocator callbacks (thiscall).
-static void *ZlibCompressorInit(void *comp)
+//  allocator callbacks (thiscall).  Non-static: shared with the sub_720310
+//  bank-text materialize (BankRecordMaterialize, engine/gamemain_gui.cpp) via
+//  engine/gamemain_internal.h.
+void *ZlibCompressorInit(void *comp)
 {
     DWORD *c = (DWORD *)comp;
     c[0] = 0x01BF7A40;    // &LHCompression::CZlibCompressor::`vftable'
@@ -4857,7 +4908,8 @@ static void *ZlibCompressorInit(void *comp)
 //  ZlibCompressorReset  (sub_1_18A4CC0, 0x18A4CD0 - 0x18A4CF7) -- reinstall
 //  the vftable and flush the stream according to the state word (state 1 ->
 //  deflate flush, state 2 -> inflate flush, otherwise the state itself).
-static int ZlibCompressorReset(void *comp)
+//  Non-static: shared with BankRecordMaterialize (engine/gamemain_gui.cpp).
+int ZlibCompressorReset(void *comp)
 {
     DWORD *c = (DWORD *)comp;
     int state = c[1];
@@ -4883,8 +4935,9 @@ static int ZlibDeflateCore(void *stream)
 //  compressor copy (thiscall + retn 0x14): flush + re-init the stream when
 //  the state word is not 2, store the src/dst pair, run the deflate core and
 //  report the consumed / produced word counts in the out block.
-static void *ZlibCompressorCopy(void *comp, void *out, void *srcData, int srcLen,
-                                void *dstData, int dstLen)
+//  Non-static: shared with BankRecordMaterialize (engine/gamemain_gui.cpp).
+void *ZlibCompressorCopy(void *comp, void *out, void *srcData, int srcLen,
+                         void *dstData, int dstLen)
 {
     DWORD *c = (DWORD *)comp;
     int state = c[1];
@@ -7778,6 +7831,221 @@ static int *FileSubsysVectorInitSized(int *vec, int *tpl)
 }
 
 
+// FileSubsysVectorFillNewSlots  (sub_1_1468D30, 0x1468D40 - 0x1468D72) -- the
+// insert path's fresh-slot fill: store *valPtr into `count` destination slots,
+// AddRef'ing every element written (the slots are uninitialised, so no old
+// element is released).  A null destination cursor makes the whole fill a
+// no-op.  cdecl, 3 stack args; the original also takes three dead arguments (a
+// self-cell pointer, a second valPtr and a zero flag) pushed by its wrapper.
+// [NOT byte-identical] placement-dependent.
+static void FileSubsysVectorFillNewSlots(int dest, int count, int valPtr)
+{
+    int **d = (int **)dest;
+    for (int i = count; i != 0; ++d)
+    {
+        if (d != 0)
+        {
+            int *elem = *(int **)valPtr;
+            *d = elem;
+            if (elem != 0)
+                F3CallVtable(elem, 1);          // the AddRef
+        }
+    }
+}
+
+
+// FileSubsysVectorFillSlotsEnd  (sub_1_14696A0, 0x1469670 - 0x14696A4) -- the
+// insert path's fresh-slot fill wrapper: FileSubsysVectorFillNewSlots over
+// `count` slots at `dest`, returning the advanced cursor (dest + 4 * count).
+// Both call sites discard the result.  cdecl, 3 stack args.
+// [NOT byte-identical] placement-dependent.
+static int FileSubsysVectorFillSlotsEnd(int dest, int count, int valPtr)
+{
+    FileSubsysVectorFillNewSlots(dest, count, valPtr);
+    return dest + 4 * count;
+}
+
+
+// FileSubsysVectorFillAssignRange  (sub_1_1467C30, 0x1467C40 - 0x1467C7D) --
+// the overwrite fill of the insert path: for every slot in [first, last)
+// AddRef *valPtr (vtable slot 1), Release the slot's old element (vtable slot
+// 2) and overwrite it.  The 5-byte thunk at 0x1468440 (sub_1_1468430) is the
+// same body.  cdecl, 3 stack args.
+// [NOT byte-identical] placement-dependent.
+static void FileSubsysVectorFillAssignRange(int first, int last, int valPtr)
+{
+    for (int **p = (int **)first; p != (int **)last; ++p)
+    {
+        int *elem = *(int **)valPtr;
+        if (elem != 0)
+            F3CallVtable(elem, 1);
+        if (*p != 0)
+            F3CallVtable(*p, 2);
+        *p = elem;
+    }
+}
+
+
+// FileSubsysVectorReverseCopyAssign  (sub_1_1466D40, 0x1466D50 - 0x1466D93) --
+// the backwards copy-assign the insert path uses to shift a range right over
+// itself: walk [first, last) and the destination *downwards* from `dest` (the
+// destination's end cursor), AddRef the source element, Release the
+// destination's old element and overwrite.  Returns the destination start (or
+// `dest` for an empty range).  The three wrappers 0x1468BD0 /
+// 0x1468480 / 0x1467CA0 (sub_1_1468BC0 / sub_1_1468470 / sub_1_1467C90) are
+// the same body plus the identical `dest - (last - first)` return
+// computation.  cdecl, 3 stack args.
+// [NOT byte-identical] placement-dependent.
+static int FileSubsysVectorReverseCopyAssign(int first, int last, int dest)
+{
+    int **s = (int **)last;
+    int **d = (int **)dest;
+    if (first == last)
+        return dest;
+    for (;;)                                        // the do/while shape
+    {
+        --s;
+        --d;
+        int *elem = *s;
+        if (elem != 0)
+            F3CallVtable(elem, 1);
+        if (*d != 0)
+            F3CallVtable(*d, 2);
+        *d = elem;
+        if (s == (int **)first)
+            break;
+    }
+    return (int)d;
+}
+
+
+
+// FileSubsysVectorInsertN  (sub_1_146B2B0, 0x146B2C0 - 0x146B4E7) -- the
+// intrusive vector's insert-n-copies workhorse (the MSVC vector::insert(_Where,
+// _Count, _Val) body), the grow path behind FileSubsysVectorAppendAnsi:
+// insert `count` copies of *valPtr at the cursor `pos`, throwing
+// length_error past 0x3FFFFFFF elements.  With enough free cells it shifts in
+// place -- either the tail-short path (shift [pos, end) right past the gap,
+// fill the gap, raise the end, then fill the leading slots) or the
+// tail-long path (shift the tail right, shift the head right backwards over
+// itself, fill the n freed slots); otherwise it regrows to max(2 * free cells,
+// new size) -- the doubling clamped to 0 on overflow -- fills the n new cells,
+// copy-assigns both sides of the hole, destroys and frees the old buffer, then
+// repoints begin / end / capacity.  The value slot is AddRef'd once per
+// inserted element by the fill / assign helpers; the regrow path never
+// AddRefs the caller's value itself.  The original is thiscall + retn 10h over
+// four stack args; its first (the container self-cell) is dead here.
+// [NOT byte-identical] placement-dependent.
+static void FileSubsysVectorInsertN(int *vec, int pos, int count, int *valPtr)
+{
+    int begin = vec[3];
+    int freeCells = (begin != 0) ? ((vec[5] - begin) >> 2) : 0;
+    if (count == 0)
+        return;
+
+    int end = vec[4];
+    int size = (end - begin) >> 2;
+    if ((unsigned)(0x3FFFFFFF - size) < (unsigned)count)
+        FileSubsysThrowVectorTooLong();
+    int newSize = size + count;
+
+    if (freeCells >= newSize)                       // in place, no re-allocation
+    {
+        if (((end - pos) >> 2) >= count)            // the tail is long enough
+        {
+            int *val = *(int **)valPtr;
+            *(int **)valPtr = val;                  // the slot now holds the value
+            if (val != 0)
+                F3CallVtable(val, 1);
+            int tailStart = end - 4 * count;
+            vec[4] = FileSubsysVectorAssignRange(tailStart, end, end);
+            FileSubsysVectorReverseCopyAssign(pos, tailStart, end);
+            FileSubsysVectorFillAssignRange(pos, pos + 4 * count, (int)&val);
+            if (val != 0)
+                F3CallVtable(val, 2);
+        }
+        else                                        // the tail is shorter than n
+        {
+            int *val = *(int **)valPtr;
+            *(int **)valPtr = val;
+            if (val != 0)
+                F3CallVtable(val, 1);
+            FileSubsysVectorAssignRange(pos, end, pos + 4 * count);
+            FileSubsysVectorFillNewSlots(end, count - ((end - pos) >> 2),
+                                         (int)&val);
+            vec[4] = end + 4 * count;
+            FileSubsysVectorFillAssignRange(pos, end, (int)&val);
+            if (val != 0)
+                F3CallVtable(val, 2);
+        }
+        return;
+    }
+
+    int half = (int)((unsigned)freeCells >> 1);     // regrow: 2x the free cells
+    int newCap = ((unsigned)(0x3FFFFFFF - half) < (unsigned)freeCells)
+                     ? 0 : half + freeCells;
+    if (newCap < newSize)
+        newCap = newSize;
+
+    int cells = (int)FileSubsysVectorAllocCells((unsigned)newCap);
+    int index = (pos - begin) >> 2;
+    FileSubsysVectorFillSlotsEnd(cells + 4 * index, count, (int)valPtr);
+    FileSubsysVectorAssignRange(begin, pos, cells);
+    FileSubsysVectorAssignRange(pos, end, cells + 4 * (index + count));
+    if (begin != 0)
+    {
+        FileSubsysVectorDestroyRange(begin, end);
+        LHFree((void *)begin);
+    }
+    vec[3] = cells;
+    vec[5] = cells + 4 * newCap;
+    vec[4] = cells + 4 * newSize;
+}
+
+
+// FileSubsysVectorInsertElement  (sub_1_146BB20, 0x146BB30 - 0x146BBDE) -- the
+// validated single-element insert the append path drives: check the cursor pair
+// for 4-byte alignment (running the begin <= end and the self-cell == vec[0]
+// checks only on the misaligned shape, the MSVC debug shape), compute the
+// element index, run FileSubsysVectorInsertN for one copy, then range-check the
+// result against the container's range head and write the {container, pos}
+// iterator pair to `out`.  Returns `out`.  The original is thiscall + retn 10h
+// over four stack args.
+// [NOT byte-identical] placement-dependent (the relative E8 chain and the
+// __invalid_parameter_noinfo calls).
+static int *FileSubsysVectorInsertElement(int *out, int *vec, int self,
+                                          int pos, int *valPtr)
+{
+    int begin = vec[3];
+    int end = vec[4];
+    int index = 0;
+    if (((end - begin) & 0xFFFFFFFC) != 0)          // the cursors are not aligned
+    {
+        if (begin > end)
+            F3InvalidParam();
+        if (self == 0 || self != vec[0])
+            F3InvalidParam();
+        index = (pos - begin) >> 2;
+    }
+
+    FileSubsysVectorInsertN(vec, pos, 1, valPtr);
+
+    begin = vec[3];
+    if (begin > vec[4])
+        F3InvalidParam();
+    int container = vec[0];
+    if (container == 0)
+        F3InvalidParam();                           // the original reads on through 0
+    int *hdr = (container != 0) ? *(int **)container : 0;
+    int at = begin + 4 * index;
+    if (hdr != 0 && (at > hdr[4] || hdr[3] > at))
+        F3InvalidParam();
+    out[1] = at;
+    out[0] = container;
+    return out;
+}
+
+
 // FileSubsysVectorAssign  (sub_1_146B800, 0x146B810 - 0x146B912) -- the
 // intrusive vector's assign-from-another-vector (thiscall + retn 4).  A
 // self-assign is a no-op.  An empty source clears the vector; a source that
@@ -8660,6 +8928,65 @@ static void FileSubsysHeaderTreeIterPrev(int *it)
 }
 
 
+// FileSubsysZoneTreeIterNext  (sub_1_1467060, 0x1467070 - 0x14670D3) --
+// advance a {tag, node} iterator in place to its in-order successor
+// (thiscall).  Non-static: engine/gamemain_audio.cpp's AudioZoneEmitterFind
+// (sub_1464490 / sub_1_1464480) drives the 0x1DDC8CC zone map with it.
+// [NOT byte-identical] placement-dependent (the E8 call to
+// __invalid_parameter_noinfo).
+//
+//  The third compilation of the map/set iterator family -- the "invalid
+//  map/set<T> iterator" map whose nodes carry the sentinel flag at +0x3D
+//  (the zone/document map at 0x1DDC8CC the file-subsystem document loader
+//  fills; the same node shape the sub_1_146A1E0 find / sub_1_1468C80 count
+//  loop validate against, and the sub_1464530 sibling walk).  The
+//  FileSubsysRecordTreeIterNext (0x14661A0, +0x49) /
+//  FileSubsysHeaderTreeIterNext (0x14671F0, +0x19) twins -- except the
+//  sentinel path here tail-jumps __invalid_parameter_noinfo (it RETURNS
+//  without touching it[1], unlike those two which fall through).
+//
+//  Otherwise the successor is the leftmost node of the node's right subtree
+//  when that subtree exists, else the top ancestor for which the node sits
+//  in a right subtree (climbing while the current node is its parent's
+//  right child).
+extern void FileSubsysZoneTreeIterNext(int *it)
+{
+    if (it[0] == 0)
+        F3InvalidParam();
+
+    char *node = (char *)it[1];
+    if (*(unsigned char *)(node + 0x3D) != 0)         // the sentinel: ++end()
+    {
+        F3InvalidParam();
+        return;
+    }
+
+    char *right = *(char **)(node + 8);
+    if (*(unsigned char *)(right + 0x3D) != 0)        // no right child: climb
+    {
+        char *anc = *(char **)(node + 4);
+        while (*(unsigned char *)(anc + 0x3D) == 0)
+        {
+            if (it[1] != *(int *)(anc + 8))           // not a right child
+                break;
+            it[1] = (int)anc;
+            anc = *(char **)(anc + 4);
+        }
+        it[1] = (int)anc;
+        return;
+    }
+
+    char *cur  = right;                               // the right subtree's
+    char *next = *(char **)cur;                       // leftmost node
+    while (*(unsigned char *)(next + 0x3D) == 0)
+    {
+        cur  = next;
+        next = *(char **)cur;
+    }
+    it[1] = (int)cur;
+}
+
+
 // FileSubsysHeaderTreeRotateRight  (sub_1_14675E0, 0x14675F0 - 0x1467642) --
 // the header-map red-black rotate-right (thiscall + retn 4; the tree in ECX,
 // the node on the stack).  Returns the node that took `x`'s place.
@@ -9178,37 +9505,101 @@ static int *FileSubsysSoundSlotGet(int *out)
 }
 
 
-// FileSubsysDocumentOpen  (sub_1_1464D30, 0x1464D40 - 0x1464E94) -- build the
-// document object for (collection, slot, int) into the out slot.
-// [remaining stub]: the 340-byte document-resolution chain (the archive lookup
-// / stream build) is unimplemented; the out slot is left null.
-static void FileSubsysDocumentOpen(int *out, int collection, F3SharedBuffer **slot, int a4)
+// FileSubsysDocumentOpen  (sub_1_1464D30, 0x1464D40 - 0x1464E94) -- resolve the
+// document for (collection, slot, int) into the out slot.  Two archive lookups
+// run first, both over the engine's VFS archive collection (GetVfsArchiveCollection)
+// and both through VfsEntryLoad (sub_180D3F0) with the path converted by
+// F3WStringFromAnsi (sub_4358A0):
+//   1. the slot's own ANSI path (the Str1 0x01BD44D7 empty string when the slot
+//      is empty) -> the NAME block;
+//   2. the same path with the ".dat" suffix appended through
+//      MakeSettingsFilePath (sub_1A02230 over the caller's slot) -> the KEY
+//      block; the settings slot is Released (ReleaseSharedSlot) right after.
+// Each build frees the wide path buffer through the cap >= 8 LHFree idiom (the
+// path string is reset to the empty SSO layout after the second build, as in
+// the original), then the keyed bank lookup LookupBnkKeyed (sub_1806110) runs
+// with (name, key, a4 == 0) and writes the document handle into the out slot.
+// Both resolved blocks are then torn down (the cap >= 8 LHFree idiom + the SSO
+// reset for the key block) and the OUT SLOT is returned.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// GetVfsArchiveCollection / F3WStringFromAnsi / VfsEntryLoad /
+// MakeSettingsFilePath / ReleaseSharedSlot / LookupBnkKeyed / LHFree, the
+// __security_cookie prologue and the high-VA Str1 literal).
+static void *FileSubsysDocumentOpen(void *out, int collection,
+                                    F3SharedBuffer **slot, int a4)
 {
-    (void)collection; (void)slot; (void)a4;
-    *out = 0;
+    void              *archive = GetVfsArchiveCollection();   // sub_180D9B0
+    F3WString          path;                 // the reusable wide path (var_70)
+    F3WString          nameBlock;            // VfsEntryLoad out #1 (var_28)
+    F3WString          keyBlock;             // VfsEntryLoad out #2 (var_4C)
+    F3SharedBuffer    *settings = 0;         // MakeSettingsFilePath out (var_78)
+    const char        *source;
+
+    //  1. the slot's own path (Str1, the empty string, when the slot is empty).
+    source = (*slot != 0) ? (*slot)->data : "";
+    F3WStringFromAnsi(&path, source);                          // sub_4358A0
+    VfsEntryLoad(archive, (void **)&nameBlock, collection, &path);
+    if (path.cap >= 8)
+        LHFree((void *)path.u.ptr);
+
+    //  2. the same path with the ".dat" suffix, over the settings base.
+    MakeSettingsFilePath(&settings, slot, ".dat");             // sub_1A02230
+    source = (settings != 0) ? settings->data : "";
+    F3WStringFromAnsi(&path, source);
+    VfsEntryLoad(archive, (void **)&keyBlock, collection, &path);
+    if (path.cap >= 8)
+        LHFree((void *)path.u.ptr);
+    path.cap = 7;                                              // the SSO reset
+    path.len = 0;
+    path.u.buf[0] = 0;
+    ReleaseSharedSlot(&settings);
+
+    //  the keyed bank lookup: name block + key block, flag = (a4 == 0).
+    LookupBnkKeyed(out, (void *)collection, (void *)&nameBlock, &keyBlock,
+                   (a4 == 0) ? 1 : 0);                         // sub_1806110
+
+    if (keyBlock.cap >= 8)
+        LHFree((void *)keyBlock.u.ptr);
+    keyBlock.cap = 7;
+    keyBlock.len = 0;
+    keyBlock.u.buf[0] = 0;
+    if (nameBlock.cap >= 8)
+        LHFree((void *)nameBlock.u.ptr);
+
+    return out;
 }
 
 
 // FileSubsysWideLabelAssign  (sub_1_436CB0, 0x436CC0 - 0x436D4E) -- the 28-byte
 // wide-label assign: cap = 7, len = 0, the SSO head word cleared, then
 // mbstowcs_s the ANSI source into a 0x801-wchar stack buffer and run
-// F3WStringAssign + F3WStringNormalize over it.  [remaining stub]: the
-// F3WStringAssign / F3WStringNormalize pair (0x435C10 / 0x436BA0) is
-// unimplemented here, so only the header fields are written.  thiscall + retn 4.
-static void FileSubsysWideLabelAssign(F3WString28 *obj, const char *src)
+// F3WStringAssign + F3WStringNormalize over it.  The original is a thiscall +
+// retn 4; a plain two-arg free function here per the project convention.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to the CRT
+// _mbstowcs_s / _wcslen slots and to F3WStringAssign / F3WStringNormalize).
+// Made non-static for RegisterAssetLanguages (sub_718250) in engine/
+// gamemain.cpp; declared in gamemain_internal.h.
+extern void FileSubsysWideLabelAssign(F3WString28 *obj, const char *src)
 {
+    wchar_t buf[0x801];
+
     obj->cap = 7;
     obj->pad0 = 0;
     *(WORD *)obj->sso = 0;
-    (void)src;
+    mbstowcs_s(0, buf, 0x801, src, 0xFFFFFFFF);
+    F3WStringAssign((F3WString *)obj, buf, (unsigned int)wcslen(buf));
+    F3WStringNormalize((F3WString *)obj);
 }
 
 
 // FileSubsysVectorAppendAnsi  (sub_1_146C360, 0x146C370 - 0x146C3E2) -- append
 // one element pointer to a vector: when the used range already fills the
-// capacity it takes the sub_1_146BB20 grow path, else it copy-assigns the
-// element in place (AddRef on the source) and bumps the end.  thiscall + retn 4.
-// [remaining stub]: the sub_1_146BB20 grow path is unimplemented.
+// capacity it takes the FileSubsysVectorInsertElement 0x146BB30 grow path (the
+// validated insert over the vector's own container cell, at the end cursor),
+// else it copy-assigns the element in place (AddRef on the source) and bumps
+// the end.  thiscall + retn 4.
+// [NOT byte-identical] placement-dependent (the relative E8 to the vtable slot-1
+// dispatch and to FileSubsysVectorInsertElement).
 static void FileSubsysVectorAppendAnsi(int *vec, int *elem)
 {
     int begin = vec[3];
@@ -9218,7 +9609,9 @@ static void FileSubsysVectorAppendAnsi(int *vec, int *elem)
     {
         if (begin > end)
             F3InvalidParam();
-        return;                                     // the grow path (stubbed)
+        int iter[2];                                // the {container, pos} pair
+        FileSubsysVectorInsertElement(iter, vec, vec[0], end, elem);
+        return;
     }
     if (end != 0)
     {
@@ -9231,15 +9624,73 @@ static void FileSubsysVectorAppendAnsi(int *vec, int *elem)
 }
 
 
-// FileSubsysHeaderBaseSlot  (sub_1_1464100, 0x1464110 - 0x14641A3) -- the
-// extension stripper: ref the base slot, walk its string backwards for the
-// last '.', and either truncate there (sub_1_1A015C0 + RefSharedSlot) or fall
-// back to SetSharedSlot(out, the empty literal).  [remaining stub]: the
-// sub_1_1A015C0 substring core is unimplemented, so the out slot is left empty.
-static int *FileSubsysHeaderBaseSlot(int *out, int *base)
+//  EraseSharedSlotChars  (sub_1_1A015B0, 0x1A015C0 - 0x1A01603)  -- erase
+//  `count` characters starting at `start` from a shared-slot block, in place:
+//  DetachSharedSlot the slot (a private copy), memcpy the tail over the erased
+//  range (length - start - count bytes) and truncate the block to
+//  length - count.  A no-op when the slot holds no block.  Returns the slot.
+//  __thiscall in the original (the slot in ECX, two stack args, retn 8).
+//  [NOT byte-identical] placement-dependent (the relative DetachSharedSlot /
+//  memcpy / TruncateSharedBlockTo calls; memmove is used for the overlapping
+//  tail copy the original issues through memcpy).
+static F3SharedBuffer **EraseSharedSlotChars(F3SharedBuffer **slot,
+                                             int start, int count)
 {
-    (void)base;
-    *out = 0;
+    if (*slot != 0)
+    {
+        DetachSharedSlot(slot);
+        F3SharedBuffer *blk = *slot;
+        unsigned int eraseAt = (unsigned int)start;
+        unsigned int eraseCount = (unsigned int)count;
+        memmove(blk->data + eraseAt, blk->data + eraseAt + eraseCount,
+                blk->length - (eraseAt + eraseCount));
+        TruncateSharedBlockTo(blk->length - eraseCount, blk);
+    }
+    return slot;
+}
+
+
+// FileSubsysHeaderBaseSlot  (sub_1_1464100, 0x1464110 - 0x14641A3) -- the
+// extension stripper: copy the base slot into a local (RefSharedSlot), scan
+// its string backwards for the last '.', and -- when there is one -- erase the
+// extension from the dot onwards in place (EraseSharedSlotChars) and ref the
+// result into the out slot; with no dot the out slot is set to the empty
+// literal (SetSharedSlot over byte_1BCE523).  The local slot is released
+// (ReleaseSharedSlot) on either path and the out slot is returned.
+// __thiscall in the original (the caller's ECX is saved / restored, both
+// parameters are stack args and the epilogue is a plain `retn`).
+// [NOT byte-identical] placement-dependent (the relative RefSharedSlot /
+// GetSlotString / EraseSharedSlotChars / SetSharedSlot / ReleaseSharedSlot
+// calls; the original re-reads GetSlotString on every scan step, which is
+// hoisted-equivalent here since the local block never changes).
+static F3SharedBuffer **FileSubsysHeaderBaseSlot(F3SharedBuffer **out,
+                                                 F3SharedBuffer **base)
+{
+    F3SharedBuffer *local = 0;
+    RefSharedSlot(&local, base);                             // sub_146411A
+
+    int length = (local != 0) ? (int)local->length : 0;
+    int dot = -1;
+    for (int i = length - 1; i > -1; i--)                    // the backward scan
+    {
+        if (GetSlotString(&local)[i] == '.')                 // sub_1464136
+        {
+            dot = i;
+            break;
+        }
+    }
+
+    if (dot >= 0)
+    {
+        EraseSharedSlotChars(&local, dot, length - dot);     // sub_1464180
+        RefSharedSlot(out, &local);                          // sub_1464190
+    }
+    else
+    {
+        SetSharedSlot(out, "", -1);                          // sub_146415A
+    }
+
+    ReleaseSharedSlot(&local);                               // sub_1464163 / 0x1464199
     return out;
 }
 
@@ -9264,13 +9715,13 @@ static char FileSubsysHeaderMount(int collection, int record)
     int docB = 0;                                       // var_2C
     F3SharedBuffer *pathSlot = 0;                       // var_20
     F3WString28 label;                                  // var_1C (28 bytes)
-    int baseSlot = 0;                                   // the reused a1 slot
+    F3SharedBuffer *baseSlot = 0;                       // the reused a1 slot
     int okFlag = 0;                                     // the reused a2 slot
 
     FileSubsysSoundSlotGet(&soundObj);                  // sub_145DD10
 
     FileSubsysDocumentOpen(&docA, collection, (F3SharedBuffer **)(rec + 12),
-                           rec[13]);                    // sub_1464D30
+                           rec[13]);                    // sub_1464D40
     if (docA != 0)
     {
         FileSubsysWideLabelAssign(&label, "");          // sub_436CB0 / byte_1BCE523
@@ -9289,11 +9740,11 @@ static char FileSubsysHeaderMount(int collection, int record)
     if (okFlag != 0)
         FileSubsysVectorAppendAnsi(rec + 6, &docA);     // sub_146C360 (this = rec+0x18)
 
-    FileSubsysHeaderBaseSlot(&baseSlot, rec + 12);              // sub_1464100
-    MakeSettingsFilePath(&pathSlot, (F3SharedBuffer **)&baseSlot, "_headers.bnk");
-    ReleaseSharedSlot((F3SharedBuffer **)&baseSlot);
+    FileSubsysHeaderBaseSlot(&baseSlot, (F3SharedBuffer **)(rec + 12));   // sub_1464100
+    MakeSettingsFilePath(&pathSlot, &baseSlot, "_headers.bnk");
+    ReleaseSharedSlot(&baseSlot);
 
-    FileSubsysDocumentOpen(&docB, collection, &pathSlot, 0);    // sub_1464D30
+    FileSubsysDocumentOpen(&docB, collection, &pathSlot, 0);    // sub_1464D40
     if (docB != 0)
     {
         FileSubsysWideLabelAssign(&label, "");                   // sub_436CB0

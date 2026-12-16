@@ -1758,7 +1758,9 @@ static void VfsWideAppendRaw(F3WString *dst, const wchar_t *src,
 //  the sub_436A00 append) and the temp is init-copied into the out with
 //  the sub_5B2050 idiom (reset, whole-string assign, e1 / e2 cleared, the
 //  '/' -> '\\' separator pass).
-static F3WString *VfsArchiveNameJoin(F3WString *out, F3WString *base,
+//  Made non-static for RegisterAssetLanguages (sub_718250) in engine/
+//  gamemain.cpp; declared in gamemain_internal.h.
+extern F3WString *VfsArchiveNameJoin(F3WString *out, F3WString *base,
                                      F3WString *record)
 {
     if (base != 0 && base->len != 0)

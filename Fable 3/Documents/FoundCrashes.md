@@ -685,7 +685,7 @@ actually drives and fills the table in:
 
 Slots 1 and 3 point at the already-implemented `StreamWindowAdvance` /
 `FileDataInputStreamDtor`; slots 0 and 4-6 stay null (the deep stream-object
-chain whose sub_1893DA0 member is still a remaining stub).
+chain; its sub_1893DA0 member is implemented as PumpStreamChunksToMemoryOutput).
 
 **Calling convention.** Every new slot takes the object as its first argument and
 is `WINAPI` (stdcall), matching both the existing `Win32FileSystemOpen` slot in

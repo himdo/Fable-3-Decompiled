@@ -180,7 +180,17 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `SpeechBankWideAssign` | `sub_435B20` | `0x435B20 – 0x435C0D` | `Fable 3/engine/gamemain.cpp:10698` |
 
-| `SpeechBankWideResize` | `sub_436730` | `0x436730 – 0x4367F6` | `Fable 3/engine/gamemain.cpp:10671` |
+| `SpeechBankWideResize` | `sub_436730` | `0x436730 – 0x4367E8` | `Fable 3/engine/gamemain_banks.cpp:3460`<br>`Fable 3/engine/gamemain_filesys.cpp:3584`<br>`Fable 3/engine/gamemain_gui.cpp:10355` |
+
+| `WcharArrayAlloc` | `sub_405560` (renamed) | `0x405560 – 0x4055D9` | the `new wchar_t[n]` helper (`LHAlloc(2*n)` + `stdext::bad_alloc` overflow throw); called by `SpeechBankWideResize` 0x436730, `WcharVectorInsertGrow` 0x404E40, sub_5AEC70. Now also a file-local static function in `Fable 3/engine/gamemain_filesys.cpp` (the wide scratch-vector family below) |
+| `WcharVectorResize` | `sub_1_404A80` (renamed) | `0x404A90 – 0x404AF0` | `Fable 3/engine/gamemain_filesys.cpp:7141` — the wide scratch-vector resize dispatch (the 2-byte twin of the DWORD `SpeechBankVectorGrow` family) |
+| `WcharVectorInsertGrow` | `sub_1_404E30` (renamed) | `0x404E40 – 0x404FCB` | `Fable 3/engine/gamemain_filesys.cpp:7052` — the wide vector grow core (copy-back / grow-in-place / deep-grow arms) |
+| `WcharVectorTruncate` | `sub_1_404DA0` (renamed) | `0x404DB0 – 0x404DFF` | `Fable 3/engine/gamemain_filesys.cpp:7006` — the resize erase arm (tail move-down + fill re-point + the `{a3, dest}` out pair) |
+| `WcharFillN` | `sub_1_405120` (renamed) | `0x405130 – 0x405150` | `Fable 3/engine/gamemain_filesys.cpp:6954` — the count-fill leaf |
+| `WcharThrowVectorTooLong` | `sub_1_405150` (renamed) | `0x405160 – 0x4051C3` | `Fable 3/engine/gamemain_filesys.cpp:6913` — the `"myvector<T> too long"` throw (noreturn) |
+| `WcharCopyRange` | `sub_1_4054B0` (renamed) | `0x4054C0 – 0x4054EF` | `Fable 3/engine/gamemain_filesys.cpp:6937` — the memmove_s range leaf |
+| `WcharFillRange` | `sub_1_4054E0` (renamed) | `0x4054F0 – 0x405510` | `Fable 3/engine/gamemain_filesys.cpp:6971` — the range-fill leaf |
+| `WcharShiftRange` | `sub_1_405500` (renamed) | `0x405510 – 0x40552F` | `Fable 3/engine/gamemain_filesys.cpp:6989` — the memmove_s shift-back leaf |
 
 | `SubNodeVectorReserve` | `sub_448670` | `0x448670 – 0x4486BF` | `Fable 3/engine/subnode.cpp:644` |
 
@@ -764,7 +774,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `IsLiveFunctionalityDisabled` | `sub_616640` | `0x616640 – 0x616645` | `Fable 3/engine/luavm.cpp:10414` |
 
-| `SpeechBankMountReportError` | `sub_616660` | `0x616660 – 0x61669A` | `Fable 3/engine/gamemain_banks.cpp:3269` |
+| `SpeechBankMountReportError` | `sub_616660` | `0x616660 – 0x61669A` | `Fable 3/engine/gamemain_banks.cpp:3271` |
 
 | `SetScreenResolution` | `sub_6166A0` | `0x6166A0 – 0x6166B5` | `Fable 3/engine/luavm.cpp:10326` |
 
@@ -1219,6 +1229,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `ReleaseLipCultures` | `sub_718140` | `0x718140 – 0x7181EC` | `Fable 3/engine/XLip.cpp:288` |
 
 | `RegisterStandardAssets` | not stated — likely `sub_718690` | `0x718690 – 0x718BCC` | `Fable 3/engine/XLip.cpp:3357`<br>`Fable 3/engine/gamemain.cpp:20757` |
+
+| `RegisterAssetLanguages` | `sub_718250` | `0x718250 – 0x718686` | `Fable 3/engine/gamemain.cpp:20746` |
 
 | `XLipCollectComponentLanguages` | `sub_7194A0` | `0x7194A0 – 0x719540` | `Fable 3/engine/XLip.cpp:3485` |
 
@@ -2043,7 +2055,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `VirtualFileSystemCtor` | not stated — likely `sub_18A98F0` | `0x18A98F0 – 0x18A9961` | `Fable 3/engine/gamemain_vfs.cpp:819` |
 
-| `CreateStreamingManager84` | `sub_18A9970` | `0x18A9970 – 0x18A99A0` | `Fable 3/engine/gamemain_filesys.cpp:6981` |
+| `CreateStreamingManager84` | `sub_18A9970` | `0x18A9970 – 0x18A99A0` | `Fable 3/engine/gamemain_filesys.cpp:14715` |
 | `VirtualFileSystemAddArchive` | `sub_18AA190` | `0x18AA190 – 0x18AA2CB` | `Fable 3/engine/gamemain_vfs.cpp:1338` |
 | `VirtualFileSystemReindexArchives` | `sub_18A9C60` | `0x18A9C60 – 0x18AA180` | `Fable 3/engine/gamemain_vfs.cpp:1251` |
 | `VfsArchiveEntryInit` | `sub_18A9B10` | `0x18A9B10 – 0x18A9B4E` | `Fable 3/engine/gamemain_vfs.cpp:872` |
@@ -2490,7 +2502,6 @@ Stubs still implemented as raw `sub_*`/`nullsub_*`/`unknown_libname_*` names. So
 
 | `—` | `nullsub_27` | `0x6EFF60 – 0x6EFF61` | `Fable 3/engine/luavm.cpp:11607` |
 
-| `—` | `sub_718250` | `0x718250 – 0x718686` | `Fable 3/engine/gamemain.cpp:20746` |
 
 | `—` | `sub_72B7B0` | `0x72B7B0 – 0x72B814` | `Fable 3/engine/gamemain.cpp:7929` |
 

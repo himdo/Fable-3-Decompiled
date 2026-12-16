@@ -81,9 +81,11 @@ static DWORD g_dword_1DC2744 = 0;
 // is the component name, the +0x0C slot receives the resolved path).
 static DWORD g_dword_1DC2748[35] = { 0 };
 // 0x1DC27EC -- the 96-byte-per-entry culture name array (LHAlloc'd).
-static DWORD g_dword_1DC27EC = 0;
-// 0x1DC27F0 -- the culture count.
-static DWORD g_dword_1DC27F0 = 0;
+// Non-static: RegisterAssetLanguages (sub_718250, engine/gamemain.cpp) walks
+// it per culture; declared in xlip.h.
+DWORD g_dword_1DC27EC = 0;
+// 0x1DC27F0 -- the culture count.  Non-static for the same reason.
+DWORD g_dword_1DC27F0 = 0;
 // 0x1DC27F4 -- the "text" culture index.
 static DWORD g_dword_1DC27F4 = 0;
 // 0x1DC27F8 -- the count of registered "lip%u" culture file entries (only
@@ -3041,9 +3043,11 @@ static int XLipResolveComponentPath(const char *pcszComponent, const char *pcszL
 //  resolve.  [NOT byte-identical] placement-dependent (relative calls to
 //  GetSlotString / XLipResolveComponentPath / SetSharedSlot / CopySharedSlot /
 //  ReleaseSharedSlot / the __security_check_cookie landing pad) and refs the
-//  high-VA ___security_cookie global.
+//  high-VA ___security_cookie global.  Made non-static for
+//  RegisterAssetLanguages (sub_718250) in engine/gamemain.cpp; declared in
+//  xlip.h.
 // ============================================================
-static char ResolveLipComponentSlotPath(F3SharedBuffer **compSlot, F3SharedBuffer **outSlot)
+extern char ResolveLipComponentSlotPath(F3SharedBuffer **compSlot, F3SharedBuffer **outSlot)
 {
     char destination[0x104];
     F3SharedBuffer *temp = 0;

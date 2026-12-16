@@ -93,7 +93,7 @@ requested name onto an archive is stubbed:
 | `VfsCollectionVecInit` | `sub_180F3D0` | 116 B | partial — same |
 | `CreateStreamingManager84` | `sub_18A9970` | 48 B | **done** — real 84-byte `CVirtualFileSystem` (ctor + vt[1] AddRef); `InitFrontendData` uses the page-sized `CreateStreamingManager` wrapper |
 | `VirtualFileSystemReindexArchives` hash-merge tail | (inside `sub_18A9C60`) | 1313 B + 1712 B cluster | **done** — the whole routine is ported (`engine/gamemain_vfs.cpp`), including the name-index cluster (`VfsNameKeyReserve` 0x5B2750 / `VfsNameKeyEnsureRoom` 0x5B2F30 / `VfsNameKeyAppend` 0x5B2890 / `VfsNameKeyLowerBound` 0x5B42E0 / `VfsNameKeySlot` 0x5B29C0 / `VfsNameKeySort` 0x5B43B0 / `VfsNameKeyMerge` 0x5B4490 / `VfsEntryVectorSwap` 0x5B2940 / `VfsArchiveNameJoin` 0x5B20E0 …) |
-| `CFileDataInputStream` member `sub_1893DA0` | `sub_1893DA0` | 262 B | stub |
+| `CFileDataInputStream` member `sub_1893DA0` | `sub_1893DA0` | 262 B | **done** — `PumpStreamChunksToMemoryOutput` (`engine/gamemain_gui.cpp`), together with the CMemoryDataOutputStream append (`MemoryDataOutputStreamWrite` 0x1893710) and the whole `F3ChunkBuffer` family (`ChunkBufferAlloc` 0x464050 / `ChunkBufferInit` 0x4640F0 / `ChunkBufferFill` 0x4052D0 / `ChunkBufferOverflow` 0x405350 / `ChunkBufferMoveSpan` 0x5C77A0 / `ChunkBufferMoveSpanBack` 0x4F3100 / `ChunkBufferRebase` 0x5C74A0 / `ChunkBufferReserve` 0x5C74E0 / `ChunkBufferGrow` 0x5C7220) |
 | bank header/lookup | `sub_626AA0` | 405 B | implemented as `BankCacheTreeInsertHinted` + the bank-cache tree cluster (`BankCacheTreeInsert` 0x626510 / `BankCacheTreeLocateOrInsert` 0x626910 / `BankCacheTreeIterNext` 0x61E430 / `BankCacheTreeIterPrev` 0x61E610 / `BankCacheTreeIterEq` 0x61E160 / `BankCacheTreeRotateLeft` 0x620380 / `BankCacheTreeRotateRight` 0x61DFC0) |
 
 `ResolveDirManifest` (`sub_180A240`), `MemoryFileReadFromSource`
@@ -148,9 +148,9 @@ sub_6B6670     764   gamemain_gui.cpp
 sub_76DEF0     856   gamemain_package.cpp   <- list erase-range helper
 sub_72C5F0     647   gamemain_gui.cpp
 sub_D2FCC0     631   gamemain_gui.cpp
-sub_BB38D0     614   gamemain_gui.cpp
-sub_455170     579   gamemain_gui.cpp
-sub_10D6160    525   gamemain_gui.cpp
+sub_BB38D0     614   gamemain_gui.cpp -- implemented as GuiMapTreeInsert (+ the GuiMapFindOrInsert insert cluster)
+sub_455170     579   gamemain_gui.cpp -- implemented as OptionMapTreeInsert (+ the OptionMapFindOrInsert get-or-insert cluster)
+(sub_10D6160, 525 B, gamemain_gui.cpp -- implemented as GuiPersistentTargetSpriteUpdate.)
 sub_17E6660    519   gamemain_xml.cpp
 sub_D30170     510   gamemain_gui.cpp
 sub_776BF0/DE0/75EE80  486 each  gamemain_videopts.cpp
@@ -275,8 +275,12 @@ Verified against the current source; these listed items are **done**:
 | `sub_BBD4D0` (Group 5) | implemented as `PausePairCurrentEntryId` |
 | `sub_673BD0` (Group 5) | implemented as `CoreNetSaveGame` |
 
-Still open from that document: the Group 2 archive items listed in Gap B, the
-Group 6 package items in Step 2, and `nullsub_3628`.
+`nullsub_3628` (Group 5) has since been implemented as `GuiSlot28FrameNoop` --
+the byte-identical empty per-frame step of the CGUI +0x28 sub-object, run from
+`CGuiFrameUpdate`'s shared tail (`FrameUpdateTail`).
+
+Still open from that document: the Group 2 archive items listed in Gap B and the
+Group 6 package items in Step 2.
 
 Also new since that document: `CreateFileSystemWrapper` /
 `Win32FileSystemCtor` / `GetWin32DeviceSlot` / `GetRequestManagerSlot` are all

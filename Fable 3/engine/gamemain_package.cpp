@@ -1997,14 +1997,106 @@ static void *GetMarketplaceUserSettings(void *obj)
 }
 
 
-// sub_18C42C0 (0x18C42C0 - 0x18C4368): the XAPI error-report logger (builds
-// the message through the shared-slot / report machinery, logs it, and
-// InterlockedDecrement's the global live-slot count). [remaining stub] the
-// error paths are unreachable in this build (g_byte_1DBD03D stays 0xFF), so
-// it degrades to a no-op.
-extern void XApiErrorReport(int code, int subCode)
+//  XApiErrorReport  (sub_18C42C0, 0x18C42C0 - 0x18C43F8) -- the XAPI /
+//  front-end error-report logger: the 312-byte twin of
+//  Win32DeviceLogErrorHandler (0x18B1620) minus its leading GetLastError and
+//  with the two codes coming from the caller instead.
+//
+//  cdecl, 2 stack args (the callee-clean `mov esp,ebp; pop ebp; retn`):
+//    code  -- the status / HRESULT the message is keyed on (the map lookup
+//             key AND the first `%u` argument)
+//    hash  -- the second `%08x` argument (the path / string hash the caller
+//             already computed, e.g. Win32DeviceReportHandler's path hash)
+//  Returns the result of the final wide live-slot decrement.
+//
+//  Body (identical to Win32DeviceLogErrorHandler's shape -- see the row
+//  comment there for the full walk-through):
+//    - SetSlotWide over a local F3SharedBuffer slot with the "ERROR" default
+//      (which registers the slot in the wide live-slot counter);
+//    - GetWin32DeviceSlot AddRefs the CWin32Device singleton, then the
+//      throw-away +0x44 status-name tree is built on the stack (InitNameMapTree:
+//      the 4-byte self-referencing head block + the 48-byte self-looped
+//      sentinel) and NameMapTreeCopy deep-clones the device's own +0x44
+//      status-name map into it; the AddRef'd device is released through vt[2];
+//    - NameMapTreeLowerBound(code) tells "this code has a display name" from
+//      "format the bare code": a hit resolves the display name through
+//      NameMapTreeFindOrInsert and logs "%s (%u) #%08x" (the SSO / heap data
+//      pick -- cap +0x18 < 8 -> the inline buffer), a miss (the sentinel) logs
+//      "REQUEST FAILED (%u) #%08x";
+//    - NameMapClearStatusTree destroys the throw-away tree, the slot's block is
+//      released through its +0x0C refcount (SharedBufferFree at zero) and the
+//      wide live-slot counter (g_WideSlotCount, 0x2075C4C) is dropped -- that
+//      return value is the function's result.
+//  Callers: Win32DeviceReportHandler (0x18C4460 -- the CWin32Device vt[6] with
+//  (GetLastError, path hash)), XContentEnumeratePackageCollections (0x762EB0)
+//  and the two XContent create/enumerate paths (0x76604A / 0x189C686 /
+//  0x18A3F73) with the failing HRESULT, and Win32FileSystemReportOpenFailure
+//  (0x18AB350) as the no-handler fallback.  `Win32FileWrite`'s overlapped-write
+//  failure path (0x18A3E03) passes the pair the *other* way round --
+//  (the file's vt[10] hash, GetLastError) -- which is the original's own order
+//  at that site, so the first argument is really "the status key", not always
+//  an error code.
+//  [NOT byte-identical] placement-dependent (the `and esp,-8` / `__security`
+//  prologue, the relative E8 calls to SetSlotWide / GetWin32DeviceSlot /
+//  LHAlloc / InitNameMapSentinel / NameMapTreeCopy / NameMapTreeLowerBound /
+//  NameMapTreeFindOrInsert / FormatSharedSlotWide / NameMapClearStatusTree /
+//  SharedBufferFree, the InterlockedDecrement IAT slot, the high-VA
+//  0x1BE78DC / 0x1BE78F8 format strings and the g_WideSlotCount global).
+int XApiErrorReport(int code, int hash)
 {
-    (void)code; (void)subCode;
+    F3SharedBuffer *slot = 0;                     // v8  -- the wide message slot
+
+    SetSlotWide(&slot, L"ERROR", -1);             // the "ERROR" shared slot
+
+    // the CWin32Device singleton (AddRef'd through its vt[1]).
+    void *device = 0;
+    GetWin32DeviceSlot(&device);                  // v9 -- the device slot
+
+    // the throw-away +0x44 status-name tree: a 48-byte-node RB map built on
+    // the stack (head node + sentinel) and deep-copied from the device's own
+    // +0x44 status-name map.
+    unsigned int tree[8];                         // v12 -- the 0x20-byte tree obj
+    tree[0] = tree[6] = tree[7] = 0;
+    InitNameMapTree(tree);                        // the head node + sentinel
+    NameMapTreeCopy(tree, (char *)device + 0x44); // clone the device +0x44 map
+
+    if (device != 0)                              // release the AddRef'd device
+        ((void (WINAPI *)(void *))F3_VT(device)[2])(device);
+
+    // look `code` up in the throw-away tree: a hit resolves the status display
+    // name ("%s (%u) #%08x"), a miss logs "REQUEST FAILED (%u) #%08x".
+    DWORD head = tree[0];                         // v3  -- the tree head word
+    DWORD it[2];                                  // v11 -- the lower-bound out block
+    NameMapTreeLowerBound(tree, it, (unsigned int)code);
+    char *tag  = (char *)it[0];
+    char *node = (char *)it[1];
+    char *sent = (char *)tree[6];                 // v10 -- the tree sentinel
+
+    if (tag == 0 || tag != (char *)head)          // the MSVC debug iterator check
+        F3InvalidParam();
+
+    if (node == sent)
+    {
+        FormatSharedSlotWide(&slot, L"REQUEST FAILED (%u) #%08x",
+                             (unsigned int)code, (unsigned int)hash);
+    }
+    else
+    {
+        F3WString     *v    = (F3WString *)NameMapTreeFindOrInsert(tree,
+                                                                  (unsigned int)code);
+        const wchar_t *text = (v->cap < 8) ? (const wchar_t *)v->u.buf
+                                           : (const wchar_t *)v->u.ptr;
+        FormatSharedSlotWide(&slot, L"%s (%u) #%08x", text,
+                             (unsigned int)code, (unsigned int)hash);
+    }
+
+    NameMapClearStatusTree(tree);                 // destroy the throw-away tree
+
+    // release the message slot's block, then drop the wide live-slot counter
+    // (the original tails `jmp InterlockedDecrement` and returns its result).
+    if (slot != 0 && InterlockedDecrement(&slot->refcount) <= 0)
+        SharedBufferFree(slot);
+    return (int)InterlockedDecrement(&g_WideSlotCount);
 }
 
 

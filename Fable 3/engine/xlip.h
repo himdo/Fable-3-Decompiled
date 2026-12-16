@@ -81,6 +81,19 @@ int ReleaseLipCultures(void);
 // language / VFS resource table (called from InitLipCultures).
 int RegisterStandardAssets(void);
 
+// sub_717D60 (0x717D60 - 0x717DF2): resolve a lip component slot's relative
+// path and publish it into the out slot (XLip.cpp).  cdecl: (compSlot,
+// outSlot); returns 1 on success, 0 when the path did not resolve.  Made
+// non-static for RegisterAssetLanguages (sub_718250) in engine/gamemain.cpp.
+char ResolveLipComponentSlotPath(F3SharedBuffer **compSlot, F3SharedBuffer **outSlot);
+
+// 0x1DC27EC / 0x1DC27F0 -- the culture name array (96 bytes per entry, the
+// 85-byte NUL-terminated name at +0 of each entry) and its count, built by
+// InitLipCultures (XLip.cpp).  Read by RegisterAssetLanguages (sub_718250) in
+// engine/gamemain.cpp to register the per-culture asset variants.
+extern DWORD g_dword_1DC27EC;
+extern DWORD g_dword_1DC27F0;
+
 // ============================================================
 //  The XLip module's public entry point.
 // ============================================================
