@@ -103,7 +103,6 @@ static int    KoreVmAllocExpand(int vmcore, int size);                 // sub_5F
 static int    KoreAllocHashTable(int registry, int rows, int buckets); // sub_5DDC90
 static int    KoreHeapInitGrow(int obj, int size);                     // sub_5EDAC0
 static int    KoreGrowRegistry(int obj, int size, int vmcore);         // sub_5EE150
-static int    KoreHashTableInsert(int table, int a2, int a3, int a4);  // sub_5EC960
 static int    KoreAppendString(int vmcore, const void *src, int len);  // sub_407070
 static int    KoreGlobalGetValue(int table, int out, int hint, int key);  // sub_5DDB40
 // (defined just below, in this same block)
@@ -112,7 +111,6 @@ static int    KoreRegisterBuiltinTable(int handle, int *row);           // sub_5
 static int   *KoreInternStateName(int handle, const char *src);         // sub_5EF690
 static void   KorePushClosureValue(int mod, int fn, int count, unsigned short tag); // sub_5FA400
 static void   KoreBuiltinInitStack(int mod);                                       // sub_629100
-static void   KoreRegisterBuiltinClosure(int mod, int fn, int v);                  // sub_5FD310
 static void   KoreRegisterBuiltinName(int mod, int key, const char *name);         // sub_4076D0
 static int    KoreRegisterBuiltinName2(int mod, const char *name);                 // sub_407760
 static int    KoreBuiltinStringOp(int mod, int a, int b, int c, int d);            // sub_5E4EE0
@@ -503,7 +501,7 @@ static unsigned int KoreRegisterBuiltins(int mod)
 // ---- sub_629460's builtin-registration leaves (stubs; the value-stack
 //      machinery is unreached while the VM is not running) ----
 static void  KoreBuiltinInitStack(int mod) { (void)mod; }                            // sub_629100
-static void  KoreRegisterBuiltinClosure(int mod, int fn, int v) { (void)mod; (void)fn; (void)v; } // sub_5FD310
+void  KoreRegisterBuiltinClosure(int mod, int fn, int v) { (void)mod; (void)fn; (void)v; } // sub_5FD310
 static void  KoreRegisterBuiltinName(int mod, int key, const char *name) { (void)mod; (void)key; (void)name; } // sub_4076D0
 // sub_407760 (0x407760 - 0x4077D8) -- KoreRegisterBuiltinName2: intern a
 // builtin name over the module's own +0x30 / +0x34 pair and push the resulting
@@ -9142,7 +9140,7 @@ static int KoreInvokeValue(int table, int argCount, int retPos, int valIdx)
 // pending allocation records, and dropping the arguments off the value stack).
 // Returns 0 on the normal path; on a panic it returns the panic code, or -300
 // if the guarded "call the resolved __call method" re-raise itself panicked.
-static int KoreHashTableInsert(int table, int a2, int a3, int a4)
+int KoreHashTableInsert(int table, int a2, int a3, int a4)
 {
     int *tv = (int *)table;
     int start = tv[0x28 / 4];
@@ -10104,7 +10102,7 @@ extern F3SharedBuffer **ResolvePathSlot(F3SharedBuffer **a1, F3SharedBuffer **a2
 // returned).  25 callers; VM-internal.
 //  [NOT byte-identical] placement-dependent (the zeroing loop is not
 //  straight-line code).
-static int KoreValueStackSetDepth(int vmcore, int depth)
+int KoreValueStackSetDepth(int vmcore, int depth)
 {
     int *vm = (int *)vmcore;
     if (depth < 0)
@@ -14928,6 +14926,149 @@ void WorkerChannelPostRelease(int index, int channel)
 
     **commandWord = *(int *)(ch + 0x30);           // stamp the command word
     *(int *)(ch + 0x38) = *(int *)(ch + 0x30);     // stamp the record cursor again
+}
+
+//  WorkerChannelPostStep  (sub_19D0CE0, 0x19D0CE0 - 0x19D0D4D, 109 B)  --
+//  post the worker command 6 ("apply a worker step") onto worker command
+//  channel `channel` (usercall in the original: the value word and the channel
+//  index on the stack, the vt[2] dispatch object in EDI).  Sole caller:
+//  WorkerStepDispatch's a3 > 0 path (sub_19E24E0).
+//
+//  int WorkerChannelPostStep(int value, int channel, DWORD object)
+//
+//  The emitter body is the direct sibling of WorkerChannelPostRelease above
+//  (the opcode-4 emitter) and of the whole sub_19D06xx..sub_19D11xx family:
+//    - ch[+0x38] (the record cursor) is stamped with the current write cursor;
+//    - the first ring word is the opcode 6;
+//    - ch[+0x3C] (the command-word pointer) is the second ring word;
+//    - the third ring word is `value` (the caller's a1 -- the worker index the
+//      executor's opcode-6 case hands to WorkerStepApply);
+//    - the vt[2] thiscall dispatch runs on `object` (this = object, the single
+//      argument = the channel object) -- the emitter's inline half, run before
+//      the closing stamps;
+//    - the command word (+0x3C) is stamped with the final write cursor and
+//      ch[+0x38] is stamped again, leaving the command-word pointer in EAX
+//      (the return value WorkerStepDispatch hands back to its caller).
+//  The channel executor's opcode-6 case (0x19D6A50) reads the ring words back
+//  and calls WorkerStepApply (sub_19D5C50) with them.
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  WorkerChannelAlloc / the vt[2] dispatch) and the absolute dword_20B6BB8 base
+//  at 0x20B6BB8; and the channel handle is null-guarded -- this build never
+//  creates the channels (g_dword_20B6BB8 is all zero, the original's BSS
+//  poison), so the original's unconditional ch[+0x38] store would fault here.
+//  The guard makes the post a documented no-op on an un-created channel (the
+//  same degradation WorkerChannelPostRelease documents).
+//  IDA: sub_19D0CE0 -> WorkerChannelPostStep.
+int WorkerChannelPostStep(int value, int channel, DWORD object)
+{
+    char *ch = (char *)g_dword_20B6BB8[channel];
+    if (ch == 0)
+        return 0;                                    // no channel created in this build
+
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor
+
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 6;                                 // the command opcode
+
+    int **commandWord = (int **)(ch + 0x3C);
+    *commandWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+
+    int *arg = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (arg != 0)
+        *arg = value;                                // the command word's payload
+
+    // The emitter's inline half: object->vt[2](object, channel).
+    (*(void (__thiscall **)(DWORD, char *))(*(DWORD *)object + 8))(object, ch);
+
+    int *result = *commandWord;                      // read it back after the dispatch
+    *result = *(int *)(ch + 0x30);                   // stamp the command word
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor again
+    return (int)result;
+}
+
+// 0x20B681C / 0x20B6820: the worker-step table pair -- the two cells the
+// SetSharedSlot(0x20B681C, ..., -1) block (sub_1A4E930) publishes, the same
+// base/end shape as g_unk_20B685C / g_unk_20B6860 above.  The element count is
+// (end - begin) / 4; both are zero here (BSS), so WorkerStepApply's walk is
+// empty in this build.
+static int *g_dword_20B681C = 0;     // 0x20B681C: the worker-step table base
+static int *g_dword_20B6820 = 0;     // 0x20B6820: the worker-step table end
+
+// sub_1959690  (0x1959690 - 0x1959778)  -- the worker-step owner's follow-up
+// (usercall in the original: ECX = the owner sub-object -- the step element's
+// +0x14 owner + 0x51C -- the step element on the stack): the sub_194CB40
+// release gate, the element +0x3C / the owner +0xB8/+0xB9 byte compares, the
+// owner +0x1C44 read, the +0xB0 word flag set (bit 1 vs bit 2 on the +0x2D0
+// compare) and the sub_1957C30 / sub_1A13310 / sub_19590C0 tail.
+// [remaining stub] the deep chain (sub_194CB40 / sub_1957F50 / sub_1957C30 /
+// sub_1A13310 / sub_19590C0) is not implemented in this build.
+static int sub_1959690(int owner, int element)
+{ (void)owner; (void)element; return 0; }
+// sub_1A1BFD0  (0x1A1BFD0 - 0x1A1C0C1)  -- the worker-step owner's second
+// follow-up (stdcall: a1 = the owner sub-object -- the step element's +0x14
+// owner + 0x52C -- a2 = the step element): the a2 +4 type gate (8..9 / 2 / 5 /
+// 34) + the a2 +0x297 byte gate, then the a1 +0xD4 / +0xB4 slot-pair compare
+// (sub_4D9130 / sub_4D9100 / sub_4DCA80 / sub_4D91E0) that re-points the
+// element's slot when the two shared slots disagree.
+// [remaining stub] the sub_4D91xx / sub_4DCA80 shared-slot chain is not
+// implemented in this build.
+static int sub_1A1BFD0(int a1, int a2)
+{ (void)a1; (void)a2; return 0; }
+
+//  WorkerStepApply  (sub_19D5C50, 0x19D5C50 - 0x19D5CFA, 170 B)  -- run a
+//  worker step inline against the worker-step table (usercall in the original:
+//  EAX = the step object, ECX = the table index, the double on the stack).
+//  2 callers: the channel executor's opcode-6 case (0x19D6C05, which reads the
+//  posted command words back out of the ring) and WorkerStepDispatch's a3 <= 0
+//  path (sub_19E24E0, which passes the -1.0 sentinel).
+//
+//  void WorkerStepApply(int index, DWORD object, double time)
+//
+//  time == -1.0 is the "now" sentinel: the incoming double is discarded and
+//  GetEngineTime() is used instead (the x87 fld / fld st / fld const / fxch /
+//  fucomip / lahf / test ah,44h / jp flag dance -- the sentinel test).  Then,
+//  when 0 <= index < (dword_20B6820 - dword_20B681C) and the element is
+//  non-null:
+//    - element->vt[4](element, object, time) -- the step itself (vtable slot 4,
+//      offset 0x10, a thiscall carrying the object and the double);
+//    - when element[+0x3C] is set, object->vt[1](object) (vtable slot 1, offset
+//      4) is read and, when it answers 1 / 2 / 3 / 5 / 6 / 9, the owner chain
+//      runs: sub_1959690(owner + 0x51C, element) then sub_1A1BFD0(owner +
+//      0x52C, element) with owner = element[+0x14].
+//  [NOT byte-identical] placement-dependent (the E8 calls to GetEngineTime /
+//  the two follow-up stubs, the x87 flag dance for the sentinel test) and the
+//  high-VA globals at their original VAs.
+//  IDA: sub_19D5C50 -> WorkerStepApply.
+void WorkerStepApply(int index, DWORD object, double time)
+{
+    if (time == -1.0)
+        time = GetEngineTime();                      // the "now" sentinel
+
+    int count = g_dword_20B6820 - g_dword_20B681C;   // the element count
+    if ((unsigned)index < (unsigned)count)
+    {
+        char *element = (char *)g_dword_20B681C[index];
+        if (element != 0)
+        {
+            // element->vt[4](element, object, time)
+            (*(void (__thiscall **)(char *, DWORD, double))(*(DWORD *)element + 0x10))
+                (element, object, time);
+
+            if (*(DWORD *)(element + 0x3C) != 0)
+            {
+                // object->vt[1](object) -- the step's completion state
+                int state = (*(int (__thiscall **)(char *))(*(DWORD *)object + 4))((char *)object);
+                if (state == 1 || state == 2 || state == 3 ||
+                    state == 5 || state == 6 || state == 9)
+                {
+                    char *owner = *(char **)(element + 0x14);
+                    sub_1959690((int)(owner + 0x51C), (int)element);
+                    sub_1A1BFD0((int)(owner + 0x52C), (int)element);
+                }
+            }
+        }
+    }
 }
 // 0x1E2E7B8 - the per-slot captured pending flag (byte; written from
 // slot[0x48] by the wait/flush step -- each slot captures its own flag).

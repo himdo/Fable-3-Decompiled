@@ -110,7 +110,8 @@ static DWORD g_unk_1DCA538 = (DWORD)-1;    // 0x1DCA538 -- the flag-B-off publis
 static DWORD g_unk_1DCA53C = (DWORD)-1;    // 0x1DCA53C -- the flag-A-on publish slot key
 static BYTE  g_byte_1DBDBEC = 0;           // 0x1DBDBEC -- the sub_7D5410 gate byte (PauseDebugSubUpdate)
 static int   g_dword_1DD3728 = (int)-1;    // 0x1DD3728 -- the BankStringForId default tag-string id (HeroIdEnsureTagString; .data init -1)
-static BYTE  g_byte_1C86BD6 = 1;           // 0x1C86BD6 -- the VmCoreSwitchEnter gate byte (.data init 1)
+static BYTE  g_byte_1C86BD6 = 1;           // 0x1C86BD6 -- the VmCoreSwitchEnter gate byte (.data init 1; IDA name VmCoreSwitchGateByte --
+//                its stale auto name byte_4_1C86B96 pointed at a different address)
 static int   g_dword_1DBDD4C = 0;          // 0x1DBDD4C -- the current Kore VM core object (the SetCurrentVmCore target; the luavm.cpp copy)
 
 //  ReleaseGateByte  (0x6321F0 - 0x6321F6)  -- returns the release-gate flag
@@ -745,7 +746,7 @@ static int SharedSlotValueOf(int slot);
 //  BankStringForId (sub_7D40C0) is defined further down this module and is
 //  exported through engine/gamemain_internal.h (200+ original call sites).
 F3SharedBuffer **BankStringForId(F3SharedBuffer **out, int id);
-static int sub_61ABB0_stub(int self, int a2);
+static int EngineComponentPrev(int engine, int comp);
 
 // ============================================================
 //  The keyed-entry map family (the KeyedEntrySetString dependency chain,
@@ -1328,12 +1329,11 @@ static int CoreStateByteOf(int core)
 //  guard's acquire half (thiscall over the saved-core out word; ~100 callers
 //  binary-wide -- the shared "run under the resolved sub-core" wrapper): when
 //  the gate byte (byte_1C86BD6) is set and the VM is live, resolves the
-//  engine's sub-core for the current core (sub_61ABB0 [remaining stub]),
-//  requires its state byte (CoreStateByteOf), saves the current core into the
-//  out word when still empty, and switches dword_1DBDD4C to the sub-core;
-//  returns 1 on the switch, 0 otherwise.  [NOT byte-identical]
-//  placement-dependent; sub_61ABB0 is a [remaining stub] returning 0, so the
-//  switch never runs in this build.
+//  engine's sub-core for the current core (EngineComponentPrev sub_61ABB0 --
+//  the component-list predecessor lookup), requires its state byte
+//  (CoreStateByteOf), saves the current core into the out word when still
+//  empty, and switches dword_1DBDD4C to the sub-core; returns 1 on the switch,
+//  0 otherwise.  [NOT byte-identical] placement-dependent.
 static char VmCoreSwitchEnter(int *saved)
 {
     if (g_byte_1C86BD6 == 0)
@@ -1341,7 +1341,7 @@ static char VmCoreSwitchEnter(int *saved)
     if (VMStateByte() == 0)
         return 0;
     int core = KoreGetVMCore();
-    int subCore = sub_61ABB0_stub((int)GetGameEngine(), core);
+    int subCore = EngineComponentPrev((int)GetGameEngine(), core);
     if (subCore == 0)
         return 0;
     if (CoreStateByteOf(subCore) == 0)
@@ -1441,8 +1441,8 @@ static F3SharedBuffer **KeyedEntrySetString(int owner, int keyObj, F3SharedBuffe
 //  and returns the leave's result; the VM-not-live path returns the state byte
 //  verbatim (0 in this build).
 //  [NOT byte-identical] placement-dependent (the relative E8 calls + the high-VA
-//  globals); sub_61ABB0 remains a [remaining stub] (the sub_D63530 keyed-map
-//  resolver chain is now fully implemented).
+//  globals); the sub_61ABB0 component-list resolve is now the implemented
+//  EngineComponentPrev (the sub_D63530 keyed-map resolver chain is real too).
 static int PauseDebugRecv3Worker(int packet)
 {
     int state = VMStateByte();
@@ -4094,8 +4094,9 @@ static int BankStreamReleaseStub(void *obj)
 //  zeroed position -- runs the refcount slot (BankStreamRefNoop), wraps the
 //  stream in the {stream, flagA = 1, flagB = 1} header block, SelfWrapperInit
 //  builds the self-ref block, PayloadSync syncs the src wide string through
-//  the header (the deep ObjectFlagCodec / PayloadWrite codec chain is the
-//  documented [remaining stub] -- inert here), SelfRefCollectionIterate
+//  the header (the deep ObjectFlagCodec / PayloadWrite codec chain is now
+//  implemented -- the real vt[3] dispatches, here the 0x1AF4E24 CMemoryStream
+//  vftable slot 3 = MemoryStreamRead sub_724F10), SelfRefCollectionIterate
 //  releases the self-ref block and the stream's vt[2] release slot runs.
 //  [NOT byte-identical] placement-dependent (the E8 calls + the
 //  __security_cookie prologue).  IDA: sub_1_72CB90 -> BankMemoryStreamSync.
@@ -4257,8 +4258,8 @@ static F3WString *BankEntryTextFillInit(DWORD *pair, F3WString *out)
 //  preserved as F3InvalidParam.  When neither salt hits, the bare seed is
 //  searched and a miss null-constructs the out slot (InitSharedSlotWide).  The
 //  text itself stays empty in this build: the collection is empty until the
-//  bank load runs, and the deep codec chain (ObjectFlagCodec / PayloadWrite --
-//  the [remaining stub] vt[3] dispatches) is inert.
+//  bank load runs (the deep codec chain -- ObjectFlagCodec / PayloadWrite --
+//  now runs real vt[3] dispatches, but there is nothing to read yet).
 //  [NOT byte-identical] placement-dependent (the relative E8 calls + the
 //  __security_cookie prologue).  IDA: sub_1_720300 -> BankStringLookupAssign.
 static F3SharedBuffer **BankStringLookupAssign(void *container, F3SharedBuffer **out, int *seed)
@@ -7038,24 +7039,260 @@ static int PauseDebugPairTick2(int obj)
     return PauseDebugSubTick(obj + 0x34);
 }
 
-//  sub_B9B240  (0xB9B240 - 0xB9B380) -- the left-thumbstick value store
-//  (thiscall over the slot + two floats): the "Float1" / "Float2" /
-//  "GUI:StoreLeftThumbstickValues()" shared-slot publish + the +0x74 magnitude
-//  write; [remaining stub]: the sub_BB0F30 gate / sub_131F410 / sub_10146D0 /
-//  SetSharedSlot / ReleaseSharedSlot cluster.
-static int ThumbstickLeftStore(int obj, float a, float b)
+// ================================================================
+//  The named-script-slot publish cluster behind the thumbstick stores
+//  (sub_BB0F30 / sub_407BE0 / sub_408830 / sub_1015210 / sub_131F410).
+//
+//  Every GUI element value publish in this engine goes through the same
+//  shape: seed a shared slot with the script-visible name, resolve the
+//  current menu-index attribute entry (sub_D30110, the CGUI +0x34 table),
+//  hash the slot name into the 27-bit script key space and hand
+//  (record, key, value) to the entry's vt[18] invoker.  ThumbstickLeftStore
+//  and ThumbstickRightStore are two callers of that cluster.
+// ================================================================
+
+//  0x1DDA500 -- the attribute-owner name slot the sub_1015210 record lookup
+//  hashes against.  The original's .data holds -1; modelled null here so
+//  GetSlotString yields the empty string (the same convention the other
+//  un-initialised -1 slot globals in this module use).
+static F3SharedBuffer *g_unk_1DDA500 = 0;
+
+static char sub_D30110(int thisObj, int *val);   // 0xD30110, defined below
+
+//  sub_407BE0  (0x407BE0 - 0x407C08) -- the engine's capped string hash:
+//  h = 0, then for at most 100 characters h = (signed char)c + 65599 * h,
+//  stopping early on the NUL (an empty string hashes to 0).  The bytes are
+//  sign-extended (movsx), so a high-byte character contributes negatively.
+//  [NOT byte-identical] placement-dependent (relative E8 call sites).
+static int HashString100(const char *s)
 {
-    (void)obj; (void)a; (void)b;
-    return 0;
+    int hash = 0;
+    int count = 0;
+    int c;
+
+    if (*s == 0)
+        return 0;
+    do
+    {
+        if (count >= 100)
+            break;
+        c = *(const signed char *)s++;
+        hash = c + 65599 * hash;
+        ++count;
+    } while (c != 0);
+    return hash;
 }
 
-//  sub_B9B380  (0xB9B380 - 0xB9B46C) -- the right-thumbstick value store
-//  (thiscall over the slot + two ints): the mirror of ThumbstickLeftStore for
-//  "GUI:StoreRightThumbstickValues()"; [remaining stub] as above.
-static int ThumbstickRightStore(int obj, int a, int b)
+//  sub_408830  (0x408830 - 0x408843) -- the script key of a slot name:
+//  HashString100(s) & 0x07FFFFFF (the 27-bit key space).
+//  [NOT byte-identical] placement-dependent (the relative E8 call).
+static int SlotNameKey(const char *s)
 {
-    (void)obj; (void)a; (void)b;
-    return 0;
+    return HashString100(s) & 0x07FFFFFF;
+}
+
+//  sub_1015210  (0x1015220 - 0x10152B4) -- the record lookup: resolve the
+//  attribute entry (sub_D30110 over the CGUI +0x34 menu-index table), take
+//  the entry's vt[14] owner and its vt[1] record count, then walk the
+//  vt[3](owner, i, 0) records looking for the one whose key word equals
+//  HashString100 of the owner slot's name.  On a match the record pointer
+//  is written through *out and the key returned; otherwise the last key is
+//  returned (or the record count when the owner list is empty), and 0 when
+//  sub_D30110 resolved no entry.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls, the vt
+//  dispatches and the high-VA g_unk_1DDA500 global).
+static int SlotRecordFindByKey(F3SharedBuffer **ownerSlot, int *out, int entry)
+{
+    int resolved = entry;
+    int table = *(int *)(GetCGuiThisObject() + 0x34);
+    int owner;
+    int count;
+    int index = 0;
+    int key;
+
+    if (sub_D30110(table, &resolved) == 0)
+        return 0;
+
+    owner = (*(int (__thiscall *)(int))(*(DWORD *)resolved + 56))(resolved);   // vt[14]
+    count = (*(int (__thiscall *)(int))(*(DWORD *)owner + 4))(owner);          // vt[1]
+    key = count;
+    if (count > 0)
+    {
+        for (;;)
+        {
+            int *record = (int *)(*(int (__thiscall *)(int, int, int))(*(DWORD *)owner + 12))
+                          (owner, index, 0);                                   // vt[3]
+            key = HashString100(GetSlotString(ownerSlot));
+            if (key == *record)
+            {
+                *out = (int)record;
+                return key;
+            }
+            ++index;
+            if (index >= count)
+                return key;
+        }
+    }
+    return key;
+}
+
+//  sub_131F410  (0x131F410 - 0x131F4B3) -- the value publish: resolve the
+//  attribute entry (sub_D30110), take its vt[8] invoker object, find the
+//  record through SlotRecordFindByKey over g_unk_1DDA500, hash the slot's
+//  own name (SlotNameKey) and call the invoker's vt[18] with
+//  (record, key, value-bits).  The float is passed through by bit pattern
+//  (movss / mov), never converted.  Returns 0 when sub_D30110 resolved no
+//  entry.  The incoming ECX (the caller's [[cgui+8]+0x1C] / +0x24 object)
+//  is never read -- the original computes its own this pointers.
+//  [NOT byte-identical] placement-dependent (the __security_cookie frame,
+//  the relative E8 calls and the high-VA g_unk_1DDA500 global).
+static int SlotValueInvoke(F3SharedBuffer **slot, float value, int entry)
+{
+    int resolved = entry;
+    int table = *(int *)(GetCGuiThisObject() + 0x34);
+    int owner;
+    int record = 0;
+    int key;
+    int valueBits;
+    int (__thiscall *invoke)(int, int, int, int);
+
+    if (sub_D30110(table, &resolved) == 0)
+        return 0;
+
+    owner = (*(int (__thiscall *)(int))(*(DWORD *)resolved + 32))(resolved);   // vt[8]
+    SlotRecordFindByKey(&g_unk_1DDA500, &record, resolved);
+    key = SlotNameKey(GetSlotString(slot));
+    memcpy(&valueBits, &value, sizeof(valueBits));
+    invoke = *(int (__thiscall **)(int, int, int, int))(*(DWORD *)owner + 72);  // vt[18]
+    return invoke(owner, record, key, valueBits);
+}
+
+//  sub_BB0F30  (0xBB0F30 - 0xBB0F51) -- the menu-index publish gate: the
+//  32-entry byte table at 0x1BB0F5C (indexed by the menu index, with a
+//  two-entry jump table at 0x1BB0F54) says whether the GUI menu type at
+//  `index` publishes its values through the script shared-slot path.  True
+//  for {0, 3, 4, 7, 9-14, 16-25, 27-31}, false for {1, 2, 5, 6, 8, 15, 26}
+//  and for every index above 31.  The original's ECX argument is dead.
+//  [NOT byte-identical] placement-dependent (the switch jump table and the
+//  byte table are inline data in the original's code section).
+static int MenuIndexPublishesSlot(int index)
+{
+    static const unsigned char kPublishes[32] =
+    {
+         0, 1, 1, 0, 0, 1, 1, 0,
+         1, 0, 0, 0, 0, 0, 0, 1,
+         0, 0, 0, 0, 0, 0, 0, 0,
+         0, 0, 1, 0, 0, 0, 0, 0
+    };
+
+    if ((unsigned int)index > 31u)
+        return 0;
+    return (kPublishes[index] == 0) ? 1 : 0;
+}
+
+//  ThumbstickLeftStore  (sub_B9B240, 0xB9B240 - 0xB9B380) -- the left
+//  thumbstick value store (thiscall over the input slot + two floats,
+//  `retn 8`):
+//    * stores x at slot+0x1C and y at slot+0x20;
+//    * gates on MenuIndexPublishesSlot over the current index of the CGUI
+//      +0x34 menu-index table -- when the gate is closed it returns 0 and
+//      publishes nothing;
+//    * publishes "Float1" (x) and "Float2" (y) through SlotValueInvoke, then
+//      "GUI:StoreLeftThumbstickValues()" through sub_10146D0 with the method
+//      selected by MenuIndexSelect over that same +0x34 table;
+//    * writes sqrt(x*x + y*y) to the +0x74 float of the object at CGUI +0x30
+//      (the original abs-masks both axes with 0x7FFFFFFF first -- at 0x1AE9AF0
+//      -- which the squaring makes redundant).
+//  The original returns the merged tail register: CGUI + 8 on the publish
+//  path, the gate's 0 on the closed path.  Its callers ignore it.
+//  [remaining stub]: sub_10146D0 (the named-method invoke) is still a stub.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  GetCGuiThisObject / SetSharedSlot / ReleaseSharedSlot / MenuIndexSelect /
+//  sub_10146D0 and the high-VA 0x1AE9AF0 abs-mask constant).
+static int ThumbstickLeftStore(int obj, float a, float b)
+{
+    DWORD cgui;
+    int table;
+    F3SharedBuffer *slot;
+    float ax;
+    float ay;
+
+    *(float *)(obj + 0x1C) = a;
+    *(float *)(obj + 0x20) = b;
+
+    cgui = GetCGuiThisObject();
+    table = *(int *)(cgui + 0x34);                     // the +0x34 menu-index table
+    if (MenuIndexPublishesSlot(*(int *)(table + 4)) == 0)
+        return 0;
+
+    SetSharedSlot(&slot, "Float1", -1);
+    (void)SlotValueInvoke(&slot, a, 0);
+    ReleaseSharedSlot(&slot);
+
+    SetSharedSlot(&slot, "Float2", -1);
+    (void)SlotValueInvoke(&slot, b, 0);
+    ReleaseSharedSlot(&slot);
+
+    SetSharedSlot(&slot, "GUI:StoreLeftThumbstickValues()", -1);
+    (void)sub_10146D0_stub(&slot, MenuIndexSelect(table));
+    ReleaseSharedSlot(&slot);
+
+    ax = (a < 0.0f) ? -a : a;
+    ay = (b < 0.0f) ? -b : b;
+    *(float *)(*(int *)(cgui + 0x30) + 0x74) = (float)sqrt(ay * ay + ax * ax);
+
+    return (int)(cgui + 8);
+}
+
+//  ThumbstickRightStore  (sub_B9B380, 0xB9B380 - 0xB9B46C) -- the right
+//  thumbstick value store (thiscall over the input slot + two floats,
+//  `retn 8`): the mirror of ThumbstickLeftStore over the slot's +0x24 / +0x28
+//  axes and the "GUI:StoreRightThumbstickValues()" script method:
+//    * stores x at slot+0x24 and y at slot+0x28;
+//    * gates on MenuIndexPublishesSlot over the current index of the CGUI
+//      +0x34 menu-index table -- when the gate is closed it returns the gate
+//      value (0) and publishes nothing;
+//    * publishes "Float1" (x) and "Float2" (y) through SlotValueInvoke (the
+//      vt-dispatch objects are [[cgui+8]+0x1C] and [[cgui+8]+0x24], exactly as
+//      the left store reads them), then "GUI:StoreRightThumbstickValues()"
+//      through sub_10146D0 with the method selected by MenuIndexSelect over
+//      that same +0x34 table.
+//  Unlike the left store there is no abs-magnitude tail here -- the +0x74 float
+//  of the CGUI +0x30 object is the left store's only write.  The original
+//  returns the merged tail register: the ReleaseSharedSlot result on the
+//  publish path, the gate's 0 on the closed path.  Its callers ignore it.
+//  [remaining stub]: sub_10146D0 (the named-method invoke) is still a stub.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  GetCGuiThisObject / SetSharedSlot / ReleaseSharedSlot / MenuIndexSelect /
+//  sub_10146D0).
+static int ThumbstickRightStore(int obj, float a, float b)
+{
+    DWORD cgui;
+    int table;
+    F3SharedBuffer *slot;
+    long released;
+
+    *(float *)(obj + 0x24) = a;
+    *(float *)(obj + 0x28) = b;
+
+    cgui = GetCGuiThisObject();
+    table = *(int *)(cgui + 0x34);                     // the +0x34 menu-index table
+    if (MenuIndexPublishesSlot(*(int *)(table + 4)) == 0)
+        return 0;
+
+    SetSharedSlot(&slot, "Float1", -1);
+    (void)SlotValueInvoke(&slot, a, 0);
+    ReleaseSharedSlot(&slot);
+
+    SetSharedSlot(&slot, "Float2", -1);
+    (void)SlotValueInvoke(&slot, b, 0);
+    ReleaseSharedSlot(&slot);
+
+    SetSharedSlot(&slot, "GUI:StoreRightThumbstickValues()", -1);
+    (void)sub_10146D0_stub(&slot, MenuIndexSelect(table));
+    released = ReleaseSharedSlot(&slot);
+
+    return (int)released;
 }
 
 //  sub_BB0E60  (0xBB0E60 - 0xBB0EB0) -- the thumbstick reset (thiscall): the
@@ -7074,7 +7311,7 @@ static int GuiInputResetThumbsticks(int obj)
     if (*(unsigned char *)(s + 5) != 0)
         *(unsigned char *)(s + 5) = 0;
     else
-        ThumbstickRightStore(slot, 0, 0);
+        ThumbstickRightStore(slot, 0.0f, 0.0f);
     return slot;
 }
 
@@ -7629,24 +7866,233 @@ static void SimValueLevelSet(F3SharedBuffer **slot, int ownerId, float value)
     }
 }
 
-//  sub_1013B00  (0x1013B00 - 0x1013BCx)  -- the resolved-SimValue point
-//  fetch (the sub_1013BD0 head: writes the value's screen-space point).
-//  [remaining stub] -- unimplemented; writes the {0, 0} point.
-static void sub_1013B00_stub(float *out, int found, int ownerId)
+//  The three COMMAND_* name-hash globals of the SimValue property maps
+//  (0x20B6184 / 0x20B6188 / 0x20B618C): the startup hash inits sub_1A4A640 /
+//  sub_1A4A680 / sub_1A4A6C0 (reached through the 0x1ADC400 init-pointer
+//  table; [remaining stubs] as named functions) compute
+//  h = h * 0x1003F + char over the name, masked to 0x7FFFFFFF (the 31-bit
+//  hash-init mask) at the end, so these keep their init-time values here
+//  (the g_dword_1DCA51C precedent).
+static int g_dword_20B6184 = 1578643272;  // 0x20B6184 hash("COMMAND_PLAY") & 0x7FFFFFFF
+static int g_dword_20B6188 = 1631838050;  // 0x20B6188 hash("COMMAND_PAUSE") & 0x7FFFFFFF
+static int g_dword_20B618C = 1936781924;  // 0x20B618C hash("COMMAND_GOTOTIME") & 0x7FFFFFFF
+
+//  KeyedMapFindEntry  (sub_19EA6C0, 0x19EA6D0 - 0x19EA718)  -- the
+//  keyed-map entry finder (thiscall: the map in ECX, the 31-bit hash key on
+//  the stack, `retn 4`): picks the +0x44 bucket array when the +0x1C flag
+//  bit 0 is set and the +0x20 array otherwise, then linearly scans the +0x1F
+//  count 8-byte entries for the one whose first word masked with 0x7FFFFFF
+//  equals the key.  Returns the entry pointer (the +4 word holds the int
+//  value) or 0.  Called through the KeyedMapFindEntryFn cast (the ECX-
+//  argument convention).
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no 0F 8x long conditional / no
+//  high-VA globals -- the body is the original's exact instruction sequence
+//  (test byte / lea / jnz short / the 3-byte `lea ecx,[ecx+0]` no-op emitted
+//  through _emit because MASM folds it, movzx / 8-byte-stride load / and
+//  0x7FFFFFF / cmp / jz short / inc al / jb short / pop / retn 4), emitted
+//  as naked asm so it matches the original 72 bytes.
+typedef int *(__thiscall *KeyedMapFindEntryFn)(int, int);
+static __declspec(naked) int *KeyedMapFindEntry(int map, int key)
 {
-    (void)found; (void)ownerId;
-    out[0] = 0.0f;
-    out[1] = 0.0f;
+    __asm
+    {
+        test  byte ptr [ecx+1Ch], 1
+        lea   edx, [ecx+44h]
+        jnz   short loc_kmf_flagged
+        lea   edx, [ecx+20h]
+    loc_kmf_flagged:
+        mov   cl, [ecx+1Fh]
+        push  esi
+        xor   al, al
+        push  edi
+        test  cl, cl
+        jbe   short loc_kmf_miss
+        mov   esi, [esp+0Ch]
+        jmp   short loc_kmf_scan
+        _emit 8Dh
+        _emit 49h
+        _emit 0
+    loc_kmf_scan:
+        movzx edi, al
+        mov   edi, [edx+edi*8]
+        and   edi, 07FFFFFFh
+        cmp   edi, esi
+        jz    short loc_kmf_hit
+        inc   al
+        cmp   al, cl
+        jb    short loc_kmf_scan
+    loc_kmf_miss:
+        pop   edi
+        xor   eax, eax
+        pop   esi
+        retn  4
+    loc_kmf_hit:
+        movzx eax, al
+        pop   edi
+        lea   eax, [edx+eax*8]
+        pop   esi
+        retn  4
+    }
+}
+
+//  KeyedMapGetInt  (sub_19EA730, 0x19EA740 - 0x19EA761)  -- the keyed-map
+//  int getter (thiscall: the map in ECX; the hash key and the int* out on
+//  the stack, `retn 8`): KeyedMapFindEntry + copies the entry's +4 word to
+//  the out; 1 on a hit, 0 on a miss.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  KeyedMapFindEntry resolves to a different address in this build).
+static char KeyedMapGetInt(int map, int key, int *out)
+{
+    int *entry = (*(KeyedMapFindEntryFn)KeyedMapFindEntry)(map, key);
+    if (entry == 0)
+        return 0;
+    *out = entry[1];
+    return 1;
+}
+
+//  Vector3Set  (sub_19F9A50, 0x19F9A60 - 0x19F9A79)  -- thiscall: writes the
+//  three float arguments to the +0/+4/+8 lanes, `retn 0Ch`.  Called through
+//  the Vector3SetFn cast (the ECX-argument convention).
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no 0F 8x long conditional / no
+//  high-VA globals -- the body is the original's exact instruction sequence
+//  (fld / mov eax,ecx / fstp x3 over the stack arguments, `retn 0Ch`),
+//  emitted as naked asm so it matches the original 25 bytes.
+typedef void (__thiscall *Vector3SetFn)(float *, float, float, float);
+static __declspec(naked) void Vector3Set(float *obj, float x, float y, float z)
+{
+    __asm
+    {
+        fld   dword ptr [esp+4]
+        mov   eax, ecx
+        fstp  dword ptr [eax]
+        fld   dword ptr [esp+8]
+        fstp  dword ptr [eax+4]
+        fld   dword ptr [esp+0Ch]
+        fstp  dword ptr [eax+8]
+        retn  0Ch
+    }
+}
+
+//  Vector3Zero  (sub_19F9A70, 0x19F9A80 - 0x19F9A8D)  -- thiscall: zeroes
+//  the three lanes.  Called through the Vector3ZeroFn cast (the ECX-
+//  argument convention).
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no 0F 8x long conditional / no
+//  high-VA globals -- the body is the original's exact instruction sequence
+//  (fldz / mov eax,ecx / fst / fst / fstp, `retn`), emitted as naked asm so
+//  it matches the original 13 bytes.
+typedef void (__thiscall *Vector3ZeroFn)(float *);
+static __declspec(naked) void Vector3Zero(float *obj)
+{
+    __asm
+    {
+        fldz
+        mov   eax, ecx
+        fst   dword ptr [eax]
+        fst   dword ptr [eax+4]
+        fstp  dword ptr [eax+8]
+        retn
+    }
+}
+
+//  Vector3Accumulate  (sub_19F99A0, 0x19F99B0 - 0x19F99D1)  -- thiscall:
+//  the vector += operator -- adds the argument vector's three lanes to this
+//  one, `retn 4`.  (The luavm.cpp CVector3 "__add" member already holds the
+//  Vector3Add name.)  Called through the Vector3AccumulateFn cast (the ECX-
+//  argument convention).
+//  [BYTE-IDENTICAL] no E8 call / no E9 jmp / no 0F 8x long conditional / no
+//  high-VA globals -- the body is the original's exact instruction sequence
+//  (mov eax,ecx / mov ecx,[esp+4] / fld / fadd / fstp x3 per lane, `retn 4`),
+//  emitted as naked asm so it matches the original 33 bytes.
+typedef void (__thiscall *Vector3AccumulateFn)(float *, const float *);
+static __declspec(naked) void Vector3Accumulate(float *obj, const float *src)
+{
+    __asm
+    {
+        mov   eax, ecx
+        mov   ecx, [esp+4]
+        fld   dword ptr [ecx]
+        fadd  dword ptr [eax]
+        fstp  dword ptr [eax]
+        fld   dword ptr [ecx+4]
+        fadd  dword ptr [eax+4]
+        fstp  dword ptr [eax+4]
+        fld   dword ptr [ecx+8]
+        fadd  dword ptr [eax+8]
+        fstp  dword ptr [eax+8]
+        retn  4
+    }
+}
+
+//  SimValueCommandPointGet  (sub_1013A50, 0x1013A60 - 0x1013AF2)  -- the
+//  resolved-SimValue command-point read: zeroes the out vector and, when the
+//  value is live, fills it from the value's keyed-map COMMAND_* properties:
+//  lane 0 from COMMAND_PLAY (a miss leaves the zeroed vector and skips the
+//  remaining lanes), lanes 1/2 from COMMAND_PAUSE / COMMAND_GOTOTIME through
+//  the original's unchecked stale-value reads.  The 4-byte words pass
+//  through by bit pattern (movss, never converted).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  Vector3Zero / KeyedMapGetInt / __security_check_cookie + the
+//  __security_cookie prologue + the high-VA g_dword_20B6184 /
+//  g_dword_20B6188 / g_dword_20B618C globals; the original's movss lanes
+//  are the bit-pattern reinterpretation modelled above).
+static float *SimValueCommandPointGet(float *out, int value)
+{
+    (*(Vector3ZeroFn)Vector3Zero)(out);
+    if (value == 0)
+        return out;
+    int bits;
+    if (KeyedMapGetInt(value, g_dword_20B6184, &bits))
+    {
+        out[0] = *(float *)&bits;
+        KeyedMapGetInt(value, g_dword_20B6188, &bits);
+        out[1] = *(float *)&bits;
+        KeyedMapGetInt(value, g_dword_20B618C, &bits);
+        out[2] = *(float *)&bits;
+    }
+    return out;
+}
+
+//  SimValuePointGet  (sub_1013B00, 0x1013B00 - 0x1013BC1)  -- the
+//  resolved-SimValue point fetch (the SimValueAnchorGet head): zeroes the
+//  out vector, then -- when the value and the owner are both live -- walks
+//  the value through the owner attribute interface's vt[22] chain (at most
+//  101 steps): for every chain element whose interface vt[3] named-int
+//  query (the COMMAND_PLAY key) hits, accumulates the element's command
+//  point (SimValueCommandPointGet) into the out vector.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  Vector3Set / SimValueCommandPointGet / Vector3Accumulate /
+//  __security_check_cookie + the vt[8] / vt[3] / vt[22] dispatches + the
+//  __security_cookie prologue + the high-VA g_dword_20B6184 global).
+static void SimValuePointGet(float *out, int found, int ownerId)
+{
+    (*(Vector3SetFn)Vector3Set)(out, 0.0f, 0.0f, 0.0f);
+    if (found == 0 || ownerId == 0)
+        return;
+    for (int count = 0; ; count++)
+    {
+        int iface = (*(int (__thiscall **)(int))(*(DWORD *)ownerId + 0x20))(ownerId);        // vt[8]
+        int local;
+        if ((*(char (__thiscall **)(int, int, int, int *))(*(DWORD *)iface + 0x0C))(iface, found, g_dword_20B6184, &local) != 0)
+        {
+            float point[3];
+            SimValueCommandPointGet(point, found);
+            (*(Vector3AccumulateFn)Vector3Accumulate)(out, point);
+        }
+        int iface2 = (*(int (__thiscall **)(int))(*(DWORD *)ownerId + 0x20))(ownerId);       // vt[8]
+        found = (*(int (__thiscall **)(int, int))(*(DWORD *)iface2 + 0x58))(iface2, found);  // vt[22]
+        if (count >= 100 || found == 0)
+            break;
+    }
 }
 
 //  SimValueAnchorGet  (sub_1013BD0, 0x1013BD0 - 0x1013C24)  -- the
 //  screen-space anchor of a resolved SimValue: takes the value's point
-//  (sub_1013B00) and offsets it by half the screen -- out = { point.x +
+//  (SimValuePointGet) and offsets it by half the screen -- out = { point.x +
 //  width * 0.5, height * 0.5 - point.y }.
 static void SimValueAnchorGet(float *out, int found, int ownerId)
 {
-    float point[2];
-    sub_1013B00_stub(point, found, ownerId);
+    float point[3];
+    SimValuePointGet(point, found, ownerId);
     int res[2];
     ResolutionGet(res);
     out[0] = (float)res[0] * 0.5f + point[0];
@@ -8482,34 +8928,192 @@ static int NetClientSideActive(void)
 //  event path runs (sub_D726B0 / sub_CBA800).
 // ================================================================
 
-//  sub_CBA750  (0xCBA750 - 0xCBA7FA) -- thiscall (this): the value-object
-//  identity refresh -- the PauseDebugDNameNodeCtor node build, the resolved
-//  entity share into +0xC0 (PauseDebugSharedNodeRef / Release / Finalize),
-//  the CHeroUniqueIDCtor record copy into +0xD0..+0xE3 and the +0xE8
-//  wide-slot assign + release (AssignSharedSlotWide / ReleaseSharedSlotWide).
-//  [remaining stub]: the deep chain is unimplemented.
-static void sub_CBA750_stub(int obj)
+//  Placeholder for the CNetEntityUniqueID vftable (original VA 0x1AF0A28) that
+//  NetEntityUniqueIDCtor / NetEntityUniqueIDFromEntity store into the packet's
+//  unique-id holder.  Zeroed, like the other placeholder vtables in this build.
+static void *g_CNetEntityUniqueIDVtable[1] = { 0 };
+
+//  Placeholder for the CNetMultiplayerMarriageGeneralPacket vftable (original
+//  VA 0x1B256D0) that MarriageGeneralPacketSend overwrites the packet's first
+//  word with (after the CApplicationPacket ctor thunk).  Zeroed, like the other
+//  placeholder vtables in this build -- nothing dispatches through it here (the
+//  packet-manager send below is a documented [remaining stub]).
+static void *g_CNetMultiplayerMarriageGeneralPacketVtable[16] = { 0 };
+
+//  PtrFieldSetFlag  (sub_1_77DBE0, 0x77DBF0 - 0x77DBFA, 10 bytes) -- thiscall:
+//  the null-test flag over the receiver's +4 word -- `xor eax, eax / cmp eax,
+//  [ecx+4] / sbb eax, eax / neg eax / retn`, i.e. (obj->+4 != 0) as 0 / 1 (the
+//  unsigned borrow makes it a != 0 test, not a sign test).  The value-publish
+//  packet build feeds it (entity + 0x18), so the flag is really
+//  (entity->+0x1C != 0).
+static int PtrFieldSetFlag(int obj)
 {
-    (void)obj;
+    return (*(DWORD *)(obj + 4) != 0) ? 1 : 0;
 }
 
-//  sub_CBA220  (0xCBA220 - 0xCBA2B0) -- thiscall (this, a2, a3): the
-//  CNetMultiplayerMarriageGeneralPacket send -- the packet vftable build +
-//  the sub_C0FCD0 / sub_C0FD10 record init, gated on a2's byte[+0xAC] bit 1,
-//  then the sub_6A8640 send through sub_9EDB40 (payload a3 + [this+4]).
-//  [remaining stub]: the deep chain is unimplemented.
-static void sub_CBA220_stub(int obj, int a2, int a3)
+//  NetEntityUniqueIDCtor  (sub_1_C0FCC0, 0xC0FCD0 - 0xC0FCE0, 17 bytes) --
+//  thiscall: the CNetEntityUniqueID ctor -- store the CNetEntityUniqueID
+//  vftable, zero the +8 / +0xC words (the +4 word is left untouched by the
+//  original), and return the object.  [NOT byte-identical] placement-dependent
+//  (the high-VA vftable ref).
+static void *NetEntityUniqueIDCtor(void *obj)
 {
-    (void)obj; (void)a2; (void)a3;
+    *(DWORD *)obj = (DWORD)g_CNetEntityUniqueIDVtable;
+    *(DWORD *)((char *)obj + 8) = 0;
+    *(DWORD *)((char *)obj + 0xC) = 0;
+    return obj;
+}
+
+//  NetEntityUniqueIDSetEntity  (sub_1_C0FD00, 0xC0FD10 - 0xC0FD2B, 27 bytes) --
+//  thiscall + `retn 4` (ECX = the unique-id holder's inner object at +4 of the
+//  CNetEntityUniqueID, a2 = the entity): fills the inner object's +8 / +0xC
+//  pair from PtrFieldSetFlag(entity + 0x18) and returns the receiver.
+//  [NOT byte-identical] placement-dependent (the relative E8 call).  The
+//  original stores the PtrFieldSetFlag result into +8 and then copies whatever
+//  EDX held on entry into +0xC -- sub_77DBF0 sets only EAX, so the high half is
+//  a stale-register write the C++ copy leaves untouched.
+static void *NetEntityUniqueIDSetEntity(void *inner, int entity)
+{
+    *(DWORD *)((char *)inner + 8) = (DWORD)PtrFieldSetFlag(entity + 0x18);
+    return inner;
+}
+
+//  NetEntityUniqueIDFromEntity  (sub_1_C102A0, 0xC102B0 - 0xC102D1, 33 bytes) --
+//  thiscall + `retn 4`: NetEntityUniqueIDCtor + NetEntityUniqueIDSetEntity fused
+//  into one pass -- the CNetEntityUniqueID vftable, then the +8 / +0xC pair from
+//  PtrFieldSetFlag(entity + 0x18), returning the object.  This is the holder
+//  build the net-manager send (NetManagerSendUniqueID) runs; the packet build in
+//  MarriageGeneralPacketSend takes the two halves separately instead.
+//  [NOT byte-identical] placement-dependent (the high-VA vftable ref + the
+//  relative E8 call); the same stale-EDX note as NetEntityUniqueIDSetEntity.
+static void *NetEntityUniqueIDFromEntity(void *obj, int entity)
+{
+    *(DWORD *)obj = (DWORD)g_CNetEntityUniqueIDVtable;
+    *(DWORD *)((char *)obj + 8) = (DWORD)PtrFieldSetFlag(entity + 0x18);
+    return obj;
+}
+
+//  PacketManagerSendWithUniqueID  (sub_1_686F10, 0x686F20 - 0x68704D, 301 B) --
+//  thiscall (ECX = the packet manager) over the (packet, unique-id holder)
+//  pair: the +0x94 gate + the client-side / +0x40 gate, then the
+//  CApplicationPacketHeader + CNetEntityUniqueID + LIONHEAD::CBuffer /
+//  CBinaryStreaming / CWriteStream staging and the sub_685930 / sub_685A90
+//  reliable / unreliable dispatch.  [remaining stub]: the LIONHEAD staging chain
+//  is unimplemented (the same chain as the sub_686DE0_stub above), so the send
+//  has no observable effect in this build.
+static int PacketManagerSendWithUniqueID_stub(void *mgr, void *pkt, void *holder)
+{
+    (void)mgr; (void)pkt; (void)holder;
+    return 0;
+}
+
+//  NetManagerSendUniqueID  (sub_1_6A8630, 0x6A8640 - 0x6A8690, 80 bytes) --
+//  cdecl (a1 = the unique-id holder, a2 = the entity): the net-manager packet
+//  send over a holder -- GetNetManager() -> CNetManagerGetPacketManager (the
+//  +4 slot), build the CNetEntityUniqueID at holder+4 through
+//  NetEntityUniqueIDFromEntity, then the sub_1_A1A2D0 thunk tail-jmp into
+//  PacketManagerSendWithUniqueID (the packet manager in ECX, the holder and the
+//  packet on the stack).  [NOT byte-identical] placement-dependent (the relative
+//  E8 calls + the __security_cookie prologue); the packet manager read goes
+//  through CGuiPacketManager, whose null guard the original lacks.
+static int NetManagerSendUniqueID(int holder, int entity)
+{
+    void *netManager = GetNetManager();
+    void *packetManager = CGuiPacketManager(netManager);
+
+    char holderObj[0x14];                     // {unused dword@0, CNetEntityUniqueID@4 (16 B)}
+    NetEntityUniqueIDFromEntity(holderObj + 4, entity);
+
+    return PacketManagerSendWithUniqueID_stub(packetManager,
+                                              (void *)holder, holderObj);
+}
+
+//  ValueIdentityReset  (sub_1_CBA740 -> ValuePublish_0, 0xCBA750 - 0xCBA7FA,
+//  170 bytes) -- thiscall (ECX = the value object): the value's identity reset.
+//  Builds a 2-word NTools::CTrackingPointer<CEntity> node over a null entity
+//  (sub_661B50: the DNameNode base ctor + the CTrackingPointer<CEntity> vftable
+//  store + the PauseDebugSharedNodeRef share), copies it over the value's +0xC0
+//  entity slot (sub_661B70: the shared-block resolve -- the node word is null
+//  here, so the +0xC0 share is released) and finalizes the temporary node.
+//  The tail then constructs a fresh CHeroUniqueID record on the stack and copies
+//  it over the value's identity
+//  block: the +8..+0x17 dword quad into +0xD0..+0xDC, the +0x18 double into
+//  +0xE0 and the +0x20 wide-string slot into +0xE8 (AssignSharedSlotWide, then
+//  the local slot's ReleaseSharedSlotWide drop).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the high-VA
+//  CTrackingPointer<CEntity> vftable ref).  Returns the tail's
+//  ReleaseSharedSlotWide result like the original (every caller drops it).
+static long ValueIdentityReset(int valueObj)
+{
+    //  The temporary CTrackingPointer<CEntity> node over a null entity, then the
+    //  copy over the value's +0xC0 entity slot and the node finalization.
+    DWORD node[2];
+    sub_661B50(node, 0);
+    sub_661B70((DWORD *)(valueObj + 0xC0), node);
+    PauseDebugSharedNodeFinalize(node);
+
+    //  The fresh CHeroUniqueID record (the ctor installs the vftable, zeroes the
+    //  four dwords + the double and null-constructs the +0x20 wide slot).
+    DWORD heroId[10];
+    void *record = CHeroUniqueIDCtor(heroId);
+    *(DWORD *)(valueObj + 0xD0) = ((DWORD *)record)[2];
+    *(DWORD *)(valueObj + 0xD4) = ((DWORD *)record)[3];
+    *(DWORD *)(valueObj + 0xD8) = ((DWORD *)record)[4];
+    *(DWORD *)(valueObj + 0xDC) = ((DWORD *)record)[5];
+    *(double *)(valueObj + 0xE0) = *(double *)((char *)record + 0x18);
+    AssignSharedSlotWide((F3SharedBuffer **)(valueObj + 0xE8),
+                         (F3SharedBuffer **)((char *)record + 0x20));
+    return ReleaseSharedSlotWide((F3SharedBuffer **)((char *)record + 0x20));
+}
+
+//  MarriageGeneralPacketSend  (sub_1_CBA210, 0xCBA220 - 0xCBA2B0, 144 bytes) --
+//  thiscall + `retn 8` (ECX = the value object, a2 = the entity, a3 = the packet
+//  type): the CNetMultiplayerMarriageGeneralPacket send.  Gate: a2 != 0 and the
+//  entity's byte[+0xAC] bit 1.  When the gate opens: build the 0x2C-byte packet
+//  on the stack -- the CApplicationPacket ctor thunk (sub_9EDBB0), then the
+//  CNetMultiplayerMarriageGeneralPacket vftable overwrite -- embed the
+//  CNetEntityUniqueID at packet+8 (NetEntityUniqueIDCtor over holder = packet+4,
+//  whose holder+0 dword the original leaves uninitialised), zero the packet's
+//  +0x1C / +0x20 / +0x24 / +0x28 record words, set the holder's inner +8 / +0xC
+//  pair through NetEntityUniqueIDSetEntity(holder + 8, a2), store a3 (the packet
+//  type) into the +0x20 word, then send through NetManagerSendUniqueID
+//  ((packet + 4, this->+4)) and reset the packet vftable through sub_9EDB40.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls, the
+//  __security_cookie prologue and the high-VA packet vftable refs).
+static void MarriageGeneralPacketSend(int valueObj, int entity, int packetType)
+{
+    if (entity == 0)
+        return;
+    if ((*(BYTE *)(entity + 0xAC) & 2) == 0)
+        return;
+
+    char packet[0x2C];
+    sub_9EDBB0((void *)packet);                                 // the CApplicationPacket ctor
+    *(DWORD *)packet = (DWORD)g_CNetMultiplayerMarriageGeneralPacketVtable;
+
+    char *holder = packet + 4;                                  // {unused@0, CNetEntityUniqueID@4}
+    NetEntityUniqueIDCtor(holder + 4);                          // the packet+8 unique id
+
+    *(DWORD *)(packet + 0x1C) = 0;
+    *(BYTE *)(packet + 0x20) = 0;
+    *(DWORD *)(packet + 0x24) = 0;
+    *(BYTE *)(packet + 0x28) = 0;
+
+    NetEntityUniqueIDSetEntity(holder + 8, entity);             // the packet+0xC inner object
+    *(DWORD *)(packet + 0x20) = (DWORD)packetType;              // the packet type word
+
+    NetManagerSendUniqueID((int)holder, *(DWORD *)(valueObj + 4));
+
+    sub_9EDB40((void *)packet);                                 // the vftable reset
 }
 
 //  sub_CC4B70 / sub_CC6F60  (0xCC4B70 - 0xCC4C05 / 0xCC6F60 - 0xCC6FF5) --
 //  the thiscall (valueObj, target, kind, value, a5, a6, publish) value-write
 //  pair: the sub_CBD4C0 target resolve with the sub_CC3A30 / sub_CC1FB0 (or
 //  sub_CC5860 / sub_CC37A0) write, then the shared publish tail -- the
-//  a7 != 0 branch is the ValuePublish body (sub_CBA220 on the client side,
-//  the off_753EB0 save-game append otherwise).  [remaining stubs]: the deep
-//  chain is unimplemented.
+//  a7 != 0 branch is the ValuePublish body (MarriageGeneralPacketSend on the
+//  client side, the SaveGameValueAppend save-game thunk otherwise).  
+//  [remaining stubs]: the deep chain is unimplemented.
 static void sub_CC4B70_stub(int valueObj, int target, int kind, int value,
                             int a5, int a6, int publish)
 {
@@ -8524,34 +9128,60 @@ static void sub_CC6F60_stub(int valueObj, int target, int kind, int value,
     (void)a5; (void)a6; (void)publish;
 }
 
-//  SaveGameValueAppend  (the off_753EB0 indirect target -- 0x16A016A, the
-//  tail fragment of the 0x16A00E0 save-buffer serializer) -- the thiscall
-//  over the CNetSaveGame object with the caller's re-used eax/edx/esi
-//  register state: stores the object into the buffer slot at [eax +
-//  [esi+4]*4] and bumps the [esi+4] count.  [remaining stub]: the
-//  fragment's register-reuse ABI is out of scope.
-static void SaveGameValueAppend(int saveGame)
+//  sub_753A80  (0x753A80 - 0x753DB0) -- the CNetSaveGame publish step
+//  (thiscall + retn 0Ch; a2..a4) -- the 3-flag sibling of sub_753010_stub and
+//  the shared body of the whole 0x753xxx save-game thunk family (the 0x754880
+//  binder registers it as the Lua "SaveGame"): the GameEngine+0x148
+//  critical-section guard, the sub_6743D0 close gate, the +0x2B7 / +0x2B8
+//  gates, the dword_1DBCFE0 game-state gate ((dword_1DBCFE0 - 22) <= 6 bails),
+//  the NetManagerHeld paused-state send (sub_755420 / SendPausedState /
+//  sub_7325F0), and the CNetReceivedSaveGamePacket user-match build / send
+//  chain (sub_752F40 / sub_747ED0 / sub_751CB0 / sub_7487E0 / sub_74A1F0 /
+//  sub_7521F0 / sub_751DC0 / sub_BBE760 / sub_75EA90 / sub_673CB0 /
+//  sub_752E80 / the sub_749A00 tail).  [remaining stub]: the deep chain is
+//  unimplemented; returns 0.
+static int sub_753A80_stub(int self, int a2, int a3, int a4)
 {
-    (void)saveGame;
+    (void)self; (void)a2; (void)a3; (void)a4;
+    return 0;
+}
+
+//  SaveGameValueAppend  (0x753EB0 - 0x753EBC, 12 bytes) -- the constant-argument
+//  thiscall thunk over the engine's 0x2E0-byte CNetSaveGame object (the
+//  CoreNetSaveGame(KoreGetVMCore()) receiver the value-publish tail passes):
+//  push 0 / 1 / 1 (in that stack order) then the relative call into sub_753A80
+//  (thiscall + retn 0Ch) -- i.e. SaveGameValueAppend(saveGame) is exactly
+//  sub_753A80(saveGame, 0, 1, 1), returning its result.  The 0x754880 binder
+//  registers this very thunk as the Lua "DoHeroSaveOnly" binding, and the +0x44
+//  value-publish tail reaches it from ValuePublish / sub_CC44B0 / sub_CC4810 /
+//  sub_CC4B70 / sub_CC6F60 / sub_CC7290 / sub_CC7570 / sub_D0BD90 /
+//  sub_1081B70; the sibling thunks are 0x753DB0 and sub_753EC0 -> (1, 0, 1)
+//  behind the NetHostSideActive / +0x2B2 gates and sub_753E80 -> (0, 0, 1) over
+//  the +0x2BC flag.  [NOT byte-identical] placement-dependent (the relative E8
+//  call to sub_753A80_stub); the remaining body -- push 1 / push 1 / push 0 /
+//  ret -- is the original's exact instruction sequence.
+static int SaveGameValueAppend(int saveGame)
+{
+    return sub_753A80_stub(saveGame, 0, 1, 1);
 }
 
 //  ValuePublish  (sub_CBA800, 0xCBA800 - 0xCBA848) -- thiscall + retn 8
-//  (this = the resolved value object, a2, a3): the value's net /
-//  save-game publish -- when a3 is set, optionally refreshes the object's
-//  identity (a2 -> sub_CBA750 [remaining stub]), then sends the
-//  CNetMultiplayerMarriageGeneralPacket (type 0x13, payload [this+4])
-//  through sub_CBA220 [remaining stub] on the client side, or appends the
-//  core's CNetSaveGame (CoreNetSaveGame(KoreGetVMCore())) through the
-//  off_753EB0 fragment otherwise.  [NOT byte-identical] placement-
-//  dependent (the relative E8 calls + the off_753EB0 indirect call).
+//  (this = the resolved value object, a2 = the identity-refresh flag, a3 = the
+//  send flag): the value's net / save-game publish -- when a3 is set, optionally
+//  resets the object's identity (a2 -> ValueIdentityReset), then sends the
+//  CNetMultiplayerMarriageGeneralPacket (type 0x13, payload [this+4]) through
+//  MarriageGeneralPacketSend on the client side, or appends the core's
+//  CNetSaveGame (CoreNetSaveGame(KoreGetVMCore())) through the
+//  SaveGameValueAppend thunk otherwise.  [NOT byte-identical] placement-
+//  dependent (the relative E8 calls).
 static void ValuePublish(int valueObj, int a2, int a3)
 {
     if (a3 != 0)
     {
         if (a2 != 0)
-            sub_CBA750_stub(valueObj);
+            ValueIdentityReset(valueObj);
         if (NetClientSideActive() != 0)
-            sub_CBA220_stub(valueObj, *(DWORD *)(valueObj + 4), 0x13);
+            MarriageGeneralPacketSend(valueObj, *(DWORD *)(valueObj + 4), 0x13);
         else
             SaveGameValueAppend(CoreNetSaveGame(KoreGetVMCore()));
     }
@@ -8854,13 +9484,11 @@ static void sub_9EDB40(void *pkt)
     *(DWORD *)pkt = (DWORD)g_CApplicationPacketVtable;
 }
 
-//  sub_C0FCD0 / sub_A1A2E0  -- the packet-holder build / send pair behind
-//  sub_6A8690.  [remaining stubs]: both chains are unimplemented.
-static void sub_C0FCD0_stub(void *obj)
-{
-    (void)obj;
-}
-
+//  sub_A1A2E0  -- the packet send behind sub_6A8690 (the sub_1_A1A2D0 /
+//  sub_1_A1A300 sibling thunks over PacketManagerSendWithUniqueID).
+//  [remaining stub]: the LIONHEAD staging chain is unimplemented.  The holder
+//  build half (sub_C0FCD0) is real now -- see NetEntityUniqueIDCtor in the
+//  value-publish section above.
 static int sub_A1A2E0_stub(int pkt, void *holder)
 {
     (void)pkt; (void)holder;
@@ -8877,7 +9505,7 @@ static int sub_6A8690_stub(int pkt)
     void *nm = GetNetManager();
     (void)*(DWORD *)((char *)nm + 4);            // CNetManagerGetPacketManager
     char holder[16];
-    sub_C0FCD0_stub(holder);
+    NetEntityUniqueIDCtor(holder);
     return sub_A1A2E0_stub(pkt, holder);
 }
 
@@ -9567,9 +10195,90 @@ static int g_dword_1DD4708 = (int)(DWORD)-1;    // 0x1DD4708 -- the counter repu
 //  The placeholder vftable the original writes for the CNetRemoveCounterPacket.
 static void *g_CNetRemoveCounterPacketVtable[2] = { 0 };   // CNetRemoveCounterPacket::`vftable'
 
+// ================================================================
+//  EngineComponentPrev (sub_1_61ABA0, 0x61ABB0 - 0x61AC92) -- the engine
+//  component-list predecessor lookup, plus its private value-search helper
+//  ComponentListFindByValue (sub_1_623100, 0x623110 - 0x62315C).  Both read
+//  the CGameEngine component list the ListPushFront / ListErase /
+//  DestroyComponentsExcept family in engine/gamethread.cpp maintains
+//  (head block at engine+0x14, node = {+0x00 prev, +0x04 next, +0x08 value},
+//  the count at engine+0x18, the back-reference node at engine+0x00).
+// ================================================================
+
+//  ComponentListFindByValue  (sub_1_623100, 0x623110 - 0x62315C)
+//
+//  void *ComponentListFindByValue(void *outPair, void *backNode, void *start,
+//                                 void *backNodeDup, void *head, int *key)
+//
+//  cdecl over six stack arguments.  Walks from `start` (the head's last-node
+//  link, head[0]) through each node's +0x00 prev link until the cursor reaches
+//  `head` or a node's +0x08 value equals *key.  The fourth argument is a
+//  duplicate of `backNode` that the original pushes but never reads.  The
+//  original also re-verifies the back-reference chain (backNode[0][0] ==
+//  backNode) through a no-op __invalid_parameter_noinfo call, then stores the
+//  pair {backNode, the found node -- or the head when the value is absent}
+//  into outPair and returns it.  [NOT byte-identical] placement-dependent (the
+//  relative E8 call + the stack-cookie / __invalid_parameter_noinfo machinery;
+//  the unreachable null-backNode guard and the verify are dropped, per the
+//  ListErase convention in engine/gamethread.cpp).
+static void *ComponentListFindByValue(void *outPair, void *backNode, void *start,
+                                      void *backNodeDup, void *head, int *key)
+{
+    (void)backNodeDup;
+
+    void *cur = start;
+    while (cur != head && *(void **)((char *)cur + 8) != (void *)*key)
+        cur = *(void **)cur;
+
+    void **out = (void **)outPair;
+    out[0] = backNode;
+    out[1] = cur;
+    return outPair;
+}
+
+//  EngineComponentPrev  (sub_1_61ABA0, 0x61ABB0 - 0x61AC92)
+//
+//  int EngineComponentPrev(int engine, int comp)
+//
+//  thiscall + `retn 4` (the engine in ECX, the component on the stack).  When
+//  the engine's component list holds more than one entry (the original's
+//  `count > 1` unsigned test on engine+0x18), it finds the node whose +0x08
+//  value is `comp` and returns the value of the node *before* it -- the found
+//  node's +0x00 prev link, wrapping to the list's last entry when `comp` is
+//  the list's first entry.  Returns 0 when the list holds one entry or fewer,
+//  or when `comp` is not in the list.
+//
+//  All four callers pass a VM core and use the result as one -- the "the
+//  engine's other / sub core" resolve behind PendingEntityCount (sub_659380),
+//  VmCoreSwitchEnter (sub_9EDDB0), the CPlayerManager ctor (sub_6B7BD0) and
+//  the saved-cursor lookup sub_61AF40.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  ComponentListFindByValue / __invalid_parameter_noinfo / the security-cookie
+//  epilogue).
+static int EngineComponentPrev(int engine, int comp)
+{
+    CGameEngine *obj = (CGameEngine *)engine;
+
+    if ((unsigned int)*(DWORD *)&obj->listCount <= 1)
+        return 0;
+
+    void *head = obj->listFirst;
+    void *out[2];
+    ComponentListFindByValue(out, obj->heapNode, *(void **)head,
+                             obj->heapNode, head, &comp);
+
+    void *node = out[1];
+    if (node == head)
+        return 0;                       // the value is not in the list
+
+    void *other = *(void **)node;       // the found node's prev link
+    if (other == head)
+        other = *(void **)head;         // wrap to the list's last entry
+    return (int)*(void **)((char *)other + 8);
+}
+
 //  The deep leaves the chain below still runs through.  (sub_673E00 is now the
 //  implemented CoreStateByteOf above -- the Recv3 worker pass renamed it.)
-static int  sub_61ABB0_stub(int self, int a2) { (void)self; (void)a2; return 0; }   // 0x61ABB0 (thiscall + 1 stack arg)
 static char sub_748AE0_stub(int self, char a1, char a2)                             // 0x748AE0 (thiscall + stdcall 2)
 {
     (void)self; (void)a1; (void)a2;
@@ -9579,8 +10288,8 @@ static void sub_D87CA0_stub(int self) { (void)self; }                           
 
 //  sub_659380  (0x659380 - 0x6593F4) -- the pending-entity count: when the VM
 //  is live, the +0x100 field of the VM slot's +4 sub-object, plus the same
-//  field of the engine's resolved sub-core (the sub_61ABB0 [remaining stub] /
-//  CoreStateByteOf chain); plus the startup-component count
+//  field of the engine's resolved sub-core (the EngineComponentPrev sub_61ABB0
+//  / CoreStateByteOf chain); plus the startup-component count
 //  (GetStartupComponent -> StartupWorldFrame) when the gate byte is set.
 static int PendingEntityCount(void)
 {
@@ -9592,7 +10301,7 @@ static int PendingEntityCount(void)
         int core = KoreGetVMCore();
         if (core != 0)
         {
-            int v4 = sub_61ABB0_stub((int)GetGameEngine(), core);
+            int v4 = EngineComponentPrev((int)GetGameEngine(), core);
             if (v4 != 0 && CoreStateByteOf(v4) != 0)
                 count += (int)*(DWORD *)(*(DWORD *)(VmCoreSlot1C(v4) + 4) + 0x100);
         }
@@ -10827,41 +11536,27 @@ static int sub_4268B0(DWORD *obj)
 //  slot stores in gamethread.cpp).
 static double g_dbl_1BF9468 = -1.0;
 
-//  sub_19D0CE0  (0x19D0CE0 - 0x19D0D4D) -- the a3>0 path's usercall
-//  (edi = a2, stack a2 = a1, stack a3 = a3): the dword_20B6BB8 channel walk +
-//  the WorkerChannelAlloc ring chain (the opcode-6 emitter -- the direct
-//  sibling of WorkerChannelPostRelease, sub_19D0C00) -- [remaining stub] the
-//  emitter body, though the ring allocator it needs is implemented.
-static DWORD sub_19D0CE0_stub(DWORD a1, int a2, int a3)
-{
-    (void)a1; (void)a2; (void)a3;
-    return 0;
-}
-
-//  sub_19D5C50  (0x19D5C50 - 0x19D5CFA) -- the worker-slot dispatch usercall
-//  (this = a1 in ecx, the slot index = a2 in eax, the double on the stack):
-//  the dword_20B685C slot walk + the vt[4] dispatch + the sub_1959690 /
-//  sub_1A1BFD0 tail -- [remaining stub].
-static void sub_19D5C50_stub(DWORD obj, int index, double value)
-{
-    (void)obj; (void)index; (void)value;
-}
-
 //  WorkerStepDispatch  (sub_19E24E0, 0x19E24E0 - 0x19E252D) -- the
-//  worker-step dispatch used by the gamerpic-cache tail (cdecl: a1 = the
-//  object, a2 = the index, a3 = the mode).  When a3 > 0 the usercall
-//  sub_19D0CE0 runs (edi = a2, stack a2 = a1, stack a3 = a3) -- [remaining
-//  stub].  Otherwise: WorkerWaitAndFlush(), then the usercall sub_19D5C50
-//  (this = a1, the index = a2, the double = qword_1BF9468 = -1.0) --
-//  [remaining stub] -- then WorkerCommit().  The structural sibling of
-//  CGuiMaybeReleaseStep (sub_19E2430) above.  [NOT byte-identical]
-//  placement-dependent (the E8 calls + the high-VA global).
+//  worker-step dispatch shared by the gamerpic-cache tail and ~120 VM call
+//  sites (cdecl: a1 = the worker index / the value word, a2 = the step object,
+//  a3 = the channel index when positive, otherwise the inline form).  When
+//  a3 > 0 the WorkerChannelPostStep emitter runs (engine/luavm.cpp, sub_19D0CE0:
+//  the value word = a1, the channel = a3, the vt[2] dispatch object = a2) and
+//  the command-word pointer it leaves in EAX is returned -- the deferred form.
+//  Otherwise: WorkerWaitAndFlush(), then WorkerStepApply(a1, a2, -1.0) (the
+//  direct form: the 0x1BF9468 -1.0 "now" sentinel), then WorkerCommit().  The
+//  structural sibling of CGuiMaybeReleaseStep (sub_19E2430) above.
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  WorkerChannelPostStep / WorkerWaitAndFlush / WorkerStepApply /
+//  WorkerCommit + the high-VA global).  Replaces the two `sub_19D0CE0_stub` /
+//  `sub_19D5C50_stub` no-ops; IDA renamed sub_19D0CE0 -> WorkerChannelPostStep
+//  and sub_19D5C50 -> WorkerStepApply.
 static DWORD WorkerStepDispatch(DWORD a1, int a2, int a3)
 {
     if (a3 > 0)
-        return sub_19D0CE0_stub(a1, a2, a3);
+        return (DWORD)WorkerChannelPostStep((int)a1, a3, a2);
     WorkerWaitAndFlush();
-    sub_19D5C50_stub(a1, a2, g_dbl_1BF9468);
+    WorkerStepApply((int)a1, a2, g_dbl_1BF9468);
     return WorkerCommit();
 }
 
@@ -13685,22 +14380,57 @@ static void CGuiSlotBlockFree(DWORD *slot, int containerA)
 //  the embedded sublist sentinel and the sublist count.  The three helpers
 //  below are that shape's iterator step, chain teardown and element publish.
 
+//  SlotElementPublishClosure  (sub_D6FDF0, 0xD6FDF0 - 0xD6FE0A) -- the slot
+//  element's built-in closure, registered by SlotElementPublish through
+//  KoreRegisterBuiltinClosure.  The original formats a record cell when the
+//  record has one (KoreFormatValue over the record->+0x20 < record->+0x1C
+//  span); it is never invoked in this build (KoreRegisterBuiltinClosure, the
+//  sub_5FD310 registration, is a no-op), so this is a documented stub.
+static int SlotElementPublishClosure(int record) { (void)record; return 0; }
+
+//  SlotElementRecordString  (sub_604D50, 0x604D50 - 0x604D82) -- records the
+//  element's string into the record's name field.  The original forwards to
+//  sub_604C50 -> sub_604B10 (the record-name store chain), both unimplemented
+//  in this build, so nothing is stored.  [remaining stub].
+static int SlotElementRecordString(int record, const char *str)
+{
+    (void)record;
+    (void)str;
+    return 0;
+}
+
 //  SlotElementPublish  (sub_D6FE10, 0xD6FE10 - 0xD6FE6D) -- the per-element
-//  publish step (cdecl: the element's +0x08 slot-word pointer and the key).
-//  sub_19FAF90(key) builds the Kore value record; the record's +0x1C..+0x20
-//  span divided by 8 is the element count; sub_D6FDF0 is registered as the
-//  record's built-in closure; sub_604D50 records the element's string (the
-//  slot's own word when non-null, else the empty-string literal Str1);
-//  KoreHashTableInsert(0, -1, -2) inserts the record and KoreValueEq compares
-//  it against the count, which is the return value (0 when sub_19FAF90 fails).
-//  [remaining stub]: sub_19FAF90 / sub_604D50 / sub_D6FDF0 are unimplemented
-//  in this build, so nothing is published and this returns 0.  3 callers:
-//  sub_6AF270 (below), sub_6ACB90 and sub_6AFAF0.
+//  publish step (cdecl: the element's +0x08 slot-word pointer in a1 and the
+//  virtual key in a2).  sub_19FAF90(a2) reads the Kore value record
+//  (key->+0x04); when the record is null nothing is published and 0 is
+//  returned.  Otherwise the record's +0x1C..+0x20 span >> 3 is the element
+//  count, sub_D6FDF0 is registered as the record's built-in closure (a no-op
+//  here -- KoreRegisterBuiltinClosure, sub_5FD310, is unreached), sub_604D50
+//  records the element's string (the slot's own word when non-null, else the
+//  empty-string literal Str1 at 0x1BD44D7), KoreHashTableInsert(record, 0, -1,
+//  -2) inserts the record, and KoreValueStackSetDepth(record, count) restores
+//  the VM stack depth and is the return value.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls and the
+//  imm32 Str1 address).  sub_604D50 (-> sub_604C50 -> sub_604B10) is an
+//  unimplemented chain, so the string is not stored.  3 callers: sub_6AF270
+//  (below), sub_6ACB90 and sub_6AFAF0 -- all ignore the return value.
 static int SlotElementPublish(DWORD **slot, int key)
 {
-    (void)slot;
-    (void)key;
-    return 0;
+    DWORD *record = ((DWORD **)key)[1];          // sub_19FAF90: the record = key->+0x04
+    if (record == 0)
+        return 0;
+
+    int count = ((int)(record[7] - record[8])) >> 3;   // (record->+0x1C - record->+0x20) >> 3
+
+    KoreRegisterBuiltinClosure((int)record, (int)SlotElementPublishClosure, 0);   // sub_5FD310 (no-op)
+
+    const char **slotObj = (const char **)*slot;         // *slot -- the element's +0x08 word
+    const char *str = (slotObj != 0) ? *slotObj : "";   // **slot, else Str1 ("")
+
+    SlotElementRecordString((int)record, str);           // sub_604D50 (unimplemented chain)
+    KoreHashTableInsert((int)record, 0, -1, -2);         // sub_5EC960
+
+    return KoreValueStackSetDepth((int)record, count);   // sub_407440
 }
 
 //  SlotNodeAdvance  (sub_6B1B40, 0x6B1B40 - 0x6B1BA3) -- the slot-node
@@ -15114,9 +15844,11 @@ extern void *FileSubsysMountCollection(void *fs, void **out,
 //  (sub_721F60 -- the reloaded-entry step) is implemented (the 72-byte object
 //  build + the entry dispatches; the member-sync leaves + the self-ref
 //  iteration remain mostly no-op stubs).  SyncImplWithBankContainer (sub_7217B0) is
-//  implemented (SyncNameBufferSlot + SyncSubNodeCollection + SyncBankStringCollection
-//  are implemented [with documented deep-step stubs]; the SyncNameMapCollection
-//  find-or-insert step remains a no-op stub).  The
+//  implemented (SyncNameBufferSlot + SyncSubNodeCollection -- now including
+//  its deep sub_72D7A0 find-or-insert (SubNodeTreeFindOrInsert) + sub_72A800
+//  payload append -- and SyncBankStringCollection are implemented [with
+//  documented deep-step stubs], as is the SyncNameMapCollection
+//  find-or-insert step (NameMapTreeFindOrInsert, sub_5AA1A0)).  The
 //  container-build block is unreachable in this build because the VFS reload
 //  never matches a provider (VfsReloadFileEntry writes a null out slot).
 //  [NOT byte-identical]
@@ -16082,7 +16814,8 @@ static DWORD *OutIteratorCloseout(DWORD *v39, int *v34, DWORD *selfBlock, int a4
 //  string-collection member sync (a1 = the object as the stack arg, a2 =
 //  the container's +0x1C slot on the stack, stdcall).  Outer structure
 //  faithful: the +0x20 self/free chain (BankStringCollectionReset --
-//  implemented), the object flag-byte codec (ObjectFlagCodec -- the vt[3] slot [remaining stub])
+//  implemented), the object flag-byte codec (ObjectFlagCodec -- [implemented],
+//  the real 4-byte vt[3] stream read)
 //  and the
 //  0x5B010000 sentinel check, the impl-side phase (BankStringImplPhase -- implemented-
 //  with-stubs), the cursor bootstrap (sub_728270 -- implemented as CursorBootstrap)
@@ -16104,7 +16837,7 @@ static int SyncStringMemberReplay(DWORD *object, const void *containerMember)
     //  the +0x20 self/free chain (BankStringCollectionReset -- implemented)
     (void)BankStringCollectionReset(a2);
 
-    //  the object flag-byte codec (ObjectFlagCodec -- the vt[3] slot [remaining stub])
+    //  the object flag-byte codec (ObjectFlagCodec -- [implemented])
     int v19 = 0;
     if (*(BYTE *)((char *)object + 4) != 0)
         *(BYTE *)((char *)object + 4) = (BYTE)ObjectFlagCodec(object, &v19);
@@ -16144,7 +16877,7 @@ static int SyncStringMemberReplay(DWORD *object, const void *containerMember)
 
             if (*(BYTE *)((char *)object + 4) != 0)
             {
-                //  the flag-byte re-check (ObjectFlagCodec -- the vt[3] slot [remaining stub])
+                //  the flag-byte re-check (ObjectFlagCodec -- [implemented])
                 int v7 = (int)ObjectFlagCodec(object, (int *)((char *)bankStringElement + 8));
                 *(BYTE *)((char *)object + 4) = (BYTE)v7;
                 if (v7 != 0)
@@ -16503,21 +17236,34 @@ static DWORD *WideStringErase(DWORD *object, unsigned int offset,
 //  writes the payload out through the object's vtable slot 3 (thiscall -- the
 //  inner object as this, the {data, 0} byref as arg_2 and 2 or 2 * count as
 //  arg_3).  When the flag byte at [object + 5] is non-zero, loops `count`
-//  times, dispatches the slot per word, and byte-swaps each written word;
-//  when it is zero, dispatches the slot once with the full 2 * count byte
-//  payload.  The vt[3] slot is a [remaining stub] (the fake vtable, so the
-//  now-implemented block-copy chain -- CBasicStreamRead sub_18A64F0 /
-//  CBasicStreamRefillPayload sub_18A62D0 / the StreamCopyFns table -- is not
-//  reached): inert, the bytes at `data` are only touched by the byte-swap loop.  [NOT
-//  byte-identical] the indirect vt[3] call (FF D0) + the __security_cookie
-//  prologue.
+//  times, dispatches the slot per word (2 bytes each) and byte-swaps each
+//  written word (the original's LOBYTE / HIBYTE word rebuild -- new[0] =
+//  old[1], new[1] = old[0]); when it is zero, dispatches the slot once with
+//  the full 2 * count byte payload and returns (result == 0).
+//  The vt[3] dispatch is now real (it was an inert [remaining stub] while the
+//  stream vtable was believed to be fake): [object + 0] is a real stream
+//  object -- in the bank-text chain the LHVFS::CMemoryStream (the 0x1AF4E24
+//  vftable, slot 3 = the 0x724F10 MemoryStreamRead: the position + size
+//  bounds check against 0x80000085 then the memcpy_s of the region into the
+//  destination), in the reload chain the reloaded CBasicStream (the
+//  g_CBasicStreamVtable, slot 3 = CBasicStreamRead sub_18A64F0) -- so the
+//  dispatch drives the same deep read chain as ObjectFlagCodec /
+//  ContainerDecodeCodec, all implemented.  [NOT byte-identical] the indirect
+//  vt[3] call (FF D0) + the __security_cookie prologue.
 static bool PayloadWrite(BYTE *object, BYTE *data, int count)
 {
+    //  [object + 0] is the inner stream object (the vt[3] this) -- the real
+    //  dispatch (see the header).
+    DWORD stream = *(DWORD *)object;
     if (*(BYTE *)(object + 5) != 0)
     {
         for (int i = 0; i < count; ++i)
         {
-            //  the vt[3] slot dispatch -- [remaining stub]: inert
+            //  the {data + 2 * i, 0} byref (the original's stack pair)
+            int byref[2] = { (int)(data + 2 * i), 0 };
+            //  the vt[3] slot dispatch (thiscall -- the inner object, the byref, 2)
+            (void)((int (__thiscall *)(DWORD, int *, int))F3_VT((void *)stream)[3])(stream, byref, 2);
+            //  the word byte-swap (the original's LOBYTE / HIBYTE rebuild)
             BYTE *d = data + 2 * i;
             WORD w = (WORD)(d[0] | (d[1] << 8));
             d[0] = (BYTE)(w >> 8);
@@ -16525,18 +17271,69 @@ static bool PayloadWrite(BYTE *object, BYTE *data, int count)
         }
         return true;
     }
-    //  the vt[3] slot dispatch (full payload) -- [remaining stub]: inert
-    return true;
+    //  the {data, 0} byref (the original's stack pair)
+    int byref[2] = { (int)data, 0 };
+    //  the vt[3] slot dispatch (thiscall -- the inner object, the byref, 2 * count)
+    return ((int (__thiscall *)(DWORD, int *, int))F3_VT((void *)stream)[3])(stream, byref, 2 * count) == 0;
+}
+
+
+//  PayloadWriteSwap  (sub_724510, 0x724510 - 0x7245C9) -- the write-side twin
+//  of PayloadWrite (sub_7245D0, the vt[3] read-side sibling above): the same
+//  {stream at [object + 0], flag byte at [object + 5]} header, but the payload
+//  goes OUT through the stream's vtable slot 4 instead of slot 3, and each word
+//  is byte-reversed BEFORE the dispatch (the original rebuilds the reversed
+//  word in its own stack byref -- LOBYTE = HIBYTE(word), BYTE1 = LOBYTE(word),
+//  HIWORD = 0 -- and never writes the buffer back), where PayloadWrite swaps
+//  each word in the buffer after it has been read in.
+//  With the flag byte set it runs the original's `--i != 0` countdown, writing
+//  2 bytes per word through the slot and returning true; when the byte is clear
+//  it dispatches the slot once with the full 2 * count byte payload and returns
+//  (result == 0).  The vt[4] dispatch is real: in the bank chain the stream is
+//  the LHVFS::CMemoryStream (the 0x1AF4E24 vftable, slot 4 = the 0x724F50 write
+//  slot -- the +0x0C position + size bounds check against the +0x08 size, then
+//  the memcpy_s of the region out of the source into the stream, advancing the
+//  position), the write-side twin of the MemoryStreamRead slot 3 that
+//  PayloadWrite dispatches.  [NOT byte-identical] placement-dependent (the E8
+//  calls to __security_check_cookie + the high-VA ___security_cookie ref + the
+//  indirect FF D2 vt[4] call).  IDA: sub_724510 -> PayloadWriteSwap.
+static bool PayloadWriteSwap(BYTE *object, BYTE *data, int count)
+{
+    //  [object + 0] is the inner stream object (the vt[4] this).
+    DWORD stream = *(DWORD *)object;
+    if (*(BYTE *)(object + 5) != 0)
+    {
+        int remaining = count;                           // the original's `--i != 0` countdown
+        BYTE *cursor = data;
+        while (remaining != 0)
+        {
+            //  the pre-dispatch word reversal (the original's LOBYTE / BYTE1 rebuild)
+            WORD w = *(WORD *)cursor;
+            WORD swapped = (WORD)((w >> 8) | ((unsigned int)w << 8));
+            //  the {&swapped, 0} byref (the original's var_10 / var_C stack pair)
+            int byref[2] = { (int)&swapped, 0 };
+            //  the vt[4] slot dispatch (thiscall -- the inner object, the byref, 2)
+            (void)((int (__thiscall *)(DWORD, int *, int))F3_VT((void *)stream)[4])(stream, byref, 2);
+            cursor += 2;
+            --remaining;
+        }
+        return true;
+    }
+    //  the {data, 0} byref (the original's stack pair)
+    int byref[2] = { (int)data, 0 };
+    //  the vt[4] slot dispatch (thiscall -- the inner object, the byref, 2 * count)
+    return ((int (__thiscall *)(DWORD, int *, int))F3_VT((void *)stream)[4])(stream, byref, 2 * count) == 0;
 }
 
 
 //  PayloadSync  (sub_7282F0, 0x7282F0 - 0x728372) -- the +0x94 payload sync
 //  step: when the flag byte ([object + 4]) is non-zero, re-checks it via
-//  ObjectFlagCodec (the object-flag codec -- the vt[3] slot [remaining stub]),
-//  then either grows the container by the delta via WideStringInsert (when the
-//  new count exceeds the current count) or erases the excess via
+//  ObjectFlagCodec (the object-flag codec -- implemented, the real vt[3]
+//  dispatch), then either grows the container by the delta via WideStringInsert
+//  (when the new count exceeds the current count) or erases the excess via
 //  WideStringErase (when the new count is smaller), then writes the payload
-//  through PayloadWrite.  Returns the flag byte at [object + 4].  [NOT
+//  through PayloadWrite (also implemented -- the real vt[3] dispatch).  The
+//  whole chain is now stub-free.  Returns the flag byte at [object + 4].  [NOT
 //  byte-identical] placement-dependent (the ObjectFlagCodec call + the
 //  WideStringInsert / WideStringErase calls + the __security_cookie
 //  prologue).  IDA: sub_7282F0 -> PayloadSync (renamed).
@@ -16546,7 +17343,7 @@ static int PayloadSync(DWORD *object, DWORD *buffer)
     int v6 = 0;                                   // the codec out-buffer slot
     if (*(BYTE *)(obj + 4) != 0)
     {
-        int r = ObjectFlagCodec(object, &v6);     // the vt[3] slot [remaining stub]: inert
+        int r = ObjectFlagCodec(object, &v6);     // the real vt[3] dispatch
         *(BYTE *)(obj + 4) = (BYTE)r;
     }
     unsigned int old = *(DWORD *)((char *)buffer + 0x14);   // the current count
@@ -16562,6 +17359,36 @@ static int PayloadSync(DWORD *object, DWORD *buffer)
         data = *(BYTE **)((char *)buffer + 4);              // external
     (void)PayloadWrite(obj, data, v6);
     return *(BYTE *)(obj + 4);
+}
+
+
+//  PayloadSyncSwap  (sub_727570, 0x727570 - 0x7275D4) -- the write-side twin of
+//  PayloadSync (sub_7282F0, the vt[3] sibling above): stdcall + `retn 8`
+//  (arg_0 = the source F3WString-like object, arg_4 = the {stream, flag} header
+//  object).  It takes the source's +0x14 element count and adds 1 (the payload
+//  includes the terminator word), re-checks the header's +0x04 flag byte
+//  through WordSwapWrite (sub_5B6320 -- the flag-gated 4-byte reversal / stream
+//  vt[4] word write, implemented in engine/gamemain_banks.cpp) storing the
+//  result byte back at [header + 4], resolves the source's SSO / external data
+//  pointer (the +0x18 capacity < 8 test, exactly as PayloadSync does), writes
+//  the payload out through PayloadWriteSwap, and returns the header's +0x04
+//  flag byte.  Dormant in this build: all five of its callers (sub_1_727840 /
+//  sub_1_728040 / sub_1_729530 / sub_1_72CC30 / SyncStringMemberReplay_0) are
+//  still unimplemented.  [NOT byte-identical] placement-dependent (the E8 calls
+//  to WordSwapWrite / PayloadWriteSwap / __security_check_cookie + the
+//  __security_cookie prologue).  IDA: sub_1_727560 -> PayloadSyncSwap.
+static char PayloadSyncSwap(DWORD *source, BYTE *header)
+{
+    int count = (int)*(DWORD *)((char *)source + 0x14) + 1;    // the count + the terminator word
+    if (*(BYTE *)(header + 4) != 0)
+        *(BYTE *)(header + 4) = (BYTE)WordSwapWrite(header, &count);
+    BYTE *data;
+    if (*(DWORD *)((char *)source + 0x18) < 8u)
+        data = (BYTE *)source + 4;                             // the inline SSO buffer
+    else
+        data = *(BYTE **)((char *)source + 4);                 // the external buffer
+    (void)PayloadWriteSwap(header, data, count);
+    return *(BYTE *)(header + 4);
 }
 
 
@@ -17141,19 +17968,44 @@ static DWORD *SlotVectorReplay(DWORD *obj, DWORD *out, int a3, unsigned int a4, 
 //  sub_18A62D0 / the StreamCopyFns table), all implemented.  A stream past its
 //  limit returns 0x80004005, so the codec reports failure (the caller then
 //  clears the flag byte it re-checks).
-//  [NOT byte-identical] the indirect vt[3] call (FF D0), the placement-dependent
-//  stack byref and the __stdcall retn 8.
-static int SlotDispatchCodec(DWORD *object, BYTE *out)
+//  BYTE-IDENTICAL via naked asm (no E8/E9, no long 0F 8x conditional -- only
+//  the short jz / jmp pair and the indirect FF D0 vt[3] call, none of which
+//  are placement-dependent).  The two branches build the identical {out, 0}
+//  descriptor in different stack slots ([esp + 0] when the flag byte is set,
+//  [esp + 8] when it is clear) -- kept exactly as the original's shape.
+//  stdcall with 2 stack args (the callee cleans -- `retn 8`); the vt[3] target
+//  is dispatched thiscall-style with the inner object in ECX and the {byref, 1}
+//  pair on the stack (the 0 word is the copy-kind index into g_F3StreamCopyFns).
+static __declspec(naked) int SlotDispatchCodec(DWORD *object, BYTE *out)
 {
-    //  [object + 0] is the inner object (the vt[3] this) -- the reloaded
-    //  CBasicStream (g_CBasicStreamVtable slot 3 = CBasicStreamRead).
-    DWORD v3 = *(DWORD *)object;
-    //  the {out, 0} byref (the original's stack pair -- the 0 word is the
-    //  copy-kind index into g_F3StreamCopyFns)
-    int byref[2] = { (int)out, 0 };
-    //  the vt[3] slot dispatch (thiscall -- the inner object, the byref, 1)
-    int result = ((int (__thiscall *)(DWORD, int *, int))F3_VT((void *)v3)[3])(v3, byref, 1);
-    return result == 0;
+    __asm
+    {
+        mov     eax, [esp + 4]          ; object
+        mov     edx, [esp + 8]          ; out
+        sub     esp, 14h
+        xor     ecx, ecx
+        push    1                       ; the 1-byte read count (vt[3] arg 2)
+        cmp     [eax + 5], cl           ; the flag byte at [object + 5]
+        jz      flagClear               ; 74 0E -- both branches are value-neutral
+        mov     [esp + 4], edx          ; {out, 0} at [esp + 0]
+        mov     [esp + 8], ecx
+        lea     edx, [esp + 4]
+        jmp     dispatch                ; EB 0C
+    flagClear:
+        mov     [esp + 0Ch], edx        ; {out, 0} at [esp + 8]
+        mov     [esp + 10h], ecx
+        lea     edx, [esp + 0Ch]
+    dispatch:
+        mov     ecx, [eax]              ; the inner object (the reloaded
+        mov     eax, [ecx]              ; CBasicStream) -- the vt[3] this
+        mov     eax, [eax + 0Ch]        ; vtable slot 3 (CBasicStreamRead)
+        push    edx                     ; the {buffer, 0} byref
+        call    eax                     ; FF D0 -- the indirect vt[3] dispatch
+        test    eax, eax
+        setz   al                       ; (result == 0)
+        add     esp, 14h
+        ret     8
+    }
 }
 
 
@@ -17177,11 +18029,11 @@ static DWORD *FlagByteRecheck(DWORD *object, BYTE *out)
 
 //  SlotOutBufferWordMutate  (sub_727AC0, 0x727AC0 - 0x727B59)  -- the +0x58
 //  word-mutation step: when the flag byte at [object + 4] is non-zero,
-//  re-checks it via ObjectFlagCodec (the vt[3] slot [remaining stub]);
+//  re-checks it via ObjectFlagCodec (the real vt[3] dispatch);
 //  stores the codec's out-buffer (v5) into the buffer's word 0; applies
 //  the three staged word-mutations of the buffer's word 1 -- each stage
 //  re-checks the flag byte via FlagByteRecheck (the SlotDispatchCodec vt[3]
-//  slot [remaining stub]) and XORs the staged mask ((1x, 4x and 16x of the
+//  slot -- the real vt[3] dispatch) and XORs the staged mask ((1x, 4x and 16x of the
 //  byte with the 3 / 0xC / 0x10 masks)); returns the flag byte at
 //  [object + 4].  thiscall + retn 4: the out-buffer (the hash/count pair
 //  from VectHashNone) in ECX, the reload object as the stack arg.
@@ -17215,6 +18067,59 @@ static int SlotOutBufferWordMutate(BYTE *buffer, DWORD *object)
 }
 
 
+//  SlotOutBufferWordMutateForward  (sub_1_728160, 0x728160 - 0x72816F, 16 B --
+//  14 B of code + 2 pad)  -- the arg-swapping stdcall forwarder over
+//  SlotOutBufferWordMutate.  The original takes the two words in the *other*
+//  order (arg_0 = the reload object, arg_4 = the out-buffer) and pushes arg_0
+//  as the stack argument while moving arg_4 into ECX, so the call it makes is
+//  exactly SlotOutBufferWordMutate(buffer, object) with `retn 8`.  An orphan
+//  island in the original image (no code or data reference anywhere in
+//  .text / .rdata -- IDA holds it as bare instructions between two aligned
+//  functions), implemented here for caller-set completeness.  [NOT
+//  byte-identical] placement-dependent (the relative E8 call).
+static int SlotOutBufferWordMutateForward(BYTE *buffer, DWORD *object)
+{
+    return SlotOutBufferWordMutate(buffer, object);
+}
+
+
+//  SlotOutBufferWordMutateGuarded  (sub_1_728540, 0x728540 - 0x72855B, 28 B --
+//  25 B of code + 4 pad)  -- the flag-guarded variant: thiscall + `retn 4`
+//  (the reload object in ECX, the out-buffer on the stack, the object pointer
+//  returned).  It re-checks the flag byte at [object + 4] itself and only
+//  calls SlotOutBufferWordMutate when it is non-zero (the inner function
+//  re-checks the same byte, so the guard is redundant by value -- kept for
+//  the original's shape); the flag byte the call returns is stored back at
+//  [object + 4].  Another orphan island (no references).  [NOT
+//  byte-identical] placement-dependent (the relative E8 call + the push esi /
+//  pop esi frame).
+static DWORD *SlotOutBufferWordMutateGuarded(DWORD *object, BYTE *buffer)
+{
+    if (*(BYTE *)((char *)object + 4) != 0)
+        *(BYTE *)((char *)object + 4) = (BYTE)SlotOutBufferWordMutate(buffer, object);
+    return object;
+}
+
+
+//  SlotOutBufferWordMutateHashed  (sub_1_729650, 0x729660 - 0x729686, 39 B)  --
+//  the hash-then-mutate wrapper: thiscall + `retn 4` (the reload object in
+//  ECX, the out-buffer on the stack, the buffer pointer returned).  It hashes
+//  the out-buffer through VectHashNone (0x7285F0 -- [implemented]) and then,
+//  when the flag byte at [object + 4] is non-zero, runs the word-mutation step
+//  through SlotOutBufferWordMutate and stores the flag byte back.  This is the
+//  pair the SyncNameBufferSlotMemberReplay (0x72B9A0) insert loop inlines --
+//  the same two steps in the same order over the same out-buffer.  Another
+//  orphan island (no references).  [NOT byte-identical] placement-dependent
+//  (the two relative E8 calls + the push esi / push edi frame).
+static int *SlotOutBufferWordMutateHashed(BYTE *buffer, DWORD *object)
+{
+    VectHashNone((DWORD *)buffer);
+    if (*(BYTE *)((char *)object + 4) != 0)
+        *(BYTE *)((char *)object + 4) = (BYTE)SlotOutBufferWordMutate(buffer, object);
+    return (int *)buffer;
+}
+
+
 //  SyncNameBufferSlotMemberReplay  (sub_72B9A0, 0x72B9A0 - 0x72BA90)  -- the
 //  +0x58 member sync (a1 = the object as the stack arg, a2 = the container's
 //  +0x58 slot on the stack, stdcall).  The preamble checks the count/capacity
@@ -17223,9 +18128,9 @@ static int SlotOutBufferWordMutate(BYTE *buffer, DWORD *object)
 //  (SlotVectorReplay -- implemented) writes out[0] = the head pointer (block[1])
 //  and out[1] = the current slot address (block[4]); when the flag byte at
 //  [object + 4] is non-zero, it is re-checked via ObjectFlagCodec (the
-//  object-flag codec -- [remaining stub]) -- out[1] is the insert count.  When
+//  object-flag codec -- [implemented]) -- out[1] is the insert count.  When
 //  the count is non-zero, the loop runs: the count is decremented, the flag
-//  byte is re-checked (the same ObjectFlagCodec -- the vt[3] slot [remaining]),
+//  byte is re-checked (the same ObjectFlagCodec -- [implemented]),
 //  the hash is computed via VectHashNone (0x7285F0 -- [implemented]), the flag
 //  byte is re-checked via SlotOutBufferWordMutate (the word-mutation step --
 //  [implemented]) and the key is written through FindOrInsertNameBufferSlot
@@ -17257,7 +18162,7 @@ static int SyncNameBufferSlotMemberReplay(DWORD *object, const void *containerMe
     out[0] = block[1];                          // out[0] = the head pointer (block[1])
     SlotVectorReplay(block + 1, out, block[1], block[4], block[1], block[5]);
 
-    //  The flag-byte re-check (ObjectFlagCodec -- the vt[3] slot [remaining stub]).
+    //  The flag-byte re-check (ObjectFlagCodec -- [implemented]).
     if (*(BYTE *)(obj + 4) != 0)
         *(BYTE *)(obj + 4) = (BYTE)ObjectFlagCodec(object, (int *)out);
 
@@ -17272,7 +18177,7 @@ static int SyncNameBufferSlotMemberReplay(DWORD *object, const void *containerMe
     //  above guarantees this body never runs.  The body below is the
     //  original loop for shape parity: the count is decremented, the flag
     //  byte is re-checked via ObjectFlagCodec (the same object-flag codec --
-    //  [remaining stub]), the hash is computed via VectHashNone
+    //  [implemented]), the hash is computed via VectHashNone
     //  ([implemented]), the flag byte is re-checked via SlotOutBufferWordMutate
     //  ([implemented]) and the key is written through
     //  FindOrInsertNameBufferSlot ([implemented]) before the count hits zero.
@@ -17309,17 +18214,22 @@ static int SyncNameBufferSlotMemberReplay(DWORD *object, const void *containerMe
 //  self-loops the sentinel (parent / left / right = the sentinel) and zeroes
 //  the count (the same shape as the SubNodeEraseRange fast path).  When the
 //  flag byte at [object + 4] is non-zero, it is re-checked via ObjectFlagCodec (the
-//  object-flag codec -- [remaining stub]); the buffer's first dword (v3) is
+//  object-flag codec -- [implemented]); the buffer's first dword (v3) is
 //  the insert count.  When the count is non-zero, the loop runs: the count is
 //  decremented, the decode step runs (DecodeSubNodeFlagBuffer -- [implemented]) and the
 //  out-iterator is advanced (SubNodeInsertHinted -- [implemented], the exported
-//  sub_72D520 from engine/subnode.cpp, + SubNodeIterNext) before the count hits
-//  zero.  The loop is dormant in this build (the insert count is 0 while
-//  ObjectFlagCodec is a [remaining stub], so the `v3 == 0` gate skips it),
+//  sub_72D520 from engine/subnode.cpp, + SubNodeIterNext), then the iteration's
+//  heap tail runs (the guarded free of the decode buffer's +0x10 slot, the
+//  +0x10 / +0x14 / +0x18 zeroings and the unconditional free of the +0x04
+//  self-referencing 4-byte block) before the count hits zero.
+//  The loop is dormant in this build (v18 is zeroed before the re-check
+//  and ObjectFlagCodec only writes it when [object + 4] is non-zero, so the
+//  insert count stays 0 and the `v3 == 0` gate skips it),
 //  matching the SyncNameMapMemberReplay precedent.
 //  [NOT byte-identical] placement-dependent (the E8 calls to SubNodeFreeSubtree
-//  / SubNodeIterNext + the __security_cookie prologue).  Returns the final
-//  flag byte at [object + 4].
+//  / ObjectFlagCodec / DecodeSubNodeFlagBuffer / SubNodeInsertHinted /
+//  SubNodeIterNext / LHFree + the __security_cookie prologue).  Returns the
+//  final flag byte at [object + 4].
 static int SyncSubNodeMemberReplay(DWORD *object, const void *containerMember)
 {
     char *obj = (char *)object;                      // the reload object (arg_0)
@@ -17337,7 +18247,7 @@ static int SyncSubNodeMemberReplay(DWORD *object, const void *containerMember)
     *(void **)(sentinel) = (void *)sentinel;          // sentinel.left = sentinel
     *(void **)(sentinel + 8) = (void *)sentinel;      // sentinel.right = sentinel
 
-    //  The flag-byte re-check (ObjectFlagCodec -- the vt[3] slot [remaining stub]).
+    //  The flag-byte re-check (ObjectFlagCodec -- [implemented]).
     if (*(BYTE *)(obj + 4) != 0)
         *(BYTE *)(obj + 4) = (BYTE)ObjectFlagCodec(object, (int *)v18);
 
@@ -17348,8 +18258,9 @@ static int SyncSubNodeMemberReplay(DWORD *object, const void *containerMember)
     if (v3 == 0)
         return *(BYTE *)(obj + 4);
 
-    //  The insert loop -- dormant in this build: the insert count is 0
-    //  while ObjectFlagCodec is a [remaining stub], so the `v3 == 0` gate
+    //  The insert loop -- dormant in this build: v18 is zeroed before the
+    //  re-check and ObjectFlagCodec only writes it when [object + 4] is
+    //  non-zero, so the insert count stays 0 and the `v3 == 0` gate
     //  above guarantees this body never runs.  The body below is the
     //  original loop for shape parity; the real out-iterator advance would
     //  run SubNodeIterNext over an empty tree (F3InvalidParam) had it
@@ -17358,6 +18269,9 @@ static int SyncSubNodeMemberReplay(DWORD *object, const void *containerMember)
     //  SubNodeInsertHinted, sub_72D520), matching the
     //  SyncNameMapMemberReplay precedent.
     int v5 = (int)tree[0];                           // the head word (tree + 0x00)
+    //  The original starts the walk at *(sentinel) -- the sentinel's left link,
+    //  i.e. the tree's leftmost node -- which the preamble above has just
+    //  re-pointed at the sentinel itself, so the two are the same here.
     int v6 = (int)(void *)sentinel;                  // the current node (starts at the sentinel)
     for (;;)
     {
@@ -17375,10 +18289,19 @@ static int SyncSubNodeMemberReplay(DWORD *object, const void *containerMember)
         it[0] = out[0];
         it[1] = out[1];
         SubNodeIterNext(it);
-        //  The original's two bare LHFree() calls after the iterator advance
-        //  are dead code: the flag buffer's +16/+20 slots are zeroed by
-        //  DecodeSubNodeFlagBuffer every iteration, so neither branch is taken (no heap
-        //  pointer is ever freed).
+        //  The heap tail (0x72DA6C - 0x72DA95): free the buffer's +0x10 slot
+        //  when it is non-null, zero the +0x10 / +0x14 / +0x18 slots, then free
+        //  the +0x04 slot -- the self-referencing 4-byte block that
+        //  DecodeSubNodeFlagBuffer LHAlloc'd for this iteration.  (The +0x10
+        //  free is guarded but never fires: DecodeSubNodeFlagBuffer zeroes it
+        //  every iteration and nothing in the chain writes it back; the +0x04
+        //  free is unconditional and does run.)
+        if (v11[4] != 0)
+            LHFree((void *)v11[4]);
+        v11[4] = 0;
+        v11[5] = 0;
+        v11[6] = 0;
+        LHFree((void *)v11[1]);
         if (v3 == 0)
             break;
         v6 = (int)(void *)it[1];                     // the current node (the next in-order)
@@ -17396,11 +18319,13 @@ static int SyncSubNodeMemberReplay(DWORD *object, const void *containerMember)
 //  self-loops the sentinel (parent / left / right = the sentinel) and zeroes
 //  the count (the same shape as the NameMapEraseRange fast path).  When the
 //  flag byte at [object + 4] is nonzero, it is re-checked via ObjectFlagCodec (the
-//  object-flag codec -- [remaining stub]); the buffer's first dword (v6) is
+//  object-flag codec -- implemented, the real vt[3] dispatch); the buffer's first dword (v6) is
 //  the insert count.  When the count is nonzero, the loop runs: the flag byte
 //  is re-read, the count decremented, and the decode / payload steps run
-//  (sub_724C40 (ContainerDecodeCodec) / sub_7282F0 (PayloadSync) -- implemented-with-stubs) before the out-iterator is
-//  advanced and (never in this build, the count is 0 with the stub leaves)
+//  (sub_724C40 (ContainerDecodeCodec) / sub_7282F0 (PayloadSync) -- both
+//  implemented, the real vt[3] dispatches) before the out-iterator is
+//  advanced and (never in this build, the count is 0 with the decode leaves
+//  reporting no elements)
 //  the heap buffer is freed.  The insert step itself (NameMapInsertHinted,
 //  sub_5AA950) is implemented in engine/namemap.cpp, but the flag-byte count
 //  stays 0 with the stub decode leaves, so the loop is dormant, matching the
@@ -17425,7 +18350,7 @@ static int SyncNameMapMemberReplay(DWORD *object, const void *containerMember)
     *(void **)(sentinel) = (void *)sentinel;          // sentinel.left = sentinel
     *(void **)(sentinel + 8) = (void *)sentinel;      // sentinel.right = sentinel
 
-    //  The flag-byte re-check (ObjectFlagCodec -- the vt[3] slot [remaining stub]).
+    //  The flag-byte re-check (ObjectFlagCodec -- the real vt[3] dispatch).
     if (*(BYTE *)(obj + 4) != 0)
         *(BYTE *)(obj + 4) = (BYTE)ObjectFlagCodec(object, (int *)v22);
 
@@ -17440,9 +18365,10 @@ static int SyncNameMapMemberReplay(DWORD *object, const void *containerMember)
     //  this body never runs.  The body below is the original loop for shape
     //  parity; the real out-iterator advance would run NameMapIterNext over
     //  an empty tree (F3InvalidParam) had it executed, which is why it stays
-    //  gated off.  The insert step (NameMapInsertHinted) is implemented, but
-    //  the decode / payload steps are still [remaining stubs], matching the
-    //  SyncNameMapCollection / SyncSubNodeMemberReplay precedent.
+    //  gated off.  The insert step (NameMapInsertHinted) and the decode /
+    //  payload steps (ContainerDecodeCodec / PayloadSync) are all implemented
+    //  now, matching the SyncNameMapCollection / SyncSubNodeMemberReplay
+    //  precedent.
     DWORD v5 = (DWORD)(void *)sentinel;
     DWORD v7 = tree[0];
     for (;;)
@@ -18687,21 +19613,29 @@ static DWORD *OutIteratorCloseout(DWORD *obj, int *outStruct, DWORD *a3, int a4,
     }
 }
 
-//  sub_72C5F0 -- the +0x1C string-collection member replay (thiscall, the impl
-//  block in ECX, the stack container's block on the stack).  Two-phase deep
-//  replay: the phase-1 walk (the container's [+0x28, +0x2C) range) builds the
-//  16-byte payload-carrying element blocks from the container's elements and
-//  inserts them into the impl's collection (the fast path -- the cursor slot
-//  write + the cursor advance; the full path -- BankStringInsertWorker,
-//  implemented in gamemain_videos.cpp); the phase-2 walk (the container's
-//  [+0x10, +0x14) range) replays each element via the impl tree.  Both walks
-//  are dormant in this build (InitBankStringCollection zeroes the container's
-//  +0x28/+0x2C and +0x10/+0x14 words, so the walks exit at the first break
-//  check, matching the SyncSubNodeCollection / SyncNameMapCollection
-//  precedent -- the outer structure and the invalid-param guards are faithful,
-//  the deep steps are [remaining stubs]).  [NOT byte-identical]
-//  placement-dependent (the E8 calls to LHAlloc / memcpy_s / BankStringInsertWorker
-//  + the __security_cookie prologue).
+//  SyncBankStringCollection  (sub_72C5F0, 0x72C5F0 - 0x72C877)  -- the +0x1C
+//  string-collection member replay (thiscall + retn 4: the impl block in ECX,
+//  the stack container's block on the stack).  Two-phase deep replay over the
+//  bootstrapped cursor array (CursorBootstrap, sub_728270):
+//  * the phase-1 walk (the container's [+0x28, +0x2C) range) builds the
+//    16-byte payload-carrying element blocks from the container's elements and
+//    inserts them into the impl's collection -- the out-iterator slot write
+//    (OutIteratorAdvance, sub_72B820) plus either the fast path (the cursor
+//    slot write + the cursor advance) or the full path (BankStringInsertWorker,
+//    implemented in gamemain_videos.cpp);
+//  * the phase-2 walk (the container's [+0x10, +0x14) range) extracts each
+//    element's words 0/1/2, advances the out-iterator and replays it through
+//    the impl tree (BankEntryFindOrInsert, sub_72B660);
+//  * the tail close-out (OutIteratorCloseout, sub_72A280) frees the cursor
+//    chain / publishes the cursor block, then LHFree(v39[6]) + the two array
+//    word clears + LHFree(v39[0]).
+//  Both walks are dormant in this build (InitBankStringCollection zeroes the
+//  container's +0x28/+0x2C and +0x10/+0x14 words, so the walks exit at the
+//  first break check, matching the SyncSubNodeCollection / SyncNameMapCollection
+//  precedent), but every deep step above is now implemented.  The original has
+//  a __security_cookie prologue.  [NOT byte-identical] placement-dependent (the
+//  E8 calls to LHAlloc / memcpy_s / BankStringInsertWorker / the close-out +
+//  the __security_cookie prologue).
 static int SyncBankStringCollection(char *obj, DWORD *a2)
 {
     //  the out byref ({tag block, new cursor}) -- published by the phase-1
@@ -18870,13 +19804,20 @@ static int SyncBankStringCollection(char *obj, DWORD *a2)
         v21 += 3;
     }
 
-    //  the deep close-out (OutIteratorCloseout -- implemented-with-stubs) and the tail
-    (void)OutIteratorCloseout(v39, (int *)v34, (DWORD *)v39[0], 0, (DWORD *)v39[0], 0);
-    //  the close-out frees the cursor block and the self tag block
-    if (v39[6] != 0)
-        LHFree((void *)v39[6]);
-    if (v39[0] != 0)
-        LHFree((void *)v39[0]);
+    //  the deep close-out (OutIteratorCloseout, sub_72A280): thiscall over the
+    //  cursor array v39 with the {tag block, new cursor} out byref &v34 and the
+    //  four probe words {v39[0], *v39[6], v39[0], v39[6]} -- i.e. the self-ref
+    //  tag block plus the cursor block's own word 0 and pointer, so a4 ==
+    //  *v39[6] and a6 == v39[6] and the good path (free the cursor chain,
+    //  publish the cursor block, zero v39[7], write {tag, cursor}) always runs.
+    (void)OutIteratorCloseout(v39, (int *)v34, (DWORD *)v39[0],
+                              (int)*(DWORD *)v39[6], (DWORD *)v39[0], (int)v39[6]);
+    //  the tail: free the cursor block (unconditionally, as in the original),
+    //  clear the two cursor-array words, then free the self-ref tag block.
+    LHFree((void *)v39[6]);
+    v39[6] = 0;
+    v39[7] = 0;
+    LHFree((void *)v39[0]);
     return 0;
 }
 
@@ -18885,18 +19826,19 @@ static int SyncBankStringCollection(char *obj, DWORD *a2)
 //  the container tree object in EDI, the impl block on the stack).  Walks the
 //  container's SubNode tree in-order from the leftmost node (the sentinel's
 //  left link) to the sentinel, and for each node extracts its key (the payload
-//  word at node + 0x0C) and replays it into the impl's tree (the deep
-//  +0x74 replay -- sub_72D7A0 / sub_72A800 -- remains a [remaining stub],
-//  matching the SyncNameMapCollection find-or-insert precedent: the outer
-//  walk and the iterator advance are faithful, the deep insert/replay is not
-//  ported).  The original is usercall hybrid (the container tree object in
+//  word at node + 0x0C) and replays it into the impl's tree: the deep +0x74
+//  replay is SubNodeTreeFindOrInsert (sub_72D7A0 -- the find-or-insert of the
+//  key with an empty payload, returning the impl node's +0x10 payload-vector
+//  block) followed by SubNodeVectorAppend (sub_72A800 -- the container node's
+//  own +0x10 payload vector appended onto that block); both are implemented
+//  (engine/subnode.cpp + engine/gamemain_filesys.cpp), so the replay is now
+//  complete.  The original is usercall hybrid (the container tree object in
 //  EDI, the impl block on the stack) with a __security_cookie prologue.
-//  [NOT byte-identical] placement-dependent (the E8 calls + the __security_cookie
-//  prologue).
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  SubNodeTreeFindOrInsert / SubNodeVectorAppend / SubNodeIterNext + the
+//  __security_cookie prologue).
 static void SyncSubNodeCollection(char *obj, DWORD *a2)
 {
-    (void)a2;                                    // the impl block -- see the deep stub note
-
     DWORD *head = (DWORD *)*(void **)(char *)obj;              // tree + 0x00: the head node
     DWORD *sentinel = (DWORD *)*(void **)((char *)obj + 0x18);   // tree + 0x18: the sentinel node
 
@@ -18925,11 +19867,13 @@ static void SyncSubNodeCollection(char *obj, DWORD *a2)
                 F3InvalidParam();
         }
 
-        //  the node's key (payload word at +0x0C) -- passed by address to the
-        //  deep replay leaves.  The deep chain is a [remaining stub]: the
-        //  replay itself is not ported (see the header comment), so the walk
-        //  does the iterator advance only.
-        (void)*(DWORD *)((char *)node + 0x0C);
+        //  the node's key (the payload word at +0x0C) -- the deep replay:
+        //  find-or-insert the key in the impl's tree (the empty-payload
+        //  entry) and append the container node's payload vector onto the
+        //  impl node's own vector block.
+        void *payload = SubNodeTreeFindOrInsert(a2, *(DWORD *)((char *)node + 0x0C));
+        if (payload != 0)
+            SubNodeVectorAppend(payload, (char *)node + 0x10);
 
         if (it[0] != 0)
         {
@@ -19414,62 +20358,81 @@ extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src,
                                        unsigned int offset, unsigned int count);
 
 
-//  sub_5AA1A0 -- the impl's name-map tree find-or-insert (the +0x94 member
-//  sync's deep step).  The deep dependency chain (sub_5AAB20 /
-//  NameMapInsertHinted (sub_5AA950) -> NameMapInsertNode (sub_5AB750) /
-//  NameMapInsertKeyValue (sub_5AB4F0) / NameMapIterPrev (sub_5AC7C0) /
-//  NameMapIterEqual (sub_5AAD40) / NameMapNodeConstruct (sub_5ACBB0) -- the
-//  tree find-or-insert with red-black rebalance + the "too long" exception
-//  path) is all implemented in engine/namemap.cpp now, including sub_5AA1A0
-//  itself (NameMapTreeFindOrInsert) and its sub_5AAB20 hint search, so this
-//  wrapper just forwards: it returns the destination node's payload pointer
-//  (node + 0x10), inserting a default-constructed entry when the key is new.
-static void *NameMapTreeSyncFindOrInsert(const char *obj, unsigned int key)
-{
-    return NameMapTreeFindOrInsert((void *)obj, key);
-}
-
-
-//  sub_720010 -- the +0x94 NameMap-collection member replay (cdecl; the impl's
-//  +0x94 slot as the int arg, the container's +0x94 slot as the _DWORD **).
-//  The replay: walk the container's NameMap tree in order from the leftmost
-//  node while the current node is not the sentinel.  For each node, extract its
-//  key (node + 0x0C), find-or-create the corresponding node in the impl's tree
-//  (sub_5AA1A0 -- [remaining stub]), and copy the container's node payload
-//  (node + 0x10) into the impl's destination payload
-//  (SpeechBankWideAssign, offset 0, count 0xFFFFFFFF).  The iterator advances
-//  via NameMapIterNext; the walk exits when the current node is the sentinel
-//  (the end of the tree).  The invalid-iterator guard (null tag ->
-//  __invalid_parameter_noinfo) is preserved.
-//  [NOT byte-identical] placement-dependent (the E8 calls to sub_5AA1A0 /
-//  SpeechBankWideAssign / NameMapIterNext + the __security_cookie prologue).
+//  SyncNameMapCollection  (0x720010 - 0x7200D1)  -- the +0x94 NameMap-collection
+//  member replay (the bank container's u32 -> wide-string name table).
+//
+//  void SyncNameMapCollection(const char *a1, DWORD **a2)  -- cdecl in the
+//  original (a1 = the impl's +0x94 tree object, a2 = the container's +0x94
+//  tree object); the only caller is SyncImplWithBankContainer (0x7217B0),
+//  which passes impl + 0x94 / container + 0x94 under the impl's +0xB4
+//  critical section.
+//
+//  The replay walks the container's tree in key order and copies every entry
+//  into the impl's tree:
+//    * the out-iterator is the same 2-dword `{tag, node}` shape NameMapIterNext
+//      advances -- the tag is the tree's +0x00 head block (the 4-byte block
+//      InitNameMapTree allocates, which stores the tree object back) and the
+//      node starts at the leftmost node (the +0x18 sentinel's +0x00 left child);
+//    * every step re-validates the tag against the tree's +0x00 head word
+//      (`__invalid_parameter_noinfo` on a null / foreign tag), then stops when
+//      the node is the sentinel (the end of the tree);
+//    * the original re-derives the sentinel through the tag's back pointer
+//      (`*tag` = the tree object, whose +0x18 is the sentinel) and rejects the
+//      sentinel twice more around the key read -- both are unreachable here,
+//      the break above already covers "the node is the sentinel".  On the OOM
+//      null-tag path the original reads those words through the null tag, which
+//      the `owner` guard below reproduces;
+//    * each surviving node's key (node + 0x0C) is run through the name-map
+//      find-or-insert (NameMapTreeFindOrInsert, sub_5AA1A0 -- engine/namemap.cpp,
+//      over its sub_5AAB20 hint search and the NameMapInsertHinted
+//      (sub_5AA950) -> NameMapInsertNode / NameMapInsertKeyValue /
+//      NameMapIterPrev / NameMapIterEqual / NameMapNodeConstruct chain), which
+//      inserts a default-constructed entry when the key is new and returns the
+//      destination payload (node + 0x10);
+//    * the container's payload (node + 0x10, the 24-byte wide string) is then
+//      assigned over it unconditionally (SpeechBankWideAssign, offset 0,
+//      count 0xFFFFFFFF -- the whole-string assign), and the iterator advances
+//      to the in-order successor through NameMapIterNext (sub_5AC850).
+//
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  NameMapTreeFindOrInsert / SpeechBankWideAssign / NameMapIterNext /
+//  __invalid_parameter_noinfo + the __security_cookie prologue).
 static void SyncNameMapCollection(const char *a1, DWORD **a2)
 {
-    (void)a1;
-    DWORD *tree = (DWORD *)a2;                    // the container's tree object
-    DWORD sentinel = tree[6];                     // the container's sentinel slot
+    char *tree = (char *)a2;                      // the container's tree object
 
-    //  the out-iterator {tag, node} -- tag = the head node block (the container's
-    //  tree's +0x00), node = the leftmost node (the sentinel's left).
+    //  the out-iterator {tag, node}: the tree's head block + the leftmost node.
     DWORD it[2];
-    it[0] = tree[0];                              // the head node block pointer
-    it[1] = *(DWORD *)sentinel;                   // the leftmost node
+    it[0] = *(DWORD *)tree;                       // the +0x00 head block (the tag)
+    it[1] = **(DWORD **)(tree + 0x18);            // the sentinel's left = the first node
 
     for (;;)
     {
-        DWORD current = it[1];
-        if (it[0] == 0)
-            F3InvalidParam();                     // the null-tag guard
-        if (current == sentinel)
+        char *sent = *(char **)(tree + 0x18);     // the sentinel (re-read per step)
+        char *tag  = (char *)it[0];
+        char *node = (char *)it[1];
+
+        if (tag == 0 || tag != *(char **)tree)    // the invalid-iterator guard
+            F3InvalidParam();
+        if (node == sent)
             break;                                // the end of the tree
 
-        DWORD key = *(DWORD *)((char *)current + 0x0C);   // the node's key
+        //  the tag's back pointer to the owning tree object (NULL on the OOM
+        //  null-tag path, exactly as the original dereferences through it).
+        char *owner = (tag != 0) ? *(char **)tag : 0;
 
-        void *dst = NameMapTreeSyncFindOrInsert(a1, key);
-        if (dst != 0)
-            SpeechBankWideAssign((F3WString *)dst,
-                                 (const F3WString *)((char *)current + 0x10),
-                                 0, 0xFFFFFFFFu);
+        if (node == *(char **)(owner + 0x18))     // unreachable: the sentinel check
+            F3InvalidParam();
+
+        unsigned int key = *(DWORD *)(node + 0x0C);       // the node's key
+
+        if (node == *(char **)(owner + 0x18))     // unreachable: the sentinel check
+            F3InvalidParam();
+
+        //  find-or-create the entry in the impl's tree, then copy the payload.
+        void *dst = NameMapTreeFindOrInsert((void *)a1, key);
+        SpeechBankWideAssign((F3WString *)dst, (const F3WString *)(node + 0x10),
+                             0, 0xFFFFFFFFu);
 
         //  advance the out-iterator (the in-order successor).
         NameMapIterNext(it);
@@ -19485,20 +20448,24 @@ static void SyncNameMapCollection(const char *a1, DWORD **a2)
 //  CsGuardRelease, return 1.  The original is thiscall + retn 4 (the impl in
 //  ECX, the stack container on the stack) with a __security_cookie
 //  prologue.  [NOT byte-identical] placement-dependent (the E8 calls + the
-//  __security_cookie prologue).  SyncNameBufferSlot (0x71FD20) is implemented
+//  __security_cookie prologue).  SyncNameMapCollection (0x720010) is fully
+//  implemented (the outer in-order walk + the NameMapTreeFindOrInsert
+//  (sub_5AA1A0) find-or-insert + the SpeechBankWideAssign payload copy + the
+//  NameMapIterNext advance).  SyncNameBufferSlot (0x71FD20) is implemented
 //  (its find-or-insert chain: VectHashNone / VectSearchFirst /
 //  VectFillRange / VectFillN / VectShiftRange / VectRemoveBack /
 //  VectAllocSlots / VectTooLongThrow / VectInsertSlot / VectOutIterator /
 //  VectFindOrInsertSlot / FindOrInsertNameBufferSlot); SyncSubNodeCollection
-//  (0x720250) is implemented (the outer in-order walk + the SubNodeIterNext
-//  iterator advance; its deep +0x74 insert/replay chain sub_72D7A0 / sub_72A800
-//  remains a [remaining stub]); SyncBankStringCollection (sub_72C5F0, outer two-
+//  (0x720250) is fully implemented (the outer in-order walk + the
+//  SubNodeIterNext iterator advance + its deep +0x74 replay:
+//  SubNodeTreeFindOrInsert (sub_72D7A0) + SubNodeVectorAppend (sub_72A800));
+//  SyncBankStringCollection (sub_72C5F0, outer two-
 //  phase walk + the element build + the fast/full insert paths with the deep
 //  OutIteratorAdvance (sub_72B820 -- outer faithful, the deep sub_72AD70 cursor-
 //  advance step (CursorTreeInsertHinted) implemented) / sub_72B660 (BankEntryFindOrInsert
 //  -- implemented in gamemain_videos.cpp) / OutIteratorCloseout steps) is now
-//  implemented; only the SyncNameMapCollection find-or-insert
-//  step (sub_5AA1A0) remains a no-op stub.
+//  implemented, as is the SyncNameMapCollection find-or-insert step
+//  (NameMapTreeFindOrInsert, sub_5AA1A0 -- engine/namemap.cpp).
 static char SyncImplWithBankContainer(int impl, void *container)
 {
     F3CsGuard guard;
@@ -19526,7 +20493,7 @@ static char ReloadTextBookBank(int entry, int container)
         char buf[0xF0];
         InitBankContainer(buf, 50, 0x4000);                       // sub_7201B0
         ReloadBankContainerEntry(buf, (int)outEntry);             // sub_721F60 (implemented; the +0x1C member-sync leaf [implemented-with-stubs], the +0x58 / +0x74 / +0x94 members [implemented-with-stubs] + the self-ref iteration [remaining stubs])
-        SyncImplWithBankContainer(container, buf);                // sub_7217B0 (implemented; SyncNameBufferSlot [implemented] + SyncSubNodeCollection [implemented-with-stub] + SyncNameMapCollection [implemented-with-stub] + SyncBankStringCollection [implemented-with-stub])
+        SyncImplWithBankContainer(container, buf);                // sub_7217B0 (implemented; SyncNameBufferSlot [implemented] + SyncSubNodeCollection [implemented] + SyncNameMapCollection [implemented] + SyncBankStringCollection [implemented-with-stub])
         DestroyBankContainer(buf);                                // sub_626EF0
         if (outEntry != 0)
             ((void (WINAPI *)(void *))F3_VT(outEntry)[2])(outEntry);   // the entry's vtable slot 2 (stdcall)
@@ -19579,12 +20546,19 @@ static char **g_unk_1DBD0E8 = 0;
 //  slot for the record's new value (&v10).  Writes the new value into the
 //  array slot the write position points at (slot = [this+0x10]), AddRefs it
 //  through its vtable slot 1 (offset 4, stdcall), then advances the write
-//  position.  The overflow path -- the record-array growth chain
-//  (sub_571B10 -> sub_5733C0 / sub_573B10 -> sub_573600 / sub_574870 /
-//  sub_575950 / sub_5759A0 / sub_576340 / sub_571C40, with the dword_2075B24
-//  heap-table free slot) -- is [remaining stub], out of scope.  The growth
-//  chain is dead in this build (the bank handle is 0, so the slot-10 dispatch
-//  block -- and with it the call site -- never fires).
+//  position.  The overflow path -- the record-array insert-one chain
+//  (RecordArrayInsertOne sub_571B10 -> RecordArrayInsertN sub_5733C0 ->
+//  ThrowVectorTooLong sub_573600 / VtableRefAssign sub_574870 /
+//  BankCacheAppendRangeSlot sub_575950 / BankCacheMoveRangeEnd sub_5759A0 /
+//  BankCacheFillValueRange sub_576340 / VectorValueFillEnd sub_571C40 ->
+//  VectorValueFill sub_5761D0, and the publish side VectorDescPairPublish
+//  sub_573B10 -> VectorDescEndAdvance sub_5752B0; the old-buffer free goes
+//  through the dword_2075AE4 slot-4 heap-free dispatch, i.e. LHFree) -- is
+//  implemented in engine/gamemain_banks.cpp.  The growth chain is dead in
+//  this build (the bank handle is 0, so the slot-10 dispatch block -- and
+//  with it the call site -- never fires).  On the overflow path the original
+//  returns the caller's own 8-byte local block (the published
+//  {rec[0], begin + 4 * index} pair), reproduced here.
 //  The original is a __thiscall function with one stack arg (the out slot).
 static DWORD RecordArrayAppend(DWORD *rec, DWORD *outSlot)
 {
@@ -19601,9 +20575,12 @@ static DWORD RecordArrayAppend(DWORD *rec, DWORD *outSlot)
     unsigned int gap = (unsigned int)((int)(v5raw - v3) >> 2);
     if (gap >= result)
     {
-        //  overflow path -- the record-array growth chain (sub_571B10) is out
-        //  of scope.  [remaining stub]
-        return 0;
+        //  overflow path -- the record-array insert-one chain: insert the new
+        //  value at the write position (shifting / growing the array as
+        //  needed) and publish the {rec[0], begin + 4 * index} pair through
+        //  the original's 8-byte local block, which the function returns.
+        DWORD outPair[2];
+        return (DWORD)RecordArrayInsertOne(rec, outPair, (DWORD *)rec[0], (DWORD *)v5, outSlot);
     }
     if (v5 != 0)
     {
@@ -19636,10 +20613,11 @@ extern F3SharedBuffer **GetArchiveSlot(F3SharedBuffer **out);
 //  real and its BankFileSystemOpen chain (sub_1805950 + its ~12 leaf helpers)
 //  and the 1,655 B CBankFileSystem clone ctor sub_1804D40 (with the clone's
 //  leaf family) are implemented; the record-array append (RecordArrayAppend, sub_56FB30)
-//  is implemented for the happy path (the overflow growth chain stays
-//  [remaining stub]).  In this build the archive slot is null and the
-//  bank handle is 0, so the whole slot-10 dispatch block is dormant (identical
-//  to the no-op tail the original falls through to).
+//  is implemented on both paths (the overflow insert-one chain lives in
+//  engine/gamemain_banks.cpp as RecordArrayInsertOne).  In this build the
+//  archive slot is null and the bank handle is 0, so the whole slot-10
+//  dispatch block is dormant (identical to the no-op tail the original falls
+//  through to).
 //  [NOT byte-identical] placement-dependent (the E8 calls to
 //  GetVfsArchiveCollection / GetArchiveSlot / LHFree / the stubbed leaves +
 //  the __security_cookie prologue).
@@ -21114,6 +22092,25 @@ static DWORD g_dword_1DB113C[7] = { 0, 0, 0, 0, 0, 0, 0x0101 };
 // armed, written 0 by WideLoadStream.
 static DWORD g_dword_1DB1140 = 0;
 
+// 0x1DB1124 (dword_1DB1124): the dispatch1 wide-load marker variable -- the
+// OwnerListValidate marker variable of the dispatch1 chain
+// (WideLoadElementDispatch / WideLoadElementBuild).  Exactly like the
+// dispatch2 marker variable (0x1DB1148) below, the original packs this marker
+// variable and its owner-list container slot adjacently: this marker
+// variable's [+0x18] slot IS the dispatch1 container slot (0x1DB113C), and
+// OwnerListValidate reads the validation head through it.  sub_1A57CA0
+// (the original's dispatch1 startup init) allocates the 4-byte marker block
+// and the 28-byte self-referencing container and publishes both here.
+// Modeled as one 7-dword region (the marker variable at +0, the dispatch1
+// container pointer at +0x18).
+static DWORD g_dword_1DB1124[7] = { 0 };
+
+// the dispatch1 container slot -- the marker variable's [+0x18] alias: the
+// value OwnerListValidate validates against and WideLoadElementBuild compares
+// with the validated node.  Points at the dispatch1 container array
+// g_dword_1DB113C (set by InitWideLoadValidation, mirroring sub_1A57CA0).
+static DWORD *g_dispatch1ContainerSlot = g_dword_1DB1124 + 6;
+
 // 0x1DB1148 (dword_1DB1148): the wide-load validation marker variable.  The
 // original packs the marker variable and the dispatch2 container (0x1DB1160)
 // adjacently in the .data section -- the marker variable's [+0x18] slot IS the
@@ -21135,6 +22132,11 @@ static DWORD *g_dword_1DB1164 = g_dword_1DB1148 + 7;
 // LHAlloc(4) at init; [0] = the marker variable's address).
 static DWORD g_markerBlock[1] = { 0 };
 
+// the dispatch1 marker block: the second 4-byte self-referencing block of the
+// dispatch1 chain (sub_1A57CA0 LHAlloc(4)s its own block and stores
+// &dword_1DB1124 in it; [0] = the dispatch1 marker variable's address).
+static DWORD g_dispatch1MarkerBlock[1] = { 0 };
+
 // the validation container: the 28-byte self-referencing heap block (the
 // original LHAlloc(28) at init -- static here; the wide-load flow is dormant
 // in this build, the original allocates it via LHAlloc at startup).
@@ -21149,6 +22151,13 @@ static void InitWideLoadValidation(void)
 {
     g_markerBlock[0] = (DWORD)&g_dword_1DB1148[0];        // the marker block's [0] = &marker var
     g_dword_1DB1148[0] = (DWORD)g_markerBlock;             // the marker variable = the marker block pointer
+    // the dispatch1 chain's own marker block + container slot (sub_1A57CA0 --
+    // the original's dispatch1 startup init: the 4-byte marker block whose [0]
+    // is the marker variable's address, the marker variable = the block pointer,
+    // and the container slot = the 28-byte self-referencing container block).
+    g_dispatch1MarkerBlock[0] = (DWORD)&g_dword_1DB1124[0];   // the marker block's [0] = &dispatch1 marker var
+    g_dword_1DB1124[0] = (DWORD)g_dispatch1MarkerBlock;       // the dispatch1 marker variable = its marker block
+    g_dispatch1ContainerSlot[0] = (DWORD)g_dword_1DB113C;     // the container slot = the dispatch1 container
     g_validationContainer[0] = (DWORD)g_validationContainer;
     g_validationContainer[1] = (DWORD)g_validationContainer;
     g_validationContainer[2] = (DWORD)g_validationContainer;
@@ -21914,6 +22923,13 @@ static int ReadMarkerFloat(void *obj)
 }
 
 static void OwnerListDestroy(void *head);   // the owner-list destroyer (defined below)
+static void OwnerListValidate(DWORD *markerVar, DWORD *outPair, DWORD *wordSlot);   // (defined below)
+static void OwnerListContainerInit28(DWORD *slotOwner);   // sub_54C010 (defined below)
+static void OwnerListContainerInit20(DWORD *slotOwner);   // sub_54C740 (defined below)
+static DWORD *WideLoadElementBlockInit80(DWORD *block, DWORD word);   // sub_1905630 (defined below)
+static void ElementBlockRefBuild(DWORD block, DWORD *pair);           // sub_54AD70 (defined below)
+static void WideLoadElementPublish(DWORD *pair);                      // sub_1913440 (defined below)
+static void BlockRefRelease(DWORD *pair);                             // sub_51D550 / sub_535C20 (defined below)
 
 //  WideLoadElementConsume  (sub_1904B30, 0x1904B30 - 0x1904B99)  -- the
 //  per-element consumer over the 40-byte NFile::CFileDataInputStream object:
@@ -21958,33 +22974,61 @@ static DWORD WideLoadElementConsume(void *this_, DWORD *outSlot)
     return swapped;
 }
 
-//  WideLoadElementBuild  (0x19056A0 - 0x190571E)  [remaining stub, deep chain out of
-//  scope] -- the per-element build: validates the built pair through the owner-list
-//  chain (OwnerListValidate), and -- on success -- LHAlloc's a 0x50-byte block
-//  (0x50 = 80) and hands it to sub_1905630 (the self-referencing block builder), then
-//  builds the self-referencing destructor block via sub_54AD70, arms the lpAddend
-//  via sub_1913CF0, stores the built block (a1[0]) and the lpAddend (a1[1]) in the
-//  out slot, and releases the lpAddend through the InterlockedIncrement /
-//  InterlockedDecrement-to-zero idiom (sub_535860).  Returns the out slot (a1).  The
-//  original is __userpurge + retn (the first stack arg an int*, the word a 4-byte
-//  stack arg, the 2-DWORD out pair in *a1) with the __security_cookie prologue.
+//  WideLoadElementBuild  (0x19056A0 - 0x190577E)  -- the dispatch1 per-element
+//  build: validates the dispatch1 owner-list container through the owner-list
+//  chain (OwnerListValidate over the 0x1DB1124 marker variable, whose [+0x18]
+//  slot is the dispatch1 container), and -- when the validated node is the
+//  dispatch1 container -- LHAlloc's the 0x50-byte (80) block and hands it to
+//  WideLoadElementBlockInit80 (sub_1905630 -- the CMaterial vftable marker,
+//  the word, the two 4-byte self-referencing node back-pointers and the two
+//  owner-list container inits), builds the 12-byte lpAddend block over the
+//  built block (ElementBlockRefBuild -- sub_54AD70), publishes the block
+//  (WideLoadElementPublish -- sub_1913CF0, deep chain stubbed), takes a
+//  reference on the lpAddend block, publishes the {block, lpAddend} pair into
+//  the out pair, and drops the internal reference (BlockRefRelease --
+//  sub_535860).  Returns the out pair (a1).  The original is __userpurge
+//  (the out pair in EDI's first stack arg, the word a 4-byte stack arg) with
+//  the __security_cookie prologue.
 //  [NOT byte-identical] placement-dependent (the E8 calls to OwnerListValidate /
-//  LHAlloc / sub_1905630 / sub_54AD70 / sub_1913CF0 / sub_535860 + the
-//  InterlockedIncrement IAT slot + the high-VA globals g_dword_1DB1124 / g_dword_1DB113C).
-//  In this build the deep chain (OwnerListValidate / sub_1905630 / sub_54AD70 /
-//  sub_1913CF0 / SlotRefRelease / sub_1A2BB40 / sub_535860) is not modeled for this
-//  sibling build, so the built block and the lpAddend stay null and the caller
-//  skips the vtable dispatch (the original dispatches the slot at +0x18 of the built
-//  block; with the stub chain there is no block).
-static void WideLoadElementBuild(DWORD *outSlot, DWORD word, DWORD *lpAddendOut)
+//  LHAlloc / WideLoadElementBlockInit80 / ElementBlockRefBuild /
+//  WideLoadElementPublish / BlockRefRelease + the InterlockedIncrement IAT slot
+//  + the high-VA globals g_dword_1DB1124 / g_dword_1DB113C).
+static DWORD *WideLoadElementBuild(DWORD *outPair, DWORD word)
 {
-    (void)word;
-    //  [remaining stub, deep chain out of scope] -- the owner-list chain
-    //  (OwnerListValidate) is not modeled for this sibling build, so the validation
-    //  never completes and the invalid-parameter path applies: the built block and
-    //  the lpAddend stay null and the release (sub_535860) never runs.
-    *outSlot = 0;                                                  // a1[0]: the built block
-    *lpAddendOut = 0;                                              // a1[1]: the lpAddend
+    DWORD marker = g_dword_1DB1124[0];                     // v2 = the marker variable's content (the marker block pointer)
+    DWORD container = g_dispatch1ContainerSlot[0];         // v9 = the dispatch1 container (the marker variable's [+0x18] slot)
+    DWORD internal[2] = { 0, 0 };                          // the internal pair: [0] = the block ptr, [1] = the lpAddend
+    DWORD wordLocal = word;                                // v8
+    DWORD validationPair[2] = { 0, 0 };                    // the validation walk's out pair
+
+    OwnerListValidate(g_dword_1DB1124, validationPair, &wordLocal);
+    if (validationPair[0] == 0 || validationPair[0] != marker)
+        F3InvalidParam();
+
+    if (validationPair[1] == container)
+    {
+        DWORD block = (DWORD)LHAlloc(80);                  // v4 = LHAlloc(0x50)
+        if (block != 0)
+            WideLoadElementBlockInit80((DWORD *)block, word);
+        ElementBlockRefBuild(block, internal);             // sub_54AD70 -- the 12-byte lpAddend build over the block
+        WideLoadElementPublish(internal);                  // sub_1913CF0 -- the self-referencing publish (deep chain stubbed)
+        DWORD lp = internal[1];                            // v5 = the lpAddend
+        if (lp != 0)
+            InterlockedIncrement((volatile LONG *)lp);
+    }
+    else
+    {
+        internal[0] = 0;                                   // the *a1 = 0 path
+        internal[1] = 0;                                   // the a1[1] = 0 path
+    }
+
+    // publish the {block, lpAddend} pair into the out pair and drop the internal
+    // reference (sub_535860 -- the same release idiom as BlockRefRelease).
+    outPair[0] = internal[0];
+    outPair[1] = internal[1];
+    BlockRefRelease(internal);
+
+    return outPair;
 }
 
 //  WideLoadElementDispatch  (0x1913F40 - 0x1914088)  -- the wide-load dispatch-
@@ -21997,11 +23041,12 @@ static void WideLoadElementBuild(DWORD *outSlot, DWORD word, DWORD *lpAddendOut)
 //  build-and-dispatch loop (the sub_1904B30 element consume + the WideLoadElementBuild
 //  build + the vtable slot-0x18 dispatch with (this, 1, 1) + the lpAddend
 //  refcount release).  The original is __thiscall + retn with the
-//  __security_cookie prologue (this in ECX, result in EAX).  In this build
-//  the per-element build (WideLoadElementBuild) and the dispatch chain are
-//  [remaining stub]s, so the loop reduces to the per-element consume + the
-//  stubbed build (outBlock = 0, lpAddend = 0) and never reaches the vtable
-//  dispatch; the owner-list cleanup is implemented (OwnerListDestroy).
+//  __security_cookie prologue (this in ECX, result in EAX).  The per-element
+//  build (WideLoadElementBuild -- the 80-byte block + the 12-byte lpAddend)
+//  and the owner-list cleanup (OwnerListDestroy) are implemented; only the
+//  built block's +0x18 vtable dispatch stays a [remaining stub] (the block's
+//  vftable is a 0 placeholder in this build, exactly like the dispatch2
+//  sibling's +0x14 slot).
 //  [NOT byte-identical] placement-dependent (the E8 calls to OwnerListDestroy /
 //  StreamBufferRead / sub_1904B30 / WideLoadElementBuild + the InterlockedDecrement IAT
 //  slot + the high-VA globals g_dword_1DB113C / g_dword_1DB1140).
@@ -22067,19 +23112,27 @@ static LONG WideLoadElementDispatch(void *this_)
             // --- the per-element consume (sub_1904B30) ---
             DWORD newWord = WideLoadElementConsume(o, 0);
 
-            // --- the per-element build (WideLoadElementBuild) ---
-            // In this build the build chain is [remaining stub, deep chain out of
-            // scope]: the built block and the lpAddend both stay null, so the
-            // dispatch path below is unreachable.
-            DWORD outputBlock = 0;                                  // a1[0]
-            DWORD lpAddend = 0;                                     // a1[1]
-            WideLoadElementBuild(&outputBlock, newWord, &lpAddend); // [remaining stub]
+            // --- the per-element build (WideLoadElementBuild -- sub_19056A0) ---
+            // The build is implemented: the dispatch1 owner-list container is
+            // validated over the 0x1DB1124 marker variable (OwnerListValidate),
+            // the 80-byte block is allocated and initialized
+            // (WideLoadElementBlockInit80 -- the CMaterial vftable marker, the
+            // word, the two self-referencing node back-pointers and the two
+            // owner-list container inits), the 12-byte lpAddend block is built
+            // over the block (ElementBlockRefBuild), the block is published
+            // (WideLoadElementPublish -- deep chain stubbed), and the
+            // {block, lpAddend} pair is written to the out pair.
+            DWORD outPair[2] = { 0, 0 };                          // a1[0] = the block ptr, a1[1] = the lpAddend
+            (void)WideLoadElementBuild(outPair, newWord);
+            DWORD lpAddend = outPair[1];                          // a1[1]
 
             if (lpAddend != 0)
             {
                 // --- the vtable dispatch at slot +0x18 (this, 1, 1) ---
-                // [remaining stub] -- only reachable when WideLoadElementBuild builds a
-                // block (the deep dispatch chain is not modeled in this build).
+                // [remaining stub] -- only reachable when the built block's +0x18
+                // vtable slot is armed (the block's vftable is a cosmetic 0
+                // placeholder in this build and the publish deep chain is a
+                // [remaining stub], so the dispatch is unreachable here).
 
                 // --- the lpAddend release (the InterlockedDecrement-to-zero ->
                 // destructor + heap-table free idiom) ---
@@ -22108,6 +23161,7 @@ static LONG WideLoadElementDispatch(void *this_)
 //  are not present in this build (cosmetic markers; the blocks' first words).
 static DWORD g_vftable_CMaterialTimeline = 0;   // the CMaterialTimeline vftable (placeholder)
 static DWORD g_vftable_CDeltaMaterial = 0;       // the CDeltaMaterial vftable (placeholder)
+static DWORD g_vftable_CMaterial = 0;            // the NParticleSystem::CMaterial vftable (placeholder, original 0x1BE6DDC)
 
 //  BlockDestructor -- the destructor fn for the built block's lpAddend
 //  (sub_51DCC0 -- the same shape for the 96-byte sub-block's destructor,
@@ -22125,6 +23179,143 @@ static int WideBlockDestructor(DWORD payload)
 static int SubBlockDestructor(DWORD payload)   // sub_543B80 -- identical body
 {
     return WideBlockDestructor(payload);
+}
+static int ElementBlockDestructor(DWORD payload)   // sub_54BC20 -- identical body
+{
+    return WideBlockDestructor(payload);
+}
+
+//  OwnerListContainerInit28  (sub_54C010) -- the 28-byte owner-list container
+//  init: LHAlloc(28), zero the three link words, set the +0x18/+0x19 flag
+//  bytes, publish the container through the owner's [+0x18] slot, re-arm it
+//  self-referencing (+0 = +4 = +8 = the container) and clear the owner's
+//  [+0x1C] slot.  The original is __usercall (the owner slot in ESI) with the
+//  null-guarded zero stores and the unguarded flag/self-reference stores.
+//  [NOT byte-identical] placement-dependent (the E8 LHAlloc call).
+static void OwnerListContainerInit28(DWORD *slotOwner)
+{
+    DWORD *c = (DWORD *)LHAlloc(28);
+    if (c != 0)
+    {
+        c[0] = 0;                                          // +0x00
+        c[1] = 0;                                          // +0x04
+        c[2] = 0;                                          // +0x08
+    }
+    *(BYTE *)((BYTE *)c + 24) = 1;                         // the +0x18 flag byte
+    slotOwner[6] = (DWORD)c;                               // the owner's [+0x18] = the container
+    *(BYTE *)((BYTE *)c + 25) = 1;                         // the +0x19 sentinel flag
+    c[1] = (DWORD)c;                                       // +4 = the container
+    c[0] = (DWORD)c;                                       // +0 = the container
+    c[2] = (DWORD)c;                                       // +8 = the container
+    slotOwner[7] = 0;                                      // the owner's [+0x1C] = 0
+}
+
+//  OwnerListContainerInit20  (sub_54C740) -- the identical 20-byte owner-list
+//  container init (the +0x10/+0x11 flag bytes instead of +0x18/+0x19).
+//  [NOT byte-identical] placement-dependent (the E8 LHAlloc call).
+static void OwnerListContainerInit20(DWORD *slotOwner)
+{
+    DWORD *c = (DWORD *)LHAlloc(20);
+    if (c != 0)
+    {
+        c[0] = 0;                                          // +0x00
+        c[1] = 0;                                          // +0x04
+        c[2] = 0;                                          // +0x08
+    }
+    *(BYTE *)((BYTE *)c + 16) = 1;                         // the +0x10 flag byte
+    slotOwner[6] = (DWORD)c;                               // the owner's [+0x18] = the container
+    *(BYTE *)((BYTE *)c + 17) = 1;                         // the +0x11 sentinel flag
+    c[1] = (DWORD)c;                                       // +4 = the container
+    c[0] = (DWORD)c;                                       // +0 = the container
+    c[2] = (DWORD)c;                                       // +8 = the container
+    slotOwner[7] = 0;                                      // the owner's [+0x1C] = 0
+}
+
+//  WideLoadElementBlockInit80  (sub_1905630) -- the dispatch1 80-byte block
+//  init: the NParticleSystem::CMaterial vftable marker (0x1BE6DDC) at +0, the
+//  word at +4 and 0 at +8, then the two owner-list nodes: the +0x0C node gets a
+//  4-byte self-referencing back-pointer block ([0] = &node, node[0] = the block)
+//  followed by OwnerListContainerInit28 over it (the +0x24 container slot /
+//  +0x2C clear land inside the block), the +0x2C word is zeroed, and the +0x30
+//  node gets the same back-pointer block followed by OwnerListContainerInit20
+//  (the +0x48 container slot / +0x4C clear).  Returns the block.
+//  [NOT byte-identical] placement-dependent (the thiscall + retn 4 hybrid and
+//  the E8 calls to LHAlloc / the two container inits).
+static DWORD *WideLoadElementBlockInit80(DWORD *block, DWORD word)
+{
+    block[1] = word;                                       // +0x04: the element word
+    block[2] = 0;                                          // +0x08
+    block[0] = g_vftable_CMaterial;                        // +0x00: the CMaterial vftable marker
+
+    // --- the +0x0C node: the 4-byte self-referencing back-pointer + the 28-byte container ---
+    DWORD *nodeA = block + 3;                              // +0x0C
+    DWORD *backA = (DWORD *)LHAlloc(4);
+    if (backA != 0)
+    {
+        backA[0] = (DWORD)nodeA;                           // the back block points at the node
+        nodeA[0] = (DWORD)backA;                           // the node points at its back block
+    }
+    else
+    {
+        nodeA[0] = 0;
+    }
+    OwnerListContainerInit28(nodeA);                       // sub_54C010 (the node's owner slot)
+
+    // --- the +0x30 node: the 4-byte self-referencing back-pointer + the 20-byte container ---
+    block[11] = 0;                                         // +0x2C (the nodeA container's [+8] clear slot)
+    DWORD *nodeB = block + 12;                             // +0x30
+    DWORD *backB = (DWORD *)LHAlloc(4);
+    if (backB != 0)
+    {
+        backB[0] = (DWORD)nodeB;
+        nodeB[0] = (DWORD)backB;
+    }
+    else
+    {
+        nodeB[0] = 0;
+    }
+    OwnerListContainerInit20(nodeB);                       // sub_54C740 (the node's owner slot)
+
+    return block;
+}
+
+//  ElementBlockRefBuild  (sub_54AD70) -- the 12-byte lpAddend build over the
+//  dispatch1 built block: release the OLD lpAddend (decrement, destructor +
+//  heap-table free on zero), zero the pair's [1] slot, set the pair's [0] to
+//  the block, then allocate the 12-byte block (refcount 1, the sub_54BC20
+//  destructor fn, payload = the block) and store it in the pair's [1] slot.
+//  The identical pair-build shape to WideBlockRefBuild / SubBlockRefBuild.
+//  [NOT byte-identical] placement-dependent (the E8 InterlockedDecrement /
+//  LHAlloc calls + the heap-table free slot).
+static void ElementBlockRefBuild(DWORD block, DWORD *pair)
+{
+    DWORD oldAddend = pair[1];
+    if (oldAddend != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)oldAddend) == 0)
+        {
+            void (*destructor)(DWORD) = (void (*)(DWORD))*(DWORD *)((BYTE *)oldAddend + 4);
+            destructor(*(DWORD *)((BYTE *)oldAddend + 8));
+            LHFree((void *)oldAddend);
+        }
+    }
+    pair[1] = 0;
+    pair[0] = block;
+    if (block != 0)
+    {
+        DWORD result = (DWORD)LHAlloc(12);
+        if (result != 0)
+        {
+            ((DWORD *)result)[0] = 1;
+            ((DWORD *)result)[1] = (DWORD)(void (*)(DWORD))ElementBlockDestructor;
+            ((DWORD *)result)[2] = block;
+            pair[1] = result;
+        }
+        else
+        {
+            pair[1] = 0;
+        }
+    }
 }
 
 //  BlockRefRelease -- the release of a 12-byte lpAddend block (sub_51D550 /

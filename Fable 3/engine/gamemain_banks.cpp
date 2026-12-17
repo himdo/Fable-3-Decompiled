@@ -1469,6 +1469,327 @@ static int BankCacheAllocElements(unsigned int count)
 }
 
 
+// ============================================================
+//  The record-array insert / growth chain -- the deep callees of
+//  RecordArrayAppend (sub_56FB30, engine/gamemain_gui.cpp) and of the
+//  record-array slots (+0x0C begin / +0x10 end / +0x14 capacity end, with
+//  +0x00 = the inner bounds-object pointer).  The chain is dormant in this
+//  build (the bank handle is 0, so RecordArrayAppend's overflow path never
+//  fires), but it is implemented per IDA so the append is complete.
+//
+//  IDA note: the cluster carries the project's `sub_1_XXXXXX` names, which
+//  sit 0x10 below the real function addresses (sub_1_5733B0 = 0x5733C0 and
+//  so on); the renames below use the real addresses.
+// ============================================================
+
+
+//  ThrowVectorTooLong  (sub_1_5735F0, 0x573600 - 0x573689)  -- the record-
+//  array growth chain's length_error throw: builds the std::length_error
+//  record over "vector<T> too long" (the logic_error -> length_error vftable
+//  swap idiom, the same shape as common.cpp's string-too-long throw) and
+//  throws it.  noreturn in the original.  Shared by the growth chain and by
+//  BankCacheSlotReinit (the 0x571BD6 call site).
+//  [NOT byte-identical] placement-dependent (the AStringAssignRange /
+//  _Throw calls + the high-VA vftable slots).
+static void ThrowVectorTooLong()
+{
+    throw std::length_error("vector<T> too long");
+}
+
+
+//  VtableRefAssign  (sub_1_574860, 0x574870 - 0x57488D)  -- the counted-slot
+//  assign through the vtable: `*dst = *src` and, when the new pointer is
+//  non-null, AddRef it through its vtable slot 1 (vt+4).  The vtable-
+//  dispatch sibling of gamemain_gui.cpp's CountedRefAssign (which uses the
+//  InterlockedIncrement idiom instead).  thiscall + retn 4 in the original
+//  (dst in ECX, src on the stack); a plain free function here.
+//  [NOT byte-identical] placement-dependent (the relative call to the vt[1]
+//  dispatch).
+static void VtableRefAssign(void *dst, void *src)
+{
+    void *p = *(void **)src;
+    *(void **)dst = p;
+    if (p != 0)
+        ((void (WINAPI *)(void *))F3_VT(p)[1])(p);
+}
+
+
+//  BankCacheAppendRangeSlot  (sub_1_575940, 0x575950 - 0x57597C)  -- the
+//  stdcall shallow wrapper over BankCacheAppendRange (a1, a2, a3) -> the new
+//  end (retn 0Ch in the original).  [NOT byte-identical] placement-dependent
+//  (the relative E8 call).
+static DWORD *BankCacheAppendRangeSlot(const DWORD *src, const DWORD *srcEnd, DWORD *dest)
+{
+    return BankCacheAppendRange(src, srcEnd, dest);
+}
+
+
+//  BankCacheMoveRangeBack  (sub_1_577010, 0x577020 - 0x57706B)  -- the
+//  backward range move: copy the [a1, a2) element range so that it ENDS at
+//  a3 (the destination block [a3 - 4 * count, a3)), walking the range from
+//  the top down so an overlapping shift-right is safe: AddRef each source
+//  element through its vtable slot 1, Release the old destination occupant
+//  through slot 2, then store the pointer.  An empty range is a no-op.
+//  Returns the destination start (a3, or the adjusted a3 for the empty
+//  range).  [NOT byte-identical] placement-dependent (the relative calls to
+//  the vt[1] / vt[2] dispatches).
+static DWORD *BankCacheMoveRangeBack(const DWORD *src, const DWORD *srcEnd, DWORD *destEnd)
+{
+    if (src == srcEnd)
+        return destEnd;
+    const DWORD *s = srcEnd;
+    DWORD *d = destEnd;
+    for (;;)
+    {
+        s -= 1;
+        d -= 1;
+        if (*s != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)*s)[1])((void *)*s);   // AddRef the source
+        if (*d != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)*d)[2])((void *)*d);   // Release the old dest slot
+        *d = *s;
+        if (s == src)
+            break;
+    }
+    return d;   // the destination start (destEnd - 4 * count)
+}
+
+
+//  BankCacheMoveRangeEnd  (sub_1_575990, 0x5759A0 - 0x5759EA)  -- the
+//  anchor form of BankCacheMoveRangeBack: move the [a1, a2) range so that it
+//  ends at a3 and return the destination start (a3 - (a2 - a1)).  The
+//  insert-at-position shift leaf of RecordArrayInsertN.  [NOT byte-identical]
+//  placement-dependent (the relative E8 call).
+static DWORD *BankCacheMoveRangeEnd(const DWORD *src, const DWORD *srcEnd, DWORD *destEnd)
+{
+    BankCacheMoveRangeBack(src, srcEnd, destEnd);
+    return destEnd - (srcEnd - src);
+}
+
+
+//  BankCacheFillValueRange  (sub_1_576330, 0x576340 - 0x57637E)  -- fill the
+//  [a1, a2) element range with the value at *a3: per slot, AddRef the value
+//  through its vtable slot 1, Release the old occupant through slot 2, then
+//  store the value pointer.  (The value is re-AddRef'd per slot in the
+//  original -- faithful here.)  [NOT byte-identical] placement-dependent
+//  (the relative calls to the vt[1] / vt[2] dispatches).
+static void BankCacheFillValueRange(DWORD *dest, DWORD *destEnd, DWORD *value)
+{
+    for (DWORD *p = dest; p != destEnd; ++p)
+    {
+        if (*value != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)*value)[1])((void *)*value);
+        if (*p != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)*p)[2])((void *)*p);
+        *p = *value;
+    }
+}
+
+
+//  VectorValueFill  (sub_1_5761C0, 0x5761D0 - 0x576203)  -- the fresh-memory
+//  value fill: store the value pointer into each of `count` destination
+//  slots and AddRef it through its vtable slot 1 (no Release of an old
+//  occupant -- the BankCacheFillValueRange sibling for uninitialized slots).
+//  A null dest is a no-op check in the original (a dead forward jump); the
+//  loop runs `count` times.  [NOT byte-identical] placement-dependent (the
+//  relative call to the vt[1] dispatch).
+static void VectorValueFill(DWORD *dest, unsigned int count, DWORD *value)
+{
+    DWORD v = *value;
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        dest[i] = v;
+        if (v != 0)
+            ((void (WINAPI *)(void *))F3_VT((void *)v)[1])((void *)v);
+    }
+}
+
+
+//  VectorValueFillEnd  (sub_1_571C30, 0x571C40 - 0x571C76)  -- the stdcall
+//  wrapper over VectorValueFill: fill [dest, dest + 4 * count) with *value
+//  and return the new end (dest + 4 * count).  retn 0Ch in the original.
+//  [NOT byte-identical] placement-dependent (the relative E8 call).
+static DWORD *VectorValueFillEnd(DWORD *dest, int count, DWORD *value)
+{
+    if (count > 0)
+        VectorValueFill(dest, (unsigned int)count, value);
+    return dest + count;
+}
+
+
+//  VectorDescEndAdvance  (sub_1_5752B0, 0x5752C0 - 0x57530B)  -- the
+//  descriptor end-advance: the {inner, end} descriptor pair in ECX; validate
+//  `inner` (non-null) and resolve its bounds object (*inner, the vector-like
+//  block with the +0x0C start / +0x10 end words), then require the advanced
+//  end (end + 4 * amount) within [bounds + 0xC, bounds + 0x10]
+//  (__invalid_parameter_noinfo otherwise); on success advance the descriptor's
+//  end word and return the descriptor.  thiscall + retn 4.  [NOT byte-identical]
+//  placement-dependent (the F3InvalidParam dispatch).
+static DWORD *VectorDescEndAdvance(DWORD *desc, int amount)
+{
+    DWORD inner = desc[0];
+    if (inner == 0)
+        F3InvalidParam();
+    DWORD *bounds = *(DWORD **)inner;      // the inner bounds object
+    DWORD newEnd = desc[1] + 4 * amount;
+    if (newEnd > bounds[4])            // +0x10: the bounds object's end
+        F3InvalidParam();
+    if (newEnd < bounds[3])            // +0x0C: the bounds object's start
+        F3InvalidParam();
+    desc[1] = newEnd;
+    return desc;
+}
+
+
+//  VectorDescPairPublish  (sub_1_573B00, 0x573B10 - 0x573B61)  -- copy the
+//  {inner, end} descriptor pair into a local, advance its end word through
+//  VectorDescEndAdvance (the original's call result is unused), and publish
+//  the advanced pair {inner, end'} through the out slot.  thiscall + retn 8
+//  (the descriptor in ECX, the out slot + amount on the stack); a plain free
+//  function here.  [NOT byte-identical] placement-dependent (the relative E8
+//  call + the __security_cookie prologue).
+static DWORD *VectorDescPairPublish(DWORD *desc, DWORD *out, int amount)
+{
+    DWORD pair[2];
+    pair[0] = desc[0];
+    pair[1] = desc[1];
+    VectorDescEndAdvance(pair, amount);
+    out[0] = pair[0];
+    out[1] = pair[1];
+    return out;
+}
+
+
+//  RecordArrayInsertN  (sub_1_5733B0, 0x5733C0 - 0x5735FD)  -- the record-
+//  array insert core: insert `n` copies of *value at the `pos` element slot
+//  (the `first` argument is validated by the caller only -- the body never
+//  reads it).  Three paths:
+//    - the insertion fits the current capacity and pos + n <= end: RefAssign
+//      a temp value copy, shift the last n elements up to [end, end + 4n),
+//      advance the end word, backward-move [pos, end - 4n) up to end at the
+//      old end, fill [pos, pos + n) with the temp, release the temp;
+//    - fits the capacity but pos + n > end (insert at / past the end): shift
+//      [pos, end) up to [pos + 4n, ...), fill the [end, pos + 4n) gap with
+//      the temp, advance the end word by 4n, fill [pos, end) with the temp,
+//      release the temp;
+//    - the capacity is short: grow to max(1.5 * capacity, count + n) (the
+//      0x3FFFFFFF half-overflow guard clamps to count + n), allocate the
+//      fresh buffer, fill the n hole slots with *value, copy [begin, pos) and
+//      [pos, end) around the hole, Release the old range + free the old
+//      buffer (the original frees through the dword_2075AE4 slot-4 heap-free
+//      dispatch, i.e. LHFree), then rebind begin / end / capacity-end.
+//  thiscall (the record array in ECX).  [NOT byte-identical] placement-
+//  dependent (the relative calls to the chain leaves + the __security_cookie
+//  prologue).
+static void RecordArrayInsertN(DWORD *vec, DWORD *first, DWORD *pos, unsigned int n, DWORD *value)
+{
+    (void)first;   // the original body never reads the first argument
+
+    DWORD *begin = (DWORD *)vec[3];                    // +0x0C
+    unsigned int cap = 0;
+    if (begin != 0)
+        cap = ((DWORD *)vec[5] - begin) >> 2;          // +0x14
+    if (n == 0)
+        return;
+    unsigned int count = ((DWORD *)vec[4] - begin) >> 2;   // +0x10
+    if (0x3FFFFFFF - count < n)
+        ThrowVectorTooLong();
+
+    if (cap >= count + n)
+    {
+        DWORD *endOld = (DWORD *)vec[4];
+        if ((unsigned int)(((DWORD *)vec[4] - pos) >> 2) >= n)
+        {
+            //  the insertion fits and pos + n <= end: shift the tail right
+            DWORD tmp;
+            VtableRefAssign(&tmp, value);                              // tmp = *value, AddRef
+            vec[4] = (DWORD)BankCacheAppendRangeSlot(endOld - n, endOld, endOld);
+            BankCacheMoveRangeEnd(pos, endOld - n, endOld);
+            BankCacheFillValueRange(pos, pos + n, &tmp);
+            if (tmp != 0)
+                ((void (WINAPI *)(void *))F3_VT((void *)tmp)[2])((void *)tmp);
+        }
+        else
+        {
+            //  fits the capacity but pos + n > end: insert at / past the end
+            DWORD tmp;
+            VtableRefAssign(&tmp, value);                              // tmp = *value, AddRef
+            BankCacheAppendRangeSlot(pos, endOld, pos + n);            // shift [pos, endOld) up
+            VectorValueFillEnd(endOld, (int)(n - ((endOld - pos) >> 2)), &tmp);
+            vec[4] = (DWORD)(endOld + 4 * n);
+            BankCacheFillValueRange(pos, endOld, &tmp);
+            if (tmp != 0)
+                ((void (WINAPI *)(void *))F3_VT((void *)tmp)[2])((void *)tmp);
+        }
+    }
+    else
+    {
+        //  the capacity is short: grow to max(1.5 * capacity, count + n)
+        unsigned int newCap;
+        if (0x3FFFFFFF - (cap >> 1) >= cap)
+            newCap = (cap >> 1) + cap;
+        else
+            newCap = 0;
+        if (newCap < count + n)
+            newCap = count + n;
+        DWORD *newBuf = (DWORD *)BankCacheAllocElements(newCap);
+        unsigned int idx = (pos - begin) >> 2;
+        VectorValueFillEnd(newBuf + idx, (int)n, value);               // fill the hole with *value
+        BankCacheAppendRangeSlot(begin, pos, newBuf);                  // copy [begin, pos)
+        BankCacheAppendRangeSlot(pos, (DWORD *)vec[4], newBuf + idx + n);   // copy [pos, end)
+        unsigned int newCount = (((DWORD *)vec[4] - begin) >> 2) + n;
+        if (begin != 0)
+        {
+            BankCacheRangeRelease(begin, (DWORD *)vec[4]);
+            LHFree((void *)begin);   // the original: the dword_2075AE4 slot-4 free dispatch
+        }
+        vec[3] = (DWORD)newBuf;
+        vec[5] = (DWORD)(newBuf + newCap);
+        vec[4] = (DWORD)(newBuf + 4 * newCount);
+    }
+}
+
+
+//  RecordArrayInsertOne  (BankCacheSlotReinit_0, 0x571B10 - 0x571BAC)  --
+//  the record-array insert-one entry (RecordArrayAppend's overflow path):
+//  validate the write position against the begin/end words (the `first`
+//  argument must be null or the record's +0x00 inner pointer), compute the
+//  element index ((pos - begin) >> 2), insert one copy of *value through
+//  RecordArrayInsertN, then publish the {rec[0], begin + 4 * index} pair
+//  through the out slot (VectorDescPairPublish) and return the out slot.
+//  The original returns the caller's own 8-byte local block (so the record-
+//  array append's overflow result is a stack pointer in the caller frame).
+//  thiscall + retn 0x10 (the out slot, first, pos and value on the stack).
+//  Exported through engine/gamemain_internal.h for RecordArrayAppend
+//  (engine/gamemain_gui.cpp).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  F3InvalidParam dispatches).
+extern DWORD *RecordArrayInsertOne(DWORD *vec, DWORD *outSlot, DWORD *first, DWORD *pos, DWORD *value)
+{
+    DWORD *begin = (DWORD *)vec[3];
+    DWORD *end = (DWORD *)vec[4];
+    unsigned int index = 0;
+    if (((end - begin) & 0xFFFFFFFCu) != 0)            // the array is non-empty
+    {
+        if (begin > end)
+            F3InvalidParam();
+        if (first == 0 || first != (DWORD *)vec[0])
+            F3InvalidParam();
+        index = (unsigned int)((pos - begin) >> 2);
+    }
+    RecordArrayInsertN(vec, first, pos, 1, value);
+    begin = (DWORD *)vec[3];
+    end = (DWORD *)vec[4];
+    if (begin > end)
+        F3InvalidParam();
+    DWORD pair[2];
+    pair[0] = vec[0];
+    pair[1] = (DWORD)begin;
+    VectorDescPairPublish(pair, outSlot, (int)index);
+    return outSlot;
+}
+
+
 //  BankCacheSlotReinit  (0x571BB0 - 0x571BFF)  -- reset the slot's capacity
 //  block: zero the +0x0C/+0x10/+0x14 list words, then bind the slot to a fresh
 //  4-byte-per-element buffer of `count` elements (this + 4 * count = the new
@@ -1485,7 +1806,7 @@ static char BankCacheSlotReinit(DWORD *obj, unsigned int count)
     if (count == 0)
         return 0;
     if (count > 0x3FFFFFFFu)
-        throw 1;   // the original throws std::length_error("vector<T> too long")
+        ThrowVectorTooLong();   // sub_1_5735F0: std::length_error("vector<T> too long")
     DWORD v4 = (DWORD)BankCacheAllocElements(count);
     obj[3] = v4;
     obj[4] = v4;
@@ -2251,6 +2572,47 @@ static unsigned int RecordTableOp(DWORD *table, DWORD *value)
     }
     *cursor = (DWORD)((int)*cursor + 8);
     return result;
+}
+
+
+//  WordSwapWrite  (0x5B6320 - 0x5B6397)  -- the flag-gated word write: the
+//  write-side twin of ObjectFlagCodec (sub_4C5CF0, engine/gamemain_gui.cpp),
+//  but dispatched through the stream's vtable slot 4 (the write slot) instead
+//  of slot 3, and with the reversal applied to a COPY of the word before the
+//  dispatch (the caller's word is never written back).  When the object's +0x05
+//  flag byte is set, the word is byte-reversed (the 4-byte reverse leaf
+//  sub_5B63B0 -- byte-identical to Swap4Bytes sub_4C6770 apart from the
+//  __security_check_cookie displacement; inlined here exactly as
+//  ObjectFlagCodec / ContainerDecodeCodec inline it) and handed to the slot
+//  through the {&swapped, 0} byref; when the byte is clear the caller's own
+//  word pointer is handed over as is.  Either way the slot runs once with 4
+//  bytes and the function returns (result == 0) -- the byte its caller stores
+//  back at its own +0x04 flag slot.  __thiscall in the original (the object in
+//  ECX, the word pointer as the single stack arg, `retn 4`); declared
+//  object-first here.  [NOT byte-identical] placement-dependent (the E8 call to
+//  the reversal site + the indirect FF D0 vt[4] call).  IDA: sub_1_5B6310 ->
+//  WordSwapWrite / sub_1_5B63A0 -> Swap4Bytes_1 (the duplicate 4-byte reverse).
+//  Made non-static for PayloadSyncSwap (sub_727570) in engine/gamemain_gui.cpp.
+char WordSwapWrite(BYTE *obj, int *word)
+{
+    DWORD stream = *(DWORD *)obj;                    // the vt[4] this (the inner stream object)
+    int byref[2];
+    int swapped;
+    if (*(BYTE *)(obj + 5) != 0)
+    {
+        swapped = *word;                             // the reversal works on a copy (the original's var_4)
+        BYTE *b = (BYTE *)&swapped;                  // Swap4Bytes_1 (sub_5B63B0) -- the 4-byte reverse
+        BYTE t0 = b[0], t1 = b[1], t2 = b[2], t3 = b[3];
+        b[0] = t3; b[1] = t2; b[2] = t1; b[3] = t0;
+        byref[0] = (int)&swapped;
+    }
+    else
+    {
+        byref[0] = (int)word;                        // the caller's own word, un-reversed
+    }
+    byref[1] = 0;
+    //  the vt[4] slot dispatch (thiscall -- the inner object, the byref, 4)
+    return (char)(((int (__thiscall *)(DWORD, int *, int))F3_VT((void *)stream)[4])(stream, byref, 4) == 0);
 }
 
 

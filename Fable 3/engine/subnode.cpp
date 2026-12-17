@@ -1029,11 +1029,16 @@ static void *SubNodeInsertKeyValue(void *obj, void *out, void *value)
 //  iterator into `out` (returning it).
 //
 //  The NameMapInsertHinted (0x5AA950) / CursorTreeInsertHinted (0x72AD70)
-//  twin over the SubNode node, with this instantiation's own link-at-the-
-//  successor variant: after the forward step the *hint node's* right child
-//  decides the link (a real right child links the new node as the hint's
-//  right child, the sentinel links it as the successor's left child) --
-//  the cursor twin checks the *successor's* right child instead.
+//  twin over the SubNode node, with this instantiation's own link branches:
+//  a hint whose key is larger steps back to its predecessor (the insert
+//  parent is the *hint* when that predecessor has a real right child, else
+//  the predecessor itself -- 0x72D5FA `cmp byte ptr [edx+29h],0` / 0x72D601
+//  `jz`), and a hint whose key is smaller steps forward to the successor
+//  (the insert parent is the *successor* when the hint node has a real right
+//  child, else the hint node itself -- 0x72D66F `cmp byte ptr [edx+29h],0` /
+//  0x72D674 `jnz`).  (An earlier reading had the two link choices of each
+//  branch crossed; the byte-level decode of 0x72D5F7..0x72D619 and
+//  0x72D668..0x72D680 is what this now matches.)
 //
 //  Fast paths that link the new node directly (all through
 //  SubNodeInsertNode): an empty tree (the count at +0x1C is 0) links it
@@ -1096,9 +1101,9 @@ void *SubNodeInsertHinted(void *obj, void *out, void *tag,
             pred = (char *)it[1];
             if (*(unsigned int *)(pred + 0x0C) >= key)  // the predecessor covers the key
                 goto full;
-            if (*(BYTE *)(*(char **)(pred + 8) + 0x29) == 0)   // pred->right is real
-                return SubNodeInsertNode(obj, out, 0, pred, value);
-            return SubNodeInsertNode(obj, out, 1, np, value);
+            if (*(BYTE *)(*(char **)(pred + 8) + 0x29) != 0)   // pred->right is the sentinel
+                return SubNodeInsertNode(obj, out, 0, pred, value);   // the pred's right child
+            return SubNodeInsertNode(obj, out, 1, np, value);          // the hint's left child
         }
         if (nodeKey < key)
         {
@@ -1114,12 +1119,11 @@ void *SubNodeInsertHinted(void *obj, void *out, void *tag,
             if (SubNodeIterEqual(it, endIt) == 0 &&     // not the end and
                 key >= *(unsigned int *)(succ + 0x0C))  // the successor covers the key
                 goto full;
-            //  The link-at-a-node step (this instantiation's variant --
-            //  the hint node's right child decides, see the header
-            //  comment).
-            if (*(BYTE *)(*(char **)(np + 8) + 0x29) == 0)   // np->right is real
-                return SubNodeInsertNode(obj, out, 0, np, value);
-            return SubNodeInsertNode(obj, out, 1, succ, value);
+            //  The link-at-a-node step (this instantiation's variant -- the
+            //  hint node's right child decides, see the header comment).
+            if (*(BYTE *)(*(char **)(np + 8) + 0x29) != 0)   // np->right is the sentinel
+                return SubNodeInsertNode(obj, out, 0, np, value);   // the hint's right child
+            return SubNodeInsertNode(obj, out, 1, succ, value);     // the successor's left child
         }
         // nodeKey == key: the lower-bound path.
     }
@@ -1132,4 +1136,151 @@ full:
         op[4] = *(DWORD *)((char *)r + 4);
         return out;
     }
+}
+
+// ============================================================
+//  The {key, empty payload block} pair SubNodeTreeFindOrInsert builds for a
+//  missing key.  File-local: the payload block is the SubNodeVectorCopy
+//  "payload block" shape ({+0x00 the self-referencing 4-byte block, +0x0C the
+//  array start, +0x10 the array end, +0x14 the capacity end} -- see
+//  SubNodeVectorCopy / SubNodeVectorReserve above); +0x04 / +0x08 are the
+//  block's unused words (the original leaves them uninitialised stack).
+// ============================================================
+typedef struct SubNodePayloadBlock
+{
+    void   *block;         // +0x00 the self-referencing 4-byte block
+    DWORD   pad0;          // +0x04 (unused)
+    DWORD   pad1;          // +0x08 (unused)
+    void   *start;         // +0x0C the array start
+    void   *end;           // +0x10 the array end
+    void   *capEnd;        // +0x14 the capacity end
+} SubNodePayloadBlock;
+
+typedef struct SubNodeValuePair
+{
+    DWORD              key;      // +0x00 the key
+    SubNodePayloadBlock value;   // +0x04 the payload vector block
+} SubNodeValuePair;
+
+// ============================================================
+//  SubNodeTreeFindOrInsert  (sub_72D7A0 - 0x72D8E9)  -- the SubNode tree
+//  find-or-insert (the MSVC debug std::map<DWORD, payload-vector>::operator[]
+//  over the +0x74 SubNode collection)
+//  [NOT byte-identical] placement-dependent (the E8 calls to LHAlloc /
+//  SubNodeVectorCopy / SubNodeInsertHinted / LHFree + the __security_cookie
+//  prologue / epilogue).
+//
+//  void *SubNodeTreeFindOrInsert(void *obj, unsigned int key)
+//  -- thiscall + `retn 4` in the original (the tree object in ECX, the key
+//  pointer on the stack), declared object-first per the project convention.
+//  Returns the node's +0x10 payload-vector block for `key`, inserting a
+//  default-constructed (empty-payload) entry when the key is absent.
+//
+//  The NameMapTreeFindOrInsert (0x5AA1A0) twin over the 44-byte SubNode
+//  node.  The hint descent is inlined here (the SubNodeInsertKeyValue
+//  lower-bound twin): the root is the sentinel's +0x04 parent, every node
+//  whose key is >= `key` becomes the hint on the way down (the descent takes
+//  the node's +0x00 left child) and the walk stops on the sentinel flag
+//  +0x29.  The hint and the descent cursor are two separate variables in the
+//  original (EBP holds the hint, EAX the cursor) -- an exact-key hit therefore
+//  leaves the hint on the matched node even though the cursor ran on past it
+//  into the sentinel.  The head tag (+0x00) is null-guarded, and when the hint
+//  is the sentinel or `key` sorts strictly below the hint's key (UNSIGNED --
+//  the original's `cmp ecx, [ebp+0Ch] / jnb`) the entry is missing: the original default-constructs the value the MSVC
+//  `_Value_traits` value-init does -- a 4-byte self-referencing temp block
+//  (its content pointing back at the block) with a zeroed {start, end,
+//  capacity end} span, copied through SubNodeVectorCopy into the value's own
+//  payload block -- then inserts it through SubNodeInsertHinted (hinted by the
+//  hint node) and adopts the returned {head, node} iterator.  (The temp block's span is empty, so
+//  SubNodeVectorCopy only links the value block's own self-ref block and
+//  zero-fills its span; the three post-insert destroys -- the value block's
+//  array (always null here), the value block's self-ref block and the temp
+//  block's self-ref block -- are replayed for allocation fidelity.)
+//  Finally the head tag is dereferenced back to the tree object and the node
+//  is rejected when it is the sentinel; the payload pointer (node + 0x10) is
+//  returned.
+//
+//  Caller: SyncSubNodeCollection (0x720250, engine/gamemain_gui.cpp), which
+//  appends the container node's +0x10 payload vector onto the returned block
+//  through SubNodeVectorAppend (0x72A800).  The two other original callers
+//  (sub_721320 / sub_721AD0) are [remaining stubs].
+// ============================================================
+void *SubNodeTreeFindOrInsert(void *obj, unsigned int key)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);
+    char *head = *(char **)m;
+
+    //  the inlined hint descent: the hint is the deepest node whose key is
+    //  still >= `key` (the sentinel when the tree is empty); the descent
+    //  cursor keeps running past the hint until it hits the sentinel.
+    char *cur  = *(char **)(sent + 4);                   // the root (the cursor)
+    char *hint = sent;
+    while (*(BYTE *)(cur + 0x29) == 0)                   // a real node
+    {
+        if (*(DWORD *)(cur + 0x0C) >= key)
+        {
+            hint = cur;
+            cur  = *(char **)cur;                        // go left
+        }
+        else
+            cur = *(char **)(cur + 8);                   // go right
+    }
+
+    if (head == 0)
+        F3InvalidParam();                                // the null head-tag guard
+
+    char *node = hint;
+
+    if (hint == sent || key < *(DWORD *)(hint + 0x0C))   // the entry is missing
+    {
+        SubNodePayloadBlock src;
+        src.block  = 0;
+        src.pad0   = 0;
+        src.pad1   = 0;
+        src.start  = 0;
+        src.end    = 0;
+        src.capEnd = 0;
+        src.block  = LHAlloc(4);
+        if (src.block != 0)
+            *(void **)src.block = &src;                  // the block points back at it
+
+        SubNodeValuePair pair;
+        pair.key   = key;
+        pair.value.block  = 0;
+        pair.value.pad0   = 0;
+        pair.value.pad1   = 0;
+        pair.value.start  = 0;
+        pair.value.end    = 0;
+        pair.value.capEnd = 0;
+        SubNodeVectorCopy(&pair.value, &src);            // the (empty) payload copy
+
+        void *out[2];
+        SubNodeInsertHinted(m, out, head, hint, &pair);
+        head = (char *)out[0];
+        node = (char *)out[1];
+
+        //  the original's post-insert destroys (every free is a no-op here:
+        //  the value block's span is empty).
+        if (pair.value.start != 0)
+            LHFree(pair.value.start);
+        pair.value.start  = 0;
+        pair.value.end    = 0;
+        pair.value.capEnd = 0;
+        LHFree(pair.value.block);
+        src.start  = 0;
+        src.end    = 0;
+        src.capEnd = 0;
+        LHFree(src.block);
+    }
+
+    if (head == 0)
+        F3InvalidParam();
+    else
+        head = *(char **)head;                           // the head block stores the tree object
+
+    if (node == *(char **)(head + 0x18))                 // the sentinel: not a real node
+        F3InvalidParam();
+
+    return node + 0x10;                                  // the payload vector block
 }

@@ -106,8 +106,8 @@ void *NameMapInsertHinted(void *obj, void *out, void *tag, void *node, void *val
 // `key` (node + 0x10).  Two callers: the CWin32Device status-name table
 // fill (Win32DeviceFillStatusNames, 0x18B17E0 -- one call per status code)
 // and the bank-container +0x94 member replay (SyncNameMapCollection,
-// 0x720010), whose NameMapTreeSyncFindOrInsert stub in gamemain_gui.cpp now
-// forwards here.
+// 0x720010 -- engine/gamemain_gui.cpp), which calls it directly once per
+// container-tree entry.
 void *NameMapTreeFindOrInsert(void *obj, unsigned int key);
 
 

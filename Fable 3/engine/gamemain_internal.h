@@ -489,6 +489,13 @@ extern BYTE  g_FileSystemFlags;
 
 extern void BankCacheRangeRelease(DWORD *start, DWORD *end);
 
+//  RecordArrayInsertOne (sub_571B10, engine/gamemain_banks.cpp) -- the
+//  record-array insert-one chain entry (validate the write position, insert
+//  one copy of *value through RecordArrayInsertN, publish the
+//  {rec[0], begin + 4 * index} pair through the out slot).  Drives
+//  RecordArrayAppend's overflow path (engine/gamemain_gui.cpp).
+extern DWORD *RecordArrayInsertOne(DWORD *vec, DWORD *outSlot, DWORD *first, DWORD *pos, DWORD *value);
+
 extern void *VfsCollectionTreeSearch(void *collection, DWORD *out, int *hash);
 
 extern int FileSubsysEntrySearch(void *fileSubsystem, void *entry);
@@ -521,6 +528,12 @@ extern BYTE  g_unk_1DDC830[0x58];
 extern F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffer **src);
 
 extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src, unsigned int offset, unsigned int count);
+
+// WordSwapWrite (sub_1_5B6310 -- 0x5B6320, defined in engine/gamemain_banks.cpp)
+// -- the flag-gated 4-byte reversal / stream vt[4] word write (the write-side
+// twin of ObjectFlagCodec sub_4C5CF0).  Made non-static for PayloadSyncSwap
+// (sub_727570, 0x727570) in engine/gamemain_gui.cpp.
+extern char WordSwapWrite(BYTE *obj, int *word);
 
 // ZlibCompressorInit / ZlibCompressorReset / ZlibCompressorCopy
 // (sub_1_18A4F20 / sub_1_18A4CC0 / sub_1_18A4D60 -- 0x18A4F30 / 0x18A4CD0 /
@@ -710,6 +723,14 @@ extern int   SelfRefCollectionIterate(DWORD *block);
 //   ZlibAllocCb / ZlibFreeCb (0x18A4F10 / 0x18A4EF0, engine/gamemain_banks.cpp)
 //       -- the CZlibCompressor allocator callbacks installed by the
 //       LHVFS::CCompressingStream ctor (sub_18A6720).
+//   SubNodeVectorAppend (0x72A800, engine/gamemain_filesys.cpp) -- the
+//       4-byte-element payload-vector append (the empty-source clear, the
+//       in-capacity copy, the partial-growth copy or the reserve + copy
+//       path).  The SyncSubNodeCollection +0x74 replay (sub_720250, engine/
+//       gamemain_gui.cpp) appends the container node's payload vector into
+//       the impl node's vector block returned by SubNodeTreeFindOrInsert
+//       (sub_72D7A0, engine/subnode.cpp).
+extern void  *SubNodeVectorAppend(void *dest, void *src);
 extern int    SubNodePayloadSync(DWORD *object, DWORD *vec);
 extern DWORD *SelfRefBlockInit(DWORD *block);
 extern DWORD *VecFrontCompact(DWORD *vec, DWORD *out, int a3, int mid,

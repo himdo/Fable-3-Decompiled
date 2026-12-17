@@ -61,6 +61,33 @@ int WorkerCommit(void);
 // CGuiMaybeReleaseStep on its a2 > 0 path.
 void WorkerChannelPostRelease(int index, int channel);
 
+// int WorkerChannelPostStep(int value, int channel, DWORD object)   (sub_19D0CE0,
+// 0x19D0CE0 - 0x19D0D4D)
+// -- post the worker command 6 ("apply a worker step") onto the worker command
+// channel at dword_20B6BB8[channel]: the ring-buffer word sequence
+// { opcode 6, command word, value } plus the +0x38/+0x3C cursor stamps, with
+// the vt[2] thiscall dispatch on `object` (this = object, the argument = the
+// channel object) run before the closing stamps.  Returns the command-word
+// pointer the emitter leaves in EAX (0 when the channel does not exist).  The
+// channel executor's opcode-6 case (0x19D6A50) reads the words back and calls
+// WorkerStepApply.  Called by engine/gamemain_gui.cpp's WorkerStepDispatch on
+// its a3 > 0 path.
+int WorkerChannelPostStep(int value, int channel, DWORD object);
+
+// void WorkerStepApply(int index, DWORD object, double time)   (sub_19D5C50,
+// 0x19D5C50 - 0x19D5CFA)
+// -- run a worker step inline against the worker-step table (the
+// dword_20B681C / dword_20B6820 base/end pair): time == -1.0 is the "now"
+// sentinel (GetEngineTime() is used instead), then -- when 0 <= index < the
+// element count and the element is non-null -- element->vt[4](element, object,
+// time), and when element[+0x3C] is set and object->vt[1](object) answers
+// 1 / 2 / 3 / 5 / 6 / 9 the owner chain sub_1959690(owner + 0x51C, element) /
+// sub_1A1BFD0(owner + 0x52C, element) runs (owner = element[+0x14]; both are
+// documented [remaining stubs]).  Called by the channel executor's opcode-6
+// case and by engine/gamemain_gui.cpp's WorkerStepDispatch on its a3 <= 0
+// path.
+void WorkerStepApply(int index, DWORD object, double time);
+
 // int g_unk_20B685C;  (0x20B685C) -- the two region cells -- the table base pointer
 // (shared with gamemain_gui.cpp's +0xE4 container-walk release step).
 // int g_unk_20B6860;  (0x20B6860) -- the table end pointer
@@ -80,5 +107,24 @@ void ResetEngineTest(int luaModule);
 // SetSelectedPrimitive).  Called from ReinitEngineLua (flag set) and
 // RunFrontEnd, always right after ResetEngineTest.
 void RegisterEngineTest(int luaModule);
+
+// int KoreRegisterBuiltinClosure(int mod, int fn, int v)   (sub_5FD310)
+// -- a documented no-op in this build (the builtin-closure registration
+// machinery is unreached while the VM is not running).  Declared here so
+// engine/gamemain_gui.cpp's SlotElementPublish (sub_D6FE10) can register a
+// slot element's built-in closure exactly as the original does.
+void KoreRegisterBuiltinClosure(int mod, int fn, int v);
+
+// int KoreHashTableInsert(int table, int a2, int a3, int a4)   (sub_5EC960)
+// -- the setjmp/longjmp-guarded VM call / hash-table insert handler (defined
+// in engine/luavm.cpp).  Declared here so engine/gamemain_gui.cpp's
+// SlotElementPublish (sub_D6FE10) can insert a published slot-element record.
+int KoreHashTableInsert(int table, int a2, int a3, int a4);
+
+// int KoreValueStackSetDepth(int vmcore, int depth)   (sub_407440)
+// -- the KoreVM value-stack depth setter (defined in engine/luavm.cpp).
+// Declared here so engine/gamemain_gui.cpp's SlotElementPublish (sub_D6FE10)
+// can restore the VM stack depth after publishing an element.
+int KoreValueStackSetDepth(int vmcore, int depth);
 
 #endif // F3_LUAVM_H

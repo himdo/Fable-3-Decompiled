@@ -456,6 +456,18 @@
 "source": "gamethread"
 },
 {
+"name": "?sub_1959690@@YAHHH@Z",
+"rva": 22386320,
+"size": 232,
+"source": "luavm"
+},
+{
+"name": "?sub_1A1BFD0@@YAHHH@Z",
+"rva": 23183312,
+"size": 241,
+"source": "luavm"
+},
+{
 "name": "?sub_19C0660@@YAHH@Z",
 "rva": 22808160,
 "size": 82,

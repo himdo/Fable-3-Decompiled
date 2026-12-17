@@ -72,6 +72,15 @@ void SubNodeFreeSubtree(void *obj, void *node);
 void *SubNodeInsertHinted(void *obj, void *out, void *tag,
                           void *node, void *value);
 
+// sub_72D7A0 (0x72D7A0 - 0x72D8E9) -- the SubNode tree find-or-insert (the
+// +0x74 SubNode collection's counterpart to NameMapTreeFindOrInsert
+// 0x5AA1A0).  thiscall + `retn 4` (the tree object in ECX, the key pointer on
+// the stack), declared object-first.  Returns the node's +0x10 payload-vector
+// block for `key`, inserting a default-constructed (empty-payload) entry when
+// the key is absent.  Exported so the SyncSubNodeCollection replay
+// (sub_720250, engine/gamemain_gui.cpp) can run its deep +0x74 replay step.
+void *SubNodeTreeFindOrInsert(void *obj, unsigned int key);
+
 // sub_7281F0 (0x7281F0 - 0x728264) -- the SubNode tree object init (the
 // +0x74 SubNode collection's counterpart to SubNodeEraseRange).  thiscall
 // + `retn 8` (obj in ECX, two stack args unused), declared object-first.

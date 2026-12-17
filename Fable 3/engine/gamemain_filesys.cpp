@@ -10564,7 +10564,7 @@ static void *VecMove28B(void *src, void *srcEnd, void *dst)
     return d;
 }
 
-static void *SubNodeVectorAppend(void *dest, void *src);   // fwd (defined below)
+void *SubNodeVectorAppend(void *dest, void *src);   // fwd (defined below; exported -- see gamemain_internal.h)
 
 //  VecMove28BRev  (sub_1809360 -> sub_1809170) -- the reverse-order
 //  payload-record move: walk the source down from `cut`, SubNodeVectorAppend
@@ -10653,7 +10653,10 @@ static void *VecCopyDwordsRange(void *src, void *end, void *dst)
 //  partial-growth copy or the SubNodeVectorReserve + copy path.  Returns
 //  the destination.  [NOT byte-identical] placement-dependent (the
 //  SubNodeVectorReserve / VecFrontCompact / memmove_s calls).
-static void *SubNodeVectorAppend(void *dest, void *src)
+//  Non-static: the SyncSubNodeCollection +0x74 replay (sub_720250, engine/
+//  gamemain_gui.cpp) appends the container node's payload vector into the
+//  impl node's vector block through it (see gamemain_internal.h).
+void *SubNodeVectorAppend(void *dest, void *src)
 {
     if (dest == src)
         return dest;
