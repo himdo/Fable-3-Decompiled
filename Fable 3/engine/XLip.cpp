@@ -3396,21 +3396,10 @@ static const void *XLipGetCultureInfoPtr(const char *pcszCultureName,
 // ============================================================
 
 // The 24-byte shared-slot vector (the sub_488910 push_back family) that
-// XLipBringUpCultures / XLipCollectComponentLanguages build on the stack:
-// +0x00 a 4-byte LHAlloc'd owner block that points back at the vector
-// itself (the grow machinery sub_489460 asserts the passed owner equals
-// vec->owner), two spare words (the original never initializes them and
-// nothing reads them), then begin / end / alloc-end over 4-byte
-// F3SharedBuffer slots.  Size = (end - begin) / 4.
-typedef struct F3SharedSlotVec
-{
-    void *              owner;
-    DWORD               spare0;
-    DWORD               spare1;
-    F3SharedBuffer    **begin;
-    F3SharedBuffer    **end;
-    F3SharedBuffer    **allocEnd;
-} F3SharedSlotVec;
+// XLipBringUpCultures / XLipCollectComponentLanguages build on the stack --
+// F3SharedSlotVec is defined in xlip.h (exposed there so the GUI root-slot
+// cluster's GuiRootSlotVecPushA -- sub_1_D9B720, the `add ecx,0x10 /
+// jmp sub_488910` forwarder -- can push into the same vector type).
 // the vector ctor (the LHAlloc(4) + self-pointer pair at the top of
 // sub_719540): begin / end / alloc-end null.
 static void SharedSlotVecInit(F3SharedSlotVec *vec)
@@ -3438,7 +3427,7 @@ static void SharedSlotVecInit(F3SharedSlotVec *vec)
 // _invalid_parameter_noinfo) is dead in this build (the owner always
 // matches).  [NOT byte-identical] placement-dependent (relative calls to
 // EngRefSharedSlot / the grow helpers).
-static void SharedSlotVecPush(F3SharedSlotVec *vec, F3SharedBuffer **src)
+void SharedSlotVecPush(F3SharedSlotVec *vec, F3SharedBuffer **src)
 {
     unsigned int size = (unsigned int)((char *)vec->end - (char *)vec->begin) >> 2;
     unsigned int cap = (vec->begin != 0)

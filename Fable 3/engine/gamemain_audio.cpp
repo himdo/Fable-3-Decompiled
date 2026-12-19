@@ -2279,6 +2279,75 @@ static void AudioDelegateInvoke(DWORD obj, DWORD a2, DWORD a3)
 }
 
 
+//  AudioDelegateFaderGate  (sub_14836A0, 0x14836A0 - 0x1483746, 166 B) --
+//  the fader delegate-list membership gate (thiscall + `retn 4`: the delegate
+//  node holder in ECX -- the self[0] cursor / self[0x18] anchor pair -- and
+//  the search key on the stack).  Walks the holder's cursor chain (the
+//  _STL_VERIFY anchor / back-pointer re-validation per the file's idiom)
+//  until the end word reaches the anchor (the empty sentinel): at every node
+//  it binary-searches the endWord[0x10][1] descriptor's sorted array
+//  (AudioDelegateSearchElement) for the key and returns 1 when the found
+//  element is non-null and carries its +0x0F set byte; otherwise it advances
+//  the {cursor, endWord} pair through AudioFaderOutSlotUpdate and keeps
+//  walking.  Returns 0 when the chain empties.  Its only caller is
+//  SoundEventFaderGate.  [NOT byte-identical] placement-dependent (the
+//  relative E8 calls + the two _STL_VERIFY pairs modelled as F3InvalidParam
+//  no-ops).  IDA renamed sub_1_1483690 -> AudioDelegateFaderGate.
+static char AudioDelegateFaderGate(int self, unsigned int a2)
+{
+    int anchor = *(int *)(self + 0x18);
+    int pair[2];                       // {cursor, endWord} -- the out-slot pair
+    pair[1] = *(int *)anchor;
+    pair[0] = *(int *)self;
+    for (;;)
+    {
+        if (pair[0] == 0 || pair[0] != *(int *)self)
+            F3InvalidParam();
+        if (pair[1] == anchor)
+            return 0;
+        if (pair[0] != 0)
+            pair[0] = *(int *)pair[0];
+        else
+            F3InvalidParam();
+        if (pair[1] == *(int *)(pair[0] + 0x18))
+            F3InvalidParam();
+        int *descr = *(int **)((*(int *)(pair[1] + 0x10)) + 4);
+        unsigned char found = 0;
+        int idx = AudioDelegateSearchElement((DWORD *)descr, a2, &found);
+        if (found != 0)
+        {
+            DWORD elem = *(DWORD *)(*(DWORD *)descr + 4 * idx);
+            if (elem != 0 && *(unsigned char *)(elem + 0xF) != 0)
+                return 1;
+        }
+        AudioFaderOutSlotUpdate(pair);
+    }
+}
+
+
+//  SoundEventFaderGate  (sub_18F9650, 0x18F9650 - 0x18F965D, 13 B) -- the
+//  sound-event fader gate (the sub_947200 SoundEventDispatch dispatcher's
+//  per-event check): when the process delegate is live (g_byte_1DDC828 +
+//  g_dword_1DDC820) it asks AudioDelegateFaderGate over the delegate's +0xC
+//  node holder whether the event's name hash sits in the fader delegate list,
+//  else 0.  The original's dead `mov eax,[g_dword_2075ED8]; mov ecx,[eax+
+//  0x1C]` this-load plus the three re-push thunk frames (sub_145D650 /
+//  sub_14603E0 / sub_146DFE0) are folded per the AudioFaderVectorGroupSet
+//  precedent -- the getter result and the thunk frames are both discarded.
+//  [NOT byte-identical] placement-dependent (the folded thunk chain).
+//  IDA renamed sub_1_18F9640 -> SoundEventFaderGate.
+extern int SoundEventFaderGate(int player, int nameHash)
+{
+    (void)player;
+    if (g_byte_1DDC828 == 0)
+        return 0;
+    int delegate = (int)g_dword_1DDC820;
+    if (delegate == 0)
+        return 0;
+    return (int)AudioDelegateFaderGate(*(DWORD *)(delegate + 0xC), (unsigned)nameHash);
+}
+
+
 //  AudioDelegateNodeTeardown  (0x14796A0 - 0x14797FA)  -- the node-consume
 //  destroy / teardown path (thiscall, this in ECX = the consumed node).  The
 //  full node-list teardown:

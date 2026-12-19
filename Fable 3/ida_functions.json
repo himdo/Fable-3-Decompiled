@@ -65273,7 +65273,7 @@
   },
   "0x00548ec0": {
    "size": 165,
-   "name": "sub_548EC0"
+   "name": "OwnerListValidate"
   },
   "0x00548f90": {
    "size": 42,
@@ -102377,7 +102377,7 @@
   },
   "0x00626ef0": {
    "size": 284,
-   "name": "sub_626EF0"
+   "name": "DestroyBankContainer"
   },
   "0x00627060": {
    "size": 27,
@@ -332465,7 +332465,7 @@
   },
   "0x00d95470": {
    "size": 111,
-   "name": "sub_D95470"
+   "name": "OwnerElementRelease"
   },
   "0x00d954e0": {
    "size": 88,

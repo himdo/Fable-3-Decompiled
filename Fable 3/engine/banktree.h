@@ -39,4 +39,29 @@ void *BankTreeEraseRange(void *obj, void *out, void *bound0, void *start,
 // 0x7201B0 for the container's +0xCC tree).
 void *InitBankTree(void *obj);
 
+// sub_1_655700 (0x655710 - 0x6557D0) -- the id -> tag map's find-or-insert
+// value-slot accessor (the original's std::map<int,int>::operator[] shape):
+// thiscall + `retn 4` (the 24-byte tree object in ECX, the key pointer on the
+// stack, the callee cleans).  Descends the tree to the key's lower-bound
+// position; when the key sorts before the located node's (or the tree is
+// empty), inserts a fresh zero-valued node through the hinted-insert chain
+// (MapHintedInsert 0x6550C0 / MapInsertNode 0x652B70 / MapIterPrev 0x64C7E0 /
+// MapLowerBoundInsert 0x6542E0 / MapIterEqual 0x61E780) and returns the node's
+// +0x10 value slot.  9 call sites binary-wide; the ported caller is
+// TextElementRepublish (sub_C28020) over the HUD-script container's +0x34 map.
+//
+// void *MapValueSlotFor(void *obj, void *keyp)
+void *MapValueSlotFor(void *obj, void *keyp);
+
+// sub_61EC30 (0x61EC30 - 0x61EC92) -- advance a red-black tree in-order
+// iterator to its successor (in place).  `iter` is an adjacent {tag, node}
+// pair (the caller passes the address of its two stack slots): tag (iter+0)
+// must be non-zero (F3InvalidParam otherwise), node (iter+4) must not be the
+// sentinel.  When node has a real right child the successor is the leftmost
+// node of that right subtree; otherwise it walks the parent chain (+0x04) up
+// until the first ancestor that is not a right child (or the sentinel).
+// Shared by the bank-tree erase paths and engine/gamemain_gui.cpp's
+// HudScriptFlush bank-text walk.
+void BankTreeIterNext(void *iter);
+
 #endif  // F3_BANKTREE_H

@@ -44,6 +44,13 @@ void *GetHeapManager(void);
 // sound-system object). Declared as a plain free function here.
 void *GetHeapManagerSlot1C(void *hm);
 
+// 0x673C70 - 0x673C77 - the game tick-rate getter: returns the double at
+// 0x1C94068 (the original's .data default 15.0), the value the Lua "Timing"
+// table exposes as "GetTickRate" through the 0x6EEBA0 jmp thunk.  Returns in
+// ST(0) like every x86 double; defined in gamemain_gui.cpp over the
+// g_dbl_1C94068 global.
+double GetTickRate(void);
+
 // 0x760FA0 - the version table's first CGameVersion sub-object (CV1, +0x04)
 // getter. The original is thiscall (obj in ECX); byte-identical naked this
 // call, so obj must be staged in ECX at the call site (the declaration's

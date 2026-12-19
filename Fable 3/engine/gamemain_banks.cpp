@@ -7272,13 +7272,16 @@ static DWORD g_dword_1DDC7F8[8] = { 0 };
 //
 //  F3SharedBuffer ** __thiscall SlotTreeFindOrAdd(void *obj, void *key)
 //  Original: thiscall + retn 4 (the tree object in ECX, the key word on the
-//  stack).  The insert path builds the {key, value-slot} pair on the stack --
+//  stack).  Non-static: ManagerTickB (sub_D2FB10, engine/gamemain_gui.cpp)
+//  resolves the manager +0xA4 slot tree's key slots through it (declared in
+//  gamemain_internal.h).  The insert path builds the {key, value-slot} pair
+//  on the stack --
 //  the value slot starts empty through RefSharedSlot(&slot, &null) and is
 //  released again afterwards, which is what drives the g_Addend
 //  increment/decrement dance (the two decrements balance the explicit bump plus
 //  the one RefSharedSlot performs).
 // =============================================================
-static F3SharedBuffer **SlotTreeFindOrAdd(void *obj, void *key)
+F3SharedBuffer **SlotTreeFindOrAdd(void *obj, void *key)
 {
     char *m = (char *)obj;
     struct { unsigned int key; F3SharedBuffer *slot; } entry;

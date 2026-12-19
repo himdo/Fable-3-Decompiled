@@ -70,13 +70,13 @@ stub. The two binaries are listed separately:
 
 
 
-- **Fable3.exe** — Section A (named): 1103, Section B (unnamed): 11 — total 1114
+- **Fable3.exe** — Section A (named): 1105, Section B (unnamed): 11 — total 1116
 
 - **FableLauncher.exe** — Section A (named): 1, Section B (unnamed): 96 — total 97
 
-- **Grand total**: 1211 documented functions
+- **Grand total**: 1213 documented functions
 
-- With a full address range: 1127
+- With a full address range: 1129
 
 - `start only` (no end address): 57
 
@@ -1018,6 +1018,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `KoreGetVMCore` | `sub_673C50` | `0x673C50` (start only) | `Fable 3/engine/luavm.cpp:12038` |
 
+| `GetTickRate` | `sub_1_673C60` | `0x673C70 – 0x673C77` | `Fable 3/engine/gamemain_gui.cpp:120` |
+
 | `VmCoreSlot1C` | `sub_673E80` | `0x673E80 – 0x673E87` | `Fable 3/engine/gamemain.cpp:18887`<br>`Fable 3/engine/luavm.cpp:10471` |
 
 | `VMEntityOfCore` | `sub_673F70` | `0x673F70 – 0x673F77` | `Fable 3/engine/gamemain.cpp:17686` |
@@ -1262,7 +1264,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `InitBankContainer` | not stated — likely `sub_7201B0` | `0x7201B0 – 0x720248` | `Fable 3/engine/gamemain.cpp:8030` |
 
-| `SyncImplWithBankContainer` | not stated — likely `sub_7217B0` | `0x7217B0 – 0x721833` | `Fable 3/engine/gamemain.cpp:8661` |
+| `SyncImplWithBankContainer` | `SyncImplWithBankContainer` | `0x7217B0 – 0x721833` | `Fable 3/engine/gamemain_gui.cpp:30210` |
 
 | `SyncReloadedEntryObject` | `SyncReloadedEntryObject` | `0x721840 – 0x7218E1` | `Fable 3/engine/gamemain_gui.cpp:599` |
 
@@ -1381,6 +1383,10 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `CLuaManagerImplRegisterDebugEntityNames` | `sub_825E60` | `0x825E60 – 0x825F41` | `Fable 3/engine/luavm.cpp:9884` |
 
 | `CLuaManagerImplRegisterDebugFreeCamera` | `sub_85B360` | `0x85B360 – 0x85B6C2` | `Fable 3/engine/luavm.cpp:9892` |
+
+| `FindModeEntry` | `sub_1_860360` | `0x860370 – 0x86043C` | `Fable 3/engine/gamemain_gui.cpp:4329` |
+
+| `HasMode` | `sub_1_860690` | `0x8606A0 – 0x8606DD` | `Fable 3/engine/gamemain_gui.cpp:4370` |
 
 | `TopologyObjectSlotD0` | `sub_9BE4A0` | `0x9BE4A0 – 0x9BE4AA` | `Fable 3/engine/luavm.cpp:10486` |
 
@@ -2385,6 +2391,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `KoreMaterialUpdateFloat` | `sub_19E23D0` | `0x19E23D0` (start only) | `Fable 3/engine/luavm.cpp:12009` |
 
 | `KoreFinishMistInstance` | `sub_19E2610` | `0x19E2610 - 0x19E2672` | `Fable 3/engine/luavm.cpp:12594`<br>`sub_19D19C0` (0x19D19C0 - 0x19D1AB8) and `sub_19D1AC0` (0x19D1AC0 - 0x19D1BAD) -> `Fable 3/engine/luavm.cpp:12571` / `Fable 3/engine/luavm.cpp:12581` (both [remaining stubs]) |
+
+| `KoreKeyRecord` | `sub_19FAF90` | `0x19FAF90` - `0x19FAF94` | `Fable 3/engine/luavm.cpp:10133` |
 
 | `GetSharedSlotWide` | not stated — likely `sub_19FF560` | `0x19FF560 – 0x19FF56F` | `Fable 3/common/common.cpp:692`<br>`Fable 3/common/common.h:225` |
 

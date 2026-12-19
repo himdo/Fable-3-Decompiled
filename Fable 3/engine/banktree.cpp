@@ -177,8 +177,11 @@ static void BankTreeRotateRight(void *obj, void *x)
 //  successor is the leftmost node of that right subtree; otherwise it walks
 //  the parent chain (+0x04) up until the first ancestor that is not a right
 //  child (or the sentinel).
+//
+//  Exported (was static) so engine/gamemain_gui.cpp's HudScriptFlush (sub_C28C00)
+//  can drive the same +0x15-sentinel bank-tree walk its bank text tree uses.
 // ============================================================
-static void BankTreeIterNext(void *iter)
+void BankTreeIterNext(void *iter)
 {
     if (*(void **)iter == 0)
         F3InvalidParam();
@@ -589,3 +592,468 @@ void *InitBankTree(void *obj)
     }
     return obj;
 }
+
+// ============================================================
+//  The 0x652-0x655 map cluster -- another compilation of the MSVC _Rb_tree
+//  insert template over the same 24-byte node / 24-byte tree-object layout
+//  as the bank tree above (the ordering here sends keys >= the node's key
+//  down the LEFT child).  The ported caller is TextElementRepublish
+//  (sub_C28020) over the HUD-script container's +0x34 id -> tag map; the
+//  cluster's rotations are the very BankTreeRotateLeft / BankTreeRotateRight
+//  above (sub_1_652B60 calls 0x620910 / 0x61E990 directly).
+// ============================================================
+
+//  The original's "map/set<T> too long" refusal routes through
+//  F3AStringAssign / AStringAssignRange / dword_4_1DDCF88 / std::_Throw; the
+//  count never approaches 0x1FFFFFFE in this build, so a plain throw stands
+//  in (the BankTreeThrowOutOfRange precedent).
+static __declspec(noreturn) void MapTreeTooLong(void)
+{
+    throw std::length_error("map/set<T> too long");
+}
+
+// ============================================================
+//  MapInsertNode  (sub_1_652B60, 0x652B70 - 0x652DB9, 585 B) -- the node
+//  build + link + red-black insert fix-up
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  LHAlloc / BankTreeRotateLeft / BankTreeRotateRight / the throw chain and
+//  the __security_cookie prologue).
+//
+//  void *MapInsertNode(void *obj, void *out, int side, void *parent,
+//                      void *pair)   -- thiscall + retn 0x10
+//
+//  Refuses at count >= 0x1FFFFFFE, LHAlloc's the 24-byte RED node (the
+//  sentinel as both children, the {key, value} pair copied out of `pair`),
+//  bumps the count, and links the node: as the whole tree when `parent` is
+//  the sentinel, otherwise as the parent's left child (side != 0, refreshing
+//  the leftmost) or right child (side == 0, refreshing the rightmost).  Then
+//  the MSVC insert fix-up: while the parent is red, the inner-nephew rotation
+//  pair (the original's "i = parent" trick before each rotate) or the
+//  all-red-uncle recolor + climb, and finally the forced root black.  Writes
+//  {head, node} to the out pair (returned).
+// ============================================================
+static void *MapInsertNode(void *obj, void *out, int side, char *parent, void *pair)
+{
+    char *m = (char *)obj;
+    char *sentinel = *(char **)(m + 0x18);
+    char *node;
+
+    if (*(DWORD *)(m + 0x1C) >= 0x1FFFFFFEu)
+        MapTreeTooLong();                             // does not return
+
+    node = (char *)LHAlloc(24);
+    if (node != 0)
+    {
+        *(char **)node = sentinel;                     // left
+        *(char **)(node + 4) = (char *)parent;         // parent
+        *(char **)(node + 8) = sentinel;               // right
+        *(int *)(node + 0x0C) = *(int *)pair;          // key
+        *(int *)(node + 0x10) = ((int *)pair)[1];      // value
+        *(BYTE *)(node + 0x14) = 0;                    // red
+        *(BYTE *)(node + 0x15) = 0;                    // not a sentinel
+    }
+    *(DWORD *)(m + 0x1C) += 1;                         // the count bump
+
+    if (parent == (void *)sentinel)
+    {
+        *(char **)(sentinel + 4) = node;               // the new root
+        *(char **)sentinel = node;                     // the new leftmost
+        *(char **)(sentinel + 8) = node;               // the new rightmost
+    }
+    else if (side != 0)
+    {
+        *(char **)parent = node;                       // parent->left = node
+        if (parent == *(void **)sentinel)              // parent was the leftmost
+            *(char **)sentinel = node;
+    }
+    else
+    {
+        *(char **)(parent + 8) = node;                 // parent->right = node
+        if (parent == *(char **)(sentinel + 8))        // parent was the rightmost
+            *(char **)(sentinel + 8) = node;
+    }
+
+    // The MSVC insert fix-up: climb while the parent is red.  `i` tracks the
+    // (possibly re-rotated) child; the original keeps the parent pointer in
+    // a register and re-reads it through i+4 after each rotation.
+    {
+        char *i = node;
+        for (;;)
+        {
+            char *P = *(char **)(i + 4);               // the parent
+            char *G, *U;
+            if (*(BYTE *)(P + 0x14) != 0)              // black (or the sentinel)
+                break;
+            G = *(char **)(P + 4);                     // the grandparent
+            if (P == *(char **)G)                      // P == G->left
+            {
+                U = *(char **)(G + 8);                 // the uncle
+                if (*(BYTE *)(U + 0x14) != 0)          // the uncle is black
+                {
+                    if (i == *(char **)(P + 8))        // the right-left case
+                    {
+                        i = P;
+                        BankTreeRotateLeft(m, P);
+                    }
+                    *(BYTE *)(*(char **)(i + 4) + 0x14) = 1;
+                    *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x14) = 0;
+                    BankTreeRotateRight(m, *(char **)(*(char **)(i + 4) + 4));
+                    continue;
+                }
+            }
+            else                                       // P == G->right
+            {
+                U = *(char **)G;                       // G->left = the uncle
+                if (*(BYTE *)(U + 0x14) != 0)          // the uncle is black
+                {
+                    if (i == *(char **)P)              // the left-right case
+                    {
+                        i = P;
+                        BankTreeRotateRight(m, P);
+                    }
+                    *(BYTE *)(*(char **)(i + 4) + 0x14) = 1;
+                    *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x14) = 0;
+                    BankTreeRotateLeft(m, *(char **)(*(char **)(i + 4) + 4));
+                    continue;
+                }
+            }
+            // The all-red-uncle case: recolor and climb to the grandparent.
+            *(BYTE *)(P + 0x14) = 1;
+            *(BYTE *)(U + 0x14) = 1;
+            *(BYTE *)(G + 0x14) = 0;
+            i = G;
+        }
+        *(BYTE *)(*(char **)(sentinel + 4) + 0x14) = 1;    // the root goes black
+    }
+
+    *(char **)((char *)out + 4) = node;                // out[1] = the node
+    *(char **)out = *(char **)m;                       // out[0] = the head
+    return out;
+}
+
+// ============================================================
+//  MapIterPrev  (sub_1_64C7D0, 0x64C7E0 - 0x64C869, 137 B) -- step a
+//  {tag, node} iterator back to its in-order predecessor (in place)
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot jmps).
+//
+//  void MapIterPrev(void *iter)   -- thiscall, plain retn
+//
+//  The tag (iter+0) must be non-zero.  A sentinel node steps to the tree's
+//  rightmost; a node with a real left child steps to the rightmost node of
+//  its left subtree; otherwise the walk climbs the parent chain (+0x04) to
+//  the first ancestor the node is not the left child of (the sentinel when
+//  the node was the leftmost).
+// ============================================================
+static void MapIterPrev(void *iter)
+{
+    char *it = (char *)iter;
+    char *node;
+
+    if (*(char **)it == 0)
+        F3InvalidParam();
+    node = *(char **)(it + 4);
+    if (*(BYTE *)(node + 0x15) != 0)                   // the sentinel
+    {
+        node = *(char **)(node + 8);                   // the rightmost
+        *(char **)(it + 4) = node;
+        if (*(BYTE *)(node + 0x15) == 0)
+            return;                                    // a real node
+        F3InvalidParam();                              // the empty tree
+        return;
+    }
+    {
+        char *left = *(char **)node;
+        if (*(BYTE *)(left + 0x15) != 0)               // no left child: climb
+        {
+            char *cur = node;
+            char *anc = *(char **)(node + 4);
+            while (*(BYTE *)(anc + 0x15) == 0)
+            {
+                if (cur != *(char **)anc)              // cur is not anc->left
+                    break;
+                cur = anc;
+                anc = *(char **)(anc + 4);
+            }
+            if (*(BYTE *)(cur + 0x15) != 0)
+            {
+                F3InvalidParam();
+                return;                                // no store on this path
+            }
+            *(char **)(it + 4) = anc;
+        }
+        else                                           // the left subtree's rightmost
+        {
+            char *j = *(char **)(left + 8);
+            while (*(BYTE *)(j + 0x15) == 0)
+            {
+                left = j;
+                j = *(char **)(j + 8);
+            }
+            *(char **)(it + 4) = left;
+        }
+    }
+}
+
+// ============================================================
+//  MapIterEqual  (sub_1_61E770, 0x61E780 - 0x61E7A9, 41 B) -- compare two
+//  {tag, node} iterators for node equality
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot call).
+//
+//  int MapIterEqual(void *iter, void *other)   -- thiscall, plain retn
+//
+//  The tag (iter+0) must be non-zero and equal to other's tag; returns
+//  node == other's node.  (The != twin at 0x61E750 is not ported.)
+// ============================================================
+static int MapIterEqual(void *iter, void *other)
+{
+    if (*(char **)iter == 0 || *(char **)iter != *(char **)other)
+        F3InvalidParam();
+    return *((char **)iter + 1) == *((char **)other + 1);
+}
+
+// ============================================================
+//  MapLowerBoundInsert  (sub_1_6542E0, 0x6542F0 - 0x6543E0, 240 B) -- the
+//  lower-bound find-or-insert at the descent's landing node
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  MapInsertNode / MapIterPrev and the __security_cookie prologue).
+//
+//  void *MapLowerBoundInsert(void *obj, void *out9, void *pair)
+//      -- thiscall + retn 8; out9 = {head +0, node +4, inserted +8}
+//
+//  Descends from the root (left while key < the node's key), tracking the
+//  last real node and the last direction.  When the key sorts left of the
+//  landing node's: at the leftmost the node links in as its left child;
+//  otherwise MapIterPrev steps back and, when the predecessor's key already
+//  covers the key, the position is the predecessor with inserted = 0; else
+//  the node inserts as the landing node's left child (inserted = 1).  When
+//  the key sorts right of the landing node's, the landing node is the
+//  position with inserted = 0.  The empty tree lands on the sentinel ==
+//  the leftmost and inserts through MapInsertNode.
+// ============================================================
+static void *MapLowerBoundInsert(void *obj, void *out9, void *pair)
+{
+    char *m = (char *)obj;
+    char *sentinel = *(char **)(m + 0x18);
+    char *node = *(char **)(sentinel + 4);             // the root
+    char *last = node;
+    int wentLeft = 1;
+    int key = *(int *)pair;
+
+    if (*(BYTE *)(node + 0x15) == 0)                   // a non-empty tree
+    {
+        do
+        {
+            last = node;
+            wentLeft = (key < *(int *)(node + 0x0C));
+            node = wentLeft ? *(char **)node : *(char **)(node + 8);
+        } while (*(BYTE *)(node + 0x15) == 0);
+    }
+    {
+        char *head = *(char **)m;
+
+        if (!wentLeft)                                 // the key sorts right
+        {
+            *(char **)out9 = head;
+            *(char **)((char *)out9 + 4) = last;
+            *(BYTE *)((char *)out9 + 8) = 0;
+            return out9;
+        }
+        if (head == 0)
+            F3InvalidParam();
+        if (last != *(char **)sentinel)                // not the leftmost
+        {
+            void *it[2];
+            it[0] = head;
+            it[1] = last;
+            MapIterPrev(it);                           // it[1] = the predecessor
+            if (*(int *)((char *)it[1] + 0x0C) >= key) // it already covers the key
+            {
+                *(char **)out9 = head;
+                *(char **)((char *)out9 + 4) = (char *)it[1];
+                *(BYTE *)((char *)out9 + 8) = 0;
+                return out9;
+            }
+        }
+        {
+            void *scratch[2];
+            void *r = MapInsertNode(m, scratch, 1, last, pair);
+            *(char **)out9 = *(char **)r;
+            *(char **)((char *)out9 + 4) = *(char **)((char *)r + 4);
+            *(BYTE *)((char *)out9 + 8) = 1;
+            return out9;
+        }
+    }
+}
+
+// ============================================================
+//  MapHintedInsert  (sub_1_6550B0, 0x6550C0 - 0x65526D, 429 B) -- the
+//  hinted-insert dispatcher around MapInsertNode / MapLowerBoundInsert
+//  [NOT byte-identical] placement-dependent (the relative E8 calls and the
+//  __security_cookie prologue).
+//
+//  void *MapHintedInsert(void *obj, void *out, void *hint, void *anchor,
+//                        void *pair)   -- thiscall + retn 0x10
+//
+//  The empty tree links the node at the sentinel.  Otherwise the hint must
+//  be the tree's head (re-checked on the anchor != leftmost path) and the
+//  anchor decides the link site: at the leftmost the key either sorts right
+//  (the MapLowerBoundInsert path) or links as the leftmost's left child;
+//  at the sentinel the rightmost either covers the key (the
+//  MapLowerBoundInsert path) or takes the node as its right child; on an
+//  interior anchor, a key before the anchor's steps the iterator back
+//  through MapIterPrev (the node links as the anchor's left child, or as
+//  the predecessor's right child when the predecessor has no right subtree),
+//  an equal key hands over to MapLowerBoundInsert, and a key after the
+//  anchor's advances the iterator (the node links as the anchor's right
+//  child, or as the successor's left child when the anchor has a right
+//  subtree).  Writes {head, node} to the out pair (returned).
+// ============================================================
+static void *MapHintedInsert(void *obj, void *out, void *hint, char *anchor,
+                             void *pair)
+{
+    char *m = (char *)obj;
+    char *sentinel = *(char **)(m + 0x18);
+    int key = *(int *)pair;
+
+    if (*(DWORD *)(m + 0x1C) == 0)                     // the empty tree
+    {
+        MapInsertNode(m, out, 1, sentinel, pair);
+        return out;
+    }
+    if (hint == 0 || hint != *(void **)m)
+        F3InvalidParam();                              // the hint must be the head
+    if (anchor == *(char **)sentinel)                  // the leftmost
+    {
+        if (key >= *(int *)(anchor + 0x0C))
+            goto lower_bound;
+        MapInsertNode(m, out, 1, anchor, pair);
+        return out;
+    }
+    // The original re-checks the hint on the anchor != leftmost path.
+    if (hint == 0 || hint != *(void **)m)
+        F3InvalidParam();
+    if (anchor == sentinel)                            // past the end
+    {
+        char *rightmost = *(char **)(sentinel + 8);
+        if (*(int *)(rightmost + 0x0C) >= key)
+            goto lower_bound;
+        MapInsertNode(m, out, 0, rightmost, pair);
+        return out;
+    }
+    if (*(int *)(anchor + 0x0C) > key)
+    {
+        // The key sorts before the anchor: the predecessor decides.
+        void *it[2];
+        char *prev;
+        it[0] = hint;
+        it[1] = anchor;
+        MapIterPrev(it);
+        prev = (char *)it[1];
+        if (*(int *)(prev + 0x0C) >= key)
+        {
+            MapInsertNode(m, out, 1, anchor, pair);
+            return out;
+        }
+        if (*(BYTE *)(*(char **)(prev + 8) + 0x15) == 0)   // a real right child
+        {
+            MapInsertNode(m, out, 1, anchor, pair);
+            return out;
+        }
+        MapInsertNode(m, out, 0, prev, pair);
+        return out;
+    }
+    if (*(int *)(anchor + 0x0C) >= key)                // an equal key
+        goto lower_bound;
+    {
+        // The key sorts after the anchor: the successor decides.
+        void *it[2];
+        char *succ;
+        it[0] = hint;
+        it[1] = anchor;
+        BankTreeIterNext(it);
+        succ = (char *)it[1];
+        if (succ != sentinel && key >= *(int *)(succ + 0x0C))
+            goto lower_bound;
+        if (*(BYTE *)(*(char **)(anchor + 8) + 0x15) != 0)  // the sentinel right child
+        {
+            MapInsertNode(m, out, 0, anchor, pair);
+            return out;
+        }
+        MapInsertNode(m, out, 1, succ, pair);
+        return out;
+    }
+
+lower_bound:
+    {
+        void *out9[3];
+        MapLowerBoundInsert(m, out9, pair);
+        *(char **)out = *(char **)out9;
+        *(char **)((char *)out + 4) = *(char **)((char *)out9 + 4);
+        return out;
+    }
+}
+
+// ============================================================
+//  MapValueSlotFor  (sub_1_655700, 0x655710 - 0x6557D0, 192 B) -- the
+//  target: the map's find-or-insert value-slot accessor
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  MapHintedInsert and the __security_cookie prologue).
+//
+//  void *MapValueSlotFor(void *obj, void *keyp)   -- thiscall + retn 4
+//
+//  Descends from the root: keys >= the node's key go down the LEFT child
+//  (tracking that node as the `last` anchor), the rest down the right, until
+//  the sentinel.  When `last` is still the sentinel or the key sorts before
+//  `last`'s, MapHintedInsert(m, out, head, last, {key, 0}) builds the node;
+//  otherwise `last` is the exact-key node.  The head block must be non-null
+//  and the result must not be the sentinel (its +0x18 word, read through the
+//  head block's owner word); returns the node's +0x10 value slot.
+// ============================================================
+void *MapValueSlotFor(void *obj, void *keyp)
+{
+    char *m = (char *)obj;
+    char *sentinel = *(char **)(m + 0x18);
+    char *node = *(char **)(sentinel + 4);             // the root
+    char *last = sentinel;
+    int key = *(int *)keyp;
+
+    while (*(BYTE *)(node + 0x15) == 0)
+    {
+        if (*(int *)(node + 0x0C) >= key)
+        {
+            last = node;
+            node = *(char **)node;                     // the left child
+        }
+        else
+            node = *(char **)(node + 8);               // the right child
+    }
+    {
+        char *head = *(char **)m;
+        char *r0, *r1;
+        if (head == 0)
+            F3InvalidParam();
+        if (last == sentinel || key < *(int *)(last + 0x0C))
+        {
+            int pair[2];
+            void *out[2];
+            pair[0] = key;
+            pair[1] = 0;
+            MapHintedInsert(m, out, head, last, pair);
+            r0 = (char *)out[0];
+            r1 = (char *)out[1];
+        }
+        else                                           // the exact-key node
+        {
+            r0 = head;
+            r1 = last;
+        }
+        if (r0 == 0)
+            F3InvalidParam();
+        if (r1 == *(char **)(*(char **)r0 + 0x18))     // the sentinel
+            F3InvalidParam();
+        return r1 + 0x10;                              // the value slot
+    }
+}
+

@@ -1486,6 +1486,62 @@ static int *KoreAllocVmMem(int vmcore, unsigned int size)
     return 0;
 }
 
+// ---- sub_5DA4F0: KoreVmAlloc -- the raw VM-heap block allocation, the
+// header-less sibling of KoreAllocVmMem (sub_5DA410) above: same free-block
+// counter decrement (+0xA4), same registry re-seed when the free list runs
+// under the +0x38 threshold, same bounded 4-attempt bump allocation (advance
+// the +0x04 bump pointer, call the +0x0C block-alloc fn with the +0x10
+// context) driving KoreVmAllocExpand before each re-seed -- but WITHOUT the
+// 4-byte header KoreAllocVmMem stamps in front of the block, so the returned
+// pointer is the block itself.  The +0x08 high-water mark is refreshed to the
+// bump pointer's new value.  Returns the block, or 0 for a 0-size request.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// KoreGrowRegistry / KoreVmAllocExpand and the +0x0C vcall). ----
+static int KoreVmAlloc(int vmcore, unsigned int size)
+{
+    int *heap = (int *)vmcore;
+    int v2 = heap[0];
+    if (size == 0)
+        return 0;
+
+    --*(int *)(v2 + 164);
+    if (*(int *)(*(int *)(v2 + 56) + 4) > *(int *)(v2 + 160)
+        && *(int *)(v2 + 164) <= 0
+        && *(int *)(v2 + 144) == 0)
+    {
+        int v4 = *(int *)(v2 + 140);
+        *(int *)(v2 + 164) = 317;
+        int v5 = (v4 == -1) ? 0 : 317 * v4;
+        KoreGrowRegistry((int)(v2 + 44), (size_t)heap, v5);
+    }
+
+    int v6 = 3;
+    int result = 0;
+    while (1)
+    {
+        int v7 = *(int *)(v2 + 4);
+        *(int *)(v2 + 4) = v7 + (int)size;
+        --v6;
+        result = (*(int (**)(int, int, int, unsigned int))(v2 + 12))(
+                     *(int *)(v2 + 16), 0, 0, size);
+        if (result != 0)
+            break;
+        *(int *)(v2 + 4) = v7;                  // roll back the bump
+        if (v6 == 0)
+        {
+            KoreVmAllocExpand(vmcore, (int)size);
+            v6 = 3;
+        }
+        KoreGrowRegistry((int)(v2 + 44), (size_t)heap, -1);
+    }
+
+    int v8 = *(int *)(v2 + 4);
+    if (*(int *)(v2 + 8) > v8)
+        v8 = *(int *)(v2 + 8);
+    *(int *)(v2 + 8) = v8;
+    return result;
+}
+
 // ---- sub_5EEC00: rehash the interned-string hash table (double the
 // capacity, reinsert every existing entry).  `table` is the intern
 // object (+0 array base, +4 count, +8 mask); `vmcore` is the VM core. ----
@@ -10121,20 +10177,320 @@ int KoreValueStackSetDepth(int vmcore, int depth)
 // IDA's 0x407440 is this 2-arg depth setter (the structural-equality helper
 // lives elsewhere in the VM).
 
+// <KoreKeyRecord>  (sub_19FAF90, 0x19FAF90 - 0x19FAF94) -- the key object's
+// record getter.  __thiscall (the key object in ECX); returns the pointer
+// stored at the object's +0x04 -- the Kore value record a slot element
+// publishes through.  1 caller: SlotElementPublish (sub_D6FE10,
+// engine/gamemain_gui.cpp), which null-checks it before publishing.
+// Byte-identical: __declspec(naked) inline asm of the original's exact 4
+// bytes (mov eax,[ecx+4]; retn) -- no calls, no jumps, no data refs, so the
+// bytes match at any placement.  The direct call site dispatches it through a
+// __thiscall function-pointer cast (KoreKeyRecordFn, engine/luavm.h).
+__declspec(naked) DWORD *KoreKeyRecord(int obj)
+{
+    (void)obj;
+    __asm
+    {
+        mov     eax, [ecx+4]
+        ret
+    }
+}
+
+// ================== the name / chunk record chain ==================
+//
+//  The VM's "record a name string" family: KoreNameDotCollapse (sub_5D7820)
+//  folds the dot runs / path separators of a name, KoreRecordNameString
+//  (sub_604C60) packages the name plus a 2-word payload into the {data, len}
+//  span the VM consumes, KoreTimedClosureRun (sub_603950) times the run and
+//  KoreClosureFrameRun (sub_603480) installs the frame's closure object.  The
+//  chain has 8 callers: Sub604CF0 below, sub_604D80, sub_604E10 (x2),
+//  sub_605A00, sub_605C10 and -- from engine/gamemain_gui.cpp --
+//  SlotElementRecordString (sub_604D50).
+
+// sub_5D7820 (0x5D7820 - 0x5D787C) -- KoreNameDotCollapse: normalise a name /
+// path string in place-safe copy form: runs of two or more '.' collapse to a
+// single '.', and a lone '.' immediately followed by a '/' or a '\\' is
+// dropped together with that separator (so "a\\.\\b" -> "a\\b" and a leading
+// "." vanishes).  The source is walked at most 0x103 characters (the 259th
+// stops the copy, leaving the tail un-copied), and the destination is
+// NUL-terminated -- the caller's buffer only has to hold 0x104 bytes.
+// usercall in the original (the destination in EAX, the source in ECX); a
+// plain free function here.
+// [NOT byte-identical] placement-dependent (the relative E8 call to memset).
+static void KoreNameDotCollapse(char *dst, const char *src)
+{
+    char *out = dst;
+    int seen = 0;                    // the pending dot run
+    int used = 0;                    // the source characters consumed
+
+    for (;;)
+    {
+        char c = *src;
+        if (c == 0)
+            break;
+        if (++used == 0x103)         // the original's 259-character budget
+            break;
+
+        if (c == '.')
+        {
+            ++seen;                  // accumulate; the run is flushed later
+        }
+        else if (seen == 1 && (c == '/' || c == '\\'))
+        {
+            seen = 0;                // "." + separator: both are dropped
+        }
+        else
+        {
+            if (seen != 0)
+            {
+                memset(out, '.', (int)seen);   // flush the dot run
+                out += seen;
+                seen = 0;
+            }
+            *out++ = c;
+        }
+        ++src;
+    }
+    *out = 0;
+}
+
+// sub_5D78F0 (0x5D78F0 - 0x5D790E) -- KoreConsumeStringSpan: the span reader
+// KoreRecordNameString installs as the frame's callback.  a2 is the
+// { data, len } pair the frame carries and a3 the out length slot: a zero
+// length yields 0 (nothing consumed), otherwise the length is written to the
+// out slot, cleared in the pair and the data pointer is returned.
+// [NOT byte-identical] placement-dependent (call-free, but the callers place
+// it through an imm32 function pointer).
+static int KoreConsumeStringSpan(int pair, int outLen)
+{
+    int *span = (int *)pair;
+    int len = span[1];
+    if (len == 0)
+        return 0;
+    *(int *)outLen = len;
+    span[1] = 0;
+    return span[0];
+}
+
+// 0x6031C0: the single word KoreClosureFrameRun hands to
+// KorePushClosureValue as the frame closure's environment (a pointer to
+// 0x826CB8, unimplemented in this build -- the VM never runs Lua here).
+static int g_dword_6031C0 = 0x826CB8;   // 0x6031C0
+
+// sub_60C490 (0x60C490 - 0x60C58F) -- KoreClosureDetachCells: the closure's
+// cell-detach pass.  thiscall in the original (the closure object in ECX).
+// The object is the 0x250-byte block KoreClosureFrameRun carves: +0x00 the VM
+// core, +0x04 the closure it replaced, +0x08 / +0x90 the value-cell range
+// bounds and +0x80 past the +0x90 bound the 132-byte cell-block chain head.
+// Phase 1 walks the +0x08..+0x90 cell range DOWNWARDS, and for every cell
+// clears the 0x40000000 "still referenced" bit of the cell's pointee word and,
+// when the host's +0x3C mode word is 2..4 and that word's sign bit is clear,
+// sets bit 0 of the word in front of the pointee.  Phase 2 frees the
+// 132-byte block the +0x90 bound points at and then walks the chain, running
+// the same per-cell pass over each block's 128-byte cell area and freeing each
+// block that still has a successor (the host's +0x04 live-byte counter is
+// debited by 0x84 per free through the host's +0x0C free hook with the +0x10
+// context).
+// [NOT byte-identical] placement-dependent (the vcalls + the two copies of the
+// per-cell pass).
+static void KoreClosureDetachCell(int closure, int cellPtr)
+{
+    int *p = (int *)*((int *)cellPtr);         // *cell -- the value cell's word
+    *p &= ~0x40000000;                         // clear the referenced bit
+
+    int mode = *(int *)(*(*(int **)closure) + 0x3C);  // the host's +0x3C mode
+    if (mode > 1 && mode <= 4 && (*p & 0x80000000) == 0)
+        p[-1] |= 1;
+}
+
+static void KoreClosureDetachCells(int closure)
+{
+    int *obj = (int *)closure;
+
+    // phase 1 -- the descending cell-range pass (+0x08 down to +0x90)
+    int *sentinel = (int *)obj[0x90 / 4];
+    int *cell = (int *)(obj[8 / 4] - 4);
+    while ((unsigned int)cell >= (unsigned int)sentinel)
+    {
+        KoreClosureDetachCell(closure, (int)cell);
+        cell -= 1;
+    }
+
+    // phase 2 -- the 132-byte cell-block chain
+    int *host = *(int **)obj;                   // *closure+0 -- the module host
+    int block = *(int *)((char *)sentinel + 0x80);
+    if (block != 0)
+    {
+        host[1] -= 0x84;
+        // the block freed first is the +0x90 bound itself (the chain head it
+        // points at is freed by the walk below)
+        ((void (*)(int, int, int, int))*(int *)(host + 0x0C))(
+            *(int *)(host + 0x10), (int)sentinel, 0x84, 0);
+    }
+    while (block != 0)
+    {
+        int *end = (int *)(block + 0x80);
+        int *p;
+        for (p = (int *)block; p < end; p += 1)
+            KoreClosureDetachCell(closure, (int)p);
+
+        int *next = *(int **)end;              // *(block + 0x80)
+        if (next != 0)
+        {
+            host[1] -= 0x84;
+            ((void (*)(int, int, int, int))*(int *)(host + 0x0C))(
+                *(int *)(host + 0x10), block, 0x84, 0);
+        }
+        block = (int)next;
+    }
+}
+
+// sub_603480 (0x603480 - 0x60355F) -- KoreClosureFrameRun: install a frame
+// closure, run the hash-table insert against it, then put the previous closure
+// back.  It (1) pushes the sub_5FA400 closure value for the frame body
+// (g_dword_6031C0) and stores the 4-word frame record {member, callback, span,
+// string} as the new value-stack cell pair (top += 8);
+// (2) carves the 0x250-byte closure object through KoreVmAlloc, linking it to
+// the VM core, saving the closure it replaces at +0x04 and self-linking its
+// +0x08 / +0x90 cell-range bounds to +0x0C, then installs it at host+0xC8;
+// (3) runs KoreHashTableInsert(vmcore, 1, 1, 0) and KoreClosureDetachCells over
+// the new closure; and (4) frees the temporary closure (0x94 debited from the
+// host's +0x04 live-byte counter through the host's +0x0C free hook) and
+// restores the saved closure at host+0xC8.  Returns the insert result.
+// [NOT byte-identical] placement-dependent (the relative E8 calls, the +0x0C
+// vcall and the __security-free stack frame the original lays out by hand).
+static int KoreClosureFrameRun(int vmcore, int member, int callback, int span,
+                               const char *str)
+{
+    int frame[4];
+    frame[0] = member;
+    frame[1] = callback;
+    frame[2] = span;
+    frame[3] = (int)str;
+
+    KorePushClosureValue(vmcore, (int)&g_dword_6031C0, 0, 1);   // sub_5FA400 (stub)
+    int *top = (int *)((int *)vmcore)[7];       // the value-stack top (+0x1C)
+    *top = (int)frame;
+    top[1] = 2;
+    ((int *)vmcore)[7] = (int)(top + 2);
+
+    int *host = *(int **)vmcore;
+    int *obj = (int *)KoreVmAlloc(vmcore, 0x94);
+    if (obj != 0)
+    {
+        obj[1] = host[0xC8 / 4];                // the closure being replaced
+        obj[0] = vmcore;
+        obj[0x8C / 4] = 0;
+        obj[0x90 / 4] = (int)(obj + 3);         // the self-linked cell bounds
+        obj[8 / 4] = (int)(obj + 3);
+        host[0xC8 / 4] = (int)obj;
+    }
+
+    int result = KoreHashTableInsert(vmcore, 1, 1, 0);
+
+    host = *(int **)vmcore;
+    int installed = host[0xC8 / 4];             // the closure just installed
+    int outer = ((int *)installed)[1];          // the closure it replaced
+    host[1] -= 0x94;
+    ((void (*)(int, int, int, int))*(int *)(host + 0x0C))(
+        *(int *)(host + 0x10), installed, 0x94, 0);
+    host[0xC8 / 4] = outer;                     // put the previous one back
+    return result;
+}
+
+// sub_5D7A40 (0x5D7A40 - 0x5D7A81) -- KoreReleaseFrameChain: the frame-release
+// pass the timed run takes when the frame run reported no result.  It releases
+// the frame descriptor (sub_5D5EE0: the +4 data / +8 count / +0x10 length /
+// +0x14 child-count / +0x18 child-array opcode-fixup pass, unimplemented here)
+// and then recurses over the descriptor's child array.
+// Remaining stub: sub_5D5EE0 (the 582-byte bytecode-fixup pass over the +0x1C835E8
+// / +0x1C83600 opcode tables) is unimplemented, so nothing is released.
+static void KoreReleaseFrameChain(int vmcore, int frame)
+{
+    (void)vmcore;
+    (void)frame;
+}
+
+// sub_603950 (0x603950 - 0x6039B7) -- KoreTimedClosureRun: the timing wrapper
+// around KoreClosureFrameRun.  It snapshots __rdtsc, substitutes the "?"
+// literal for a null name, runs the frame, releases the frame chain when the
+// run reported no result (the last value-stack cell's word 0 is the descriptor)
+// and accumulates the elapsed TSC delta into the host's +0x1E8 / +0x1EC
+// 64-bit cycle counters with a carry between the two words.  Returns the frame
+// run's result.
+// [NOT byte-identical] placement-dependent (the relative E8 calls and the
+// imm32 "?" address, 0x1AE2E68 in the original).
+static int KoreTimedClosureRun(int vmcore, int member, int callback, int span,
+                               const char *str)
+{
+    unsigned __int64 t0 = __rdtsc();
+    if (str == 0)
+        str = "?";
+
+    int result = KoreClosureFrameRun(vmcore, member, callback, span, str);
+
+    if (result == 0)
+    {
+        int *top = (int *)((int *)vmcore)[7];
+        int cell = *(int *)(top - 2);           // *(the last value-stack cell)
+        KoreReleaseFrameChain(vmcore, cell);
+    }
+
+    // the original accumulates the raw 64-bit delta with add / adc into the
+    // host's +0x1E8 / +0x1EC word pair (the low word carries into the high)
+    unsigned __int64 delta = __rdtsc() - t0;
+    unsigned int lo = (unsigned int)delta;
+    unsigned int hi = (unsigned int)(delta >> 32);
+    int *host = *(int **)vmcore;
+    unsigned int old = (unsigned int)host[0x1E8 / 4];
+    unsigned int sum = old + lo;
+    host[0x1E8 / 4] = (int)sum;
+    host[0x1EC / 4] = (int)((unsigned int)host[0x1EC / 4] + hi
+                            + ((sum < old) ? 1u : 0u));
+    return result;
+}
+
+// int KoreRecordNameString(int vmcore, int member, int w0, int w1,
+//                          const char *str)   (sub_604C60, 0x604C60 - 0x604CF0)
+// -- the name / chunk record entry point.  It packages the two caller words
+// into the { data, len } span the VM consumes, collapses the dot runs of `str`
+// into a 260-byte scratch buffer when it is shorter than 0x103 characters (the
+// long form is passed through unchanged), and dispatches
+// KoreTimedClosureRun with the KoreConsumeStringSpan reader over that span.
+// `member` is the host member the frame carries (the callers pass
+// *vmcore + 0x288); `w0` / `w1` are the slot's object word and its length (or
+// two plain ints for the script-error path).
+// Declared in engine/luavm.h so engine/gamemain_gui.cpp's
+// SlotElementRecordString (sub_604D50) can drive it.
+// [NOT byte-identical] placement-dependent (the __security_cookie prologue,
+// the relative E8 calls and the 260-byte stack buffer).
+int KoreRecordNameString(int vmcore, int member, int w0, int w1, const char *str)
+{
+    int span[2];
+    span[0] = w0;
+    span[1] = w1;
+
+    char buffer[260];
+    const char *name = str;
+    if ((int)strlen(str) < 0x103)
+    {
+        KoreNameDotCollapse(buffer, str);
+        name = buffer;
+    }
+    return KoreTimedClosureRun(vmcore, member, (int)KoreConsumeStringSpan,
+                               (int)span, name);
+}
+
 // sub_604CF0 (0x604CF0 - 0x604D16) -- the script run/format leaf: a 38-byte
-// wrapper that tail-calls sub_604C60(vmcore, *vmcore + 0x288, a2, a3, chunk)
-// -- the host object behind the VM core's first word plus its +0x288 member,
-// the two caller ints and the "@"-prefixed chunk name -- and sub_604C60 in
-// turn buffers short chunk names (under 0x103 bytes) through sub_5D7820 and
-// dispatches the callback pair {sub_5D78F0, the int pair} into sub_603950,
-// which times the run with __rdtsc against the VM core's +0x1E8/+0x1EC
-// cycle counters.  Deep VM-internal -- out of scope for this build.
-// Stub: returns 0 (the report emitter therefore takes its
-// KoreHashTableInsert path).
+// wrapper that forwards to KoreRecordNameString(vmcore, *vmcore + 0x288, a2,
+// a3, chunk) -- the host object behind the VM core's first word plus its +0x288
+// member, the two caller ints and the "@"-prefixed chunk name.  Its result is
+// ReportLuaScriptError's "reported" flag: non-zero takes the hash-table-insert
+// path, zero the format-the-top-of-stack path.
+// [NOT byte-identical] placement-dependent (the relative E8 call).
 static int Sub604CF0(int vmcore, int a2, int a3, const char *chunk)
 {
-    (void)vmcore; (void)a2; (void)a3; (void)chunk;
-    return 0;
+    return KoreRecordNameString(vmcore, *((int *)vmcore) + 0x288, a2, a3, chunk);
 }
 
 int ReportLuaScriptError(int vmcore, int a2, int a3,
@@ -10236,18 +10592,14 @@ static int LogScriptError(int luaModule, F3SharedBuffer **pathSlot, F3SharedBuff
 // Forward decl: EngineLuaGlobalTable (sub_67C390) is defined further down this
 // file, next to the RegisterEngineLuaFunctions family (the same pattern as the
 // HandleMapEmptyInit forward decl above).
-static int *EngineLuaGlobalTable(int *obj, int luaModule);
+int *EngineLuaGlobalTable(int *obj, int luaModule);
 
-// The 12-byte "callable reference" the global-function lookup writes into the
-// caller's out slot (the original's three adjacent stack structs at
-// var_24 / var_10 / var_C of sub_700140's callers): { the callable object,
-// its 12-byte refcounted control block, the name's shared slot }.
-typedef struct
-{
-    void           *obj;    // +0x00 the callable object (block[1](block[2]) + LHFree)
-    volatile LONG  *ctrl;   // +0x04 the refcounted control block (InterlockedDecrement)
-    F3SharedBuffer *slot;   // +0x08 the name's shared slot (ReleaseSharedSlot)
-} F3LuaFuncRef;
+// (F3LuaFuncRef -- the 12-byte "callable reference" the global-function lookup
+// writes into the caller's out slot (the original's three adjacent stack
+// structs at var_24 / var_10 / var_C of sub_700140's callers): { the callable
+// object, its 12-byte refcounted control block, the name's shared slot } --
+// the typedef lives in luavm.h so engine/gamemain_gui.cpp's
+// CharacterInteractionSetup (sub_CB2D00) can share it.)
 
 // The refcounted-pair release the original inlines three times in
 // CLuaManagerImplInitialisePermanents (0x6F0C6E / 0x6F0CA0 / 0x6F0CC9): when
@@ -10294,8 +10646,8 @@ static void LuaRefPairRelease(int *pair)
 // and out of scope here, so the out is always {0, 0, initialised slot} --
 // which is also what the null-pair path produces whenever the caller's
 // GlobalTable pair (EngineLuaGlobalTable, sub_67C390) fails to {0, 0}.
-static void *KoreLookupGlobalFunction(void *pair, F3LuaFuncRef *out,
-                                      const char *name, const void *key)
+void *KoreLookupGlobalFunction(void *pair, F3LuaFuncRef *out,
+                               const char *name, const void *key)
 {
     (void)pair; (void)name; (void)key;
     out->obj  = 0;
@@ -10413,8 +10765,8 @@ static F3SharedBuffer *g_slot_1DCA570 = 0;   // 0x1DCA570: "CameraManager" -- th
 //  of scope for this pass, so each is a documented no-op stub keeping its
 //  IDA address and Lua name.  The four flag readers and the three
 //  argument-popping thunks are byte-identical naked asm (see their
-//  comments); the three `jmp` thunks (to sub_A108C0 / sub_673C70 /
-//  CGuiMaybeCoreValue) stay documented no-op stubs.
+//  comments); the three `jmp` thunks (to sub_A108C0 / GetTickRate (sub_673C70)
+//  / CGuiMaybeCoreValue) stay documented no-op stubs.
 // CreateEntityAt (0x6F6760 - 0x6F68CC) -- the "CreateEntityAt" world builtin (out of scope): no-op stub.
 static int CreateEntityAt(void *impl) { (void)impl; return 0; }
 
@@ -10717,8 +11069,13 @@ static int StartPVPGame(void *impl) { (void)impl; return 0; }
 // LeavePVPGame (0x6EF320 - 0x6EF328) -- the "LeavePVPGame" world builtin (out of scope): no-op stub.
 static int LeavePVPGame(void *impl) { (void)impl; return 0; }
 
-// GetTickRate (0x6EEBA0 - 0x6EEBA5) -- 5-byte thunk (0x6EEBA0 - 0x6EEBA5): `jmp sub_673C70` (the game-time-scale getter, referenced only from gamemain_gui.cpp comments); the project has no absolute `jmp XXXh` precedent in any __asm block, so this stays a documented no-op stub.
-static int GetTickRate(void *impl) { (void)impl; return 0; }
+// JmpGetTickRate (0x6EEBA0 - 0x6EEBA5) -- 5-byte thunk: `jmp GetTickRate`
+// (sub_673C70, the game tick-rate double getter -- now implemented in
+// gamemain_gui.cpp and declared in gamemain.h); the project has no absolute
+// `jmp XXXh` precedent in any __asm block, so this stays a documented no-op
+// stub.  Named after the thunk (the `Jmp<X>` convention of JmpLHAllocAligned /
+// JmpLHFreeAligned) because the target now owns the plain GetTickRate name.
+static int JmpGetTickRate(void *impl) { (void)impl; return 0; }
 
 // GetBehaviourGroups (0x6F0D20 - 0x6F143C) -- the "GetBehaviourGroups" world builtin (out of scope): no-op stub.
 static int GetBehaviourGroups(void *impl) { (void)impl; return 0; }
@@ -11157,7 +11514,7 @@ static int CLuaManagerImplRegisterWorld(void *impl, int luaModule)
     RegisterWorldBuiltin(globalPair, "LeavePVPGame", (int)impl, (int)LeavePVPGame, (int)ReloadAIUpvalue);   // sub_705A50 (0x6F92BE)
     // ---- the subtables (0x6F92C3 - 0x6F94B2) ----
     EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&timingPair, "Timing");   // sub_67C2B0 (0x6F92D1)
-    RegisterWorldBuiltin(timingPair, "GetTickRate", (int)impl, (int)GetTickRate, (int)GetTickRateUpvalue);   // sub_706770 (0x6F92E5)
+    RegisterWorldBuiltin(timingPair, "GetTickRate", (int)impl, (int)JmpGetTickRate, (int)GetTickRateUpvalue);   // sub_706770 (0x6F92E5)
     EngineLuaRegisterIntGet(timingPair, "GetWorldFrame", (void *)CGuiMaybeCoreValue);   // sub_618590 (0x6F92F8 -- pushes 0x659320, not the j_CGuiMaybeCoreValue thunk)
     EngineLuaEnsureTable((DWORD *)globalPair, (DWORD *)&aiManagerPair, "AIManagerCFunctions");   // sub_67C2B0 (0x6F930B)
     RegisterWorldBuiltin(aiManagerPair, "GetBehaviourGroups", (int)impl, (int)GetBehaviourGroups, (int)DrawTextUpvalue);   // sub_7002E0 (0x6F931F)
@@ -12695,7 +13052,7 @@ static int           g_dword_1C86C58 = 0;   // 0x1C86C58: screen height
 // KoreGettableEvent / KoreBuiltinValueCtrlBlock); the original's
 // thiscall + `retn 8` form of sub_67C090 reads buffer[0x1C]-8 and the cell's
 // tag word itself, while the reimplementation passes them as parameters.
-static int *EngineLuaGlobalTable(int *obj, int luaModule)
+int *EngineLuaGlobalTable(int *obj, int luaModule)
 {
     int     *buf  = (int *)luaModule;
     int      cursor;
@@ -14266,7 +14623,7 @@ static void KoreBuiltinValueCtrlBlock(DWORD *buffer, const char *name, DWORD *te
 // placement-dependent (the relative calls + the __security_cookie prologue)
 // and refs the two high-VA zero globals via KoreRegistryLookup /
 // KoreLookupStringTable.
-static DWORD *KoreLookupBuiltinValue(DWORD *thisPair, DWORD *out, const char *name)
+DWORD *KoreLookupBuiltinValue(DWORD *thisPair, DWORD *out, const char *name)
 {
     DWORD value = thisPair[0];
     if (value == 0)
@@ -14353,7 +14710,7 @@ static DWORD *KoreLookupBuiltinValue(DWORD *thisPair, DWORD *out, const char *na
 // LHFree at zero) and zero the pair.  thiscall; VM-internal.  [NOT byte-identical]
 // (the whole-pair release is inlined in the ctrl-block path; this stand-in is
 // kept for the EngineLuaEnsureTable re-look-up call site).
-static void KoreReleaseLookupPair(DWORD *pair)
+void KoreReleaseLookupPair(DWORD *pair)
 {
     if (pair[1] != 0 && InterlockedDecrement((volatile LONG *)pair[1]) == 0)
     {
@@ -15005,16 +15362,287 @@ static int *g_dword_20B6820 = 0;     // 0x20B6820: the worker-step table end
 // sub_1A13310 / sub_19590C0) is not implemented in this build.
 static int sub_1959690(int owner, int element)
 { (void)owner; (void)element; return 0; }
-// sub_1A1BFD0  (0x1A1BFD0 - 0x1A1C0C1)  -- the worker-step owner's second
-// follow-up (stdcall: a1 = the owner sub-object -- the step element's +0x14
-// owner + 0x52C -- a2 = the step element): the a2 +4 type gate (8..9 / 2 / 5 /
-// 34) + the a2 +0x297 byte gate, then the a1 +0xD4 / +0xB4 slot-pair compare
-// (sub_4D9130 / sub_4D9100 / sub_4DCA80 / sub_4D91E0) that re-points the
-// element's slot when the two shared slots disagree.
-// [remaining stub] the sub_4D91xx / sub_4DCA80 shared-slot chain is not
-// implemented in this build.
-static int sub_1A1BFD0(int a1, int a2)
-{ (void)a1; (void)a2; return 0; }
+// ============================================================
+//  The owner tracking-deque family (the sub_4D91xx / sub_4DCA80 / sub_4DD1xx /
+//  sub_4DA1xx chain behind WorkerOwnerTrackElement): the paged pointer
+//  container the step owner's +0xB4 / +0xD4 members are -- a map array of
+//  16-byte blocks (four pointer slots each) at +0x10, the map size at +0x14,
+//  the back-filling cursor at +0x18 and the pushed count at +0x1C (the +0x00
+//  word is the pair base the iterators expose).  The "deque<T> too long"
+//  throw (sub_1_4DB590) marks the MSVC std::deque lineage.  All static: the
+//  only consumer in this build is WorkerOwnerTrackElement (the sibling
+//  remover sub_1_1A1CBF0 -- a [remaining stub] -- shares DequeFindIn).
+// ============================================================
+
+//  ThrowDequeTooLong  (sub_1_4DB590, 0x4DB5A0 - 0x4DB629)  -- the map grow's
+//  length_error throw ("deque<T> too long").  noreturn in the original.
+//  [NOT byte-identical] placement-dependent (the F3AStringAssign /
+//  AStringAssignRange / std::_Throw chain + the high-VA vftable slots);
+//  emulated with the module's plain-throw pattern.
+static void ThrowDequeTooLong()
+{
+    throw 1;   // the original throws std::length_error("deque<T> too long")
+}
+
+//  DequeGrowMap  (sub_1_4DA1B0, 0x4DA1C0 - 0x4DA34D)  -- grow the map array:
+//  the 0xFFFFFFF size guard (ThrowDequeTooLong), the max(size / 2, 8) growth
+//  delta (clamped to 1 when size would overflow the 0xFFFFFFF bound), the
+//  fresh (size + delta) entry buffer through the bad_alloc-checked allocator
+//  (sub_1_4DCD50 -- the usercall twin of AudioBankVecAlloc, 0x4330B0, so the
+//  allocation routes through it), the [cursorNode, size) preserve copy, the
+//  wrapped-region re-placement (the cursorNode > delta split copy + the gap
+//  zero-fill, else the tail copy + the delta / cursorNode zero-fills), the
+//  old-buffer free (the dword_2075AE4 slot-4 dispatch = LHFree) and the size
+//  / map re-bind.  The cursor word (+0x18) is not touched.
+//  [NOT byte-identical] placement-dependent (the _memmove_s / rep stosd /
+//  LHAlloc / heap-free-dispatch calls).
+static void DequeGrowMap(int *list)
+{
+    if ((unsigned int)(0xFFFFFFFu - (unsigned int)list[5]) < 1u)
+        ThrowDequeTooLong();
+    unsigned int growth = (unsigned int)list[5] >> 1;
+    if (growth < 8u)
+        growth = 8u;
+    unsigned int delta = 1u;
+    if ((unsigned int)list[5] <= 0xFFFFFFFu - growth)
+        delta = growth;
+    unsigned int cursorNode = (unsigned int)list[6] >> 2;   // the write node index
+    char *newMap = (char *)AudioBankVecAlloc((unsigned int)list[5] + delta);
+    int *oldMap = (int *)list[4];
+    int count = (int)list[5] - (int)cursorNode;             // the preserved span
+    if (count != 0)
+        memmove_s(newMap + 4 * cursorNode, 4u * (unsigned int)count,
+                  oldMap + cursorNode, 4u * (unsigned int)count);
+    if (cursorNode > delta) {
+        // the wrapped region straddles the delta boundary: old[0, delta) goes
+        // to the new tail, old[delta, cursorNode) to the new head, and the
+        // [cursorNode - delta, cursorNode) gap is zero-filled.
+        memmove_s(newMap + 4u * (unsigned int)list[5], 4u * delta, oldMap, 4u * delta);
+        unsigned int head = cursorNode - delta;
+        memmove_s(newMap, 4u * head, oldMap + delta, 4u * head);
+        memset(newMap + 4u * head, 0, 4u * delta);
+    } else {
+        memmove_s(newMap + 4u * (unsigned int)list[5], 4u * cursorNode, oldMap, 4u * cursorNode);
+        if (delta != cursorNode)
+            memset(newMap + 4u * (unsigned int)list[5] + 4u * cursorNode, 0,
+                   4u * (delta - cursorNode));
+        if (cursorNode != 0)
+            memset(newMap, 0, 4u * cursorNode);
+    }
+    if (oldMap != 0)
+        LHFree(oldMap);          // the original: the dword_2075AE4 slot-4 free dispatch
+    list[5] = (int)((unsigned int)list[5] + delta);
+    list[4] = (int)newMap;
+}
+
+//  DequeElemAt  (sub_1_4DD7F0, 0x4DD800 - 0x4DD883)  -- the pair dereference:
+//  {X, index} -> the slot pointer.  Y = X[0]; the index must be < Y[6] + Y[7]
+//  (F3InvalidParam otherwise); the node index wraps by Y[5] once it reaches
+//  it; the result is Y[4][nodeIdx] + 4 * (index & 3).  The null-X path reads
+//  the low-memory dwords at 0x1C / 0x18 / 0x14 / 0x10 exactly as the
+//  original's null-iterator guards do (the original re-derives Y = X[0],
+//  null-guarded, for each check; the reloads are side-effect-free, so one
+//  value suffices here).
+//  [NOT byte-identical] placement-dependent (the F3InvalidParam no-ops +
+//  the low-memory reads).
+static int *DequeElemAt(int *pair)
+{
+    unsigned int idx = (unsigned int)pair[1];
+    unsigned int off = idx & 3u;
+    unsigned int nodeIdx = idx >> 2;
+    int *X = (int *)pair[0];
+    if (X == 0)
+        F3InvalidParam();                       // __invalid_parameter_noinfo
+    int *Y = (X != 0) ? *(int **)X : 0;
+    unsigned int y6 = (Y != 0) ? (unsigned int)Y[6] : *(unsigned int *)0x18;
+    unsigned int y7 = (Y != 0) ? (unsigned int)Y[7] : *(unsigned int *)0x1C;
+    if (idx >= y6 + y7)
+        F3InvalidParam();
+    unsigned int y5 = (Y != 0) ? (unsigned int)Y[5] : *(unsigned int *)0x14;
+    if (y5 <= nodeIdx)
+        nodeIdx -= y5;
+    int *arr = (X != 0) ? (int *)Y[4] : *(int **)0x10;
+    return (int *)((char *)arr[nodeIdx] + 4u * off);   // the block ptr + 4 * (index & 3)
+}
+
+//  DequeFindScan  (sub_1_4DD1A0, 0x4DD1B0 - 0x4DD1DF)  -- the scan: advance
+//  start over [start, end) until *DequeElemAt({base, start}) == *keyPtr, then
+//  write {base, start} into out.  The a5 argument is dead (the original
+//  passes it through unread).
+//  [NOT byte-identical] placement-dependent (the E8 call to DequeElemAt).
+static int *DequeFindScan(int *out, int *keyPtr, int base, int start,
+                          int dead, int end)
+{
+    (void)dead;
+    while (start != end)
+    {
+        int pair[2];
+        pair[0] = base;
+        pair[1] = start;
+        if (*DequeElemAt(pair) == *keyPtr)
+            break;
+        ++start;
+    }
+    out[0] = base;
+    out[1] = start;
+    return out;
+}
+
+//  DequeFindIn  (sub_1_4DCA80, 0x4DCA90 - 0x4DCAF2)  -- the range find: the
+//  scan base is [start] (the original dereferences the b word), the scan runs
+//  over [start, end) through DequeFindScan until *slot == *keyPtr (the hidden
+//  EDI key register in the original), then the b == scan-base check
+//  (F3InvalidParam otherwise) and the {b, foundIndex} publish.  b2 is dead
+//  (it feeds the scan's unused a5 slot; the original still reads through it,
+//  [0] when b2 = 0).
+//  [NOT byte-identical] placement-dependent (the E8 calls + the
+//  F3InvalidParam no-op + the low-memory reads).
+static int *DequeFindIn(int *out, int *keyPtr, int b, int start,
+                        int b2, int end)
+{
+    int *t = (b2 != 0) ? *(int **)b2 : 0;
+    int dead = *t;                          // the original's unused a5 (reads [0] when b2 = 0)
+    int scanBase = *(int *)(size_t)start;   // [start] -- the original's a3[0]
+    int scanOut[2];
+    DequeFindScan(scanOut, keyPtr, scanBase, start, dead, end);
+    if (b != scanOut[0])
+        F3InvalidParam();
+    out[0] = b;
+    out[1] = scanOut[1];
+    return out;
+}
+
+//  DequeEndPair  (sub_1_4D9130, 0x4D9140 - 0x4D916B)  -- the end pair:
+//  out = {list[0], list[6] + list[7]} (the F3InvalidParam wrap guard; the
+//  original's pre-zero of out[0] is overwritten below, as there).
+//  [NOT byte-identical] placement-dependent (the F3InvalidParam call).
+static int *DequeEndPair(int *out, int *list)
+{
+    unsigned int c6 = (unsigned int)list[6];
+    unsigned int endVal = c6 + (unsigned int)list[7];
+    out[0] = 0;
+    if (c6 > endVal)
+        F3InvalidParam();
+    out[1] = (int)endVal;
+    out[0] = list[0];
+    return out;
+}
+
+//  DequeCurPair  (sub_1_4D9100, 0x4D9110 - 0x4D913B)  -- the cursor pair:
+//  out = {list[0], list[6]} (the same F3InvalidParam wrap guard).
+//  [NOT byte-identical] placement-dependent (the F3InvalidParam call).
+static int *DequeCurPair(int *out, int *list)
+{
+    unsigned int c6 = (unsigned int)list[6];
+    unsigned int endVal = c6 + (unsigned int)list[7];
+    out[0] = 0;
+    if (c6 > endVal)
+        F3InvalidParam();
+    out[1] = (int)c6;
+    out[0] = list[0];
+    return out;
+}
+
+//  DequePush  (sub_1_4D91E0, 0x4D91F0 - 0x4D925E)  -- push *valuePtr: the map
+//  grow when the cursor sits on a node boundary and the map is short
+//  ((cursor & 3) == 0 && size <= (count + 4) / 4), then the back-filling slot
+//  write -- a zero cursor means "4 * map size" -- allocating the missing
+//  16-byte block through LHAlloc, storing *valuePtr into the slot (skipped
+//  when the slot pointer itself is null), the count bump and the cursor
+//  publish.  Returns the slot pointer.
+//  [NOT byte-identical] placement-dependent (the E8 calls to DequeGrowMap /
+//  LHAlloc).
+static int *DequePush(int *list, int *valuePtr)
+{
+    if (((unsigned int)list[6] & 3u) == 0u &&
+        (unsigned int)list[5] <= ((unsigned int)list[7] + 4u) >> 2)
+        DequeGrowMap(list);
+
+    unsigned int cursor = (unsigned int)list[6];
+    if (cursor == 0u)
+        cursor = 4u * (unsigned int)list[5];
+    unsigned int pos = cursor - 1u;
+    unsigned int nodeIdx = pos >> 2;
+    int **map = (int **)list[4];
+    if (map[nodeIdx] == 0)
+        map[nodeIdx] = (int *)LHAlloc(16);
+    int *slot = map[nodeIdx] + (pos & 3u);
+    if (slot != 0)
+        *slot = *valuePtr;
+    list[7] = (int)((unsigned int)list[7] + 1u);
+    list[6] = (int)pos;
+    return slot;
+}
+
+//  WorkerOwnerTrackElement  (sub_1A1BFD0, 0x1A1BFD0 - 0x1A1C0C1, 241 B)  --
+//  the worker-step owner's second follow-up (stdcall retn 8: a1 = the owner
+//  sub-object -- the step element's +0x14 owner + 0x52C -- a2 = the step
+//  element): registers the element in the owner's tracking deque when it is
+//  not already tracked.
+//
+//  The type gate on element[+4]: 8 / 9 -> the +0xB4 deque, but only when the
+//  element[+0x297] flag byte is set; 2..5 / 34 -> the +0xD4 deque; anything
+//  else exits.  element[+8] bit 18 (0x40000) set -> exit.
+//
+//  The find / push: the 8/9 path builds the end pair {list[0], list[6] +
+//  list[7]} and the cursor pair {list[0], list[6]} in two distinct stack
+//  slots and scans [cursor, end) for the element; the 2..5/34 path builds
+//  both pairs into one slot (the cursor pair overwrites the end pair), so
+//  its scan range [cursor, cursor] is empty and the push fires whenever the
+//  count word is 0.  Both paths then re-read the end pair, run the found
+//  base == end base guard (F3InvalidParam) and push the element (DequePush)
+//  when the found index equals the end index (not found).
+//
+//  [NOT byte-identical] placement-dependent (the E8 calls through the deque
+//  chain + the F3InvalidParam no-ops + the stack-cookie prologue).
+//  IDA: sub_1A1BFD0 -> WorkerOwnerTrackElement.
+static void WorkerOwnerTrackElement(int owner, int element)
+{
+    int type = *(int *)(element + 4);
+    if ((unsigned int)(type - 8) > 1u)
+    {
+        if (type < 2 || (type > 5 && type != 34))
+            return;
+    }
+    else if (*(unsigned char *)(element + 0x297) == 0)
+        return;
+    if (*(int *)(element + 8) & 0x40000)
+        return;
+
+    int *list = ((unsigned int)(type - 8) > 1u)
+        ? (int *)(owner + 0xD4) : (int *)(owner + 0xB4);
+
+    int pairSlot1[2];
+    int pairSlot2[2];
+    int *curPair, *endPair;
+    if ((unsigned int)(type - 8) > 1u)
+    {
+        // the +0xD4 path: one shared slot -- the end pair, then the cursor
+        // pair overwrites it (both end up {list[0], list[6]}).
+        curPair = pairSlot1;
+        endPair = pairSlot1;
+        DequeEndPair(curPair, list);
+        DequeCurPair(curPair, list);
+    }
+    else
+    {
+        // the +0xB4 path: two distinct slots.
+        endPair = pairSlot2;
+        DequeEndPair(endPair, list);
+        curPair = pairSlot1;
+        DequeCurPair(curPair, list);
+    }
+
+    int found[2];
+    DequeFindIn(found, &element, curPair[0], curPair[1], endPair[0], endPair[1]);
+
+    int endCheck[2];
+    DequeEndPair(endCheck, list);
+    if (found[0] == 0 || found[0] != endCheck[0])
+        F3InvalidParam();
+    if (found[1] == endCheck[1])
+        DequePush(list, &element);
+}
 
 //  WorkerStepApply  (sub_19D5C50, 0x19D5C50 - 0x19D5CFA, 170 B)  -- run a
 //  worker step inline against the worker-step table (usercall in the original:
@@ -15027,26 +15655,36 @@ static int sub_1A1BFD0(int a1, int a2)
 //
 //  time == -1.0 is the "now" sentinel: the incoming double is discarded and
 //  GetEngineTime() is used instead (the x87 fld / fld st / fld const / fxch /
-//  fucomip / lahf / test ah,44h / jp flag dance -- the sentinel test).  Then,
-//  when 0 <= index < (dword_20B6820 - dword_20B681C) and the element is
-//  non-null:
+//  fucomip / lahf / test ah,44h / jp flag dance -- the sentinel test; `jp`
+//  falls through only on the FUCOMIP equality (masked 0x40 = an odd number of
+//  set bits = PF clear), so -1.0 is the value that pulls GetEngineTime()).
+//  Then, when 0 <= index < ((dword_20B6820 - dword_20B681C) >> 2) -- the
+//  original's `sub ecx, eax` + `sar ecx, 2` element count, gated by a signed
+//  `cmp esi, ecx` / `jnb` after the `test esi, esi` / `jl` guard -- and the
+//  element is non-null:
 //    - element->vt[4](element, object, time) -- the step itself (vtable slot 4,
 //      offset 0x10, a thiscall carrying the object and the double);
 //    - when element[+0x3C] is set, object->vt[1](object) (vtable slot 1, offset
 //      4) is read and, when it answers 1 / 2 / 3 / 5 / 6 / 9, the owner chain
-//      runs: sub_1959690(owner + 0x51C, element) then sub_1A1BFD0(owner +
-//      0x52C, element) with owner = element[+0x14].
+//      runs: sub_1959690(owner + 0x51C, element) [remaining stub] then
+//      WorkerOwnerTrackElement(owner + 0x52C, element) (sub_1A1BFD0 -- now
+//      implemented; see its row) with owner = element[+0x14].
 //  [NOT byte-identical] placement-dependent (the E8 calls to GetEngineTime /
-//  the two follow-up stubs, the x87 flag dance for the sentinel test) and the
-//  high-VA globals at their original VAs.
+//  sub_1959690 (a remaining stub) / WorkerOwnerTrackElement, the x87 flag
+//  dance for the sentinel test) and the high-VA globals at their original VAs.
 //  IDA: sub_19D5C50 -> WorkerStepApply.
 void WorkerStepApply(int index, DWORD object, double time)
 {
     if (time == -1.0)
         time = GetEngineTime();                      // the "now" sentinel
 
-    int count = g_dword_20B6820 - g_dword_20B681C;   // the element count
-    if ((unsigned)index < (unsigned)count)
+    if (index < 0)                                   // test esi, esi / jl exit
+        return;
+
+    // The original divides the byte span by 4 (`sar ecx, 2`) to get the element
+    // count and compares the index against it with a signed `cmp` / `jnb`.
+    int count = (g_dword_20B6820 - g_dword_20B681C) >> 2;   // the element count
+    if (index < count)
     {
         char *element = (char *)g_dword_20B681C[index];
         if (element != 0)
@@ -15064,7 +15702,7 @@ void WorkerStepApply(int index, DWORD object, double time)
                 {
                     char *owner = *(char **)(element + 0x14);
                     sub_1959690((int)(owner + 0x51C), (int)element);
-                    sub_1A1BFD0((int)(owner + 0x52C), (int)element);
+                    WorkerOwnerTrackElement((int)(owner + 0x52C), (int)element);
                 }
             }
         }
@@ -15073,7 +15711,7 @@ void WorkerStepApply(int index, DWORD object, double time)
 // 0x1E2E7B8 - the per-slot captured pending flag (byte; written from
 // slot[0x48] by the wait/flush step -- each slot captures its own flag).
 static BYTE  g_byte_1E2E7B8[4] = { 0, 0, 0, 0 };     // 0x1E2E7B8
-// 0x1E2E798 - the 4-slot per-worker double (the argument handed to the sub_19C0400
+// 0x1E2E798 - the 4-slot per-worker double (the argument handed to the WorkerChannelFlush
 // dispatch; raw contents in the original are 0xFFFFFFFFFFFFFFFF -- uninitialized
 // garbage -- and carry 0.0 here, the same convention as unk_1E2E7C0).
 static const double g_dbl_1E2E798[4] = { 0.0, 0.0, 0.0, 0.0 };   // 0x1E2E798
@@ -15090,15 +15728,31 @@ static int g_cs_20FC930Init = 0;
 static CRITICAL_SECTION g_cs_20B68B0;
 static int g_cs_20B68B0Init = 0;
 
-// sub_19C0660  (0x19C0660 - 0x19C06B2)  -- the slot-flag flush (thiscall: the
-// slot object in ECX).  [remaining stub] the ring-buffer machinery it builds on
-// (WorkerChannelAlloc / WorkerChannelSync) is implemented above, but this flush
-// step's own body is not, so it stays a documented no-op.  See the standalone
-// note in IDA.
-static int sub_19C0660(int slot)
+//  WorkerChannelResume  (sub_1_19C0650, 0x19C0660 - 0x19C06B2, 82 B)  --
+//  resume the worker command channel (thiscall in the original: the channel
+//  object in ECX, no stack arguments): posts the opcode-2 ("resume") command
+//  { opcode 2, command word = write cursor } with the +0x38 record-cursor
+//  stamps around it, clears the +0x48 flushed flag, InterlockedIncrement's the
+//  +0x0C pending count and publishes via WorkerChannelSync.  4 callers: the
+//  WorkerWaitAndFlush slot walk, WorkerSyncWait, sub_19D1650's resume wrapper
+//  (0x19D1650) and sub_19E1D40.  [NOT byte-identical] placement-dependent (the
+//  relative E8 calls to WorkerChannelAlloc / InterlockedIncrement /
+//  WorkerChannelSync).
+//  IDA: sub_19C0650 -> WorkerChannelResume.
+static void WorkerChannelResume(int channel)
 {
-    (void)slot;
-    return 0;
+    char *ch = (char *)channel;
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);     // stamp the record cursor
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 2;                               // the resume opcode
+    int **cmdWord = (int **)(ch + 0x3C);
+    *cmdWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    **(cmdWord) = *(int *)(ch + 0x30);             // stamp the command word
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);     // stamp the record cursor again
+    *(ch + 0x48) = 0;                              // clear the flushed flag
+    InterlockedIncrement((LONG *)(ch + 0x0C));     // the +12 pending count
+    WorkerChannelSync(channel);
 }
 // sub_19D63F0  (0x19D63F0 - 0x19D8317 area)  -- the dispatch step.  [remaining
 // stub] the 7592-byte VM-internal dispatch is not implemented in this build.
@@ -15107,45 +15761,246 @@ static int sub_19D63F0(int a1, int a2, double a3)
     (void)a1; (void)a2; (void)a3;
     return 0;
 }
-// sub_19D1570  (0x19D1570 - 0x19D186A)  -- the wait/poll follow step.  [remaining
-// stub] the deep chain (sub_19C0400 / sub_19D1140 / sub_19C0660 / dword_20B6BB8)
-// is not implemented in this build, so this is a documented no-op.
-static int sub_19D1570(int a1)
+// The 132-byte worker sync record posted by WorkerChannelPostSyncEvent:
+// the 128-byte name buffer (empty in both call paths) + the sync event
+// handle.  Laid out exactly as the original's stack local (the name buffer
+// first, the handle at +0x80).
+typedef struct
 {
-    (void)a1;
-    return 0;
+    char   name[128];
+    HANDLE hEvent;
+} F3WorkerSyncInfo;
+
+// forward decl: WorkerChannelFlush is defined below this block (the
+// sub_19C0400 slot in this module).
+static int WorkerChannelFlush(int channel, double a2);
+
+//  WorkerChannelPostNameRecord  (sub_1_431EC0, 0x431ED0 - 0x431F75, 165 B)  --
+//  post the 0xF0F0F0F0-marked name/handle record onto the worker command
+//  channel (userpurge in the original: the channel in EDI, the record source
+//  on the stack, `retn 4`).  Sole caller: WorkerChannelPostSyncEvent.
+//
+//  void *WorkerChannelPostNameRecord(int channel, const char *name)
+//
+//  Writes the ring-buffer word sequence { 0xF0F0F0F0 marker, opcode 4,
+//  132-byte record }: the marker word is later overwritten with the channel's
+//  +0x30 write cursor (a length/offset stamp), the opcode-4 word follows it,
+//  and the 132-byte record (the 128-byte name copied with strcpy_s plus the
+//  source handle at name+0x80 duplicated with DuplicateHandle(DUPLICATE_SAME_ACCESS)
+//  into record+0x80) is the payload.  Returns the record pointer (0 when the
+//  132-byte allocation failed).  [NOT byte-identical] placement-dependent (the
+//  relative E8 calls to WorkerChannelAlloc / GetCurrentProcess /
+//  DuplicateHandle / strcpy_s).
+//  IDA: sub_431EC0 -> WorkerChannelPostNameRecord.
+static void *WorkerChannelPostNameRecord(int channel, const char *name)
+{
+    char *ch = (char *)channel;
+    int *marker = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    *marker = (int)0xF0F0F0F0;                     // the marker word (stamped below)
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 4;
+    char *record = (char *)WorkerChannelAlloc((int)ch, 4, 0x84);
+    if (record != 0)
+    {
+        DuplicateHandle(GetCurrentProcess(), *(HANDLE *)(name + 0x80),
+                        GetCurrentProcess(), (HANDLE *)(record + 0x80),
+                        0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */);
+        strcpy_s(record, 0x80, name);
+    }
+    *marker = *(int *)(ch + 0x30);                 // the marker takes the write cursor
+    return (void *)record;
 }
-// sub_19C0400  (0x19C0400 - 0x19C0512)  -- the worker-slot dispatch: the
-// opcode-1 ("commit") emitter over the channel ring -- the drain wait, the
-// +0x88..+0x94 counter reset, the +0x48 pending-flag set, the record-cursor
-// stamp, the 4-byte opcode / command-word / 8-byte double allocation and the
-// closing cursor stamps (thiscall: the slot object in ECX, the per-slot double
-// on the stack).  [remaining stub] its own body is not implemented -- the ring
-// machinery it needs (WorkerChannelAlloc / WorkerChannelSync) is above -- so it
-// stays a documented no-op and the commit (WorkerCommit) degrades to clearing
-// the flag.
-static int sub_19C0400(int obj, double a2)
+
+//  WorkerChannelPostSyncEvent  (sub_1_19D1130, 0x19D1140 - 0x19D11AB, 107 B)  --
+//  arm a fresh manual-reset sync event and post the opcode-0x11 sync command
+//  onto worker command channel `index` (the original passes the 132-byte
+//  record in ESI and the channel index on the stack).  Sole caller:
+//  WorkerSyncWait.
+//
+//  int WorkerChannelPostSyncEvent(F3WorkerSyncInfo *info, int index)
+//
+//  Steps: info->name[0] = 0 (the empty name); info->hEvent =
+//  CreateEventA(NULL, manual-reset, non-signaled); then the emitter chain on
+//  dword_20B6BB8[index]: the +0x38 record-cursor stamp, the opcode-0x11 word,
+//  the +0x3C command-word slot, WorkerChannelPostNameRecord(info) (the
+//  0xF0F0F0F0 / opcode-4 / 132-byte record carrying the event handle), and
+//  the closing command-word / record-cursor stamps.  Returns the info pointer
+//  (the original's EAX).  The channel is null-guarded -- this build never
+//  creates the channels (g_dword_20B6BB8 is all zero), so the post is a
+//  documented no-op on an un-created channel (the same degradation
+//  WorkerChannelPostRelease documents).  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls and the absolute dword_20B6BB8
+//  base at 0x20B6BB8).
+//  IDA: sub_19D1130 -> WorkerChannelPostSyncEvent.
+static int WorkerChannelPostSyncEvent(F3WorkerSyncInfo *info, int index)
 {
-    (void)obj; (void)a2;
-    return 0;
+    info->name[0] = 0;
+    info->hEvent = CreateEventA(0, TRUE, FALSE, 0);
+
+    char *ch = (char *)g_dword_20B6BB8[index];
+    if (ch == 0)
+        return (int)info;                          // no channel created in this build
+
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);     // stamp the record cursor
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 0x11;                            // the sync opcode
+    int **cmdWord = (int **)(ch + 0x3C);
+    *cmdWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    WorkerChannelPostNameRecord((int)ch, (const char *)info);
+    **(cmdWord) = *(int *)(ch + 0x30);             // stamp the command word
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);     // stamp the record cursor again
+    return (int)info;
+}
+
+//  WorkerSyncWait  (sub_1_19D1560, 0x19D1570 - 0x19D164A, 218 B)  -- the
+//  per-slot wait/poll follow step: flush the worker command channel when it
+//  is not flushed, post the opcode-0x11 sync command carrying a fresh
+//  manual-reset event, resume the channel, then pump-wait in 1-second slices
+//  until the worker signals the event, flush again when the channel started
+//  un-flushed, and close the event.  2 callers: WorkerWaitAndFlush (the
+//  non-owner-thread path) and sub_19E1D20 (gamemain_gui.cpp's forward).
+//
+//  BOOL WorkerSyncWait(int index)
+//
+//  Steps on dword_20B6BB8[index]:
+//    - wasSynced = ch[+0x48]; when 0, WorkerChannelFlush(ch, dbl_1E2E798[index]);
+//    - WorkerChannelPostSyncEvent(&info, index) -- the event + the opcode-0x11
+//      / 0xF0F0F0F0 / opcode-4 command chain;
+//    - WorkerChannelResume(dword_20B6BB8[index]) -- the channel is reloaded;
+//    - the wait pump: WaitForSingleObjectEx(info.hEvent, 1000, FALSE) in a
+//      loop; WAIT_OBJECT_0 / WAIT_ABANDONED / 0xC0 break, WAIT_TIMEOUT clears
+//      the original's wait-flag local and keeps pumping, any other result
+//      breaks only when the wait-flag is non-zero.  The original reads that
+//      flag from an uninitialized 4-byte stack slot below the name buffer
+//      (reachable only on WAIT_FAILED for a valid event, so 0 here is
+//      behaviorally identical);
+//    - when wasSynced == 0: WorkerChannelFlush again (the channel and the
+//      double are reloaded from the globals);
+//    - return CloseHandle(info.hEvent).
+//  The channel is null-guarded at entry -- this build never creates the
+//  channels (g_dword_20B6BB8 is all zero), so the step is a documented no-op
+//  returning 0 on an un-created channel.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls to the flush / post / resume
+//  chain and the WaitForSingleObjectEx / CloseHandle imports, the x87 fld of
+//  the per-slot double, and the absolute dword_20B6BB8 / dbl_1E2E798 bases).
+//  IDA: sub_19D1560 -> WorkerSyncWait.
+int WorkerSyncWait(int index)
+{
+    char *ch = (char *)g_dword_20B6BB8[index];
+    if (ch == 0)
+        return 0;                                  // no channel created in this build
+
+    char wasSynced = *(char *)(ch + 0x48);
+    if (wasSynced == 0)
+        WorkerChannelFlush((int)ch, g_dbl_1E2E798[index]);
+
+    F3WorkerSyncInfo info;
+    WorkerChannelPostSyncEvent(&info, index);
+
+    WorkerChannelResume((int)g_dword_20B6BB8[index]);   // the channel is reloaded
+
+    HANDLE hEvent = info.hEvent;
+    DWORD  waitFlag = 0;                          // the original's uninit stack slot
+    for (;;)
+    {
+        DWORD r = WaitForSingleObjectEx(hEvent, 1000, FALSE);
+        if (r == 0x102)                           // WAIT_TIMEOUT: keep pumping
+        {
+            waitFlag = 0;
+            continue;
+        }
+        if (r == 0 || r == 0x80 || r == 0xC0)     // signaled / abandoned
+            break;
+        if (waitFlag != 0)
+            break;
+    }
+
+    if (wasSynced == 0)
+        WorkerChannelFlush((int)g_dword_20B6BB8[index], g_dbl_1E2E798[index]);
+    return CloseHandle(hEvent) ? 1 : 0;
+}
+//  WorkerChannelFlush  (sub_1_19C03F0, 0x19C0400 - 0x19C0512, 274 B)  -- the
+//  worker command channel's drain-flush + opcode-1 ("flush") emitter
+//  (thiscall in the original: the channel object in ECX, the per-channel
+//  double on the stack, `retn 8`).  5 callers: sub_19D0620, WorkerCommit, the
+//  two flush points of WorkerSyncWait, and sub_19E1BB0.
+//
+//  int WorkerChannelFlush(int channel, double a2)
+//
+//  Drain wait: while the +0x0C pending count has reached the +0x10 limit,
+//  raise the +0x98 waiting flag around Sleep(1) + GetEngineTime, reset the
+//  30-second base timer (the x87 fld/fsubr/fcomip dance) and call the +0x14
+//  progress callback every +0x18 seconds of engine time.  Then reset the
+//  +0x88..+0x94 QPC span counters, set the +0x48 flushed flag, publish via
+//  WorkerChannelSync, and post the opcode-1 command { opcode 1, command word =
+//  write cursor, 8-byte double payload = a2 } with the +0x38 record-cursor
+//  stamps around it.  Returns the final +0x30 write cursor.  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls to
+//  WorkerChannelSync / GetEngineTime / Sleep / WorkerChannelAlloc, the x87
+//  sequences and the __security_cookie check).
+//  IDA: sub_19C03F0 -> WorkerChannelFlush.
+static int WorkerChannelFlush(int channel, double a2)
+{
+    char *ch = (char *)channel;
+    if (*(int *)(ch + 0x0C) >= *(int *)(ch + 0x10))
+    {
+        WorkerChannelSync(channel);
+        double baseTime = GetEngineTime();
+        double lastCb   = baseTime;
+        while (*(int *)(ch + 0x0C) >= *(int *)(ch + 0x10))
+        {
+            *(ch + 0x98) = 1;                     // the waiting flag
+            Sleep(1);
+            double now = GetEngineTime();
+            if (now - baseTime > 30.0)
+                baseTime = now;                   // the 30-second base reset
+            void (*cb)(void) = *(void (**)(void))(ch + 0x14);
+            if (cb != 0 && now - lastCb > (double)*(float *)(ch + 0x18))
+            {
+                cb();
+                lastCb = now;
+            }
+            *(ch + 0x98) = 0;
+        }
+    }
+    *(int *)(ch + 0x88) = 0;                      // the +0x88..+0x94 counter reset
+    *(int *)(ch + 0x8C) = 0;
+    *(int *)(ch + 0x90) = 0;
+    *(int *)(ch + 0x94) = 0;
+    *(ch + 0x48) = 1;                             // the flushed flag
+    WorkerChannelSync(channel);
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);    // stamp the record cursor
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 1;                              // the flush opcode
+    int **cmdWord = (int **)(ch + 0x3C);
+    *cmdWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    double *payload = (double *)WorkerChannelAlloc((int)ch, 8, 8);
+    if (payload != 0)
+        *payload = a2;                            // the per-channel double
+    **(cmdWord) = *(int *)(ch + 0x30);            // stamp the command word
+    int result = *(int *)(ch + 0x30);
+    *(int *)(ch + 0x38) = result;                 // stamp the record cursor again
+    return result;
 }
 // WorkerWaitAndFlush  (0x19D8250 - 0x19D8317)  -- the a5<=0 path's wait/flush
 // step (GetCurrentThreadId + the dword_20B6BB8 walk -- the thread-id match +
-// the byte_1E2E7B8 capture + sub_19C0660 -- the 0x20B68B0 lock + the dispatch
-// (sub_19D63F0) or the GetEngineTime / sub_19D1570 follow).  Calls no callees
+// the byte_1E2E7B8 capture + WorkerChannelResume -- the 0x20B68B0 lock + the dispatch
+// (sub_19D63F0) or the GetEngineTime / WorkerSyncWait follow).  Calls no callees
 // itself beyond the dispatch / flush chain, so this is [NOT byte-identical]
 // (placement-dependent).  The exit paths:
 //   tid == dword_1E2E7D0  -> skip the walk, EnterCriticalSection(0x20B68B0)
 //   no slot matches       -> EnterCriticalSection(0x20B68B0)
 //   a slot matches:
-//     - capture byte_1E2E7B8[slot] = slot[0x48]; if slot[0x48] != 0 -> sub_19C0660(slot)
+//     - capture byte_1E2E7B8[slot] = slot[0x48]; if slot[0x48] != 0 -> WorkerChannelResume(slot)
 //     - EnterCriticalSection(0x20FC930); marker = dword_1E2ED70; LeaveCriticalSection(0x20FC930)
 //     - if marker == tid: EnterCriticalSection(0x20B68B0); sub_19D63F0(slot, 1, 0.0); return
-//     - else: GetEngineTime(); sub_19D1570(slot); EnterCriticalSection(0x20B68B0)
-// so 0x20B68B0 is entered on every path.  In this build the deep chain
-// (sub_19C0660 / sub_19D63F0 / sub_19D1570) is unimplemented, so those calls
-// are documented no-ops and the effective behavior is the lock + the flag
-// capture.
+//     - else: GetEngineTime(); WorkerSyncWait(slot); EnterCriticalSection(0x20B68B0)
+// so 0x20B68B0 is entered on every path.  WorkerChannelResume / WorkerSyncWait
+// are implemented above; sub_19D63F0 (the 7592-byte dispatch) stays a
+// documented no-op in this build.
 void WorkerWaitAndFlush(void)
 {
     DWORD tid = GetCurrentThreadId();
@@ -15163,7 +16018,7 @@ void WorkerWaitAndFlush(void)
         }
         g_byte_1E2E7B8[idx] = *(BYTE *)(slot + 72);
         if (*(BYTE *)(slot + 72) != 0)
-            sub_19C0660(slot);
+            WorkerChannelResume(slot);
         if (g_cs_20FC930Init == 0)
         {
             InitializeCriticalSection(&g_cs_20FC930);
@@ -15184,7 +16039,7 @@ void WorkerWaitAndFlush(void)
             return;
         }
         GetEngineTime();
-        sub_19D1570(idx);
+        WorkerSyncWait(idx);
     }
 done:
     if (g_cs_20B68B0Init == 0)
@@ -15592,17 +16447,15 @@ static int KoreMaterialFloatStore(int a1, int a2, int a3, float a4)
     return 0;
 }
 // WorkerCommit  (0x19D0DC0 - 0x19D0E27) -- the a5<=0 path's commit (LeaveCriticalSection
-// + the dword_20B6BB8 thread walk + the byte_1E2E7B8 capture + the sub_19C0400
+// + the dword_20B6BB8 thread walk + the byte_1E2E7B8 capture + the WorkerChannelFlush
 // dispatch).  cdecl, no args: unconditional LeaveCriticalSection(0x20B68B0),
 // then the current-thread-id walk over the 4 worker slots (a slot matches when
 // *(slot+112) == tid); no match -> return the tid; a match -> if the slot's
 // captured pending flag (byte_1E2E7B8[slot]) is set, dispatch the commit through
-// sub_19C0400 with the slot's double argument, then clear the flag.  IDA renamed
+// WorkerChannelFlush with the slot's double argument, then clear the flag.  IDA renamed
 // sub_19D0DC0 -> WorkerCommit.  [NOT byte-identical] placement-dependent
-// (relative E8 calls to LeaveCriticalSection / GetCurrentThreadId / the stubbed
-// sub_19C0400 chain).  In this build the deep chain (sub_19C0400) is unimplemented, so
-// the dispatch is a documented no-op and the effective behavior is the CS release +
-// the walk + the flag clear.
+// (relative E8 calls to LeaveCriticalSection / GetCurrentThreadId / the
+// WorkerChannelFlush chain).
 //  Note: the original releases the 0x20B68B0 critical section unconditionally.
 //  The only caller (the a5<=0 path's WorkerWaitAndFlush) always enters it on every
 //  path, so it is held and initialized before WorkerCommit runs; the leave is
@@ -15626,7 +16479,7 @@ int WorkerCommit(void)
                 return (int)result;
         }
         if (g_byte_1E2E7B8[idx] != 0)
-            result = (DWORD)sub_19C0400(slot, g_dbl_1E2E798[idx]);
+            result = (DWORD)WorkerChannelFlush(slot, g_dbl_1E2E798[idx]);
         g_byte_1E2E7B8[idx] = 0;
     }
     return (int)result;
@@ -16546,4 +17399,207 @@ int ReinitEngineLua(void *obj, int flag)
     }
     dw[0xC4 / 4] = (DWORD)esm;
     return esm;
+}
+
+// =============================================================
+//  The "Character Interaction Setup" closure-registration chain
+//  (sub_CB4BD0 / sub_CB4CF0 + the value-stack push helpers they run).
+//  Exported to engine/gamemain_gui.cpp's CharacterInteractionSetup
+//  (sub_CB2D00) through luavm.h.
+// =============================================================
+
+//  0x1DBDA98 -- the 0x100-byte "Slun" Destination scratch buffer (the
+//  original's .data holds the -1 word pair; modelled zeroed here).
+static char g_DestinationBuffer[0x100] = { 0 };
+//  0x1DBDB97 -- the Slun-format success flag byte (the original's .data holds
+//  the -1 word pair; IDA name byte_4_1DBDB57).
+static unsigned char g_byte_1DBDB97 = 0xFF;
+
+//  sub_628CF0  (sub_628CE0, 0x628CF0 - 0x628CF5) -- the Destination-buffer
+//  getter: returns &Destination (0x1DBDA98).
+static char *LuaSlunBuffer(void)
+{
+    return g_DestinationBuffer;
+}
+
+//  sub_628D00  (sub_628CF0, 0x628D00 - 0x628DAE, 173 bytes) -- the "Slun"
+//  builtin closure body (cdecl, a1 = the KoreVM table): resolve frame 1's
+//  index/info over the "Slun" name, then -- when the cursor-minus-8 cell is at
+//  or above the value-stack end and KoreFormatValue formats it -- strncpy the
+//  formatted value into the Destination buffer (clearing g_byte_1DBDB97);
+//  otherwise zero the buffer's first byte.  Always returns 0.  Registered as
+//  the builtin closure by CharacterInteractionClosure7 / 5 below.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  strncpy_s CRT dispatch).
+static int LuaSlunClosure(int *a1)
+{
+    int fr[142];                                   // the 568-byte frame record
+    KoreResolveFrameIndex((int)a1, 1, fr);              // sub_5D9240
+    KoreResolveFrameInfo((int)a1, "Slun", fr);          // sub_5E1520
+    int *cell = (int *)(a1[7] - 8);                // the cursor-minus-8 cell
+    if ((unsigned int)cell >= (unsigned int)a1[8])
+    {
+        const char *v2 = (const char *)KoreFormatValue((int)a1, (int)cell, 0);   // sub_5EF090
+        if (v2 != 0)
+        {
+            strncpy_s(g_DestinationBuffer, 0x100, v2, 0xFF);
+            g_byte_1DBDB97 = 0;
+            return 0;
+        }
+    }
+    g_DestinationBuffer[0] = 0;
+    return 0;
+}
+
+//  sub_6E7F20  (sub_6E7F10, 0x6E7F20 - 0x6E7F2C, 13 bytes) -- the VM-core
+//  +8 scheduler-proxy nested-thread-subscription count getter.  The result
+//  only feeds the sub_6E8E90 stub below.  [remaining stub]: returns 0.
+static int sub_6E7F20_stub(void)
+{
+    return 0;
+}
+
+//  sub_6E8E90  (sub_6E8E80, 0x6E8E90 - 0x6E90A6, 535 bytes) -- the value
+//  converter of the sub_6F99F0 / sub_630BC0 push helpers (thiscall over the
+//  sub_6E7F10 result + the value argument).  [remaining stub]: returns 0.
+static int sub_6E8E90_stub(int ctx, int value)
+{
+    (void)ctx; (void)value;
+    return 0;
+}
+
+//  sub_6F9A00 / sub_630BD0  (sub_6F99F0 / sub_630BC0 -- the 83-byte source-
+//  identical twins at 0x6F9A00 - 0x6F9A52 / 0x630BD0 - 0x630B2F) -- the
+//  converted-value stack push: the value-array slot (KoreValueArraySlot,
+//  sub_5DC450) receives sub_6E8E80(sub_6E7F10(), value), the serialise type 16
+//  is selected (EngineLuaSelectSerialiseType) and the +0x1C used-counter is
+//  rolled back by 8 when it exceeds the +0x20 limit (KoreValueArraySet,
+//  sub_5FC530).  One implementation serves both copies.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static int LuaStackPushConverted(int table, int value)
+{
+    int *slot = (int *)KoreValueArraySlot((void *)table, 4);
+    int ctx = sub_6E7F20_stub();
+    *slot = sub_6E8E90_stub(ctx, value);
+    EngineLuaSelectSerialiseType(16, table);
+    int result = *(int *)(table + 28);
+    if ((unsigned int)(result - 16) >= (unsigned int)*(int *)(table + 32))
+    {
+        result = KoreValueArraySet(table, result - 16, result - 8);
+        *(int *)(table + 28) -= 8;
+    }
+    return result;
+}
+
+//  sub_62D810  (sub_62D800, 0x62D810 - 0x62D87A, 107 bytes) -- the 16-byte
+//  heap-copy stack push: LHAlloc(16) copies the {key, object} pair (bumping
+//  the live-wrapper counter g_dword_1DBDBA8, 0x1DBDBA8), the copy pointer goes
+//  into the value-array slot, the serialise type 1 is selected and the
+//  +0x1C used-counter is rolled back like LuaStackPushConverted.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  high-VA g_dword_1DBDBA8 global).
+static int LuaStackPushHeapCopy16(int table, int *pair)
+{
+    int *copy = (int *)LHAlloc(16);
+    if (copy != 0)
+    {
+        copy[0] = pair[0];
+        copy[1] = pair[1];
+        ++g_dword_1DBDBA8;
+    }
+    *(int *)KoreValueArraySlot((void *)table, 4) = (int)copy;
+    EngineLuaSelectSerialiseType(1, table);
+    int result = *(int *)(table + 28);
+    if ((unsigned int)(result - 16) >= (unsigned int)*(int *)(table + 32))
+    {
+        result = KoreValueArraySet(table, result - 16, result - 8);
+        *(int *)(table + 28) -= 8;
+    }
+    return result;
+}
+
+//  sub_67BDC0  (sub_67BDB0, 0x67BDC0 - 0x67BDF0, 49 bytes) -- the global-value
+//  pair push (thiscall over the {value, ctrl} pair, a2 = the module): when the
+//  pair's value word is set, fetch the module global cell at +0xCC over the
+//  value's +4 word (KoreGlobalGetByIntPair, sub_5DF650) at the +0x1C value-
+//  stack cursor and advance the cursor by 8.
+//  [NOT byte-identical] placement-dependent (the relative E8 call).
+static int LuaPushGlobalValue(int *pair, int module)
+{
+    int result = *pair;
+    if (*pair != 0)
+    {
+        int *cursor = (int *)*(int *)(module + 28);            // the +0x1C value-stack cursor
+        KoreGlobalGetByIntPair(module, *(int *)module + 204, *(int *)(result + 4), cursor);
+        *(int *)(module + 28) = (int)((char *)cursor + 8);
+    }
+    return result;
+}
+
+//  The shared body of CharacterInteractionClosure7 / 5: when the reference's
+//  object word is set, register the "Slun" builtin closure over the object's
+//  +4 VM module (KoreRegisterBuiltinClosure, sub_5FD310), fetch the module
+//  global pair (KoreGlobalGetByIntPair + LuaPushGlobalValue), push the call
+//  arguments (LuaStackPushConverted x2 + LuaStackPushHeapCopy16 x N), insert
+//  the record (KoreHashTableInsert, sub_5EC960) and -- on a non-zero result --
+//  build + release the throwaway shared slot (sub_628CE0 + SetSharedSlot +
+//  ReleaseSharedSlot), rolling the cursor back 8 twice either way.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  __security_cookie prologue).
+static int CharacterInteractionClosureBody(int *funcRef, int a2, int a3,
+                                           int *a4, int a5, int a6,
+                                           int a7, int a8, int insertKey,
+                                           int insertTag, int nHeapPushes)
+{
+    int result = *funcRef;
+    if (result != 0)
+    {
+        int module = *(int *)(result + 4);
+        KoreRegisterBuiltinClosure(module, (int)LuaSlunClosure, 0);
+        int *cursor = (int *)*(int *)(module + 28);
+        KoreGlobalGetByIntPair(module, *(int *)module + 204, *(int *)(result + 8), cursor);
+        *(int *)(module + 28) = (int)((char *)cursor + 8);
+        LuaPushGlobalValue((int *)a2, module);
+        LuaStackPushConverted(module, a3);
+        LuaStackPushConverted(module, *a4);
+        for (int i = 0; i < nHeapPushes; ++i)
+        {
+            int arg = (i == 0) ? a5 : (i == 1) ? a6 : (i == 2) ? a7 : a8;
+            LuaStackPushHeapCopy16(module, (int *)arg);
+        }
+        result = KoreHashTableInsert(module, insertKey, 0, insertTag);
+        if (result != 0)
+        {
+            F3SharedBuffer *tmpSlot = 0;
+            SetSharedSlot(&tmpSlot, LuaSlunBuffer(), -1);
+            *(int *)(module + 28) -= 8;
+            result = (int)ReleaseSharedSlot(&tmpSlot);
+        }
+        *(int *)(module + 28) -= 8;
+    }
+    return result;
+}
+
+//  int CharacterInteractionClosure7(int *funcRef, int a2, int a3, int *a4,
+//                                   int a5, int a6, int a7, int a8)
+//      (sub_CB4BE0, 0xCB4BE0 - 0xCB4CFD, 285 bytes) -- __thiscall (the
+//  F3LuaFuncRef in ECX) + `retn 1Ch`: the 7-argument "Character Interaction
+//  Setup" closure registration (KoreHashTableInsert key 7, tag -9; the four
+//  heap-copy pushes a5..a8).
+int CharacterInteractionClosure7(int *funcRef, int a2, int a3, int *a4,
+                                 int a5, int a6, int a7, int a8)
+{
+    return CharacterInteractionClosureBody(funcRef, a2, a3, a4, a5, a6, a7,
+                                           a8, 7, -9, 4);
+}
+
+//  int CharacterInteractionClosure5(int *funcRef, int a2, int a3, int *a4,
+//                                   int a5, int a6)   (sub_CB4CF0,
+//  0xCB4D00 - 0xCB4DF6, 246 bytes) -- __thiscall + `retn 14h`: the 5-argument
+//  twin (KoreHashTableInsert key 5, tag -7; the two heap-copy pushes a5/a6).
+int CharacterInteractionClosure5(int *funcRef, int a2, int a3, int *a4,
+                                 int a5, int a6)
+{
+    return CharacterInteractionClosureBody(funcRef, a2, a3, a4, a5, a6, 0,
+                                           0, 5, -7, 2);
 }

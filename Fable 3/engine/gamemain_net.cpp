@@ -90,14 +90,40 @@ static void *g_BaseTrackingPointerVtable[1] = { 0 };   // NTools::CBaseTrackingP
 
 // Placeholder for the CNetPlayFMVPacket vftable (slot 0 = the packet-filling
 // callee sub_680160, out of scope in this build) and the CApplicationPacket
-// vftable (the reset-of-vftable thunk sub_9EDB40 writes back after the packet
-// is serialized, also not dispatched in this build).  Zeroed, like the other
-// placeholder vtables in this build.
+// vftable (the base-dtored vftable word CApplicationPacketDtor writes back
+// after the packet is serialized, also not dispatched in this build).  Zeroed,
+// like the other placeholder vtables in this build.
 static void *g_CNetPlayFMVPacketVtable[6] = { 0 };   // NTools::CNetPlayFMVPacket::`vftable'
 
 static void *g_CNetStopFMVPacketVtable[6] = { 0 };   // NTools::CNetStopFMVPacket::`vftable' (0x1AEF740)
 
 void *g_CApplicationPacketVtable[6] = { 0 };   // NTools::CApplicationPacket::`vftable'
+
+//  CApplicationPacketDtor  (0x9EDB40 - 0x9EDB47, 7 bytes)  -- the
+//  NTools::CApplicationPacket base destructor (thiscall, no arguments; the
+//  `retn`, not `retn 4`).  CApplicationPacket owns nothing beyond its own
+//  vftable word, so the dtor body is only the store of the base vftable back
+//  into [ecx].  That single store is why the function is so widely reached:
+//    - the scalar deleting destructors of the CApplicationPacket-derived
+//    packet classes tail through it (`call CApplicationPacketDtor; if
+//    (flag) LHFree()` -- e.g. 0x680C00 / 0x692BF0);
+//    - it is the target of the ICF/thunk slots (0x680BF0, 0x9EDC60, 0x9EDCB0,
+//    0x67CC70, 0x692D50) for the derived classes that add no virtuals of their
+//    own;
+//    - and every packet build/send scope ends with the call that puts the
+//    base vftable back over the derived packet vftable (the "vftable reset"
+//    the callers document -- e.g. NetManagerSendPacket's callers, the
+//    pause-debug serialize handlers, SendPauseGamePacket).
+//  The sibling 0x9EDBB0 is the same store with `mov eax, this; ret` (the ctor
+//  form, which returns the object).
+//  [NOT byte-identical] the original is `mov dword ptr [ecx], 1AF0CC4h; ret`
+//  -- a direct immediate to the high-VA CApplicationPacket vftable -- while
+//  this build routes the store through the zeroed g_CApplicationPacketVtable
+//  placeholder (an extra load through the data segment).
+void CApplicationPacketDtor(void *pkt)
+{
+    *(DWORD *)pkt = (DWORD)g_CApplicationPacketVtable;
+}
 
 // Placeholder for the PauseGamePacket vftable (original VA 0x1AEF9E0) that the
 // pause-game packet build stores into the stack packet before serializing it.
@@ -425,11 +451,12 @@ extern DWORD PauseDebugRegisterPacket(void *pm, int id, void *lock,
 // title/video gate (sub_7D4650 / sub_67DAF0 / the LHAlloc + DWORD-pool chain
 // sub_42CE40 / sub_67F100 / sub_C0E130 / sub_452E70 / sub_18EAAF0) and writes
 // the flags (+0x10/+0x54-+0x58, and the +0x98/+0xA0 double/byte).  The body
-// depends on ~20 unimplemented callees (sub_6A8760 / GetEngineTime /
-// sub_18FB460 / sub_18F02C0 / GuiIsWidescreen (sub_18F1120, module-local in
-// engine/gamemain_gui.cpp) / sub_7D4650 / sub_67DAF0 /
-// unknown_libname_2583 / sub_42CE40 / sub_67F100 / sub_C0E130 / sub_452E70 /
-// sub_18EAAF0 / PauseDebugSetStopState — all out of scope, so the body is NOT
+// depends on ~20 unimplemented callees (NetClientSideActive (sub_6A8760,
+// implemented) / GetEngineTime / sub_18FB460 / sub_18F02C0 /
+// GuiIsWidescreen (sub_18F1120, module-local in engine/gamemain_gui.cpp) /
+// sub_7D4650 / sub_67DAF0 / unknown_libname_2583 / sub_42CE40 /
+// sub_67F100 / sub_C0E130 / sub_452E70 / sub_18EAAF0 /
+// PauseDebugSetStopState — all out of scope, so the body is NOT
 // reimplemented here.  Faithful port of the wrapper (PauseDebugRecv519) only;
 // the callee is an explicit stub carried the same way as PauseDebugA1A530 /
 // PauseDebugA1FE30.
@@ -545,7 +572,7 @@ int PauseDebugSer519UpperSearch(DWORD *obj, int *a2, unsigned short *a3)
 // pause-debug FMV packet (519): build the CNetPlayFMVPacket from the
 // packet-state object, then iterate the sorted 20-byte entry list for the
 // 519 id.  [NOT byte-identical] placement-dependent (relative E8 calls to
-// sub_651F70 / sub_651F00 / ReleaseSharedSlot / sub_9EDB40 / the packet vftable
+// sub_651F70 / sub_651F00 / ReleaseSharedSlot / CApplicationPacketDtor / the packet vftable
 // call, plus the high-VA CNetPlayFMVPacket vftable).
 //
 // this = a4 = the packet-state object (the sorted 20-byte entry list at +8..+0xC
@@ -640,9 +667,9 @@ static int PauseDebugSer519(int a1, int a2, int a3, DWORD *a4)
     // as the original leaves EAX with ReleaseSharedSlot's result).
     long result = ReleaseSharedSlot((F3SharedBuffer **)(packet + 4));
 
-    // The packet vftable reset (sub_9EDB40: the first word back to the
-    // CApplicationPacket vftable).
-    *(DWORD *)(packet + 0) = (DWORD)g_CApplicationPacketVtable;
+    // The packet vftable reset: CApplicationPacketDtor puts the base
+    // vftable back over the derived packet vftable.
+    CApplicationPacketDtor(packet);
 
     (void)packet;
     return (int)result;
@@ -742,7 +769,7 @@ static int PauseDebugRecv520(void *pkt, void *obj)
 //  from the packet-state object, then iterate the sorted 20-byte entry list
 //  for the 520 id.  [NOT byte-identical] placement-dependent (relative E8
 //  calls to PauseDebugSer519LowerSearch / PauseDebugSer519UpperSearch /
-//  PauseDebugSharedNodeRelease / sub_9EDB40 / the packet-ctor call, and the
+//  PauseDebugSharedNodeRelease / CApplicationPacketDtor / the packet-ctor call, and the
 //  high-VA CNetStopFMVPacket vftable).
 //
 //  this = a4 = the packet-state object (the sorted 20-byte entry list at
@@ -820,9 +847,9 @@ static void PauseDebugSer520(int a1, int a2, int a3, DWORD *a4)
         } while (foundEntry != endEntry);
     }
 
-    // The packet vftable reset (sub_9EDB40: the first word back to the
-    // CApplicationPacket vftable).
-    *(DWORD *)(packet + 0) = (DWORD)g_CApplicationPacketVtable;
+    // The packet vftable reset: CApplicationPacketDtor puts the base vftable
+    // back over the derived packet vftable.
+    CApplicationPacketDtor(packet);
     (void)packet;
 }
 
@@ -990,7 +1017,7 @@ static void __cdecl PauseDebugInstanceAtExit(void)
 // register the atexit teardown (PauseDebugInstanceAtExit, sub_1AC26C0); the
 // instance is then returned (&g_unk_1DBE300).  The atexit hook fires once per
 // process.
-static void *GetPauseDebugInstance(void)
+void *GetPauseDebugInstance(void)
 {
     if ((g_dword_1DBE3A8 & 1) == 0)
     {
@@ -1025,7 +1052,7 @@ static int NetManagerSlot10(void *obj)
 // PauseGamePacket {vftable, (BYTE)a2, (BYTE)a3} and serialize it, then reset
 // the packet vftable to CApplicationPacket::`vftable'.  [NOT
 // byte-identical] placement-dependent (relative E8 calls to the serializer
-// chain sub_9EDBB0 / sub_686DE0 / sub_9EDB40) and refs the high-VA
+// chain sub_9EDBB0 / sub_686DE0 / CApplicationPacketDtor) and refs the high-VA
 // PauseGamePacket vftable (0x1AEF9E0).
 //
 // [STUB] the packet-send chain (sub_686DE0: the CApplicationPacketHeader vftable
@@ -1037,7 +1064,7 @@ static int NetManagerSlot10(void *obj)
 // never read by the caller, so the send has no observable effect here; the
 // function's observable behavior is the gate (byte* +0x3C/+0x3E/+0x94) and
 // the +0x169 byte-clear, both preserved exactly.
-static int SendPauseGamePacket(void *obj, int a2, int a3)
+int SendPauseGamePacket(void *obj, int a2, int a3)
 {
     if ((*(BYTE *)((char *)obj + 0x3C) != 0 && *(BYTE *)((char *)obj + 0x3E) != 0) ||
         *(DWORD *)((char *)obj + 0x94) != 0)
@@ -1063,9 +1090,9 @@ static int SendPauseGamePacket(void *obj, int a2, int a3)
             // read afterwards (its vftable is reset below).
             (void)packet;
 
-            // sub_9EDB40: the packet vftable reset (the first word back to the
-            // CApplicationPacket vftable).
-            *(DWORD *)(packet + 0) = (DWORD)g_CApplicationPacketVtable;
+            // CApplicationPacketDtor: the packet vftable reset (the first word
+            // back to the CApplicationPacket vftable).
+            CApplicationPacketDtor(packet);
         }
     }
     return 0;
@@ -1102,8 +1129,10 @@ static int SendPausedStateSendB(void *obj) { (void)obj; return 0; }
 // SendPausedStateSendB; pop ESI; retn (plain, no stack cleanup -- the callees
 // are callee-cleanup thiscalls, retn 4).  Both steps are documented no-op
 // stubs, so the observable behavior is: run step A, return step B's result
-// (0); the this-pointer and the char arg 1 are preserved exactly.
-static int SendPausedState(void *obj)
+// (0); the this-pointer and the char arg 1 are preserved exactly.  Non-static:
+// gamemain_gui.cpp's NetSaveGamePublish feeds it the
+// NetManagerSlot10(GetNetManager()) session.
+int SendPausedState(void *obj)
 {
     SendPausedStateSendA(obj);
     return SendPausedStateSendB(obj);
@@ -1660,29 +1689,23 @@ static int PausedFieldMinusOne(int obj)
     return (int)*(DWORD *)(obj + 0x1364) - 1;
 }
 
-//  sub_9EE3E0 / sub_9EE420 (0x9EE3E0 - 0x9EE43C / 0x9EE420 - 0x9EE47C) --
+//  sub_9EE3E0 / sub_9EE420 (0x9EE3E0 - 0x9EE418 / 0x9EE420 - 0x9EE458) --
 //  the two VM-state-driven field readers the teardown uses to fill the
-//  +0x114 / +0x15C integer fields.  Both share one body (56 bytes): read
-//  v1 = *(this + 4) (only passed to the vtable dispatch), read
+//  +0x114 / +0x15C integer fields.  Both share one body shape (56 bytes):
+//  read v1 = *(this + 4) (only passed to the vtable dispatch), read
 //  KoreGetVMCore(), dispatch the VM core's vtable slot 6, and -- per the
 //  original's `if (vt6 != 0) return sub_9EE270(...)` (sub_9EE3E0) /
 //  `if (vt6 == 0) return sub_9EE270(...)` (sub_9EE420) -- either take the
-//  vtable-dispatch path ([STUB] sub_9EE270 -> 0) or, when the VM state byte
-//  is live, return VmCoreSlot1C(KoreGetVMCore()).  [STUB] sub_9EE270 (the
-//  0x9EE270 entity-chain walker, ~8 unimplemented callees) is not
-//  implemented here -- it is documented as a no-op returning 0.
-static int VmCoreSlot9EE3E0Or420(int obj, int first)
-{
-    (void)obj;
-    int core = KoreGetVMCore();
-    int vt6 = (core != 0) ? ((int (__thiscall *)(int))(*(DWORD *)core + 24))(core) : 0;
-    if (first ? (vt6 != 0) : (vt6 == 0))
-        return 0;                 // [STUB] sub_9EE270 -- the unimplemented entity-chain walker
-    if (VMStateByte() == 0)
-        return 0;
-    core = KoreGetVMCore();
-    return VmCoreSlot1C(core);
-}
+//  switch-guarded path or, when the VM state byte is live, return
+//  VmCoreSlot1C(KoreGetVMCore()).  Both are now implemented in
+//  gamemain_gui.cpp as the exported VmCoreField1CWhenSlot6 /
+//  VmCoreField1CWhenNoSlot6 (declared in gamemain_internal.h), with the
+//  switch-guarded reader SwitchedVmCoreSlot1C (sub_9EE270 -- the
+//  VmCoreSwitchEnter-guarded +0x1C field read) implemented there too; the
+//  local combined VmCoreSlot9EE3E0Or420 copy (whose sub_9EE270 path was a
+//  [STUB] -> 0) is gone -- the call sites run the exported pair directly.
+//  (In this build the core is absent and the slot-6 stub is always 0, so
+//  both readers resolve to the same VMStateByte-gated direct read.)
 
 //  sub_C2B4E0 (0xC2B4E0 - 0xC2B4F1) -- the pause-debug UI-object ctor
 //  (thiscall).  [STUB] the real ctor walks GameModeSubObjectInit (the base
@@ -1756,8 +1779,7 @@ static F3SharedBuffer **LiveSystemTextSlot(F3SharedBuffer **slot)
 //  (the shared-string format step sub_7D65B0, the UI-rearm step sub_9EDDB0,
 //  the VM-sub-object step sub_9EDE10, the wide-text substitution step
 //  sub_1A00810, the "Global Layer"/"Level Layer" teardown step sub_AB54F0,
-//  the per-teardown-field reader chain's unimplemented leaf sub_9EE270, the
-//  CNetLiveSystem-registration step sub_BBD2E0 (result discarded), the
+//  the CNetLiveSystem-registration step sub_BBD2E0 (result discarded), the
 //  dword_1DC2558 read step GetCGuiThisObject (result discarded)).  In this build the
 //  pause handler is never invoked (the multi-player pause worker callback is
 //  dead code) and the VM core is absent, so the teardown's entity-instance /
@@ -1870,7 +1892,7 @@ static int NetOtherPlayerUIPause(int obj, int a2)
     if (core != 0)
     {
         int v16 = VmCoreSlot0x24(core);
-        int v17 = VmCoreSlot9EE3E0Or420(v16, 1);
+        int v17 = VmCoreField1CWhenSlot6(v16);
         if (v17 != 0)
         {
             int v18 = SubObjSlot1C(v17);
@@ -1881,7 +1903,7 @@ static int NetOtherPlayerUIPause(int obj, int a2)
 
         int v19 = KoreGetVMCore();
         int v20 = VmCoreSlot0x24(v19);
-        int v21 = VmCoreSlot9EE3E0Or420(v20, 0);
+        int v21 = VmCoreField1CWhenNoSlot6(v20);
         if (v21 != 0)
         {
             int v22 = SubObjSlot1C(v21);
@@ -1914,11 +1936,11 @@ static int NetOtherPlayerUIPause(int obj, int a2)
 // sub_6AEE30 (0x6AEE30 - 0x6AF266) -- the multi-player pause wait handler
 // (thiscall + retn 8): the 1078-byte "other player looking at UI / paused"
 // handler.  [STUB] ~30 unimplemented VM-internal callees (sub_7D4660 /
-// sub_6AE490 / sub_673E80 / sub_659200 / sub_6A8760 /
-// sub_674450 / sub_6AE420 / sub_BBD360 / sub_6AC780 / sub_BBE8D0 /
-// sub_BBD860 / sub_BB0FA0 / sub_BB2000 ...) -- the arguments are accepted
-// and ignored.  Returns 0 (the original returns the handler's result, which
-// is a documented no-op here).
+// sub_6AE490 / sub_673E80 / sub_659200 / NetClientSideActive (sub_6A8760,
+// implemented) / sub_674450 / sub_6AE420 / sub_BBD360 / sub_6AC780 /
+// sub_BBE8D0 / sub_BBD860 / sub_BB0FA0 / sub_BB2000 ...) -- the arguments are
+// accepted and ignored.  Returns 0 (the original returns the handler's result,
+// which is a documented no-op here).
 static int NetClientWaitForPause(void *obj, DWORD out, int a3)
 {
     (void)obj; (void)out; (void)a3;

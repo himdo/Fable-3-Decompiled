@@ -13,6 +13,22 @@
 // 0 = no live VM).  5963 callers in the original.
 int KoreGetVMCore(void);
 
+// int *EngineLuaGlobalTable(int *obj, int luaModule)   (sub_67C390)
+// -- builds / re-reads a Kore global-table pair into obj (the {value, refblock}
+// pair).  Exported so engine/gamemain_gui.cpp's CGuiCaptureStateEval (the
+// "UnwrappingGift" / "Guild" Lua gates) can drive the same pair helpers.
+int *EngineLuaGlobalTable(int *obj, int luaModule);
+
+// DWORD *KoreLookupBuiltinValue(DWORD *thisPair, DWORD *out, const char *name)
+// -- looks up the named builtin value in thisPair, writing the resolved
+// {value, refblock} pair into out.  Returns the resolved pair.
+DWORD *KoreLookupBuiltinValue(DWORD *thisPair, DWORD *out, const char *name);
+
+// void KoreReleaseLookupPair(DWORD *pair)   (sub_6F0310)
+// -- drops the reference held by a lookup pair: InterlockedDecrement the
+// pair's refblock and free it (via the block's vt[1] + LHFree) at zero.
+void KoreReleaseLookupPair(DWORD *pair);
+
 // void DestroyLuaModule(int luaModule)   (sub_6281B0, 0x6281B0 - 0x6281B5)
 // -- release the engine's "Fable 3" Lua module (the 1032-byte KoreVM host)
 // by forwarding to DestroyLuaModuleBody (sub_5EDFE0).
@@ -29,7 +45,7 @@ int ReinitEngineLua(void *obj, int flag);
 // depth, builds the script's "@"-prefixed chunk name (the 0x1DBE290
 // script-directory slot + the path slot through SharedSlotConcat /
 // ResolvePathSlot / SharedSlotConcatLiteral), dispatches the run/format leaf
-// (Sub604CF0, sub_604CF0 -- a documented remaining stub) and restores the
+// (Sub604CF0, sub_604CF0 -- the KoreRecordNameString forwarder) and restores the
 // depth through KoreValueStackSetDepth (sub_407440).  Returns 0 when the leaf
 // reported an error or the hash-table insert conflicted, 1 otherwise.
 // Declared here so engine/gamemain_banks.cpp's SpeechBankMountReportError
@@ -39,15 +55,27 @@ int ReportLuaScriptError(int vmcore, int a2, int a3, F3SharedBuffer **pathSlot,
 
 // void WorkerWaitAndFlush(void)   (sub_19D8250, 0x19D8250 - 0x19D8317)
 // -- the a5<=0 path's wait/flush step (GetCurrentThreadId + the 4-slot
-// dword_20B6BB8 walk + the byte_1E2E7B8 capture + sub_19C0660 -- the lock +
-// the dispatch).  Calls no callees itself beyond the dispatch / flush chain.
+// dword_20B6BB8 walk + the byte_1E2E7B8 capture + WorkerChannelResume --
+// the lock + the dispatch).  Calls no callees itself beyond the dispatch /
+// flush chain.
 void WorkerWaitAndFlush(void);
 
 // int WorkerCommit(void)   (sub_19D0DC0, 0x19D0DC0 - 0x19D0E27)
 // -- the a5<=0 path's commit: LeaveCriticalSection(0x20B68B0) + the
-// GetCurrentThreadId walk + the byte_1E2E7B8 capture + the sub_19C0400
+// GetCurrentThreadId walk + the byte_1E2E7B8 capture + the WorkerChannelFlush
 // dispatch.  Returns the thread id / dispatch result.
 int WorkerCommit(void);
+
+// int WorkerSyncWait(int index)   (sub_19D1570, 0x19D1570 - 0x19D164A)
+// -- the per-slot wait/poll follow step: flush the worker command channel
+// at dword_20B6BB8[index] when it is not flushed, post the opcode-0x11 sync
+// command carrying a fresh manual-reset event (plus the 0xF0F0F0F0 / opcode-4
+// name/handle record), resume the channel, then pump-wait in 1-second slices
+// until the worker signals the event, flush again when the channel started
+// un-flushed, and close the event.  Returns CloseHandle's BOOL (0 when the
+// channel does not exist in this build).  Called by WorkerWaitAndFlush's
+// non-owner-thread path and engine/gamemain_gui.cpp's sub_19E1D20 forward.
+int WorkerSyncWait(int index);
 
 // void WorkerChannelPostRelease(int index, int channel)   (sub_19D0C00,
 // 0x19D0C00 - 0x19D0C64)
@@ -81,9 +109,10 @@ int WorkerChannelPostStep(int value, int channel, DWORD object);
 // sentinel (GetEngineTime() is used instead), then -- when 0 <= index < the
 // element count and the element is non-null -- element->vt[4](element, object,
 // time), and when element[+0x3C] is set and object->vt[1](object) answers
-// 1 / 2 / 3 / 5 / 6 / 9 the owner chain sub_1959690(owner + 0x51C, element) /
-// sub_1A1BFD0(owner + 0x52C, element) runs (owner = element[+0x14]; both are
-// documented [remaining stubs]).  Called by the channel executor's opcode-6
+// 1 / 2 / 3 / 5 / 6 / 9 the owner chain sub_1959690(owner + 0x51C, element)
+// [remaining stub] / WorkerOwnerTrackElement(owner + 0x52C, element) (the
+// sub_1A1BFD0 tracking-deque register, now implemented) runs (owner =
+// element[+0x14]).  Called by the channel executor's opcode-6
 // case and by engine/gamemain_gui.cpp's WorkerStepDispatch on its a3 <= 0
 // path.
 void WorkerStepApply(int index, DWORD object, double time);
@@ -126,5 +155,71 @@ int KoreHashTableInsert(int table, int a2, int a3, int a4);
 // Declared here so engine/gamemain_gui.cpp's SlotElementPublish (sub_D6FE10)
 // can restore the VM stack depth after publishing an element.
 int KoreValueStackSetDepth(int vmcore, int depth);
+
+// int KoreRecordNameString(int vmcore, int member, int w0, int w1,
+//                          const char *str)   (sub_604C60, 0x604C60 - 0x604CF0)
+// -- the VM's name / chunk record entry point (defined in engine/luavm.cpp):
+// packages w0 / w1 into the { data, len } span the frame carries, collapses the
+// dot runs of `str` into a scratch buffer when it is shorter than 0x103
+// characters, and runs the frame through the TSC-timed closure-run pair
+// (KoreTimedClosureRun / KoreClosureFrameRun).  `member` is the host member the
+// frame carries -- every caller passes *vmcore + 0x288.  Declared here so
+// engine/gamemain_gui.cpp's SlotElementRecordString (sub_604D50) can record a
+// slot element's string into its record.
+int KoreRecordNameString(int vmcore, int member, int w0, int w1, const char *str);
+
+// DWORD *KoreKeyRecord(int obj)   (sub_19FAF90, 0x19FAF90 - 0x19FAF94)
+// -- the key object's record getter (defined in engine/luavm.cpp): returns the
+// pointer stored at the object's +0x04 -- the Kore value record a slot element
+// publishes through.  Byte-identical (the original 4 bytes:
+// mov eax,[ecx+4]; retn).  Declared here so engine/gamemain_gui.cpp's
+// SlotElementPublish (sub_D6FE10) can read a published element's record.
+typedef DWORD *(__thiscall *KoreKeyRecordFn)(int);
+DWORD *KoreKeyRecord(int obj);
+
+// ---- the "Character Interaction Setup" closure-registration exports -------
+
+// The 12-byte "callable reference" the global-function lookup writes into the
+// caller's out slot: { the callable object, its 12-byte refcounted control
+// block, the name's shared slot }.  (The same layout luavm.cpp's
+// KoreLookupGlobalFunction documents.)
+typedef struct
+{
+    void           *obj;    // +0x00 the callable object (block[1](block[2]) + LHFree)
+    volatile LONG  *ctrl;   // +0x04 the refcounted control block (InterlockedDecrement)
+    F3SharedBuffer *slot;   // +0x08 the name's shared slot (ReleaseSharedSlot)
+} F3LuaFuncRef;
+
+// void *KoreLookupGlobalFunction(void *pair, F3LuaFuncRef *out, const char *name,
+//                                const void *key)   (sub_700140, 0x700140 - 0x700297)
+// -- resolves a named global on a module's GlobalTable {value, ctrl} pair and
+// builds the 12-byte callable reference into the caller's out slot (the
+// documented no-op stub in this build -- the out is always {0, 0, initialised
+// slot}).  __thiscall (the pair in ECX) + `retn 0Ch`.  Declared here so
+// engine/gamemain_gui.cpp's CharacterInteractionSetup (sub_CB2D00) can run the
+// same lookup.
+void *KoreLookupGlobalFunction(void *pair, F3LuaFuncRef *out,
+                               const char *name, const void *key);
+
+// int CharacterInteractionClosure7(int *funcRef, int a2, int a3, int *a4,
+//                                  int a5, int a6, int a7, int a8)
+//      (sub_CB4BE0, 0xCB4BE0 - 0xCB4CFD, 285 bytes)
+// int CharacterInteractionClosure5(int *funcRef, int a2, int a3, int *a4,
+//                                  int a5, int a6)   (sub_CB4CF0,
+//      0xCB4D00 - 0xCB4DF6, 246 bytes)
+// -- the "Character Interaction Setup" closure-registration pair: when the
+// reference's object word is set, register the "Slun" builtin closure
+// (KoreRegisterBuiltinClosure + sub_628D00), fetch the module global pair
+// (KoreGlobalGetByIntPair + sub_67BDB0), push the call arguments onto the
+// value stack (sub_6F99F0 / sub_630BC0 / sub_62D800) and insert the record
+// (KoreHashTableInsert key 7/-9 or key 5/-7), then roll the cursor back and
+// release the throwaway shared slot.  __thiscall (the F3LuaFuncRef in ECX) +
+// `retn 1Ch` / `retn 14h`.  Defined in engine/luavm.cpp (the value-stack push
+// helpers are luavm-internal); called by engine/gamemain_gui.cpp's
+// CharacterInteractionSetup (sub_CB2D00).
+int CharacterInteractionClosure7(int *funcRef, int a2, int a3, int *a4,
+                                 int a5, int a6, int a7, int a8);
+int CharacterInteractionClosure5(int *funcRef, int a2, int a3, int *a4,
+                                 int a5, int a6);
 
 #endif // F3_LUAVM_H

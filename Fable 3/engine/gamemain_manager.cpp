@@ -328,6 +328,28 @@ void PauseDebugRecordInit(PauseDebugStatusRecord *rec)
 
 
 // ============================================================
+//  PauseDebugRecordInitFill  (sub_1460170, 0x1460170 - 0x1460194, 36 B)  --
+//  the init+fill record constructor (thiscall, the source slot on the
+//  stack, `retn 4`)
+//
+//  void PauseDebugRecordInitFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot)
+//
+//  PauseDebugRecordInit(rec) (the InitSharedSlot(&rec->nameSlot) ctor + the
+//  field defaults) then PauseDebugRecordFill(rec, srcSlot) (the name-slot
+//  copy + the uppercase FNV-32 hash).  The ~70-call-site init+fill shape the
+//  sub_947xxx sound-event publisher family and the context-sensitive prompt
+//  publish (sub_7D59E0) build their record with.  [NOT byte-identical]
+//  placement-dependent (relative calls).  IDA renamed sub_1_1460160 ->
+//  PauseDebugRecordInitFill.
+// ============================================================
+void PauseDebugRecordInitFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot)
+{
+    PauseDebugRecordInit(rec);
+    PauseDebugRecordFill(rec, srcSlot);
+}
+
+
+// ============================================================
 //  PauseDebugRecordHashUppercase  (0x1473A60 - 0x1473AA4)  -- FNV-32 of the
 //  slot string's uppercased private copy (thiscall, the slot in ECX)
 //

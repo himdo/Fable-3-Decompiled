@@ -1990,7 +1990,7 @@ static void *g_dword_1C86BE4 = (void *)0xFFFFFFFF;
 
 
 // sub_771460 (0x771460 - 0x771466): the user-settings block getter.
-static void *GetMarketplaceUserSettings(void *obj)
+void *GetMarketplaceUserSettings(void *obj)
 {
     (void)obj;
     return g_dword_1C86BE4;

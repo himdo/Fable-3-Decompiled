@@ -529,6 +529,13 @@ extern F3SharedBuffer **SharedSlotAppendSlot(F3SharedBuffer **dst, F3SharedBuffe
 
 extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src, unsigned int offset, unsigned int count);
 
+// SlotTreeFindOrAdd (sub_1_496020 -- 0x496030, defined in
+// engine/gamemain_banks.cpp) -- the dictionary element getter (thiscall +
+// retn 4: the tree object in ECX, the key word on the stack).  Made
+// non-static for ManagerTickB (sub_D2FB10, engine/gamemain_gui.cpp), which
+// resolves the manager +0xA4 slot tree's key slots.
+extern F3SharedBuffer **SlotTreeFindOrAdd(void *obj, void *key);
+
 // WordSwapWrite (sub_1_5B6310 -- 0x5B6320, defined in engine/gamemain_banks.cpp)
 // -- the flag-gated 4-byte reversal / stream vt[4] word write (the write-side
 // twin of ObjectFlagCodec sub_4C5CF0).  Made non-static for PayloadSyncSwap
@@ -738,15 +745,16 @@ extern DWORD *VecFrontCompact(DWORD *vec, DWORD *out, int a3, int mid,
 extern void  *ZlibAllocCb(void *ctx, unsigned int count, unsigned int size);
 extern void   ZlibFreeCb(void *ctx, void *ptr);
 
-// SetSlotWide (engine/gamemain_gui.cpp, 0x1A00310) -- the wide (WCHAR)
-// shared-slot setter: nulls the slot, bumps the wide live-slot count
+// SetSlotWide (engine/gamemain_gui.cpp, 0x1A00310 - 0x1A00376) -- the wide
+// (WCHAR) shared-slot setter: nulls the slot, bumps the wide live-slot count
 // (g_WideSlotCount), builds a fresh counted wide buffer from (src, size) when
 // src is a non-empty buffer, releases whatever the slot still held and stores
 // the new block.  thiscall in the original (the slot in ECX, src/size on the
 // stack, callee cleans via retn 8); declared as a plain free function here.
+// Returns the slot, as the original does (every caller here discards it).
 // Exposed for the audio-document chain (engine/gamemain_banks.cpp --
-// AudioDocumentRegister, 0x145E440).
-extern void SetSlotWide(F3SharedBuffer **obj, const WCHAR *src, int size);
+// AudioDocumentRegister, 0x145E440) and the bank / front-end error paths.
+extern F3SharedBuffer **SetSlotWide(F3SharedBuffer **obj, const WCHAR *src, int size);
 
 extern void MountPermanentBanks(void *p);
 
@@ -798,6 +806,8 @@ struct PauseDebugStatusRecord
 
 extern void PauseDebugRecordInit(PauseDebugStatusRecord *rec);
 
+extern void PauseDebugRecordInitFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot);
+
 extern void PauseDebugRecordFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot);
 
 extern void PauseDebugRecordSetKind(PauseDebugStatusRecord *rec, int kind);
@@ -807,6 +817,13 @@ extern void PauseDebugRecordRelease(PauseDebugStatusRecord *rec);
 extern int SoundPlayerDispatch(void *player, int *buffer,
                                const PauseDebugStatusRecord *rec,
                                unsigned int hash, int queueFlag);
+
+//  SoundEventFaderGate (sub_18F9650, 0x18F9650 - 0x18F965D) -- the sound-
+//  event fader gate (engine/gamemain_audio.cpp): whether the event's name
+//  hash sits in the process delegate's fader delegate list (0 when the
+//  delegate is down).  The sub_947200 SoundEventDispatch dispatcher gates
+//  on it per event.
+extern int SoundEventFaderGate(int player, int nameHash);
 
 extern F3SharedBuffer **SubstringSharedSlot(F3SharedBuffer **blockLoc, F3SharedBuffer **out, int start, int end);
 
@@ -1049,6 +1066,19 @@ extern BYTE g_byte_1DBD9E1;
 
 extern int VMStateByte(void);
 
+// void *GetMarketplaceUserSettings(void *obj)   (sub_771460)
+// -- the marketplace user-settings block getter (gamemain_package.cpp's
+// g_dword_1C86BE4; image-initialised to 0xFFFFFFFF, so the CGuiCaptureStateEval
+// marketplace-settings gate stays dormant).  Exported for gamemain_gui.cpp.
+void *GetMarketplaceUserSettings(void *obj);
+
+// VmCoreField1CWhenSlot6 (sub_9EE3E0) / VmCoreField1CWhenNoSlot6
+// (sub_9EE420) -- the VM-state-driven field-reader pair (gamemain_gui.cpp;
+// the switch-guarded reader SwitchedVmCoreSlot1C (sub_9EE270) stays file-
+// local there).  See the gamemain_gui.cpp definitions for the semantics.
+extern int VmCoreField1CWhenSlot6(int obj);
+extern int VmCoreField1CWhenNoSlot6(int obj);
+
 extern int VMEntityOfCore(int core);
 
 extern int EntitySubObject(void *obj);
@@ -1097,6 +1127,25 @@ extern void PauseDebugDNameNodeCtor(DWORD *obj);
 
 extern int NetManagerHeld(void);
 
+//  int SendPausedState(void *obj)   (0x685520) -- the paused-state send
+//  tail-call (defined in gamemain_net.cpp); NetSaveGamePublish (the
+//  NetManagerHeld branch) feeds it the NetManagerSlot10(GetNetManager())
+//  session object.
+extern int SendPausedState(void *obj);
+
+//  int SendPauseGamePacket(void *obj, int a2, int a3)  (0x687D90) -- the
+//  PauseGamePacket build + send step (defined in gamemain_net.cpp);
+//  NetSaveGameLockRelease (the CNetSaveGame post-publish lock-release tail)
+//  feeds it the NetManagerSlot10(GetNetManager()) session object with
+//  (0, 0) as the unpause notification.
+extern int SendPauseGamePacket(void *obj, int a2, int a3);
+
+//  void *GetPauseDebugInstance(void)  (0x67E460) -- the one-time atexit-install
+//  + return of the pause-debug instance (defined in gamemain_net.cpp);
+//  EngineLockRelease's VM-state notify block feeds it to the sub_67CD10
+//  pause-debug step.
+extern void *GetPauseDebugInstance(void);
+
 //  The pause-debug thunk helpers the CGuiFrameUpdate VM-state block runs
 //  (defined in gamemain_net.cpp): the thunk-record writer (sub_61FEC0), the
 //  entity-instance teardown dispatch (sub_6E2F20), the thunk-block release
@@ -1126,6 +1175,15 @@ extern DWORD PauseDebugUICtor(DWORD *obj);
 extern int MenuIndexTest(int id);
 
 extern void *g_CApplicationPacketVtable[6];
+
+//  void CApplicationPacketDtor(void *pkt)  (0x9EDB40 - 0x9EDB47) -- the
+//  NTools::CApplicationPacket base destructor (defined in gamemain_net.cpp):
+//  the only body is the store of the base vftable back into the object's first
+//  word.  It is the "packet vftable reset" every packet build/send scope ends
+//  with, and the target the CApplicationPacket-derived classes' scalar deleting
+//  destructors tail through.  Declared here so the packet send chains in
+//  gamemain_gui.cpp can call it.
+extern void CApplicationPacketDtor(void *pkt);
 
 extern int NetHeldCoopFailed(void);
 

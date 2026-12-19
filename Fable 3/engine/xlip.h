@@ -95,6 +95,32 @@ extern DWORD g_dword_1DC27EC;
 extern DWORD g_dword_1DC27F0;
 
 // ============================================================
+//  The 24-byte shared-slot vector (the sub_488910 push_back family).
+//  Defined in XLip.cpp; the typedef and the push helper are exposed here
+//  because the GUI root-slot cluster (ManagerTickB's GuiRootSlotVecPushA,
+//  sub_1_D9B720 -- the `add ecx,0x10 / jmp sub_488910` forwarder) pushes
+//  into the same vector type embedded in the root-slot block:
+//  +0x00 a 4-byte LHAlloc'd owner block that points back at the vector
+//  itself, two spare words, then begin / end / alloc-end over 4-byte
+//  F3SharedBuffer slots.  Size = (end - begin) / 4.
+// ============================================================
+typedef struct F3SharedSlotVec
+{
+    void *              owner;
+    DWORD               spare0;
+    DWORD               spare1;
+    F3SharedBuffer    **begin;
+    F3SharedBuffer    **end;
+    F3SharedBuffer    **allocEnd;
+} F3SharedSlotVec;
+
+// sub_488910 (0x488910 - 0x48896E) -- the vector push_back (thiscall +
+// retn 4): refs the source slot into the next element when the vector has
+// capacity, otherwise grows through the sub_489460 chain.  Definition stays
+// in XLip.cpp; exposed here for the GUI root-slot cluster.
+void SharedSlotVecPush(F3SharedSlotVec *vec, F3SharedBuffer **src);
+
+// ============================================================
 //  The XLip module's public entry point.
 // ============================================================
 

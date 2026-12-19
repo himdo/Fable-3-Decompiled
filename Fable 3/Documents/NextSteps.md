@@ -141,12 +141,12 @@ Largest individual leaves (excluding the 75 KB string table):
 BankFileSystemOpen (sub_1805950)   1800   gamemain_filesys.cpp   <- the LookupBnk chain (sub_1804D50's 1655 B is its own leaf)
 sub_B83380    1599   gamemain_gui.cpp
 sub_EECE70    1251   gamemain_package.cpp   <- the deep parse validator
-sub_84AD90    1085   gamemain_gui.cpp
+sub_84AD90    1085   gamemain_gui.cpp -- implemented as GuiPauseSubBlockRelease
 sub_627A30     983   luavm.cpp
 sub_17BFC20    824   XLip.cpp
-sub_6B6670     764   gamemain_gui.cpp
+sub_6B6670     764   gamemain_gui.cpp -- implemented as CGuiSubObjectTeardown (+ its release cluster)
 sub_76DEF0     856   gamemain_package.cpp   <- list erase-range helper
-sub_72C5F0     647   gamemain_gui.cpp
+sub_72C5F0     647   gamemain_gui.cpp -- implemented as SyncBankStringCollection (+ its deep cluster)
 sub_D2FCC0     631   gamemain_gui.cpp
 sub_BB38D0     614   gamemain_gui.cpp -- implemented as GuiMapTreeInsert (+ the GuiMapFindOrInsert insert cluster)
 sub_455170     579   gamemain_gui.cpp -- implemented as OptionMapTreeInsert (+ the OptionMapFindOrInsert get-or-insert cluster)
