@@ -1166,7 +1166,7 @@ static unsigned int KROL(unsigned int x, int s) { return (x << s) | (x >> (32 - 
 static unsigned int KROR(unsigned int x, int s) { return (x >> s) | (x << (32 - s)); }
 
 // Forward declarations for the reachable closure.
-static int    KoreFormatValue(int table, int valuePtr, int *outLen);   // sub_5EF090
+int           KoreFormatValue(int table, int valuePtr, int *outLen);   // sub_5EF090 (exported via luavm.h)
 static int    KoreResolveFrameIndex(int table, int frameNo, int *fr);  // sub_5D9240
 static int    KoreResolveFrameInfo(int table, const char *flags, int *fr); // sub_5E1520
 static int    KoreGetLocalName(int table, int *fr, int localIndex);    // sub_5D8D50
@@ -1651,7 +1651,7 @@ static int KoreNumberToString(int vmcore, int index)
 // pointer (type 4) it returns the pointee; otherwise null.  On a float /
 // pointer hit it rewrites the value in place to {entry, 4} and, when
 // `outLen` is non-null, writes entry[0] & 0x3FFFFFFF (the length). ----
-static int KoreFormatValue(int table, int valuePtr, int *outLen)
+int KoreFormatValue(int table, int valuePtr, int *outLen)
 {
     int *a2 = (int *)valuePtr;
     if (a2[1] == 3)

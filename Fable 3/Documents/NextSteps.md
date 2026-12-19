@@ -152,7 +152,7 @@ sub_BB38D0     614   gamemain_gui.cpp -- implemented as GuiMapTreeInsert (+ the 
 sub_455170     579   gamemain_gui.cpp -- implemented as OptionMapTreeInsert (+ the OptionMapFindOrInsert get-or-insert cluster)
 (sub_10D6160, 525 B, gamemain_gui.cpp -- implemented as GuiPersistentTargetSpriteUpdate.)
 sub_17E6660    519   gamemain_xml.cpp
-sub_D30170     510   gamemain_gui.cpp
+sub_D30170     510   gamemain_gui.cpp -- implemented as ManagerTickA (+ the MenuIndexSelectElement / MenuIndexDefaultSelected / SuggestionFlagBlockBuildA record cluster)
 sub_776BF0/DE0/75EE80  486 each  gamemain_videopts.cpp
 (sub_190F9D0, 460 B, gamemain_gui.cpp — implemented as WideLoadElementFactory.)
 sub_626AA0     405   gamemain_banks.cpp -- implemented as BankCacheTreeInsertHinted (+ the tree cluster)

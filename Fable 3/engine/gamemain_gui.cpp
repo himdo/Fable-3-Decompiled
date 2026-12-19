@@ -318,15 +318,23 @@ static void *CGuiQueueDeferredRelease(void *obj, int handle)
     return (void *)first;                  // the old first node (dropped by callers)
 }
 
-//  CGuiMaybeReleaseHandle  (0xD9AFA0 - 0xD9AFAD)  -- the guarded handle
-//  release for the +0x40 slot (sub_D9AFA0): reads the +3 slot handle, and
-//  when it is not already -1 (the double-free guard), keeps the original
-//  value, queues it on the published this-object's deferred-release list
-//  (CGuiQueueDeferredRelease over GetCGuiThisObject()), then publishes -1
-//  back into the +3 slot.  Returns the queue push's result (the old first
+//  CGuiMaybeReleaseHandle  (0xD9AFA0 - 0xD9AFC1, 33 B)  -- the guarded handle
+//  release for the CGUI +0x40 slot (sub_D9AFA0; thiscall over the *handle
+//  object* the callers load with `mov ecx, [GetCGuiThisObject()+0x40]`):
+//  reads the object's +0x0C (the +3 dword) handle, and when it is not already
+//  -1 (the double-free guard) keeps the original value, queues it on the
+//  published this-object's deferred-release list (CGuiQueueDeferredRelease
+//  over GetCGuiThisObject(), the callee-cleanup `retn 4` push), then publishes
+//  -1 back into the +0x0C slot.  Returns the queue push's result (the old first
 //  node) on the release path, else the pre-dispatch handle; the callers drop
-//  it.  [NOT byte-identical] placement-dependent (the GetCGuiThisObject /
-//  CGuiQueueDeferredRelease calls + the slot arithmetic).
+//  it.  The original sequence is push esi / mov esi,ecx / mov eax,[esi+0Ch] /
+//  cmp eax,-1 / jz short / push eax / call GetCGuiThisObject / mov ecx,eax /
+//  call CGuiQueueDeferredRelease / mov dword ptr [esi+0Ch],-1 / pop esi / retn.
+//  Callers: CGuiShutdown (0x6AFCB4), CloseCountdownUpdate (0xC0F9DA), the
+//  tail-jump helper at 0x849950 (sub_1_849940) and the tail jump at 0x7328DF.
+//  [NOT byte-identical] placement-dependent (the two relative E8 calls to
+//  GetCGuiThisObject / CGuiQueueDeferredRelease are rebased; the other 24 bytes
+//  are the original's exact sequence, short `jz` included).
 static DWORD CGuiMaybeReleaseHandle(DWORD obj)
 {
     int result = *(DWORD *)(obj + 0x0C);
@@ -1764,6 +1772,8 @@ static int  GuiSetDisplayMode(int **obj, int a2);         // sub_849E30 [impleme
 static int  sub_10152C0(int a1);                          // the owner attribute-node resolve
 static long SlotElementLazyCreate(int *slot, F3SharedBuffer **pathSlot); // sub_1_D2F7E0 [implemented]
 static int  ManagerTickB_0(int thisObj, int a2);          // sub_1_D2F9E0 [implemented]
+static void GuiDeferredElementDetach(int obj, int *slot); // sub_6AFA50 [implemented]
+static int  GuiSubObjectHolderLatch(int obj, int elem);   // sub_1_D2F880 [implemented]
 static char InteractionMenuBankLoad(void *obj);                        // sub_1_D701A0 [implemented] -- the menu's lazy bank load
 
 //  The high-VA data this cluster reads.  Every one of them is -1 / 0xFF-filled
@@ -2418,14 +2428,20 @@ static void CGuiUiSlotTableReload(void)
     out = (int *)sub_D9D870_stub(scratch, g_keys_1DD4924[0]);
     g_block_1DD48C0[0] = out[0];
     g_block_1DD48C0[1] = out[1];
+    g_block_1DD48C0[2] = out[2];
+    g_block_1DD48C0[3] = out[3];
 
     out = (int *)sub_D9D870_stub(scratch, g_keys_1DD4924[2]);
     g_block_1DD48D0[0] = out[0];
     g_block_1DD48D0[1] = out[1];
+    g_block_1DD48D0[2] = out[2];
+    g_block_1DD48D0[3] = out[3];
 
     out = (int *)sub_D9D870_stub(scratch, g_keys_1DD4924[3]);
     g_block_1DD48B0[0] = out[0];
     g_block_1DD48B0[1] = out[1];
+    g_block_1DD48B0[2] = out[2];
+    g_block_1DD48B0[3] = out[3];
 }
 
 //  CGuiEntitySourceReplace  (sub_1_B6D4D0, 0xB6D4E0 - 0xB6D58B, 171 B) -- the
@@ -5692,7 +5708,7 @@ static int CouchHealthFlashPublish(void *obj, int a2)
 }
 
 static int GetPlayerSlotElement(int obj, int a2, int a3);
-static int sub_D82AC0_stub(int obj, int a2);
+static int CGuiInputCallbackSetActive(int obj, int a2);
 
 //  GuiDeferredFlush  (sub_6ACF00, 0x6ACF00 - 0x6ACFAB, 171 B)  -- the deferred
 //  GUI flush: runs when the CGUI +0x118 countdown expires (CGuiFrameUpdate's
@@ -5707,17 +5723,20 @@ static int sub_D82AC0_stub(int obj, int a2);
 //  implemented, see its own row); then, for each player
 //  slot resolved through GetPlayerSlotElement (player 1 -> +0x30; player 2 -> +0x34
 //  under the NetSessionIsLocalPlayer local-player gate), resets the player object: the
-//  +0x20 / +0x24 slot publish (CGuiInputCallbackClose), the +0x30 flag set + sub_D82A80
-//  (sub_D82AC0) and the +0x38 couch health-flash clear (CouchHealthFlashPublish,
+//  +0x20 / +0x24 slot publish (CGuiInputCallbackClose), the +0x30 flag set + the
+//  close-stale walk (CGuiInputCallbackSetActive, sub_D82AC0 -- implemented, see
+//  its own row) and the +0x38 couch health-flash clear (CouchHealthFlashPublish,
 //  sub_D82670).  The original folds
 //  the sub_D82AC0 / CouchHealthFlashPublish stack arguments into the GetPlayerSlotElement retn-8 push
 //  sequence (the callee cleanup pops only 8 of the 12 pushed bytes).  Of the
-//  eight callees, all stay documented [remaining stubs] except GetPlayerSlotElement,
-//  sub_D87380 (CounterCollectionInvalidate),
+//  eight callees, all stay documented [remaining stubs] except
+//  GetPlayerSlotElement, sub_D87380 (CounterCollectionInvalidate),
 //  sub_C14180 (NameTableFlushAndIdleTick), sub_C28C00 (HudScriptFlush),
 //  sub_C7BDA0 (EntityFieldQueueFlush), sub_D82670
-//  (CouchHealthFlashPublish -- implemented, see its own row above) and
-//  sub_D827F0 (CGuiInputCallbackClose -- implemented, see its own row above);
+//  (CouchHealthFlashPublish -- implemented, see its own row above),
+//  sub_D827F0 (CGuiInputCallbackClose -- implemented, see its own row above)
+//  and sub_D82AC0 (CGuiInputCallbackSetActive -- implemented, see its own
+//  row);
 //  the
 //  original's return (the last CouchHealthFlashPublish result) is ignored by
 //  both callers.  [NOT byte-identical] placement-dependent
@@ -5735,8 +5754,8 @@ static void GuiDeferredFlush(void *obj)
 
     CGuiInputCallbackClose(GetPlayerSlotElement(mgr, 1, 0));
     CGuiInputCallbackClose(GetPlayerSlotElement(mgr, 2, 0));
-    sub_D82AC0_stub(GetPlayerSlotElement(mgr, 1, 0), 1);
-    sub_D82AC0_stub(GetPlayerSlotElement(mgr, 2, 0), 1);
+    CGuiInputCallbackSetActive(GetPlayerSlotElement(mgr, 1, 0), 1);
+    CGuiInputCallbackSetActive(GetPlayerSlotElement(mgr, 2, 0), 1);
     CouchHealthFlashPublish((void *)GetPlayerSlotElement(mgr, 1, 0), 0);
     CouchHealthFlashPublish((void *)GetPlayerSlotElement(mgr, 2, 0), 0);
 }
@@ -9429,7 +9448,9 @@ static int GuiSubManagerTick(int obj, float dt)
 //  ManagerSubClose / RefPairClear / CoreCloseStep helper cluster -- are
 //  implemented, as is sub_D2FB10 (ManagerTickB, with its root-slot /
 //  suggestion-flag / pair-vector deep chain -- see its own definition
-//  below); sub_D89260 / sub_D30170 are [remaining stubs]);
+//  below), as is sub_D30170 (ManagerTickA, with its 21-record
+//  suggestion-flag block chain -- see its own definition below);
+//  sub_D89260 stays a [remaining stub]);
 //  the control flow, the
 //  +0x44 map lookup + validation and the VM-entity vt[4] return are
 //  faithful.  sub_D2FF40 (MenuIndexTest) and its list builder sub_D2FCC0
@@ -10266,9 +10287,173 @@ static int GuiInputRefreshGate(int obj)
     return 0;
 }
 
+//  sub_D30040  (0xD30040 - 0xD300DB, the IDA name MenuIndexSelect_0) -- the
+//  menu-index element select + lazy create (thiscall + `retn 4`: the menu
+//  table in ECX, the index on the stack): on a MenuIndexTest MISS it updates
+//  the table's +0x9C current-index word to the index (detaching the live +0xA0
+//  element through GuiDeferredElementDetach first) and takes the +0xA0 slot;
+//  on a HIT it takes the +8+index*4 element slot directly.  It then resolves
+//  the index through the +0xA4 slot tree (SlotTreeFindOrAdd) and lazily
+//  creates the slot's element (SlotElementLazyCreate); when the resulting
+//  element is live it publishes it through ManagerTickB_0 when the index
+//  publishes (MenuIndexPublishesSlot) or latches the +0xCC sub-object holder
+//  through GuiSubObjectHolderLatch, otherwise it returns the lazy-create
+//  result.  The early-out (the index already current) returns the miss flag.
+//  The sole caller ManagerTickA ignores the result.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static int MenuIndexSelectElement(int obj, int idx)
+{
+    int *slotPtr;
+    if (MenuIndexTest(idx) != 0)
+    {
+        if (*(int *)((char *)obj + 0x9C) == idx)
+            return 1;                       // the original returns MenuIndexTest's miss flag
+        int hadElem = *(int *)((char *)obj + 0xA0) != 0;
+        *(int *)((char *)obj + 0x9C) = idx;
+        if (hadElem)
+            GuiDeferredElementDetach((int)GetCGuiThisObject(), (int *)(obj + 0xA0));
+        slotPtr = (int *)(obj + 0xA0);
+    }
+    else
+    {
+        slotPtr = (int *)((char *)obj + 8 + 4 * idx);
+    }
+    {
+        F3SharedBuffer **slot = SlotTreeFindOrAdd((void *)(obj + 0xA4), &idx);
+        long created = SlotElementLazyCreate(slotPtr, slot);
+        int elem = *slotPtr;
+        if (elem != 0)
+        {
+            if (MenuIndexPublishesSlot(idx) != 0)
+                return ManagerTickB_0(obj, elem);
+            return GuiSubObjectHolderLatch(obj, elem);
+        }
+        return (int)created;
+    }
+}
+
+//  Forward declarations for ManagerTickA's deep chain (all defined further
+//  down this module: the SuggestionFlagBlockBuildA / MenuIndexDefaultSelected
+//  pair-record cluster after SuggestionFlagBlockBuild, and the
+//  MenuSlotElementRelease / GuiDeferredElementDetach / OwnerElementRelease
+//  element helpers in their own sections).
+static int *SuggestionFlagBlockBuildA(int *container, int *block); // sub_1_1389E40 -- below
+static int  MenuIndexDefaultSelected(void);                        // sub_1_1389630 -- below
+static void MenuSlotElementRelease(int obj, int id);               // sub_D2F8E0 -- below
+static void OwnerElementRelease(int a1);                           // sub_1_D95460 -- below
+
 //  sub_D30170  (0xD30170 - 0xD3036E) -- the manager +0x34 sub-object's frame
-//  tick A; [remaining stub]: its deep chain is unimplemented.
-static int ManagerTickA(int obj) { (void)obj; return 0; }
+//  tick A (thiscall; the sole caller GuiInputManagerUpdate ignores the
+//  result).  The ManagerTickB entry gate: the session flag starts at 1 and is
+//  replaced by the net session's +4 byte when an exception is in flight
+//  (__uncaught_exception) -- where the body also latches the
+//  FlagWordGate(sub_658E80(VmCoreSlot1C(KoreGetVMCore())), 0, 0x8000000)
+//  flag gate -- plus the flag-gate zeroing when
+//  StartupComponentGateByte() != 0; the body runs when the startup gate
+//  holds or the session flag is 0, else the function returns the (zero) gate
+//  byte.
+//
+//  The body builds the full per-frame suggestion-record block over the +0xC4
+//  pair-vector container (SuggestionFlagBlockBuildA -- the 21-record block
+//  whose {menu-id, mode} records the loop walks) and, for every record: an
+//  id-3 record with mode 1 (or any id-3 record under the flag gate) is
+//  re-mapped to mode 2, then the +8+id*4 element slot runs
+//    * mode 1: MenuSlotElementRelease (the owner lookup + the deferred
+//      detach + the slot clear);
+//    * mode 2: when the element's vt[24] (0x60) is clear --
+//      OwnerElementRelease over it plus the vt[23] (0x5C) / vt[25] (0x64)
+//      dispatch pair with 1;
+//    * mode 0: when the element's vt[24] is set -- the vt[23] / vt[25] pair
+//      with 0;
+//  and an empty slot with mode 0 runs MenuIndexSelectElement (the +0x9C /
+//  +0xA0 current-selection update + the lazy element create).
+//  Finally, when the +0xA0 element is live and the menu table's +0x9C
+//  current-index word is still 0x21 (MenuIndexDefaultSelected), the +0xA0
+//  element is detached through GuiDeferredElementDetach and the +0x9C word
+//  is latched to 0x21; then the block's element array and owner node are
+//  freed and the triple zeroed.
+//
+//  The original's _Stl_checked per-iteration re-validations inside the
+//  record loop (the per-iteration base / count re-reads) are no-ops here --
+//  nothing between the iterations touches the block -- and are documented
+//  rather than reproduced.
+//  [NOT byte-identical] placement-dependent (the ~25 relative E8 calls + the
+//  __security_cookie prologue).
+static int ManagerTickA(int obj)
+{
+    char sessionFlag = 1;
+    int flagGate = 0;
+    if (__uncaught_exception() != 0)
+    {
+        int netManager = (int)GetNetManager();   // j_GetNetManager_1 folds to GetNetManager
+        sessionFlag = NetSessionStatus(NetManagerSlot10((void *)netManager))[4];
+        flagGate = FlagWordGate(sub_658E80(VmCoreSlot1C(KoreGetVMCore())), 0, 0x8000000);
+    }
+    if (StartupComponentGateByte() != 0)
+    {
+        flagGate = 0;
+    }
+    else if (sessionFlag != 0)
+    {
+        return 0;
+    }
+    {
+        int block[6] = { 0, 0, 0, 0, 0, 0 };
+        SuggestionFlagBlockBuildA((int *)(obj + 0xC4), block);
+        int *base = (int *)block[3];
+        int count = (block[4] - (int)base) >> 3;
+        int i;
+        for (i = 0; i < count; ++i)
+        {
+            int *rec = (int *)((char *)base + 8 * i);
+            int idx = rec[0];
+            int mode = rec[1];
+            if (idx == 3 && (mode == 1 || flagGate != 0))
+                mode = 2;
+            int *elem = (int *)(*(int *)((char *)obj + 8 + 4 * idx));
+            if (elem != 0)
+            {
+                if (mode == 1)
+                {
+                    MenuSlotElementRelease(obj, idx);
+                }
+                else if (mode == 2)
+                {
+                    if ((*(int (__thiscall **)(int))(*(DWORD *)elem + 0x60))((int)elem) == 0)
+                    {
+                        OwnerElementRelease((int)elem);
+                        (*(void (__thiscall *)(int, int))(*(DWORD *)(*(DWORD *)elem + 0x5C)))((int)elem, 1);
+                        (*(void (__thiscall *)(int, int))(*(DWORD *)(*(DWORD *)elem + 0x64)))((int)elem, 1);
+                    }
+                }
+                else if (mode == 0)
+                {
+                    if ((*(int (__thiscall **)(int))(*(DWORD *)elem + 0x60))((int)elem) != 0)
+                    {
+                        (*(void (__thiscall *)(int, int))(*(DWORD *)(*(DWORD *)elem + 0x5C)))((int)elem, 0);
+                        (*(void (__thiscall *)(int, int))(*(DWORD *)(*(DWORD *)elem + 0x64)))((int)elem, 0);
+                    }
+                }
+            }
+            else if (mode == 0)
+            {
+                MenuIndexSelectElement(obj, idx);
+            }
+        }
+        if (*(int *)((char *)obj + 0xA0) != 0 && MenuIndexDefaultSelected() != 0)
+        {
+            GuiDeferredElementDetach((int)GetCGuiThisObject(), (int *)(obj + 0xA0));
+            *(int *)((char *)obj + 0x9C) = 0x21;
+        }
+        if (base != 0)
+            LHFree(base);
+        block[3] = 0;
+        block[4] = 0;
+        block[5] = 0;
+        LHFree((void *)block[0]);
+    }
+    return 0;
+}
 
 // ================================================================
 //  ManagerTickB's deep chain (sub_D2FB10) -- the root-slot vector
@@ -10797,6 +10982,272 @@ static int *SuggestionFlagBlockBuild(int *container, int *block)
     SuggestionFlagPair0(container, block);
     SuggestionFlagPair7(container, block);
     SuggestionFlagPair1(container, block);
+    return block;
+}
+
+// ================================================================
+//  ManagerTickA's record cluster -- MenuIndexDefaultSelected, the seven
+//  ManagerTickA-only block record builders and the SuggestionFlagBlockBuildA
+//  wrapper.  Defined here (after the SuggestionFlagPair family they share
+//  the pause-pair gates with), immediately above the ManagerTickB /
+//  SharedSlotRange* section; ManagerTickA forward-declares the two entry
+//  points above its own definition.
+// ================================================================
+
+//  MenuIndexDefaultSelected  (sub_1_1389630, 0x1389640 - 0x1389662, 34 B) --
+//  the menu-table default-index gate: 1 when the CGUI +0x34 menu table's +0x9C
+//  current-index word is still 0x21 (33, the default element index), else 0.
+//  ManagerTickA's +0xA0 deferred-detach gate.  (The ECX argument the original
+//  is called with -- the +0xC4 container -- is dead.)
+//  [NOT byte-identical] placement-dependent (the relative E8 call).
+static int MenuIndexDefaultSelected(void)
+{
+    int table = *(int *)((char *)GetCGuiThisObject() + 0x34);
+    return *(int *)(table + 0x9C) == 0x21;
+}
+
+//  The seven block record builders below each push one {id, flag} record into
+//  the manager's per-frame BLOCK vector (the block argument; the container
+//  argument in ECX is dead in all seven -- unlike the five container records
+//  above).  The flag comes from the pause pair's first container's current
+//  entry id (the VmEntitySubModeOne / PausePairHasCurrent /
+//  PausePairCurrentEntryId gate chain) or, for the {6, _} record, the VM
+//  entity's mode word.
+
+//  SuggestionFlagPair2  (sub_1_1389A30, 0x1389A40 - 0x1389AD8, 152 B) --
+//  the {2, flag} record: flag = 0 when the pair's first container has a
+//  current entry whose id is 4 (and no VM mode-1), else 1.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void SuggestionFlagPair2(int *container, int *block)
+{
+    (void)container;
+    int flag = 1;
+    if (VmEntitySubModeOne() == 0)
+    {
+        int cgui = (int)GetCGuiThisObject();
+        int pair = *(int *)(*(int *)(cgui + 0x18) + 0x34);
+        if (PausePairHasCurrent(pair))
+        {
+            int entryId = 0;
+            (void)PausePairCurrentEntryId(pair, &entryId);
+            flag = (entryId == 4) ? 0 : 1;
+        }
+    }
+    int rec[2];
+    rec[0] = 2;
+    rec[1] = flag;
+    (void)PairVecPush(block, rec);
+}
+
+//  SuggestionFlagPair9  (sub_1_1389AD0, 0x1389AE0 - 0x1389B70, 144 B) --
+//  the {9, flag} record: flag = 1, except under the pair's current entry it
+//  becomes (entry id != 9).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void SuggestionFlagPair9(int *container, int *block)
+{
+    (void)container;
+    int flag = 1;
+    if (VmEntitySubModeOne() == 0)
+    {
+        int cgui = (int)GetCGuiThisObject();
+        int pair = *(int *)(*(int *)(cgui + 0x18) + 0x34);
+        if (PausePairHasCurrent(pair))
+        {
+            int entryId = 0;
+            (void)PausePairCurrentEntryId(pair, &entryId);
+            flag = (entryId != 9) ? 1 : 0;
+        }
+    }
+    int rec[2];
+    rec[0] = 9;
+    rec[1] = flag;
+    (void)PairVecPush(block, rec);
+}
+
+//  SuggestionFlagPair10  (sub_1_1389B60, 0x1389B70 - 0x1389C00, 144 B) --
+//  the {10, flag} record: flag = 1, except under the pair's current entry it
+//  becomes (entry id != 10).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void SuggestionFlagPair10(int *container, int *block)
+{
+    (void)container;
+    int flag = 1;
+    if (VmEntitySubModeOne() == 0)
+    {
+        int cgui = (int)GetCGuiThisObject();
+        int pair = *(int *)(*(int *)(cgui + 0x18) + 0x34);
+        if (PausePairHasCurrent(pair))
+        {
+            int entryId = 0;
+            (void)PausePairCurrentEntryId(pair, &entryId);
+            flag = (entryId != 10) ? 1 : 0;
+        }
+    }
+    int rec[2];
+    rec[0] = 10;
+    rec[1] = flag;
+    (void)PairVecPush(block, rec);
+}
+
+//  SuggestionFlagPair12  (sub_1_1389BF0, 0x1389C00 - 0x1389C90, 144 B) --
+//  the {12, flag} record: flag = 1, except under the pair's current entry it
+//  becomes (entry id != 11) -- note the compare id (11) differs from the
+//  pushed id (12).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void SuggestionFlagPair12(int *container, int *block)
+{
+    (void)container;
+    int flag = 1;
+    if (VmEntitySubModeOne() == 0)
+    {
+        int cgui = (int)GetCGuiThisObject();
+        int pair = *(int *)(*(int *)(cgui + 0x18) + 0x34);
+        if (PausePairHasCurrent(pair))
+        {
+            int entryId = 0;
+            (void)PausePairCurrentEntryId(pair, &entryId);
+            flag = (entryId != 11) ? 1 : 0;
+        }
+    }
+    int rec[2];
+    rec[0] = 12;
+    rec[1] = flag;
+    (void)PairVecPush(block, rec);
+}
+
+//  SuggestionFlagPairCompare  (sub_1_1389C80, 0x1389C90 - 0x1389D23, 147 B) --
+//  the parameterized {id, flag} record: flag = 1, except under the pair's
+//  current entry it becomes (compareId != entry id).  SuggestionFlagBlockBuildA
+//  drives it 14 times with the (id, compareId) pairs
+//  (13,12) / (14,13) / (17,15) / (23,18) / (24,19) / (15,20) / (22,17) /
+//  (25,21) / (26,22) / (27,23) / (28,24) / (29,25) / (30,27) / (31,29).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void SuggestionFlagPairCompare(int *container, int *block, int id, int compareId)
+{
+    (void)container;
+    int flag = 1;
+    if (VmEntitySubModeOne() == 0)
+    {
+        int cgui = (int)GetCGuiThisObject();
+        int pair = *(int *)(*(int *)(cgui + 0x18) + 0x34);
+        if (PausePairHasCurrent(pair))
+        {
+            int entryId = 0;
+            (void)PausePairCurrentEntryId(pair, &entryId);
+            flag = (compareId != entryId) ? 1 : 0;
+        }
+    }
+    int rec[2];
+    rec[0] = id;
+    rec[1] = flag;
+    (void)PairVecPush(block, rec);
+}
+
+//  SuggestionFlagPair16  (sub_1_1389D20, 0x1389D30 - 0x1389DC0, 144 B) --
+//  the {16, flag} record: flag = 1, except under the pair's current entry it
+//  becomes (entry id != 14) -- note the compare id (14) differs from the
+//  pushed id (16).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void SuggestionFlagPair16(int *container, int *block)
+{
+    (void)container;
+    int flag = 1;
+    if (VmEntitySubModeOne() == 0)
+    {
+        int cgui = (int)GetCGuiThisObject();
+        int pair = *(int *)(*(int *)(cgui + 0x18) + 0x34);
+        if (PausePairHasCurrent(pair))
+        {
+            int entryId = 0;
+            (void)PausePairCurrentEntryId(pair, &entryId);
+            flag = (entryId != 14) ? 1 : 0;
+        }
+    }
+    int rec[2];
+    rec[0] = 16;
+    rec[1] = flag;
+    (void)PairVecPush(block, rec);
+}
+
+//  SuggestionFlagPair6  (sub_1_1389DB0, 0x1389DC0 - 0x1389E41, 129 B) --
+//  the {6, flag} record: flag = 0 when (the VM entity is mode-1 or its vt[1]
+//  mode word is 2) AND the CGUI +0x34 menu table's +4 field word is 6, else 1.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void SuggestionFlagPair6(int *container, int *block)
+{
+    (void)container;
+    int vmMode = 0;
+    if (VMStateByte() != 0)
+    {
+        int sub = EntitySubObject((void *)VMEntityOfCore(KoreGetVMCore()));
+        vmMode = (*(int (__thiscall **)(int))(*(DWORD *)sub + 4))(sub);
+    }
+    int cgui = (int)GetCGuiThisObject();
+    int flag = 1;
+    if ((VmEntitySubModeOne() != 0 || vmMode == 2) &&
+        *(int *)(*(int *)(cgui + 0x34) + 4) == 6)
+        flag = 0;
+    int rec[2];
+    rec[0] = 6;
+    rec[1] = flag;
+    (void)PairVecPush(block, rec);
+}
+
+//  SuggestionFlagBlockBuildA  (sub_1_1389E40, 0x1389E50 - 0x1389FC8, 376 B) --
+//  the ManagerTickA sibling of SuggestionFlagBlockBuild: the same
+//  LHAlloc(4) owner-node back-pointer + {begin, end, allocEnd} zeroing +
+//  {4,_} / {3,_} container records + {5, !PauseDebugSubGate(...)} block
+//  record + {0,_} / {7,_} / {1,_} container records, then the 20
+//  ManagerTickA-only block records -- the {2,_} / {9,_} / {10,_} / {12,_} /
+//  {16,_} / {6,_} pair-id records and the 14 SuggestionFlagPairCompare
+//  {id, compareId} records -- all pushed into the BLOCK's own vector.
+//  ManagerTickA reads the block's vector afterwards and frees both the
+//  element array and the owner node.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static int *SuggestionFlagBlockBuildA(int *container, int *block)
+{
+    int *node = (int *)LHAlloc(4);
+    if (node != 0)
+        *node = (int)block;
+    else
+        node = 0;
+    block[0] = (int)node;
+    block[3] = 0;
+    block[4] = 0;
+    block[5] = 0;
+    SuggestionFlagPair4(container, block);
+    SuggestionFlagPair3(container, block);
+    {
+        int cgui = (int)GetCGuiThisObject();
+        int gate = (PauseDebugSubGate(*(int *)(*(int *)(cgui + 0x18) + 0x38)) != 0) ? 0 : 1;
+        int rec[2];
+        rec[0] = 5;
+        rec[1] = gate;
+        (void)PairVecPush(block, rec);
+    }
+    SuggestionFlagPair0(container, block);
+    SuggestionFlagPair7(container, block);
+    SuggestionFlagPair1(container, block);
+    SuggestionFlagPair2(container, block);
+    SuggestionFlagPair9(container, block);
+    SuggestionFlagPair10(container, block);
+    SuggestionFlagPair12(container, block);
+    SuggestionFlagPairCompare(container, block, 13, 12);
+    SuggestionFlagPairCompare(container, block, 14, 13);
+    SuggestionFlagPairCompare(container, block, 17, 15);
+    SuggestionFlagPairCompare(container, block, 23, 18);
+    SuggestionFlagPairCompare(container, block, 24, 19);
+    SuggestionFlagPairCompare(container, block, 15, 20);
+    SuggestionFlagPair16(container, block);
+    SuggestionFlagPairCompare(container, block, 22, 17);
+    SuggestionFlagPairCompare(container, block, 25, 21);
+    SuggestionFlagPairCompare(container, block, 26, 22);
+    SuggestionFlagPairCompare(container, block, 27, 23);
+    SuggestionFlagPairCompare(container, block, 28, 24);
+    SuggestionFlagPairCompare(container, block, 29, 25);
+    SuggestionFlagPairCompare(container, block, 30, 27);
+    SuggestionFlagPairCompare(container, block, 31, 29);
+    SuggestionFlagPair6(container, block);
     return block;
 }
 
@@ -13161,8 +13612,9 @@ static void EdgeCueUpdate(int obj)
 //  NTools::CTrackingPointer<NGUIInputCallback::CGUIInputCallback>
 //  registry: the manager's +0x14 circular doubly-linked node list
 //  -- node = {next@0, prev@4, key@8, holder@0xC, cell@0x10} --
-//  with the +0x18 entry count; the insert sibling sub_D78F80 and
-//  the remove-by-key sibling sub_D78D30 stay [remaining stubs]).
+//  with the +0x18 entry count; the remove-by-key sibling is
+//  InputCallbackListRemoveKey (sub_D78D30); the insert sibling
+//  sub_D78F80 stays a [remaining stub]).
 // ================================================================
 
 //  Placeholder for the CTrackingPointer<CGUIInputCallback> vftable
@@ -13512,6 +13964,66 @@ static DWORD *InputCallbackListPopNode(DWORD obj, DWORD *out, DWORD elem, DWORD 
     out[0] = *(DWORD *)obj;                    // the +0x00 record (re-read)
     out[1] = next;
     return out;
+}
+
+//  InputCallbackListRemoveKey  (sub_D78D30, 0xD78D30 - 0xD78DC9)  --
+//  thiscall + retn 4: the remove-by-key sibling of the prune /
+//  pop pair.  Walk the manager's +0x14 callback list from the
+//  header's first node; the first node whose +0x08 key equals
+//  `key` is popped through InputCallbackListPopNode (the caller
+//  discards the {+0x00 record, saved next} cursor pair) and the
+//  walk stops; reaching the header without a match is a no-op.
+//  The original's redundant _Debug_check guards (the record
+//  null/equality check and the record's +0x14 pair-marker
+//  compare, run twice per step) are kept as F3InvalidParam calls.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls
+//  to F3InvalidParam / InputCallbackListPopNode, the retn 4 stack
+//  cleanup and the __security_cookie prologue).
+static void InputCallbackListRemoveKey(DWORD obj, DWORD key)
+{
+    DWORD *header0 = *(DWORD **)(obj + 0x14); // the +0x14 list header
+    DWORD node = *header0;                     // the header's first node
+    DWORD elem = *(DWORD *)obj;                // the +0x00 record
+    DWORD out[2];
+
+    for (;;)
+    {
+        DWORD header = *(DWORD *)(obj + 0x14);
+        if (elem == 0 || elem != *(DWORD *)obj)
+            F3InvalidParam();
+        if (node == header)
+            break;
+
+        DWORD v6;
+        if (elem != 0)
+            v6 = *(DWORD *)elem;
+        else
+        {
+            F3InvalidParam();
+            v6 = 0;
+        }
+        if (node == *(DWORD *)(v6 + 0x14))
+            F3InvalidParam();
+
+        if (*(DWORD *)(node + 8) == key)
+        {
+            InputCallbackListPopNode(obj, out, elem, node);
+            return;
+        }
+
+        DWORD v7;
+        if (elem != 0)
+            v7 = *(DWORD *)elem;
+        else
+        {
+            F3InvalidParam();
+            v7 = 0;
+        }
+        if (node == *(DWORD *)(v7 + 0x14))
+            F3InvalidParam();
+
+        node = *(DWORD *)node;                 // advance: node = node->next
+    }
 }
 
 //  InputCallbackListPrune  (sub_D78DD0, 0xD78DD0 - 0xD78EE2)  --
@@ -16874,8 +17386,8 @@ static int GetPlayerSlotElement(int obj, int a2, int a3)
 //  query) runs and returning 0 raises the veto.  The result is 1 only when
 //  the resolved element's +0x30 byte is set, its +0x31 / +0x32 bytes are
 //  both clear, and the veto is not raised -- the "keep this context element
-//  open" test the sub_1_D82A70 element walker (its type 1/2 elements) and
-//  the interaction-menu close chain gate on.  [NOT byte-identical]
+//  open" test the CGuiInputCallbackCloseStale element walker (sub_1_D82A70,
+//  its type 1/2 elements) and the interaction-menu close chain gate on.  [NOT byte-identical]
 //  placement-dependent (the relative E8 calls to GetCGuiThisObject /
 //  GetPlayerSlotElement / the vt[6] dispatch + the high-VA GetCGuiThisObject global).
 //  Replaces the sub_D81C40_stub.  IDA renamed sub_1_D81C30 ->
@@ -16908,12 +17420,56 @@ static int CGuiInputCallbackActive(int obj)
         && veto == 0;
 }
 
-//  sub_D82AC0  (0xD82AC0 - 0xD82ACF) -- thiscall: byte[this+0x30] = a2; then
-//  sub_1_D82A70 (the element walker).  [remaining stub].
-static int sub_D82AC0_stub(int obj, int a2)
+//  CGuiInputCallbackCloseStale  (sub_1_D82A70, 0xD82A80 - 0xD82ABD, 62 B)  --
+//  thiscall: the input-callback element's "close the stale open one" walk.
+//  For the given element: read its +0x20 state word; when it holds an open
+//  state (1 / 2 -- 3 is the closed state CGuiInputCallbackClose latches) run
+//  the CGuiInputCallbackActive gate, and when the gate no longer vetoes the
+//  element (returns 0) run CGuiInputCallbackClose on it (the +0x20 -> 3
+//  close latch).  Then, when the element's +0x35 "linked" byte is clear,
+//  return the last state / gate result; while the byte is set, follow the
+//  link the same way CGuiInputCallbackActive resolves it --
+//  GetPlayerSlotElement(GetCGuiPauseDebugSub(), 2, 1), the forced player-2
+//  element -- and repeat on the new element.  Both ported callers
+//  (CGuiInputCallbackSetActive and the GuiDeferredFlush reset chain) ignore
+//  the result.  [NOT byte-identical] placement-dependent (the relative E8
+//  calls to CGuiInputCallbackActive / CGuiInputCallbackClose /
+//  GetCGuiPauseDebugSub / GetPlayerSlotElement).  IDA renamed sub_1_D82A70 ->
+//  CGuiInputCallbackCloseStale.
+static int CGuiInputCallbackCloseStale(int obj)
 {
-    (void)obj; (void)a2;
-    return 0;
+    int result = 0;
+    while (1)
+    {
+        result = *(DWORD *)(obj + 0x20);
+        if (result == 1 || result == 2)
+        {
+            result = CGuiInputCallbackActive(obj);
+            if (result == 0)
+                result = CGuiInputCallbackClose(obj);
+        }
+        if (*(unsigned char *)(obj + 0x35) != 0)
+            return result;
+        obj = GetPlayerSlotElement(GetCGuiPauseDebugSub(), 2, 1);
+    }
+}
+
+//  CGuiInputCallbackSetActive  (sub_1_D82AC0, 0xD82AC0 - 0xD82ACF, 16 B)  --
+//  thiscall + retn 4: sets the element's +0x30 flag byte to a2 (the byte
+//  CGuiInputCallbackActive reads) and then runs the
+//  CGuiInputCallbackCloseStale walk over it, returning the walker's result.
+//  Ported callers: GuiDeferredFlush's per-player reset (a2 = 1) and
+//  sub_D71DD0 (InteractionMenuClose)'s gate chain (a2 = 1); the remaining
+//  callers are the unported menu-close chains.  The sibling sub_D82AD0
+//  (0xD82AD0 - 0xD82ADF) sets +0x31 instead and shares the walk, but is not
+//  yet ported.  [NOT byte-identical] placement-dependent (the relative E8
+//  call to CGuiInputCallbackCloseStale + the retn 4 cleanup).
+//  Replaces the sub_D82AC0_stub.  IDA renamed sub_1_D82AC0 ->
+//  CGuiInputCallbackSetActive.
+static int CGuiInputCallbackSetActive(int obj, int a2)
+{
+    *(unsigned char *)(obj + 0x30) = (unsigned char)a2;
+    return CGuiInputCallbackCloseStale(obj);
 }
 
 //  sub_6A6840  (0x6A6840 - 0x6A6844)  -- thiscall: *(this + 8).
@@ -18037,7 +18593,7 @@ static int InteractionMenuClose(DWORD obj_, int a2)
         {
             DWORD gto3 = GetCGuiThisObject();
             int gateRes2 = GetPlayerSlotElement((int)*(DWORD *)(gto3 + 8 + 0x14), 1, 0);
-            (void)sub_D82AC0_stub(gateRes2, 1);
+            (void)CGuiInputCallbackSetActive(gateRes2, 1);
         }
 
         //  the [this+0x5C] handle teardown.
@@ -19018,7 +19574,6 @@ static char sub_748AE0_stub(int self, char a1, char a2)                         
     (void)self; (void)a1; (void)a2;
     return 0;
 }
-static void sub_D87CA0_stub(int self) { (void)self; }                               // 0xD87CA0 (thiscall)
 
 //  sub_659380  (0x659380 - 0x6593F4) -- the pending-entity count: when the VM
 //  is live, the +0x100 field of the VM slot's +4 sub-object, plus the same
@@ -19321,8 +19876,12 @@ static float g_float_1B2BA84 = 0.01f;
 
 //  CounterActiveSweep is defined further down this module (the +0x48 counter
 //  list's active sweep); forward-declared here the way the module's other
-//  sections do.
+//  sections do.  CounterCollectionRebuild (sub_1_D87C90) is likewise defined
+//  further down -- beside the element-vector leaves (ElementVectorAssign /
+//  CounterKeyedEntriesElementApply / ElementVectorDestroy) it runs through --
+//  so CounterRemoveById below only needs the declaration.
 static int CounterActiveSweep(int obj);
+static int CounterCollectionRebuild(int obj);
 
 //  CounterEntryUpdate  (sub_1_D873E0, 0xD873F0 - 0xD8747A, 138 B) --
 //  thiscall + retn 4 (the counter collection in ECX, the new entry on the
@@ -19440,9 +19999,72 @@ static int CounterActiveSweep(int obj)
     return 0;
 }
 
+//  CounterEntryFlagPrune  (sub_1_D872E0, 0xD872F0 - 0xD87358, 104 B) --
+//  thiscall (the +0x48 counter collection in ECX): the dead active-flag
+//  prune.  For every 4-byte entry in [obj+8, obj+0xC] whose +4 active flag is
+//  set it queries the entry through its vt[2] (offset 8) into a local shared
+//  slot, clears the +4 flag when the queried value is null (SharedSlotValueOf)
+//  and always releases the queried slot afterwards (ReleaseSharedSlotWide).
+//  It is the flag-clearing, report-free twin of CounterActiveSweep (sub_D86D00)
+//  -- that one stops at the first entry still alive, this one walks the whole
+//  list and leaves no dead flag behind.  CounterCollectionRebuild (sub_1_D87C90)
+//  runs it as the first step, before the republish / element-apply passes.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  GetCGuiPauseDebugSub ... the vt[2] indirect call, SharedSlotValueOf and
+//  ReleaseSharedSlotWide, plus the __security_cookie prologue).
+static void CounterEntryFlagPrune(int obj)
+{
+    DWORD *p = *(DWORD **)(obj + 8);
+    DWORD *end = *(DWORD **)(obj + 0xC);
+    for (; p != end; p += 4)
+    {
+        int entry = *(int *)p;
+        if (*(BYTE *)(entry + 4) == 0)
+            continue;
+        DWORD slot;
+        int (__thiscall *q)(int, DWORD *) =
+            (int (__thiscall *)(int, DWORD *))(*(DWORD *)entry + 8);
+        q(entry, &slot);
+        if (SharedSlotValueOf((int)&slot) == 0)
+            *(BYTE *)(entry + 4) = 0;
+        ReleaseSharedSlotWide((F3SharedBuffer **)&slot);
+    }
+}
+
+//  CounterEntriesRepublishFlags  (sub_1_D86D80, 0xD86D90 - 0xD86DF8, 104 B) --
+//  thiscall + retn 4 (the counter collection in ECX, the force flag on the
+//  stack, the callee cleans): republish every entry's active flag.  For each
+//  4-byte entry in [obj+8, obj+0xC]: the republished flag is
+//  (entry->+4 active && a2), and the collection is the pause-debug sub's first
+//  +0x24 vector element's +0x24 owner, picked under the count <= 9
+//  F3InvalidParam guard per entry (the same *(*(*(pd + 0x24) + 0x2C) + 0x24)
+//  pick CounterEntryClear / CounterEntryClearAll make); the tag is the entry's
+//  own +0x14 field.  Its only binary caller is CounterCollectionRebuild
+//  (sub_1_D87C90), which always passes the force flag 1 -- so every entry
+//  republishes with its own +4 state.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  GetCGuiPauseDebugSub / __invalid_parameter_noinfo / CounterEntryRepublish).
+static void CounterEntriesRepublishFlags(int obj, char force)
+{
+    DWORD *p = *(DWORD **)(obj + 8);
+    DWORD *end = *(DWORD **)(obj + 0xC);
+    for (; p != end; p += 4)
+    {
+        int entry = *(int *)p;
+        char flag = (*(BYTE *)(entry + 4) != 0) && (force != 0);
+        int pd = GetCGuiPauseDebugSub();
+        int vec = *(int *)(pd + 0x24);
+        if (((*(DWORD *)(vec + 0x30) - *(DWORD *)(vec + 0x2C)) >> 2) <= 9u)
+            F3InvalidParam();
+        CounterEntryRepublish(*(int *)(*(int *)(vec + 0x2C) + 0x24),
+                              *(int *)(entry + 0x14), flag);
+    }
+}
+
 //  sub_D87DD0  (0xD87DD0 - 0xD87E25) -- thiscall (obj, id): the counter
 //  removal -- CounterEntryClear(obj, id) drops the matching entries,
-//  sub_D87CA0 [remaining stub] resets the list state, and when
+//  CounterCollectionRebuild(obj) rebuilds the list state (the dead-flag
+//  prune + the entry republish + the element re-apply), and when
 //  CounterActiveSweep(obj) finds no active entry left, the whole counter
 //  collection republishes through CounterRepublishAll(*(*(vec + 0x2C) + 0xC),
 //  g_dword_1DD4708, 4) -- the pause-debug sub's first +0x24 vector element
@@ -19450,7 +20072,7 @@ static int CounterActiveSweep(int obj)
 static int CounterRemoveById(int obj, int id)
 {
     CounterEntryClear(obj, id);
-    sub_D87CA0_stub(obj);
+    CounterCollectionRebuild(obj);
     int result = CounterActiveSweep(obj);
     if ((BYTE)result == 0)
     {
@@ -19505,7 +20127,8 @@ static void CounterEntryClearAll(int obj)
 //  and then raises the collection's +0x1C rebuild-pending flag.  That flag is
 //  the same one CounterEntryUpdate (sub_D873F0) raises and the collection's
 //  per-frame time tick (sub_1_D88060 at 0xD88070) consumes -- the tick clears
-//  it and rebuilds the collection through sub_D87CA0 -- so this is the
+//  it and rebuilds the collection through CounterCollectionRebuild (sub_D87CA0)
+//  -- so this is the
 //  "deactivate everything and rebuild next frame" step GuiDeferredFlush
 //  (sub_6ACF00) runs at the end of a GUI-deferred-flush frame; it is the only
 //  caller.  The original leaves the callee's EAX in place (a plain `retn`), but
@@ -20282,6 +20905,159 @@ static int InteractionMenuUpdate_0(DWORD obj)
 
     //  the tail: release the element's slot ref and destroy the vector.
     ReleaseSharedSlotWide((F3SharedBuffer **)&elem[1]);
+    return ElementVectorDestroy((int)vec);
+}
+
+//  The two .rdata float constants the counter element builder reads.  They are
+//  distinct slots from g_float_1B29DEC above but carry the same values.
+static float g_float_1AF33E8 = 14.0f;            // 0x1AF33E8 -- the element +0x10 float (the same 14.0 as g_float_1B29DEC)
+static float g_float_1AEA690 = 0.001f;           // 0x1AEA690 -- the ms -> s scale for the element's duration text
+
+//  The element builder's two leaves, both [remaining stubs] (out of scope --
+//  neither is needed for the element record's shape):
+//    GuiSubManagerTick_0  (0x8497F0 - 0x849850) -- the seconds -> "mm:ss"
+//      wide-string formatter (cdecl: the out wide slot, the second count).
+//    sub_1_1A00190  (0x1A00190 - 0x1A001C0) -- the thiscall wide-slot
+//      re-assign/append (the destination slot in ECX, the source slot on the
+//      stack; a SharedBufferAssignWideCopy over the source's length).
+static void GuiSubManagerTick_0_stub(int out, int seconds)
+{
+    (void)out; (void)seconds;
+}
+static void sub_1_1A00190_stub(int dst, int src)
+{
+    (void)dst; (void)src;
+}
+
+//  CounterElementsBuildFromActive  (sub_1_D87A60, 0xD87A70 - 0xD87B7E,
+//  270 B) -- thiscall + retn 4 (the counter collection in ECX, the destination
+//  20-byte element vector on the stack, the callee cleans): build one HUD
+//  element per active entry.  For every 4-byte entry in [obj+8, obj+0xC] whose
+//  +4 active flag is set it stack-builds the same 20-byte element record the
+//  InteractionMenuUpdate_0 publish above uses -- {+0 = the entry's +0x14
+//  collection tag, +4 = a text slot copy-assigned from the entry's vt[2]
+//  (offset 8) query result, +8 = 1, +9 = 0, +0xC = 0, +0x10 = g_float_1AF33E8
+//  (14.0)} -- appends the entry's duration text when its +5 flag is set
+//  (*(float *)(entry + 0xC) scaled by g_float_1AEA690 (0.001) through
+//  GuiSubManagerTick_0_stub, then sub_1_1A00190_stub onto the text slot),
+//  push_backs it onto the vector (ElementVectorPushBack) and releases both the
+//  query slot and the element's own text slot (the push_back took its own
+//  reference).  The original leaves the tail ReleaseSharedSlotWide's EAX in
+//  place, but CounterCollectionRebuild -- its only binary caller -- drops it,
+//  so the body is void.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  SetSlotWide / AssignSharedSlotWide / ReleaseSharedSlotWide /
+//  ElementVectorPushBack / the two stubs above and the high-VA
+//  g_word_1BDFD50 / g_float_1AF33E8 / g_float_1AEA690 statics, plus the
+//  __security_cookie prologue).
+static void CounterElementsBuildFromActive(int obj, int vec)
+{
+    DWORD *p = *(DWORD **)(obj + 8);
+    DWORD *end = *(DWORD **)(obj + 0xC);
+
+    for (; p != end; p += 4)
+    {
+        int entry = *(int *)p;
+        if (*(BYTE *)(entry + 4) == 0)
+            continue;
+
+        //  the 20-byte element: the fresh empty text slot, the flag bytes and
+        //  the float field (the original zeroes +0x10 and stamps 14.0 later).
+        int elem[5];
+        SetSlotWide((F3SharedBuffer **)&elem[1], (const WCHAR *)&g_word_1BDFD50, -1);
+        elem[3] = 0;                          // +0xC
+        ((BYTE *)elem)[8] = 1;
+        ((BYTE *)elem)[9] = 0;
+        *(float *)&elem[4] = 0.0f;
+        elem[0] = *(int *)(entry + 0x14);     // the entry's collection tag
+
+        //  the entry's own text slot, copy-assigned into the element (the
+        //  query slot itself is then released).
+        DWORD querySlot;
+        int (__thiscall *q)(int, DWORD *) =
+            (int (__thiscall *)(int, DWORD *))(*(DWORD *)entry + 8);
+        F3SharedBuffer *textSlot = (F3SharedBuffer *)q(entry, &querySlot);
+        AssignSharedSlotWide((F3SharedBuffer **)&elem[1],
+                             (F3SharedBuffer **)textSlot);
+        ReleaseSharedSlotWide((F3SharedBuffer **)&querySlot);
+
+        *(float *)&elem[4] = g_float_1AF33E8;  // the 14.0 element float
+
+        //  the duration text: the entry's +0xC float in seconds, formatted and
+        //  appended onto the element's text slot.
+        if (*(BYTE *)(entry + 5) != 0)
+        {
+            DWORD timeSlot;
+            int seconds = (int)((*(float *)(entry + 0xC) * g_float_1AEA690));
+            GuiSubManagerTick_0_stub((int)&timeSlot, seconds);
+            sub_1_1A00190_stub((int)&elem[1], (int)&timeSlot);
+            ReleaseSharedSlotWide((F3SharedBuffer **)&timeSlot);
+        }
+
+        ElementVectorPushBack(vec, (const char *)elem);
+        ReleaseSharedSlotWide((F3SharedBuffer **)&elem[1]);
+    }
+}
+
+//  CounterCollectionRebuild  (sub_1_D87C90, 0xD87CA0 - 0xD87D7A, 218 B) --
+//  thiscall (the +0x48 counter collection in ECX): the collection rebuild --
+//  the step CounterRemoveById (sub_D87DD0) runs between the entry removal and
+//  the active sweep, and the collection's per-frame time tick (sub_1_D88060 at
+//  0xD88070) runs when its timer elapses or its +0x1C rebuild-pending flag is
+//  set.  It (1) prunes the dead +4 active flags (CounterEntryFlagPrune),
+//  (2) republishes every entry's active flag through
+//  CounterEntriesRepublishFlags(obj, 1), (3) builds one HUD element per
+//  remaining active entry into a local 20-byte element vector
+//  (CounterElementsBuildFromActive), copy-constructs that vector (the
+//  ElementVectorAssign 20-byte record) and applies it to the
+//  g_dword_1DD4708-tagged collection through CounterKeyedEntriesElementApply
+//  over the pause-debug sub's first +0x24 vector element's first +0x24 element
+//  +0x1C owner (the count <= 7 F3InvalidParam guard, the same owner pick
+//  InteractionMenuUpdate_0 uses), with both add floats 0.0, and (4) when
+//  CounterActiveSweep(obj) then finds no active entry left, republishes the
+//  whole collection through CounterRepublishAll(*(*(vec + 0x2C) + 0xC),
+//  g_dword_1DD4708, 4) under the count <= 3 guard.  The tail destroys the
+//  element vector (ElementVectorDestroy) and returns its result -- every call
+//  site drops it, but the shape is kept.  Replaces the sub_D87CA0_stub in this
+//  module; CounterRemoveById now runs the real rebuild.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  four leaves above, GetCGuiPauseDebugSub / __invalid_parameter_noinfo and
+//  the high-VA g_dword_1DD4708 static, plus the __security_cookie prologue).
+static int CounterCollectionRebuild(int obj)
+{
+    int vec[5];                        // the 20-byte element vector
+    int copyVec[5];                    // its ElementVectorAssign copy target
+    float addX = 0.0f;                 // the two apply add floats (both 0.0)
+    float addY = 0.0f;
+
+    CounterEntryFlagPrune(obj);
+    CounterEntriesRepublishFlags(obj, 1);
+
+    vec[2] = 0;
+    vec[3] = 0;
+    vec[4] = 0;
+    CounterElementsBuildFromActive(obj, (int)vec);
+
+    ElementVectorAssign((int)copyVec, (int)vec);
+
+    int pd = GetCGuiPauseDebugSub();
+    int pv = *(int *)(pd + 0x24);
+    if (((*(DWORD *)(pv + 0x30) - *(DWORD *)(pv + 0x2C)) >> 2) <= 7u)
+        F3InvalidParam();
+    CounterKeyedEntriesElementApply(*(int *)(*(int *)(pv + 0x2C) + 0x1C),
+                                    g_dword_1DD4708,
+                                    copyVec[0], copyVec[1], copyVec[2],
+                                    copyVec[3], copyVec[4], addX, addY);
+
+    if (CounterActiveSweep(obj) == 0)
+    {
+        pd = GetCGuiPauseDebugSub();
+        pv = *(int *)(pd + 0x24);
+        if (((*(DWORD *)(pv + 0x30) - *(DWORD *)(pv + 0x2C)) >> 2) <= 3u)
+            F3InvalidParam();
+        CounterRepublishAll(*(int *)(*(int *)(pv + 0x2C) + 0xC),
+                            g_dword_1DD4708, 4);
+    }
     return ElementVectorDestroy((int)vec);
 }
 
@@ -21601,7 +22377,7 @@ static F3SharedBuffer *g_dword_1DBE2C4 = 0;   // 0x1DBE2C4
 //  (the vtable slot at +0x1C) and caches the result in *a1; the file block and
 //  the concatenated slot are then torn down either way.  Four call sites:
 //  CGuiUiPanelsRefresh (the panel object + the dword_1DCA540 key),
-//  MenuIndexSelect_0 / sub_1_D30360 (the menu element slot + the
+//  MenuIndexSelectElement / sub_1_D30360 (the menu element slot + the
 //  SlotTreeFindOrAdd key slot) and InteractionMenuBankLoad (the menu's +0 slot + the
 //  "InteractionMode.bgf" slot).  Returns the a2 pointer on the guarded /
 //  already-cached path, else the ReleaseSharedSlot g_Addend count.  The
@@ -21804,7 +22580,7 @@ static int ResolvedPathSlotKind(F3SharedBuffer **slot)
 //  its vt[4]) and latches this+0xCC -- the pending holder-dispatch flag
 //  GuiSubObjectTick (0xD2F740, implemented) consumes by dispatching the
 //  holder's vt[12] and clearing it.  Two call sites: ManagerTickB_0's tail and
-//  MenuIndexSelect_0's no-publish branch ([remaining stub]).  [NOT
+//  MenuIndexSelectElement's no-publish branch (implemented).  [NOT
 //  byte-identical] placement-dependent (the relative E8 call to
 //  GetCGuiThisObject + the indirect vt dispatches).
 static int GuiSubObjectHolderLatch(int obj, int elem)
@@ -21823,7 +22599,7 @@ static int GuiSubObjectHolderLatch(int obj, int elem)
 //  ManagerTickB_0  (sub_1_D2F9E0, 0xD2F9E0 - 0xD2FB01, 289 B) -- the GUI
 //  startup publish step (thiscall + `retn 4`: the sub-object in ECX -- the
 //  CGUI +0x34 object from InteractionMenuBankLoad / CGuiUiPanelsRefresh, the menu-index
-//  table from MenuIndexSelect_0 -- and the element / owner on the stack):
+//  table from MenuIndexSelectElement -- and the element / owner on the stack):
 //  publishes the "GUI:SetAsNotRunningInAnarkStudio()" method over the element
 //  (SetSharedSlot + SlotMethodInvoke), refs the 0x1DBE2D0 scripts-directory
 //  slot and -- when ResolvedPathSlotKind's directory gate passes (it never
@@ -21834,7 +22610,7 @@ static int GuiSubObjectHolderLatch(int obj, int elem)
 //  "...NotInWidescreen()" method, then the GuiSubObjectHolderLatch tail
 //  (the +0xCC latch) over this.  The directory slot is released either way and
 //  its g_Addend count returned.  Six call sites: CGuiUiPanelsRefresh,
-//  MenuIndexSelect_0, sub_1_D30360 (three) and InteractionMenuBankLoad.  [NOT
+//  MenuIndexSelectElement, sub_1_D30360 (three) and InteractionMenuBankLoad.  [NOT
 //  byte-identical] placement-dependent (the relative E8 calls + the __security_cookie
 //  prologue + the high-VA string literals).  Replaces the `sub_D2F9E0_stub`;
 //  the CGuiUiPanelsRefresh / InteractionMenuBankLoad call sites now run the real publish.
@@ -22213,7 +22989,7 @@ static int AtlasRecordVtRelease(int hdr)
     return ((AtlasVtReleaseFn)*(int *)(*(int *)hdr + 4))(hdr);
 }
 
-//  AtlasRecordRelease  (sub_1_D79B80, 0xD79B90 - 0xD79BE8) -- release one
+//  AtlasRecordRelease  (sub_1_D79B80, 0xD79B90 - 0xD79BE6) -- release one
 //  reference of the triple's +0x00 header (thiscall, no stack args):
 //  decrement the +0x04 refcount, run the header's vtable slot 1 at zero and
 //  null the slot.  Returns the decrement / vtable result; the original leaves
@@ -26292,13 +27068,39 @@ static void CGuiSlotBlockFree(DWORD *slot, int containerA)
 //  the embedded sublist sentinel and the sublist count.  The three helpers
 //  below are that shape's iterator step, chain teardown and element publish.
 
-//  SlotElementPublishClosure  (sub_D6FDF0, 0xD6FDF0 - 0xD6FE0A) -- the slot
-//  element's built-in closure, registered by SlotElementPublish through
-//  KoreRegisterBuiltinClosure.  The original formats a record cell when the
-//  record has one (KoreFormatValue over the record->+0x20 < record->+0x1C
-//  span); it is never invoked in this build (KoreRegisterBuiltinClosure, the
-//  sub_5FD310 registration, is a no-op), so this is a documented stub.
-static int SlotElementPublishClosure(int record) { (void)record; return 0; }
+//  SlotElementPublishClosure  (sub_D6FDF0, 0xD6FDF0 - 0xD6FE0A, 27 B) -- the
+//  slot element's built-in closure, registered by SlotElementPublish through
+//  KoreRegisterBuiltinClosure.  cdecl over the Kore record: when the record
+//  still has a pending value-stack cell ((unsigned)(record->+0x20) <
+//  (record->+0x1C) -- the same +0x1C..+0x20 span SlotElementPublish computes
+//  the element count over), format that cell through KoreFormatValue
+//  (sub_5EF090, engine/luavm.cpp, out-len null); always returns 0.  It is
+//  never invoked in this build (KoreRegisterBuiltinClosure, the sub_5FD310
+//  registration, is a no-op), but the body is now the real one.
+//  [NOT byte-identical] placement-dependent (only the 5-byte E8 rel32 call
+//  into the luavm TU is rebased; the other 22 bytes -- mov eax,[esp+4] /
+//  mov ecx,[eax+20h] / cmp ecx,[eax+1Ch] / jnb short / push 0 / push ecx /
+//  push eax / add esp,0Ch / xor eax,eax / retn -- are the original's exact
+//  sequence, emitted as naked asm).
+static __declspec(naked) int SlotElementPublishClosure(int record)
+{
+    (void)record;
+    __asm
+    {
+        mov     eax, [esp+4]            // the Kore record
+        mov     ecx, [eax+20h]          // the record's +0x20 value-stack cell pointer
+        cmp     ecx, [eax+1Ch]          // the record's +0x1C end pointer
+        jnb     short loc_no_cell       // no pending cell: nothing to format
+        push    0                       // outLen = null
+        push    ecx                     // the cell pointer
+        push    eax                     // the record / VM core
+        call    KoreFormatValue         // sub_5EF090
+        add     esp, 0Ch
+    loc_no_cell:
+        xor     eax, eax                // always returns 0
+        retn
+    }
+}
 
 //  SlotElementRecordString  (sub_604D50, 0x604D50 - 0x604D82) -- records the
 //  element's string into the record's name field: it measures the string and

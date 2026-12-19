@@ -177,6 +177,16 @@ int KoreRecordNameString(int vmcore, int member, int w0, int w1, const char *str
 typedef DWORD *(__thiscall *KoreKeyRecordFn)(int);
 DWORD *KoreKeyRecord(int obj);
 
+// int KoreFormatValue(int table, int valuePtr, int *outLen)   (sub_5EF090)
+// -- reformat a value-stack cell as an interned string (defined in
+// engine/luavm.cpp): for a float (type 3) it formats with "%0.14g", hashes
+// and interns; for a pointer (type 4) it returns the pointee; otherwise
+// null.  On a float / pointer hit it rewrites the cell in place to
+// {entry, 4} and, when `outLen` is non-null, writes entry[0] & 0x3FFFFFFF.
+// Declared here so engine/gamemain_gui.cpp's SlotElementPublishClosure
+// (sub_D6FDF0) can format a slot element's pending record cell.
+int KoreFormatValue(int table, int valuePtr, int *outLen);
+
 // ---- the "Character Interaction Setup" closure-registration exports -------
 
 // The 12-byte "callable reference" the global-function lookup writes into the
