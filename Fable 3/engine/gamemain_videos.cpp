@@ -646,16 +646,22 @@ static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4);
 // GdbReaderPublishSelfRefBlock over the reader.  The reader rebuild
 // (GdbReaderRebuildHash, the
 // sub_1926950 / sub_50A310 / sub_50A440 / sub_50A4C0 chain) and the heap-block
-// publish (GdbReaderPublishSelfRefBlock, with the inlined sub_50AEA0
-// count-bump) are implemented; the sub_50CA60 hash-insert (GdbStateHashInsert)
+// publish (GdbReaderPublishSelfRefBlock, with the inlined sub_50AEA0 /
+// AStringCountBump count-bump) are implemented; the sub_50CA60 hash-insert (GdbStateHashInsert)
 // is now implemented up to the entry-insert step -- the entry-insert step
-// (sub_50C9F0) itself is now implemented (GdbStateEntryInsert, with its worker
-// GdbStateEntryInsertWorker); only the deep string-buffer growth chain behind it
-// (sub_4F2420 / sub_4F2C70 / sub_4831D0 / sub_4F2650 / sub_50C8B0 / sub_401BD0 /
-// sub_50AEA0, unimplemented) stays a [remaining stub] (the entry is allocated
-// fresh per entry instead of appended into the +0x18 string buffer).  (sub_50A540
-// / sub_50C740 / sub_50A160 -- the file-reader ctor / state ctor / hash grow --
-// are implemented above.)
+// (sub_50C9F0) itself is implemented (GdbStateEntryInsert, with its worker
+// GdbStateEntryInsertWorker), and so is the deep entry-span growth chain behind
+// it (the 0x4F2xxx span-vector family: SpanVectorResize sub_4F2420 /
+// SpanVectorReserve sub_4F2650 / the sub_4F2C70 + sub_4831D0 truncate helpers /
+// SpanVectorFill sub_4F2E00 / SpanVectorMoveSpan sub_4F30B0 /
+// SpanVectorMoveSpanBack sub_4F3100 / SpanVectorThrowTooLong sub_4804A0 /
+// AStringAlloc sub_403400, plus the GdbStateEntryRebase sub_50C8B0 entry
+// re-base) -- the entry records are appended into the state block's +0x14..+0x1C
+// entry span now, not allocated fresh.  (sub_50A540 /
+// sub_50C740 / sub_50A160 -- the file-reader ctor / state ctor / hash grow --
+// are implemented above, and the two family members that are not separate
+// ports are named in IDA: sub_50AD00 = F3AStringAppend (engine/XLip.cpp) and
+// sub_50AEA0 = AStringCountBump (inlined here).)
 // [NOT byte-identical] placement-dependent (the E8 calls) -- the deep chain is
 // not byte-identical.
 static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
@@ -732,12 +738,13 @@ static int GdbReaderLookup(void *reader, const char *src, int a3, int a4)
 //  The sub_50CA60 hash-insert is now GdbStateHashInsert (implemented): the
 //  4-byte count read / capacity-grow / buffer alloc / entry-loop probe walk
 //  are all live.  The entry-insert step (sub_50C9F0 -- now GdbStateEntryInsert,
-//  with the GdbStateEntryInsertWorker alloc / copy worker) is implemented too;
-//  only the deep string-buffer growth chain behind it (sub_4F2420 /
-//  sub_4F2C70 / sub_4831D0 / sub_4F2650 / sub_50C8B0 / sub_401BD0 / sub_50AEA0,
-//  unimplemented) stays a documented [remaining stub].  The hash-table
-//  rebuild chain (sub_50A440 / sub_50A4C0) is implemented below for the
-//  GdbReaderRebuildHash reader rebuild chain.
+//  with the GdbStateEntryInsertWorker append worker) is implemented too, and so
+//  is the entry-span growth chain behind it (the 0x4F2xxx span-vector family
+//  below -- SpanVectorResize / SpanVectorReserve / SpanVectorFill /
+//  SpanVectorMoveSpan / SpanVectorMoveSpanBack / SpanVectorThrowTooLong -- plus
+//  the GdbStateEntryRebase entry re-base).  The hash-table rebuild chain
+//  (sub_50A440 / sub_50A4C0) is implemented below for the GdbReaderRebuildHash
+//  reader rebuild chain.
 static int GdbFileLookup(void *block, const char *src, int a3)
 {
     DWORD *obj = (DWORD *)block;
@@ -807,14 +814,19 @@ static int GdbFileLookup(void *block, const char *src, int a3)
     obj[4] = (DWORD)((char *)v4 + v3 - 8 * (v23 + v24));
     obj[5] = (DWORD)v23;
 
-    // The hash-insert over the reader state block (the reader's +0x1C word,
-    // read through the block's +0x18 word) via the {vftable, stream} fake object.
+    // The hash-insert over the reader state block via the {vftable, stream}
+    // fake object.  The block's +0x18 word holds the *address* of the reader's
+    // +0x1C slot (GdbLookupBlockInit publishes reader+0x1C there); the original
+    // passes the slot's contents -- the 36-byte GDB reader state block -- to the
+    // hash-insert (`mov ecx,[edi+18h]` / `mov eax,[ecx]` / `push eax` at
+    // 0x1926BE4-0x1926BFE), so the slot is dereferenced once more here.
     // GdbStateHashInsert is implemented; the original discards its return value.
     typedef int (__thiscall *F3ReleaseFileHandleFn)(void *obj);
     DWORD fakeObj[2];
     fakeObj[0] = 0x1BE62D0;    // &NGDB::CAFileIOInterface::vftable (original VA 0x1BE62D0)
     fakeObj[1] = (DWORD)innerStream;
-    DWORD stateBlock = *(DWORD *)((char *)obj + 0x18);
+    DWORD *readerSlot = (DWORD *)(*(DWORD *)((char *)obj + 0x18));   // the reader's +0x1C slot
+    DWORD stateBlock = *readerSlot;                                  // the reader state block
     GdbStateHashInsert(stateBlock, fakeObj);
 
     // CLegacyMemoryFileReleaseFileHandle: release the +8 file handle (the
@@ -852,14 +864,17 @@ static int GdbFileLookup(void *block, const char *src, int a3)
 //  the hash slot (linear probe, same layout as the rest of the GDB chain), and
 //  -- when the final slot is empty (or the -4 marker) -- inserts the entry.
 //  The entry insert (sub_50C9F0 -- GdbStateEntryInsert + the
-//  GdbStateEntryInsertWorker alloc / copy worker) is implemented: the worker
-//  probes / dedups / bumps the count word / allocates + copies the entry, and
-//  the outer function grows the hash table when (3 * capacity) >> 2 == the
-//  count, re-probes, and publishes the entry.  Only the deep string-buffer
-//  growth chain behind the worker (sub_4F2420 / sub_4F2C70 / sub_4831D0 /
-//  sub_4F2650 / sub_50C8B0 / the sub_401BD0 throw machinery, unimplemented)
-//  stays a documented [remaining stub] (the entry is allocated fresh instead of
-//  appended into the +0x18 buffer).  The original returns the heap-table free
+//  GdbStateEntryInsertWorker append worker) is implemented: the worker probes /
+//  dedups / bumps the count word / appends the {key, string, NUL} record into
+//  the state block's entry span, and the outer function grows the hash table
+//  when (3 * capacity) >> 2 == the count, re-probes, and publishes the entry.
+//  The entry-span growth chain behind the worker (the 0x4F2xxx span-vector
+//  family -- SpanVectorResize sub_4F2420 / SpanVectorReserve sub_4F2650 /
+//  SpanVectorFill sub_4F2E00 / SpanVectorMoveSpan sub_4F30B0 /
+//  SpanVectorMoveSpanBack sub_4F3100 / SpanVectorThrowTooLong sub_4804A0 --
+//  with the sub_1_4F2C60 / sub_1_4831C0 truncate helpers folded into
+//  SpanVectorResize) and the GdbStateEntryRebase sub_50C8B0 entry re-base are
+//  implemented too.  The original returns the heap-table free
 //  of the entry buffer (dword_2075B24 + 16, LHFree here); the return value is
 //  discarded by the caller.
 //  [NOT byte-identical] placement-dependent (the E8 calls to GdbHashGrow / LHAlloc /
@@ -867,56 +882,300 @@ static int GdbFileLookup(void *block, const char *src, int a3)
 typedef int (__thiscall *F3StateHashReadFn)(void *obj, void *out, int count, int a4);
 
 
-//  GdbStateEntryInsertWorker  (0x50C8D0 - 0x50C9E4)  -- the entry-alloc / copy
-//  step of the GDB state-block entry insert.  The worker probes the state block's
-//  hash table (same linear-probe layout as GdbStateHashInsert: the 4*capacity
-//  buffer at +4, the mask = capacity - 1, the entry's first word = its key, the
-//  -4 marker treated as empty); when the entry is already published (a slot
-//  holds an entry whose first word equals the key), it returns NULL -- the caller
-//  treats that as a dedup.  Otherwise it bumps the state block's +0x20 count word,
-//  then ensures the +0x14/+0x18 string buffer has room for the new string
-//  (the deep string-buffer growth chain sub_4F2420 / sub_4F2C70 / sub_4831D0 /
-//  sub_4F2650 / sub_4804A0 / sub_4F30C0 / sub_4F3100 / sub_4F2E00 / sub_403400 is
-//  [remaining stub] -- not implemented in this build), then writes the entry:
-//  [0] = the key word, [1..] = the source string bytes (a strlen(Src) + 1 byte
-//  copy).  The original appends the entry into the state block's +0x18 string
-//  buffer; the growth chain is not implemented, so the entry is allocated fresh
-//  per entry (LHAlloc(4 + strlen(Src) + 1)) instead -- a documented deviation.
-//  The worker returns the new entry pointer, or NULL when the entry already
-//  exists (or the allocation fails).
-//  [NOT byte-identical] placement-dependent (the E8 calls to LHAlloc / _memcpy).
+// ============================================================
+//  The 0x4F2xxx "span vector" family -- the third byte-span instantiation in
+//  the binary (siblings: the F3ChunkBuffer family at 0x5C7xxx and the
+//  myvector family at 0x463xxx, both implemented in engine/gamemain_gui.cpp;
+//  this instantiation keeps its own copies because the split modules share no
+//  statics, exactly as ChunkBufferAlloc duplicates AStringAlloc there).
+//
+//  Layout -- a 12-byte prefix followed by the three span pointers:
+//
+//      +0x00 .. +0x0B  the 12-byte prefix (+0x00 = the self-ref node whose
+//                      first word points back at the vector object -- the
+//                      sub_1_4F2C60 range check walks that indirection)
+//      +0x0C           base    -- the heap buffer (0 while the span is empty)
+//      +0x10           end     -- the write cursor (the live span end)
+//      +0x14           capEnd  -- the capacity end (base + capacity)
+//
+//  The GDB reader state block embeds one at block + 8: the block's +0x08
+//  self-ref node (GdbReaderStateCtor) is the prefix word, and the span
+//  pointers are the block's +0x14 / +0x18 / +0x1C words -- the three words
+//  GdbReaderStateCtor zeroes.  The records the state block's hash table
+//  publishes live inside this span, which is why a span move has to re-base
+//  every published entry pointer (GdbStateEntryRebase, sub_50C8B0).
+// ============================================================
+typedef struct F3SpanVector
+{
+    char    prefix[12];   // +0x00 (the GDB state block's +0x08 self-ref node)
+    char   *base;         // +0x0C  (the state block's +0x14)
+    char   *end;          // +0x10  (the state block's +0x18)
+    char   *capEnd;       // +0x14  (the state block's +0x1C)
+} F3SpanVector;
+
+
+//  SpanVectorThrowTooLong  (sub_1_480490, 0x4804A0 - 0x480529) -- the
+//  capacity-overflow refusal of the span-growth chain: builds the
+//  std::length_error record over "vector<T> too long" (the logic_error ->
+//  length_error vftable swap idiom, the dword_4_1DDCF88 report hook, the
+//  vftable slot-+8 dtor and std::_Throw) and throws.  noreturn in the
+//  original.  Same shape as this module's SehVecThrowLengthError (the 0x1DDCFC8
+//  hook) and banktree.cpp's map/set<T> throw.
+//  [NOT byte-identical] placement-dependent (the F3AStringAssign /
+//  AStringAssignRange / _Throw calls + the high-VA hook / vftable slots).
+__declspec(noreturn) static void SpanVectorThrowTooLong()
+{
+    throw std::length_error("vector<T> too long");
+}
+
+
+//  SpanVectorAlloc  (AStringAlloc, sub_403400) -- a copy of the
+//  bad_alloc-guarded game-heap alloc the grow path routes through (the binary
+//  carries the same body as engine/gamemain_filesys.cpp's AStringAlloc and
+//  gamemain_gui.cpp's ChunkBufferAlloc): a zero size allocates 0, the size
+//  overflow throws, else LHAlloc(n).
+//  [NOT byte-identical] placement-dependent (the std::bad_alloc throw).
+static void *SpanVectorAlloc(unsigned int n)
+{
+    if (n == 0)
+        return LHAlloc(0);
+    if (0xFFFFFFFFu / n == 0)
+        throw std::bad_alloc();             // the original throws stdext::bad_alloc
+    return LHAlloc(n);
+}
+
+
+//  SpanVectorFill  (sub_1_4F2DF0, 0x4F2E00 - 0x4F2E2A) -- __stdcall:
+//  fill `n` bytes at dst with *fillPtr and return dst + n.
+static char *SpanVectorFill(char *dst, unsigned int n, const BYTE *fillPtr)
+{
+    for (unsigned int i = 0; i < n; ++i)
+        dst[i] = *fillPtr;
+    return dst + n;
+}
+
+
+//  SpanVectorMoveSpan  (sub_1_4F30B0, 0x4F30C0 - 0x4F30DE) -- __fastcall
+//  (ECX = the destination, EDX = the source, the span end on the stack):
+//  memmove [src, spanEnd) up to dst and return dst + (spanEnd - src).
+static char *SpanVectorMoveSpan(char *dst, char *src, char *spanEnd)
+{
+    unsigned int n = (unsigned int)(spanEnd - src);
+    if (spanEnd != src)
+        memmove_s(dst, n, src, n);
+    return dst + n;
+}
+
+
+//  SpanVectorMoveSpanBack  (sub_4F3100, 0x4F3100 - 0x4F311F) -- the
+//  ChunkBufferMoveSpanBack twin (engine/gamemain_gui.cpp): move [src, spanEnd)
+//  down to (anchor - (spanEnd - src)) and return that address.
+static char *SpanVectorMoveSpanBack(char *anchor, char *src, char *spanEnd)
+{
+    unsigned int n = (unsigned int)(spanEnd - src);
+    char *dst = anchor - n;
+    if ((int)n > 0)
+        memmove_s(dst, n, src, n);
+    return dst;
+}
+
+
+//  SpanVectorReserve  (sub_1_4F2640, 0x4F2650 - 0x4F2828) -- the space maker
+//  (__fastcall: ECX = the vector, EDX = the `need` count, the {a0, cursor,
+//  fill-value pointer} stack triple): make room for `need` more bytes at the
+//  `src` cursor.  When the grown total still fits the capacity the shift
+//  happens in place -- the [src, end) span moves up (or, when the cursor sits
+//  past it, down) by `need` and the vacated `need` bytes are filled with
+//  *fillPtr.  Otherwise a buffer of (cap + cap/2, floored at the grown total)
+//  bytes is allocated (SpanVectorAlloc == AStringAlloc), the fill covers the
+//  `need` gap, the live prefix [base, src) and the tail [src, end) are copied
+//  across it, the old heap buffer is freed through the heap table
+//  ([dword_2075AE4 + 0x10] -- the LHFreeCore idiom) and base / end / capEnd are
+//  re-pointed at the new buffer.  A zero `need` returns the current base
+//  untouched; a span too small for the request throws the
+//  SpanVectorThrowTooLong length_error.  The in-place paths return the last
+//  memmove / memset result (every caller in the binary ignores it).
+//  [NOT byte-identical] placement-dependent (the E8 calls to the fill / move
+//  helpers / SpanVectorAlloc / the heap-table free slot / _memset).
+static char *SpanVectorReserve(F3SpanVector *v, unsigned int need, char *src,
+                               const BYTE *fillPtr)
+{
+    BYTE fill = *fillPtr;
+    char *base = v->base;
+    unsigned int cap = (base != 0) ? (unsigned int)(v->capEnd - base) : 0u;
+    if (need == 0)
+        return base;
+
+    char *cur = v->end;
+    if ((unsigned int)(base - cur - 1) < need)
+        SpanVectorThrowTooLong();           // the original's sub_1_480490
+
+    unsigned int needTotal = (unsigned int)(cur - base) + need;
+    if (cap >= needTotal)
+    {
+        // in place: shift the live span by `need` bytes
+        if ((unsigned int)(cur - src) >= need)
+        {
+            char *shifted = SpanVectorMoveSpan(cur, cur - need, cur);  // [cur-need, cur) -> cur
+            SpanVectorMoveSpanBack(cur, src, cur - need);              // [src, cur-need) -> src+need
+            v->end = shifted;
+            if (src != src + need)
+                memset(src, fill, need);
+            return src + need;
+        }
+        SpanVectorMoveSpan(src + need, src, cur);                      // [src, cur) -> src+need
+        SpanVectorFill(cur, (unsigned int)(src + need - cur), &fill);
+        v->end = cur + need;
+        if (src != cur)
+            memset(src, fill, (unsigned int)(cur - src));
+        return src;
+    }
+
+    // grow: newCap = cap + cap/2 (saturating at 0 on the overflow), floored at needTotal
+    unsigned int newCap;
+    {
+        unsigned int half = cap >> 1;
+        newCap = ((0xFFFFFFFFu - half) >= cap) ? (cap + half) : 0u;
+    }
+    if (newCap < needTotal)
+        newCap = needTotal;
+
+    char *fresh = (char *)SpanVectorAlloc(newCap);
+    unsigned int prefix = (unsigned int)(src - base);
+    char *afterGap = SpanVectorFill(fresh + prefix, need, &fill);   // the fill first (the original's order)
+    if (src != base)
+        memmove_s(fresh, prefix, base, prefix);
+    unsigned int tail = (unsigned int)(cur - src);
+    if (tail != 0)
+        memmove_s(afterGap, tail, src, tail);
+    if (base != 0)
+        LHFreeCore(base);                  // the [dword_2075AE4+0x10] heap-table free slot
+    v->base  = fresh;
+    v->end   = fresh + needTotal;
+    v->capEnd = fresh + newCap;
+    return fresh;
+}
+
+
+//  SpanVectorResize  (sub_1_4F2410, 0x4F2420 - 0x4F24E4) -- the resize core
+//  (__thiscall, no retn payload: the vector in ECX, the new total on the
+//  stack).  When the new total is above the live span, SpanVectorReserve makes
+//  room for (newTotal - span) bytes at the end cursor with a 0 fill.  When it
+//  is below, the span is truncated -- the original's sub_1_4F2C60 range check
+//  ({node, base + pos} out pair) feeding sub_1_4831C0 (the tail move) -- and
+//  because the cursor IS the span end the tail is empty, so the pair collapses
+//  to `end = base + newTotal` (the out pair is a dead stack slot for every
+//  caller).  When the two are equal nothing happens and the (stale) span is
+//  returned.  The return value is the truncate out pointer or the helper's
+//  result -- every caller in scope ignores it.
+//  [NOT byte-identical] placement-dependent (the E8 calls to the reserve /
+//  range-check / tail helpers + the __security_check_cookie prologue).
+static char *SpanVectorResize(F3SpanVector *v, unsigned int newTotal)
+{
+    char *base = v->base;
+    char *end  = v->end;
+    unsigned int span = (unsigned int)(end - base);
+    BYTE fill = 0;                         // the grow fill (the original's zeroed stack byte)
+
+    if (newTotal <= span)
+    {
+        if (newTotal < span)
+            v->end = base + newTotal;      // the truncate path (sub_1_4F2C60 + sub_1_4831C0)
+        return (char *)span;               // the equal path: the stale span, no work at all
+    }
+    return SpanVectorReserve(v, newTotal - span, end, &fill);
+}
+
+
+//  GdbStateEntryRebase  (sub_1_50C8A0, 0x50C8B0 - 0x50C8CB) -- re-base every
+//  published entry pointer after the entry span moved: for each of the state
+//  block's capacity hash slots, a non-null slot takes `delta`.  The original
+//  is usercall (the state block in EDX, the delta in ESI) and re-reads the
+//  table pointer per slot.
+//  [NOT byte-identical] placement-dependent (placement only -- no calls).
+static void GdbStateEntryRebase(DWORD *block, int delta)
+{
+    DWORD *table = (DWORD *)block[1];
+    DWORD  capacity = block[0];
+    for (DWORD i = 0; i < capacity; ++i)
+    {
+        if (table[i] != 0)
+            table[i] += delta;
+    }
+}
+
+
+//  GdbStateEntryInsertWorker  (0x50C8D0 - 0x50C9E4)  -- the entry-append step
+//  of the GDB state-block entry insert: probe the state block's hash table for
+//  the key's slot (the 4*capacity entry-pointer buffer at +4, the mask =
+//  capacity - 1, the entry's first word = its key, the -4 marker treated as
+//  empty), bail with NULL when the slot already publishes a live entry -- the
+//  caller treats that as a dedup -- then bump the +0x20 entry count and append
+//  the {key, string, NUL} record into the state block's entry span:
+//
+//      - the span (the F3SpanVector at block + 8: base / end / capEnd at
+//        +0x14 / +0x18 / +0x1C) is grown through SpanVectorResize to
+//        (oldSpan + strlen(Src) + 5) bytes -- the 5 = the 4-byte key word plus
+//        the NUL -- with a 0 fill, so the record lands at (the new base +
+//        oldSpan) and `end` moves past it;
+//      - when the span moved, GdbStateEntryRebase re-bases every published
+//        hash-table entry pointer by the base delta (the original computes the
+//        write pointer first and re-bases before the record write -- the same
+//        thing here, the re-base does not touch the span);
+//      - the record is then written: [0] = the key word, [1..] = the source
+//        string bytes (a strlen(Src) + 1 byte copy).
+//
+//  The worker returns the new record pointer, or NULL when the entry already
+//  exists.  The original is cdecl + `retn 0Ch` (the state block, the key and
+//  the source string on the stack); declared object-first here.  Its two
+//  `_invalid_parameter_noinfo` guards are folded out: the empty-span base
+//  clamp (oldBase = 0 while the span is empty, which only skips the re-base)
+//  is kept, and the post-resize `oldSpan < newSpan` recheck always holds
+//  because the resize grows by strlen + 5 bytes.
+//  [NOT byte-identical] placement-dependent (the E8 calls to SpanVectorResize /
+//  GdbStateEntryRebase / _memcpy).
 static DWORD *GdbStateEntryInsertWorker(DWORD stateBlock, DWORD key, const char *entrySrc)
 {
     DWORD *block = (DWORD *)stateBlock;
+    DWORD *table = (DWORD *)block[1];       // the 4*capacity entry-pointer buffer
+    DWORD  mask  = block[0] - 1;            // the slot mask
+    DWORD  slot  = key & mask;
 
-    // Probe the hash table for an existing entry (the dedup check).
-    DWORD capacity = block[0];
-    DWORD *buffer = (DWORD *)block[1];
-    DWORD mask = capacity - 1;
-    DWORD slot = key & mask;
+    // Probe the hash table: an empty slot (or the -4 marker) is the insertion
+    // point; a published entry with the same key is a duplicate.  (The original
+    // reads through the -4 marker as if it were an entry pointer -- treated as
+    // empty here instead of the wild read.)
     for (;;)
     {
-        DWORD existing = buffer[slot];
+        DWORD existing = table[slot];
         if (existing == 0 || existing == (DWORD)-4)
-            break;                          // empty / marker: the entry goes here
-        if (*(DWORD *)existing == key)
-            return 0;                        // already published
+            break;
+        if (*(DWORD *)existing == (DWORD)key)
+            break;
         slot = mask & (slot + 1);
     }
+    if (table[slot] != 0 && table[slot] != (DWORD)-4)
+        return 0;                           // already published (the caller's dedup)
 
-    block[8]++;                              // the +0x20 count word
+    ++block[8];                             // the +0x20 entry count
 
-    // The source string length (a strlen(Src) + 1 byte copy in the original).
-    DWORD len = (DWORD)strlen(entrySrc);
+    unsigned int len = (unsigned int)strlen(entrySrc);
+    F3SpanVector *spanVec = (F3SpanVector *)((char *)block + 8);
+    unsigned int oldSpan = (unsigned int)(spanVec->end - spanVec->base);
+    char *oldBase = (oldSpan != 0) ? spanVec->base : 0;   // the empty-span clamp
 
-    // The string-buffer growth chain is [remaining stub]: the +0x14/+0x18
-    // words are left untouched; the entry is allocated fresh instead.
-    DWORD *entry = (DWORD *)LHAlloc(4 + len + 1);
-    if (entry == 0)
-        return 0;
-    *entry = key;
-    memcpy((char *)entry + 4, entrySrc, len + 1);
-    return entry;
+    // Grow the span so the record fits at the end cursor (a 0 fill).
+    SpanVectorResize(spanVec, oldSpan + len + 5);
+
+    // The record lands at (the current base + the old span end); when the span
+    // moved, re-base the published entry pointers first.
+    char *entry = spanVec->base + oldSpan;
+    if (oldBase != 0 && spanVec->base != oldBase)
+        GdbStateEntryRebase(block, (int)(spanVec->base - oldBase));
+
+    *(DWORD *)entry = key;
+    memcpy(entry + 4, entrySrc, len + 1);
+    return (DWORD *)entry;
 }
 
 
@@ -1187,7 +1446,7 @@ static int GdbReaderRebuildHash(void *reader, int a1, int a2)
 //  over the reader: LHAlloc(16); the new block holds the old self-ref 16-byte
 //  block (a3) at +0, the old block's +4 word at +4, and the 2 out-words
 //  (*a4, a4[1]) at +8/+12; the reader's +0x18 counter is bumped via the
-//  sub_50AEA0 sibling inlined here (threshold 0x1FFFFFFF, throw
+//  sub_50AEA0 / AStringCountBump sibling inlined here (threshold 0x1FFFFFFF, throw
 //  std::length_error("list<T> too long") -- the documented approximation of
 //  the original's F3AStringAssign + sub_401BD0 + std::_Throw throw chain);
 //  the old block's +4 word is overwritten with the new block and the old +4
@@ -1218,7 +1477,8 @@ static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4)
         block[3] = a4[1];
     }
 
-    // the sub_50AEA0 sibling (usercall, ebx = a3+4 / esi = a1): bump the
+    // the sub_50AEA0 / AStringCountBump sibling (usercall, ebx = a3+4 /
+    // esi = a1): bump the
     // reader's +0x18 counter with threshold 0x1FFFFFFF.
     unsigned *count = (unsigned *)((char *)a1 + 0x18);
     int result = 0x1FFFFFFF - (int)*count;
@@ -1242,10 +1502,11 @@ static int GdbReaderPublishSelfRefBlock(int a1, int a2, int a3, DWORD *a4)
 
 //  LoadOneGdbFile  (0x1A19E10 - 0x1A19F76) -- load one GDB file through the
 //  file-reader: the GdbReaderLookup file lookup (the GdbStateHashInsert hash-
-//  insert is implemented; only the entry-insert step's deep string-buffer
-//  growth chain stays a [remaining stub]), then,
+//  insert is implemented, the entry-insert step's entry-span growth chain and
+//  the GdbStateEntryRebase entry re-base included), then,
 //  on a successful lookup, build the "<path>.tu"
-//  string (F3AStringAssign + sub_50AD00, the F3AString append variant), open
+//  string (F3AStringAssign + sub_50AD00 / F3AStringAppend, the F3AString append
+//  variant), open
 //  it through the SetSharedSlot + LegacyFileCtor memory-file trio, dispatch
 //  the reader vtable slot 10 (LegacyFileHasData: the +8 file handle is set),
 //  close the object (LegacyFileDtor), release the shared slot's refcount,

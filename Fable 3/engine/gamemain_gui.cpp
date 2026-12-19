@@ -4132,15 +4132,25 @@ static int EitherPlayerField37Gate(void)
     return (Field37Gate(entity1) != 0 || Field37Gate(entity0) != 0) ? 1 : 0;
 }
 
-//  SlotEntryPairEquals -- the 0xE312C0 - 0xE312D0 wrapper inlined (the
-//  original's `mov ecx,[esp+arg_0]; add ecx,24h; call PauseDebugCompare;
-//  retn 4`): the PauseDebugCompare (0x77DD10 - 0x77DD2C) 2-word equality
-//  over (entry + 0x2C) and the search key.  gamemain_net.cpp carries the
-//  same 2-word compare as its own static PauseDebugCompare; this module
-//  duplicates it the way it duplicates the other slot getters.
-static int SlotEntryPairEquals(const DWORD *a, const DWORD *b)
+//  SlotEntryPairEquals  (sub_E312C0, 0xE312C0 - 0xE312D0) -- the slot-entry
+//  2-word identity compare wrapper (thiscall + retn 4: the search key in ECX,
+//  the entry's value block on the stack).  The original body is
+//      push ecx
+//      mov  ecx, [esp+arg_0]   ; the entry's value block
+//      add  ecx, 24h           ; value block + 0x24 == entry + 0x2C identity
+//      call PauseDebugCompare  ; 2-word equality (0x77DD10 - 0x77DD2C)
+//      retn 4
+//  i.e. it compares the entry's +0x2C 2-word identity (which sits at the
+//  value block's +0x24) against the search key and returns 1 when they match.
+//  gamemain_net.cpp carries the same 2-word compare as its own static
+//  PauseDebugCompare; this module inlines the compare the way it duplicates
+//  the other slot getters.
+//  [NOT byte-identical] placement-dependent (the original's relative E8 to
+//  PauseDebugCompare at 0x77DD10; here the 2-word compare is inlined).
+static int SlotEntryPairEquals(const DWORD *key, const DWORD *entryValueBlock)
 {
-    return a[0] == b[0] && a[1] == b[1];
+    const DWORD *id = entryValueBlock + 9;   // value block + 0x24
+    return id[0] == key[0] && id[1] == key[1];
 }
 
 //  SlotTableEntryFind  (sub_7033E0, 0x7033E0 - 0x703480) -- the VM-core slot
@@ -4183,7 +4193,7 @@ static DWORD *SlotTableEntryFind(char *obj, int index, const DWORD *key, int ser
             return 0;
         if ((int)*(int *)(entry + 0x28) <= serial)
             return 0;
-        if (SlotEntryPairEquals((const DWORD *)(entry + 0x2C), key))
+        if (SlotEntryPairEquals(key, (const DWORD *)(entry + 8)))
             return (DWORD *)(entry + 8);
         entry = *(char **)entry;
     }
@@ -4198,7 +4208,10 @@ static DWORD *SlotTableEntryFind(char *obj, int index, const DWORD *key, int ser
 //  (offset 0x18) runs over the whole list with the message id, then the
 //  target's +0x4A byte is set to 1 and the target's own vt[25] (offset 0x64)
 //  runs the tail with the same message id; that tail call is the return value.
-//  Reached only through Field57HandleNotify (sub_F32C20 tail-jumps into it).
+//  Five call sites reach it (sub_1_F478D0 / sub_1_F48140 / sub_1_F76740 /
+//  sub_1_1129E90 / sub_1_137FF20); it is NOT the tail target of
+//  Field57HandleNotify -- that one lands on FieldArray12Has (sub_1_F47430,
+//  0xF47440), the neighbouring membership test over the same array.
 //  [NOT byte-identical] placement-dependent (the two relative E8 dispatches
 //  plus the indirect vt[6] / vt[25] calls).
 static int Field57TargetNotify(int obj, int message)
@@ -4272,12 +4285,47 @@ static int Field57HandleReady(int handle)
     return Field57HandleTarget(handle) != 0;
 }
 
-//  Field57HandleNotify  (sub_F32C20, 0xF32C20 - 0xF32C33) -- the field-57
-//  handle's message dispatch (thiscall + retn 4: the handle in ECX, the
+//  FieldArray12Has  (sub_1_F47430, 0xF47440 - 0xF474A4) -- the 12-byte keyed
+//  entry array's membership test (thiscall + retn 4: the object in ECX, the
+//  key on the stack).  The object carries the array header at +0x14 -- the
+//  same {unused(+0x14), begin(+0x1C), end(+0x20)} shape
+//  FieldArray12LowerBound searches -- so the test is
+//      cursor = FieldArray12LowerBound(obj + 0x14, out, key)[1];
+//      return cursor != end && !(key < *cursor);
+//  which, over the sorted unique +0 keys, is exactly "a slot's +0 key equals
+//  the search key".  0 when the key is absent or the array is empty.
+//  This is the tail-jump target of Field57HandleNotify (sub_F32C20 -- the
+//  resolved field-57 handle target's "does it carry entry <id>" test, the
+//  ExpressionPerforming gate's message 11) and every other call site
+//  (sub_1_DADD80 / sub_1_F486F0 / sub_1_F487A0 / sub_1_10B3990 /
+//  sub_1_13CDE30 / sub_1_144E430) asks the same question over an object whose
+//  +0x14 array has the same shape.
+//  The original re-reads the array's +0x20 end after the search and folds that
+//  comparison into the __security_check_cookie result slot (the MSVC invalid
+//  iterator check); the search never moves the array, so the re-read is inert
+//  and folds away here.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  FieldArray12LowerBound + the __security_cookie prologue + the high-VA
+//  ___security_cookie ref).
+static int FieldArray12Has(int obj, int key)
+{
+    DWORD out[2];
+    FieldArray12LowerBound((DWORD *)(obj + 0x14), out, key);
+    DWORD cursor = out[1];
+    if (cursor == *(DWORD *)(obj + 0x20))
+        return 0;
+    return key < *(int *)cursor ? 0 : 1;
+}
+
+//  Field57HandleNotify  (sub_F32C20, 0xF32C20 - 0xF32C35) -- the field-57
+//  handle's membership dispatch (thiscall + retn 4: the handle in ECX, the
 //  message id on the stack).  Resolves the handle through Field57HandleTarget
-//  and, when a target exists, runs Field57TargetNotify over it with the message
-//  id (the original tail-jumps into it, so the message id reaches it through
-//  the tail's own stack arg); 0 when the handle resolves to nothing.
+//  and, when a target exists, asks whether that target's 12-byte keyed entry
+//  array at +0x14 carries a slot keyed by the message id (FieldArray12Has);
+//  0 when the handle resolves to nothing.  The original tail-jumps
+//  (`mov ecx, target; jmp FieldArray12Has`) into the membership test, so the
+//  message id reaches it through the tail's own stack arg -- the 0xF47440
+//  membership test, not the neighbouring 0xF47400 Field57TargetNotify walk.
 //  [NOT byte-identical] placement-dependent (the relative E8 call to
 //  Field57HandleTarget + the tail jmp).
 static int Field57HandleNotify(int handle, int message)
@@ -4285,7 +4333,7 @@ static int Field57HandleNotify(int handle, int message)
     int target = Field57HandleTarget(handle);
     if (target == 0)
         return 0;
-    return Field57TargetNotify(target, message);
+    return FieldArray12Has(target, message);
 }
 
 //  ExpressionPerforming  (sub_8AF220, 0x8AF220 - 0x8AF308) --
@@ -8540,13 +8588,16 @@ static void NameTableBucketTouch(int table, int hash)
     }
 }
 
-//  sub_DA81F0  (0xDA81F0 - 0xDA8269)  -- the entry unlink (thiscall: ECX =
-//  the container's +0x04 cursor, a2 = the 8-byte out pair, a3 = the same
-//  cursor word, a4 = the node).  When the node is not the +0x18 sentinel it
+//  PauseSubUnlinkEntry  (sub_DA81F0, 0xDA81F0 - 0xDA82AB)  -- the entry unlink
+//  (thiscall + `retn 0Ch`: ECX = the container, a2 = the 8-byte out pair,
+//  a3 = *container, a4 = **(container + 0x14) -- the callee pops the three
+//  stack args).  When the node is not the +0x18 sentinel it
 //  splices the node out of the chain (prev->next = next; next->prev = prev),
 //  releases the node's +0x0C key record, clears +0x08 / +0x0C, frees the
 //  node and decrements the +0x1C count.  The out pair receives
-//  { *(cursor), node->next } on both paths (node->next is read up front).
+//  { *(container), node->next } on both paths (node->next is read up front).
+//  The original's two MSVC `_STL_VERIFY` probes on a3 / a4
+//  (`_invalid_parameter_noinfo`) are dropped; a3 is otherwise unused.
 //  [NOT byte-identical] placement-dependent (the relative E8 calls to
 //  InterlockedDecrement / LHFree and the __security_cookie prologue).
 static int *PauseSubUnlinkEntry(int cursorObj, int *out, int headerObj, int node)
@@ -8573,7 +8624,7 @@ static int *PauseSubUnlinkEntry(int cursorObj, int *out, int headerObj, int node
     return out;
 }
 
-//  sub_DA6320  (0xDA6320 - 0xDA64F9)  -- drop the named entry from one
+//  PauseDebugSubDropKey  (sub_DA6320, 0xDA6320 - 0xDA64FA)  -- drop the named entry from one
 //  pause-debug sub container (thiscall: ECX = the container at the pair's
 //  +0x04 / +0x34, a1 = the F3SharedBuffer ** key slot; retn 4).
 //  Hashes the key's string FNV-1a (0x811C9DC5 / 0x01000193) and touches the
@@ -9815,7 +9866,7 @@ static int PadSubTick40(int obj)
     return 0;
 }
 
-//  CountedPairAssign  (sub_6937F0, 0x6937F0 - 0x693811)  -- the counted-pair
+//  CountedPairAssign  (sub_6937F0, 0x6937F0 - 0x693812)  -- the counted-pair
 //  copy (thiscall + retn 4: the 8-byte destination pair in ECX, the source pair
 //  pushed): `dst[0] = src[0]`, `dst[1] = src[1]` and, when the new ref word is
 //  non-null, InterlockedIncrement it.  The pair-copy half of the shared-slot
@@ -9886,7 +9937,7 @@ static int PauseSubFrontValue(int container)
     return node + 8;
 }
 
-//  PauseSubUnlinkFront  (sub_DA8370, 0xDA8370 - 0xDA838B)  -- the pause-debug
+//  PauseSubUnlinkFront  (sub_DA8370, 0xDA8370 - 0xDA838A)  -- the pause-debug
 //  container's front-entry unlink (thiscall over the container at the
 //  sub-object's +0x04): PauseSubUnlinkEntry(container, &out, *container,
 //  *(*(container + 0x14))) with the 8-byte out pair dropped on the stack and

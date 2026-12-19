@@ -217,6 +217,48 @@ static void NameIndexProbe(void)
     }
 
     NameIndexDump("final", vfs);
+
+    // ---- VirtualFileSystemRebuildNodeMap (sub_18AA2D0) ----
+    // Clear the +0x50 "node map built" byte and rebuild the node map:
+    // the +0x38 index is emptied through VfsNameKeyEraseRange (the erase
+    // keeps the block and its capacity; the re-index's merge tail then
+    // swaps a freshly built vector in, which is why the rebuilt dump shows
+    // different head pointers) and
+    // VirtualFileSystemReindexArchives is re-dispatched over every +0x20
+    // archive-vector entry.  Both fake archives hand the SAME list back
+    // through their vt[6], so the rebuild indexes that one manifest under
+    // archive 0 and then re-registers the same three hashes under archive 1
+    // (flags 3 > 2, so the in-place overwrite branch wins) -- the index
+    // comes back with three entries, all keyed to archive 1, instead of the
+    // four the two-different-manifest build left behind.
+    {
+        void *list  = LHAlloc(0x20);
+        void *proxy = LHAlloc(4);
+        void **head = (void **)((char *)list + 8);
+
+        *(void **)list = g_probeFileListVtable;
+        *(DWORD *)((char *)list + 4) = 0;
+        *(void **)proxy = head;
+        head[0] = proxy;
+        head[1] = 0;
+        head[2] = 0;
+        head[3] = recs[0];
+        head[4] = (char *)(recs[0] + 3);
+        head[5] = (char *)(recs[0] + 3);
+        for (i = 0; i < 3; ++i)
+            ProbeSetRecord(&recs[0][i], kFirst[i],
+                           (unsigned int)wcslen(kFirst[i]), i);
+
+        g_probeFileList = list;
+        ((BYTE *)vfs)[0x50] = 0;              // mark the node map stale
+        printf("REBUILD result = %ld\n", VirtualFileSystemRebuildNodeMap(vfs));
+        printf("REBUILD +0x50 after = %u\n", ((BYTE *)vfs)[0x50]);
+        NameIndexDump("rebuilt", vfs);
+
+        LHFree(list);
+        LHFree(proxy);
+    }
+
     F3WStringFree(&archiveName);
     F3WStringFree(&listNames[0]);
     F3WStringFree(&listNames[1]);
@@ -345,6 +387,90 @@ static void MenuIndexProbe(void)
 }
 
 
+// ---- option-map insert probes (Detail + Int + Float) ----
+// FindDetailOptionValue's / FindIntOptionValue's / FindFloatOptionValue's insert
+// paths (their maps' hinted-insert / node-builder red-black machinery) never run
+// on the GameThread path (the LHXML parse engine is a stub, so the option maps
+// stay empty), so these probes drive them directly: build a fresh map, insert
+// six out-of-order keys, re-read each through the hit path, and in-order-walk
+// the tree to verify the keys came out sorted and the count matches.
+static int g_optinsWalked;
+
+static void OptionInsWalk(F3OptionNode *node)
+{
+    if (node->leaf != 0)
+        return;
+    OptionInsWalk(node->link0);
+    printf("OPTINS walk %s -> %d\n", node->key ? node->key->data : "(null)",
+           *(int *)&node->keyLen);
+    ++g_optinsWalked;
+    OptionInsWalk(node->link2);
+}
+
+// findFn = the map's get-or-insert reader (FindDetailOptionValue /
+// FindIntOptionValue / FindFloatOptionValue); all three hand back the +0x10
+// value cell as DWORD* (the probe stores raw ints through it -- the float map's
+// cell is a float, but the walk only checks the round-tripped word).
+typedef DWORD *(*FOptInsFindFn)(F3OptionMap *obj, F3SharedBuffer **keySlot);
+
+static void OptionInsRun(const char *tag, F3OptionMap *map, FOptInsFindFn findFn)
+{
+    static const char *keys[6] = { "delta", "alpha", "echo", "bravo", "charlie", "foxtrot" };
+    int i;
+
+    for (i = 0; i < 6; ++i)
+    {
+        F3SharedBuffer *key = 0;
+        SetSharedSlot(&key, keys[i], -1);
+        DWORD *cell = findFn(map, &key);
+        if (cell != 0)
+            *(int *)cell = 100 + i;
+        printf("OPTINS %s ins %s -> cell=%p\n", tag, keys[i], (void *)cell);
+        ReleaseSharedSlot(&key);
+    }
+
+    for (i = 0; i < 6; ++i)
+    {
+        F3SharedBuffer *key = 0;
+        SetSharedSlot(&key, keys[i], -1);
+        DWORD *cell = findFn(map, &key);
+        printf("OPTINS %s hit %s -> %d\n", tag, keys[i], cell != 0 ? *(int *)cell : -1);
+        ReleaseSharedSlot(&key);
+    }
+
+    // a null key block exercises the slot-key-null branch of the lookup /
+    // insertion condition (it must not disturb the tree)
+    {
+        F3SharedBuffer *key = 0;
+        DWORD *cell = findFn(map, &key);
+        printf("OPTINS %s nullkey -> cell=%p count=%u\n", tag, (void *)cell,
+               (unsigned int)map->count);
+    }
+
+    printf("OPTINS %s count=%u\n", tag, (unsigned int)map->count);
+    g_optinsWalked = 0;
+    OptionInsWalk(map->root->link1);
+    printf("OPTINS %s walked=%d\n", tag, g_optinsWalked);
+}
+
+static void OptionInsertProbe(void)
+{
+    F3OptionMap detailMap;
+    F3OptionMap intMap;
+    F3OptionMap floatMap;
+
+    InitDetailOptionMap(&detailMap, 0, 0);
+    InitIntOptionMap(&intMap, 0, 0);
+    InitFloatOptionMap(&floatMap, 0, 0);
+
+    OptionInsRun("detail", &detailMap, FindDetailOptionValue);
+    OptionInsRun("int", &intMap, FindIntOptionValue);
+    OptionInsRun("float", &floatMap, FindFloatOptionValue);
+
+    printf("OPTINS probe done\n");
+}
+
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   // unbuffered (see output on crash)
@@ -371,6 +497,7 @@ int main(void)
     NameIndexProbe();
     FrontendErrorProbe();
     MenuIndexProbe();
+    OptionInsertProbe();
     printf("GAME_THREAD_OK\n");
     if (hMap) CloseHandle(hMap);
     return 0;

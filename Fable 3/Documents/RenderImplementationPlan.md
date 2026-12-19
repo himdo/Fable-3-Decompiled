@@ -370,8 +370,9 @@ became `InteractionMenuClose`, `sub_D7A690` became `GamerpicCacheUpdate`,
       `ByteAt0D` chain -- see its own row; `sub_8AF220` is now the real
       `ExpressionPerforming` plus its field-57 handle cluster
       (`Field57HandleTarget` sub_F32B40 / `Field57HandleReady` sub_F32D20 /
-      `Field57HandleNotify` sub_F32C20 / `Field57TargetNotify` sub_F47400), so
-      the ladder's field-177 gate runs for real -- see its own row). The `CGuiPauseStatusRefresh` caller now runs the
+      `Field57HandleNotify` sub_F32C20 / `Field57TargetNotify` sub_F47400 /
+      `FieldArray12Has` sub_1_F47430 at 0xF47440), so the ladder's field-177
+      gate runs for real -- see its own row). The `CGuiPauseStatusRefresh` caller now runs the
       real gate pair, and the duplicated `CGuiFrameUpdate` field-37 lookup was
       replaced by `EntityFieldAt`. IDA renamed sub_7D67F0 -> CGuiPauseStatusGate
       plus the 23 helpers listed above.

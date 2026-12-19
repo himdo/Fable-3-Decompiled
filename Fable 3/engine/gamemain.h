@@ -363,6 +363,26 @@ typedef struct F3OptionMap
     DWORD         count;      // +0x1C: the element count
 } F3OptionMap;                // 32 bytes
 
+//  The 8-byte {wrapper, node} pair the option tree's iterator / result
+//  helpers thread through (the original passes these as two adjacent stack
+//  words): the insert results carry the map's wrapper block plus the
+//  inserted / found node, and OptionPairPredecessor / OptionPairSuccessor
+//  walk the pair's node in place (the wrapper word is validated non-null).
+typedef struct F3OptionPair
+{
+    DWORD         *wrapper;   // +0x00: the map's wrapper block
+    F3OptionNode  *node;      // +0x04: the node
+} F3OptionPair;               // 8 bytes
+
+//  DetailOptionSearchInsert's result: the pair above plus the inserted flag
+//  (1 = a fresh node was built, 0 = the search hit an existing node).
+typedef struct F3OptionInsertResult
+{
+    DWORD         *wrapper;   // +0x00
+    F3OptionNode  *node;      // +0x04
+    BYTE           inserted;  // +0x08
+} F3OptionInsertResult;       // 12 bytes (16 with padding)
+
 // InitDetailOptionMap (sub_40E830) -- the 32-byte option-map ctor (the
 // 4-byte head { &obj } + the 24-byte self-linked sentinel; the (a2, a3)
 // args are dead in the original). Defined in gamemain.cpp (formerly

@@ -1318,7 +1318,7 @@ extern void XmlReadAttrValue64(F3XmlStream *obj, DWORD *out)
 }
 
 
-// sub_17DC1C0 (0x17DC1C0 - 0x17DC22D): intern the current element's value
+// sub_17DC1C0 (0x17DC1C0 - 0x17DC230): intern the current element's value
 // string (trimmed) into the caller's out handle and hand the out-slot back
 // (the original is thiscall + retn 4: the stream in ECX, the out-slot on the
 // stack with the callee cleanup, and the out-slot doubles as the return

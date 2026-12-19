@@ -3490,7 +3490,7 @@ static void ReleaseRecordRange(void *first, void *last);
 
 // forward decl (the real definition is further below in this file; the
 // original sub_5AF290 takes the source wide string on the stack)
-static void F3DescInitSource(void *desc, const wchar_t *source);
+void F3DescInitSource(void *desc, const wchar_t *source);   // fwd (extern; see gamemain_internal.h)
 
 
 // ---- LHVFS::CFileManifest (32 bytes) -- the wrapper's +0x2C manifest
@@ -3861,8 +3861,8 @@ static F3WString28 *Win32FileSystemBuildRootPath(F3WString *src,
 //  the object Win32FileSystemReportOpenFailure dispatches its vt[6] error
 //  report through (the device's sub_18C4460, a thiscall + retn 8, against the
 //  sub-object's retn 0Ch QueryInterface).
-static void *Win32FileSystemCtor(void *obj, F3WString28 *srcPath,
-                                 void *fsSub, void *device)
+void *Win32FileSystemCtor(void *obj, F3WString28 *srcPath,
+                         void *fsSub, void *device)
 {
     DWORD *o = (DWORD *)obj;
     o[0] = (DWORD)g_Win32FileSystemVtable;
@@ -14984,6 +14984,29 @@ static int FileSubsysLoadVfsConfigFile(void *fs, void *entry, void *path)
 }
 
 
+// sub_1801350 (0x1801350 - 0x1801372) -- the file subsystem's per-entry
+// VFS-config load + unlock: thiscall + `retn 8` (the file subsystem passes
+// through in ECX -- the original never loads it -- with the locked file entry
+// + the .vfsconfig path F3WString on the stack); declared as a plain cdecl
+// free function here, all callers are project code.  Runs
+// FileSubsysLoadVfsConfigFile (sub_1813850) on the entry -- the result is
+// discarded -- then unlocks the entry through vtable slot 2 and returns the
+// slot's result (0 when the entry is null).  This is the FileSubsysLoadVfsConfig
+// (sub_1801580) loop body minus the lock: its single original call site
+// CPackageDataWriteConfig (sub_766740, the call at 0x766A67) locks the entry
+// itself through vtable slot 1 before calling.  [NOT byte-identical]
+// placement-dependent (the relative E8 call to FileSubsysLoadVfsConfigFile
+// and the entry vtable slot 2 dispatch, which goes through F3CallVtableRet
+// rather than the original's inline thiscall).
+extern int FileSubsysLoadVfsConfigFileAndUnlock(void *fs, void *entry, void *path)
+{
+    FileSubsysLoadVfsConfigFile(fs, entry, path);   // sub_1813850 -- result discarded
+    if (entry != 0)
+        return F3CallVtableRet(entry, 2);           // vtable slot 2 (unlock)
+    return 0;
+}
+
+
 //  FileSubsysLoadVfsConfig  (sub_1801580, 0x1801580 - 0x180161F)  -- the
 //  file subsystem's VFS-config load: thiscall + `retn 4` (the 0x8C-byte
 //  file-subsystem object in ECX, the .vfsconfig path F3WString on the stack;
@@ -15068,7 +15091,7 @@ static void *CreateStreamingManager84(void **out)
 // original passes the empty wide string at word_1BDFD50).
 // [NOT byte-identical] placement-dependent (the relative E8 calls + the
 // high-VA string globals).
-static void F3DescInitSource(void *desc, const wchar_t *source)
+void F3DescInitSource(void *desc, const wchar_t *source)
 {
     F3WString28 *s = (F3WString28 *)desc;
     s->cap = 7;
@@ -15486,6 +15509,57 @@ static void FileSubsysRegisterDir(void *obj, void *a2, void *a3)
     FileSubsysAppendDirNode((char *)obj + 0x4C, &node);     // sub_18041D0
     if (node != 0)
         ((void (WINAPI *)(void *))F3_VT(node)[2])(node);           // vtable slot 2 (Release)
+}
+
+
+// FileSubsysRegisterArchive (sub_1801990, 0x1801990 - 0x1801A25) -- register
+// `handle` as one more VFS archive of the file subsystem (thiscall + `retn 8`:
+// the 0x8C-byte file-subsystem object in ECX, the archive handle and the
+// AddArchive flag on the stack; declared object-first per the project
+// convention, all callers are project code).  A null handle is a no-op.
+//  Otherwise: reset the 28-byte source descriptor to the empty wide string
+// (F3DescInitSource, sub_5AF290 -- cap = 7 / len = 0 / sso[0] = 0, then the
+// assign of word_1BDFD50 and the sub_436BA0 normalize finalize), register the
+// archive through the +0x88 provider's vtable slot 10
+// (VirtualFileSystemAddArchive, sub_18AA190 -- the empty descriptor as the
+// mount name, the caller's flag, reindex = 1) and free the descriptor's heap
+// buffer when capacity >= 8, take a reference on the handle (vtable slot 1),
+// append the handle to the +0x4C dir-handle vector (FileSubsysAppendDirNode,
+// sub_18041D0 -- which AddRefs it again, so the vector owns its own
+// reference), and drop the extra reference through vtable slot 2.
+//  The single-archive sibling of FileSubsysRegisterDir (sub_1801890): no path
+// resolution, no old-archive un-register (slot 11), no +0x84 store and no
+// combined dir node (sub_18013D0) -- the handle itself is what lands in the
+// dir-handle vector.  Its sole original call site is CPackageDataWriteConfig
+// (sub_766740, the call at 0x766A34), which passes the matched package entry's
+// file handle with the flag 2 for each "startup.vfsconfig" package; that call
+// site is unreachable on the test path (both of its loops run over an empty
+// package list).
+//  As for FileSubsysRegisterDir, the original dispatches the +0x88 provider
+// unguarded (the archive-manager slot is always populated once the framework
+// runs); the slot is still null while the archive framework is stubbed, so
+// the dispatch carries a `provider != 0` guard here -- identical behaviour
+// once the framework lands, no fault while it does not.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  F3WStringAssign (sub_435C10, `retn 8`) / F3WStringNormalize (sub_436BA0) /
+//  LHFree / FileSubsysAppendDirNode and the three indirect dispatches) and
+//  refs the high-VA empty wide string (word_1BDFD50, 0x01BDFD50).
+extern void FileSubsysRegisterArchive(void *obj, void *handle, int flags)
+{
+    if (handle == 0)
+        return;
+    F3WString28 desc;
+    F3DescInitSource(&desc, L"");                       // sub_5AF290 (the empty wide string at word_1BDFD50)
+    void *provider = *(void **)((char *)obj + 0x88);
+    if (provider != 0)
+        ((void (__thiscall *)(void *, void *, F3WString28 *, int, int))
+            F3_VT(provider)[10])(provider, handle, &desc, flags, 1);
+    if (desc.cap >= 8)
+        LHFree((void *)desc.ptr);
+    ((void (WINAPI *)(void *))F3_VT(handle)[1])(handle);        // vtable slot 1 (AddRef)
+    void *node = handle;
+    FileSubsysAppendDirNode((char *)obj + 0x4C, &node); // sub_18041D0
+    ((void (WINAPI *)(void *))F3_VT(handle)[2])(handle);        // vtable slot 2 (Release)
 }
 
 

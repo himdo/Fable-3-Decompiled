@@ -361,6 +361,49 @@ extern int SpeechBankStrCompare(const char *a1, const char *a2);
 
 extern DWORD *FindDetailOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot);
 
+// FindIntOptionValue (0x777150) -- the int-option map's get-or-insert reader
+// (engine/gamemain_videopts.cpp): the same shape as FindDetailOptionValue over
+// the int map's own insert trio (IntOptionInsertHinted 0x776BF0 /
+// IntOptionSearchInsert 0x776930 / IntOptionInsertNode 0x776470). Returns the
+// node's +0x10 int value word as DWORD* (ReadIntOptionSection stores into it).
+extern DWORD *FindIntOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot);
+
+// FindFloatOptionValue (0x777220) -- the float-option map's get-or-insert reader
+// (engine/gamemain_videopts.cpp): the same shape as the two above over the float
+// map's own insert trio (FloatOptionInsertHinted 0x776DE0 /
+// FloatOptionSearchInsert 0x776A90 / FloatOptionInsertNode 0x7766D0). Returns
+// the node's +0x10 float value cell as DWORD* (ReadFloatOptionSection stores a
+// float into it).
+extern DWORD *FindFloatOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot);
+
+// The option-tree family's shared helpers (all implemented in
+// engine/gamemain_videopts.cpp with the FindDetailOptionValue / FindIntOptionValue
+// insert machinery -- see their comment headers there):
+//   OptionKeyLess (sub_412180) -- the shared "key block A sorts before B"
+//     test over two slot-cell pointers (a null block sorts first).
+//   OptionTreeRotateLeft / OptionTreeRotateRight (sub_410F10 / sub_410FA0)
+//     -- the option tree's red-black rotations; thiscall + `retn 4` in the
+//     original (the map in ECX, the node on the stack), declared
+//     object-first per the project convention, [BYTE-IDENTICAL] naked asm.
+//     The naked bodies keep the original's thiscall layout (obj read from
+//     ECX, the node from [esp+4], callee-cleanup `retn 4`), so C++ callers
+//     must go through the F3OptionRotateFn __thiscall pointer cast below --
+//     the project's established pattern for thiscall free functions.
+//   OptionPairPredecessor / OptionPairSuccessor (sub_1_755CC0 / sub_1_4114F0)
+//     -- the in-place in-order predecessor / successor walk over an
+//     {wrapper, node} pair (the wrapper word is validated non-null).  Each
+//     has byte-identical per-map clones -- the float map's predecessor clone
+//     sub_1_776200 0x776210 is `FloatOptionPairPredecessor` and its successor
+//     clone 0x411490 is `FloatOptionPairSuccessor`, both file-local wrappers
+//     over the shared cores in gamemain_videopts.cpp -- while the int map's
+//     predecessor clone sub_1_776170 0x776180 stays unported.
+typedef F3OptionNode *(__thiscall *F3OptionRotateFn)(F3OptionMap *obj, F3OptionNode *node);
+extern char OptionKeyLess(F3SharedBuffer **a1, F3SharedBuffer **a2);
+extern F3OptionNode *OptionTreeRotateLeft(F3OptionMap *obj, F3OptionNode *node);
+extern F3OptionNode *OptionTreeRotateRight(F3OptionMap *obj, F3OptionNode *node);
+extern void OptionPairPredecessor(F3OptionPair *pair);
+extern void OptionPairSuccessor(F3OptionPair *pair);
+
 extern void *LoadVideoOptions(void *obj);
 
 extern F3VideoOptions *InitVideoOptionsDefaults(F3VideoOptions *obj);
@@ -455,6 +498,19 @@ extern void ResetGraphicsSurfaces(void);
 extern DWORD g_unk_1DB12B4;
 
 extern void  FileSubsysLoadVfsConfig(void *fs, void *path);
+
+extern int   FileSubsysLoadVfsConfigFileAndUnlock(void *fs, void *entry, void *path);
+
+// FileSubsysRegisterArchive (sub_1801990, 0x1801990 - 0x1801A25, defined in
+// engine/gamemain_filesys.cpp) -- register `handle` as one more VFS archive of
+// the file subsystem: reset the source descriptor to the empty wide string,
+// add the archive through the +0x88 provider's vtable slot 10
+// (VirtualFileSystemAddArchive) with the empty mount name / `flags` /
+// reindex = 1, AddRef the handle, append it to the +0x4C dir-handle vector
+// and drop the extra reference.  The single-archive sibling of
+// FileSubsysRegisterDir (sub_1801890); a null handle is a no-op.  The original
+// is a thiscall + `retn 8`, declared object-first per the project convention.
+extern void FileSubsysRegisterArchive(void *obj, void *handle, int flags);
 
 extern void  F3StubRelease(void *obj, int freeIt);
 
@@ -635,6 +691,18 @@ extern long VirtualFileSystemAddArchive(void *self, void *archive,
 // 0 after erasing it.  The original is a thiscall + `retn 4`; declared
 // object-first per the project convention.
 extern long VirtualFileSystemRemoveArchive(void *self, void *archive);
+
+// VirtualFileSystemRebuildNodeMap (sub_18AA2D0, engine/gamemain_vfs.cpp) --
+// the LHVFS::CVirtualFileSystem node-map rebuild, run lazily by the vt[3] /
+// vt[4] / vt[6] dispatchers and by VirtualFileSystemReindexArchives whenever
+// the +0x50 "node map built" byte is clear (a RemoveArchive clears it):
+// calibrate the TSC tick rate, clear the +0x38 name index through
+// VfsNameKeyEraseRange (keeping its capacity), set +0x50 and re-dispatch
+// VirtualFileSystemReindexArchives over every +0x20 archive-vector entry.
+// Returns 0, or 0x80004005 when a re-index fails.  The original is a
+// thiscall with no stack arguments; declared object-first per the project
+// convention.  Non-static so test_engine.cpp's NameIndexProbe drives it.
+extern long VirtualFileSystemRebuildNodeMap(void *self);
 
 //  FileManifestCtor / RecordVectorReserve / FileManifestPushRecord (defined in
 //  engine/gamemain_filesys.cpp) -- the 32-byte CFileManifest helpers: the
@@ -1206,6 +1274,15 @@ extern void *CGameRendererCtor(void *obj);
 extern int CGameRendererApplySavedOptions(void *obj, void *argList, void *a, void *b);
 
 extern void StartWorkerThread(void *obj);
+
+// Filesystem helpers shared from engine/gamemain_filesys.cpp -- the package
+// collection content builder (sub_1_EED660 / CPackageDataBuildCollectionEntry)
+// builds its LHVFS::CXContentFileSystem through Win32FileSystemCtor and
+// initialises the source-path descriptor through F3DescInitSource.
+extern void            F3DescInitSource(void *desc, const wchar_t *source);
+extern void           *Win32FileSystemCtor(void *obj, F3WString28 *srcPath,
+                                           void *fsSub, void *device);
+extern void          **GetRequestManagerSlot(void **out);
 
 extern DWORD g_dword_20FC2D0;
 

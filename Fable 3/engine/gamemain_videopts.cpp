@@ -248,13 +248,6 @@ const char *GetSlotString(F3SharedBuffer **slot)
 }
 
 
-static DWORD g_stubIntOptionValue = 0;
-
-static DWORD g_stubFloatOptionValue = 0;
-
-static DWORD g_stubDetailValue = 0;
-
-
 // SpeechBankStrCompare (0x403F10, formerly sub_403F10) - the generic byte-wise
 // C string compare: 0 equal / -1 less / 1 greater (byte-wise signed compare of
 // the two payloads, length not part of the comparison).  Static copy of the one
@@ -338,6 +331,22 @@ static F3OptionNode *F3OptionLookupKey(F3OptionMap *obj, F3SharedBuffer **keySlo
 }
 
 
+// IntOptionInsertHinted (sub_1_776BE0, 0x776BF0 - 0x776DD6 -- defined below
+// with the option-tree insert machinery): the int map's hinted insert
+// dispatcher, the insert half this reader drives with the lookup result as the
+// hint.  Forward-declared here because this reader sits above the machinery.
+static void IntOptionInsertHinted(F3OptionMap *obj, F3OptionPair *out,
+                                  DWORD *wrapper, F3OptionNode *hint,
+                                  F3SharedBuffer **slots);
+
+// FloatOptionInsertHinted (sub_1_776DD0, 0x776DE0 - 0x776FC6 -- defined below
+// with the option-tree insert machinery): the float map's hinted insert
+// dispatcher -- the same forward-declaration arrangement for the float reader.
+static void FloatOptionInsertHinted(F3OptionMap *obj, F3OptionPair *out,
+                                    DWORD *wrapper, F3OptionNode *hint,
+                                    F3SharedBuffer **slots);
+
+
 //  FindIntOptionValue  (0x777150 - 0x777220)  -- find / insert the key in the Int map
 //
 //  The int-option map's get-or-insert.  Validates obj / wrapper, validates the
@@ -346,18 +355,26 @@ static F3OptionNode *F3OptionLookupKey(F3OptionMap *obj, F3SharedBuffer **keySlo
 //    insert when the lookup returned the sentinel, OR the node's key differs
 //    from the slot's key (and the slot's key is null, or the node's key string
 //    is worse than the slot's -- compare < 0).
-//  - found path: returns the value slot (node + 0x10); the sentinel case is
-//    kept as the invalid-parameter trap (never reachable there).
-//  - insert path: copies the key into a fresh shared slot (the original's
-//    RefSharedSlot / ReleaseSharedSlot around the insert) and would build a
-//    new node through sub_776BF0 -- [remaining stub] the red-black insert
-//    machinery (sub_776BF0 / sub_776930 / sub_776470 with its rotations and
-//    rebalancing) is out of scope, so the value store lands in a static word
-//    exactly like the sibling option readers.
+//  - found path: the result pair is the found node; the shared epilogue
+//    returns its value word (node + 0x10) and keeps the sentinel case as the
+//    invalid-parameter trap (never reachable there).
+//  - insert path: copies the key into a fresh shared slot and nulls the
+//    adjacent value word (the original's single RefSharedSlot + `v10 = 0` --
+//    NO InitSharedSlot / second RefSharedSlot as the detail reader does, the
+//    int map's value is a plain int rather than a shared slot), builds the new
+//    node through IntOptionInsertHinted (0x776BF0, the int map's hinted
+//    red-black insert -- OptionInsertHintedCore / OptionSearchInsertCore /
+//    OptionInsertNodeCore below), releases the key slot and returns the fresh
+//    node's value word through the same shared epilogue.
 //  The __invalid_parameter_noinfo checks are reproduced as F3InvalidParam
 //  (a no-op stand-in; the original never returns).  The security-cookie
-//  prologue is not reproduced (project convention).
-static DWORD *FindIntOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
+//  prologue is not reproduced (project convention).  Note the original runs
+//  the lookup before the obj-null check (the lookup would crash on a null obj
+//  before the check fires); this implementation mirrors the safe order -- the
+//  check first -- which is equivalent for every non-null obj.
+//  Exported cross-TU (engine/gamemain_internal.h) for the engine test's Int
+//  option-map insert probe, like FindDetailOptionValue.
+DWORD *FindIntOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
 {
     if (obj == 0)                                        // no map
     {
@@ -384,25 +401,50 @@ static DWORD *FindIntOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
             && (slotKey == 0
                 || (nodeKey != 0 && F3OptionStrCompare(slotKey->data, nodeKey->data) < 0)));
 
-    if (!needInsert)
+    F3OptionPair result;
+    result.wrapper = 0;
+    result.node = 0;
+
+    if (needInsert)
     {
-        // found path -- the value lives at node + 0x10 (the int map's value
-        // slot, formerly "keyLen" in the layout); the sentinel case is the
-        // invalid-parameter trap in the original (never reachable here).
-        if (node == sentinel)
-        {
-            F3InvalidParam();
-            return 0;
-        }
-        return (DWORD *)((BYTE *)node + 0x10);
+        // the original's two-slot dance: the key copy (RefSharedSlot over the
+        // caller's slot, &v9) and a plain null value word (&v10) -- the
+        // adjacent {key, value} pair the node builder reads, released after
+        // the insert (the detail reader's InitSharedSlot + second
+        // RefSharedSlot belong to its ref'd value cell, which the int map's
+        // raw int value does not have).
+        F3SharedBuffer *slots[2];
+        slots[0] = 0;
+        slots[1] = 0;
+        RefSharedSlot(&slots[0], keySlot);               // &v9  -- the key copy
+        F3OptionPair insertOut;
+        insertOut.wrapper = 0;
+        insertOut.node = 0;
+        IntOptionInsertHinted(obj, &insertOut, wrapper, node, slots);
+        ReleaseSharedSlot(&slots[0]);                    // &v9
+        result = insertOut;
+    }
+    else
+    {
+        result.wrapper = wrapper;
+        result.node = node;
     }
 
-    // insert path: the fresh shared-slot copy of the key (RefSharedSlot around
-    // sub_776BF0 in the original) -- the actual node build is the remaining stub.
-    F3SharedBuffer *tmpKey = 0;
-    RefSharedSlot(&tmpKey, keySlot);
-    ReleaseSharedSlot(&tmpKey);
-    return &g_stubIntOptionValue;
+    // the original's shared epilogue: the wrapper block must be live and its
+    // back-pointer's root must differ from the result node (the sentinel
+    // trap); the int value lives at node + 0x10.
+    if (result.wrapper == 0)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+    F3OptionMap *map = *(F3OptionMap **)result.wrapper;   // *wrapper = &obj
+    if (result.node == map->root)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+    return (DWORD *)((BYTE *)result.node + 0x10);
 }
 
 
@@ -418,12 +460,14 @@ static DWORD *FindIntOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
 //  - found path: returns the value slot (node + 0x10); the sentinel case is
 //    kept as the invalid-parameter trap (never reachable there).
 //  - insert path: the original copies the key into a fresh shared slot
-//    (RefSharedSlot / ReleaseSharedSlot around the insert) and builds the new
-//    node through sub_776DE0 (the float-map red-black insert).  [remaining stub]
-//    the insert machinery (sub_776DE0 / sub_7766D0 / sub_412180 / sub_776210 /
-//    sub_411490 / sub_410970 / sub_776A90) is out of scope, so -- as with
-//    FindIntOptionValue -- the shared-slot copy happens and the value store lands
-//    in a static word exactly like the sibling option readers.
+//    (RefSharedSlot over the caller's slot into &v9, with the adjacent word
+//    &v10 nulled as the value cell -- the adjacent {key, value} pair the node
+//    builder reads) and builds the new node through sub_776DE0 (the float map's
+//    hinted red-black insert -- `FloatOptionInsertHinted` 0x776DE0, whose trio
+//    `FloatOptionInsertNode` 0x7766D0 / `FloatOptionSearchInsert` 0x776A90 is
+//    ported below), releases the key slot, and runs the same shared epilogue as
+//    the Int / Detail readers (the wrapper block live + its back-pointer's root
+//    != the result node).
 //  The original's __invalid_parameter_noinfo checks are reproduced as
 //  F3InvalidParam (a no-op stand-in; the original never returns).  The
 //  security-cookie prologue is not reproduced (project convention).  Note the
@@ -431,7 +475,9 @@ static DWORD *FindIntOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
 //  on a null obj before the check fires); this implementation mirrors the Int
 //  reader's safe order -- the check first -- which is equivalent for every
 //  non-null obj.
-static DWORD *FindFloatOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
+//  Exported cross-TU (engine/gamemain_internal.h) for the engine test's option
+//  insert probe, like FindIntOptionValue / FindDetailOptionValue.
+extern DWORD *FindFloatOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
 {
     if (obj == 0)
     {
@@ -458,25 +504,1061 @@ static DWORD *FindFloatOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
             && (slotKey == 0
                 || (nodeKey != 0 && F3OptionStrCompare(slotKey->data, nodeKey->data) < 0)));
 
-    if (!needInsert)
+    F3OptionPair result;
+    result.wrapper = 0;
+    result.node = 0;
+
+    if (needInsert)
     {
-        // found path -- the float value lives at node + 0x10 (the float map's value
-        // slot, formerly "keyLen" in the layout); the sentinel case is the
-        // invalid-parameter trap in the original (never reachable here).
-        if (node == sentinel)
-        {
-            F3InvalidParam();
-            return 0;
-        }
-        return (DWORD *)((BYTE *)node + 0x10);
+        // the original's single-slot dance: the key copy (RefSharedSlot over
+        // the caller's slot, &v9) with the adjacent word (&v10) left null as
+        // the value cell -- the {key, value} pair FloatOptionInsertNode reads
+        // -- released after the insert (the float map's value is a plain float,
+        // so no InitSharedSlot / second RefSharedSlot as the detail reader's).
+        F3SharedBuffer *slots[2];
+        slots[0] = 0;
+        slots[1] = 0;
+        RefSharedSlot(&slots[0], keySlot);               // &v9  -- the key copy
+        F3OptionPair insertOut;
+        insertOut.wrapper = 0;
+        insertOut.node = 0;
+        FloatOptionInsertHinted(obj, &insertOut, wrapper, node, slots);
+        ReleaseSharedSlot(&slots[0]);                    // &v9
+        result = insertOut;
+    }
+    else
+    {
+        // found path -- the float value lives at node + 0x10 (the float map's
+        // value cell, formerly "keyLen" in the layout).
+        result.wrapper = wrapper;
+        result.node = node;
     }
 
-    // insert path: the fresh shared-slot copy of the key (RefSharedSlot around
-    // sub_776DE0 in the original) -- the actual node build is the remaining stub.
-    F3SharedBuffer *tmpKey = 0;
-    RefSharedSlot(&tmpKey, keySlot);
-    ReleaseSharedSlot(&tmpKey);
-    return &g_stubFloatOptionValue;
+    // the shared epilogue: the wrapper block must be live and its back-pointer's
+    // root must differ from the result node (the sentinel trap).
+    if (result.wrapper == 0)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+    F3OptionMap *map = *(F3OptionMap **)result.wrapper;   // *wrapper = &obj
+    if (result.node == map->root)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+    return (DWORD *)((BYTE *)result.node + 0x10);
+}
+
+
+// ============================================================
+//  The option-map insert machinery + the option-tree family's shared tree
+//  helpers.  FindDetailOptionValue's / FindIntOptionValue's / the float
+//  reader's insert paths drive their map's hinted insert dispatcher
+//  (DetailOptionInsertHinted 0x75EE80 / IntOptionInsertHinted 0x776BF0 /
+//  FloatOptionInsertHinted 0x776DE0), which splices the fresh node in through
+//  its map's node builder (0x75C9D0 / 0x776470 / 0x7766D0) or falls back to
+//  the generic descent search-insert (0x75DC10 / 0x776930 / 0x776A90).  The rotations
+//  and the pair-walk helpers are shared with the option tree's other
+//  machinery (the erase cluster sub_410250 and the named-map family call
+//  sites), so they are module exports.  The insert trio itself comes in one copy per
+//  option map (the detail map 0x75C9D0 / 0x75DC10 / 0x75EE80, the int map
+//  0x776470 / 0x776930 / 0x776BF0, the float map 0x7766D0 / 0x776A90 /
+//  0x776DE0), each copy calling that map's own byte-identical rotation /
+//  predecessor / successor / pair-equality clones.  The bodies are the same
+//  shape, so the three live here ONCE -- OptionInsertNodeCore (the node
+//  builder, behind a `refValueCell` switch: the detail map RefSharedSlot's the
+//  fresh node's +0x10 value cell out of the caller's slot pair, the int map
+//  copies the word raw because its value is a plain int) /
+//  OptionSearchInsertCore / OptionInsertHintedCore -- and each original
+//  address keeps a thin named wrapper that binds its own map's builder /
+//  fallback (the F3OptionInsertNodeFn / F3OptionSearchInsertFn pointers the
+//  cores dispatch through, exactly the way each original trio calls its own
+//  clones).  The float map's clone family (FloatOptionInsertNode 0x7766D0 /
+//  FloatOptionSearchInsert 0x776A90 / FloatOptionInsertHinted 0x776DE0) is the
+//  same shape and is ported too, so the family is complete: its pair-equality
+//  clone (0x410970) is FloatOptionPairEqual, its successor clone
+//  (sub_411490) FloatOptionPairSuccessor and its pair-predecessor clone
+//  (sub_776200) FloatOptionPairPredecessor.
+// ============================================================
+
+
+//  The original's "map/set<T> too long" refusal (sub_75C9C0's count guard,
+//  count >= 0x1FFFFFFE) routes through F3AStringAssign / AStringAssignRange /
+//  g_dword_1DDCFC8 / std::_Throw; the count never approaches the guard in
+//  this build, so a plain throw stands in (the MapTreeTooLong precedent in
+//  banktree.cpp).
+static __declspec(noreturn) void OptionTreeTooLong(void)
+{
+    throw std::length_error("map/set<T> too long");
+}
+
+
+//  OptionKeyLess  (0x412180 - 0x4121B8)  -- sub_1_412170
+//
+//  The option-tree family's shared "key block A sorts before key block B"
+//  test over two slot-cell pointers (a shared-slot pair or a node's +0x0C
+//  key field): equal blocks -> false; a null first block -> true (null
+//  sorts first); a null second block -> false; otherwise
+//  SpeechBankStrCompare(*a1, *a2) < 0.  66 call sites in the original (the
+//  three option-map insert dispatchers among them).  The original is a
+//  thiscall + `retn 8` (two stack args, callee-cleanup); declared
+//  object-first per the project convention.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  SpeechBankStrCompare).
+char OptionKeyLess(F3SharedBuffer **a1, F3SharedBuffer **a2)
+{
+    F3SharedBuffer *block1 = *a1;
+    F3SharedBuffer *block2 = *a2;
+    if (block2 == block1)
+        return 0;
+    if (block1 == 0)
+        return 1;
+    if (block2 == 0)
+        return 0;
+    return SpeechBankStrCompare(block1->data, block2->data) < 0 ? 1 : 0;
+}
+
+
+//  OptionTreeRotateLeft  (0x410F20 - 0x410F6E)  -- sub_1_410F10
+//
+//  The option tree's left rotation: `node`'s right child rises into its
+//  place (the risen child's left subtree becomes node's right child, the
+//  risen child adopts node's parent link and re-hangs node beneath it), and
+//  the map's root pointer (sentinel->link1) follows when node was the root.
+//  In-order order is preserved, so the sentinel's min / max links (link0 /
+//  link2) never move.  Returns the risen node.
+//  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA refs --
+//  naked asm emits the original 78 bytes exactly:
+//      mov edx, [esp+4]     ; edx = node
+//      mov eax, [edx+8]     ; eax = s = node->link2 (the right child)
+//      push esi
+//      mov esi, [eax]       ; esi = s->link0
+//      mov [edx+8], esi     ; node->link2 = s->link0
+//      mov esi, [eax]       ; (the original reloads)
+//      cmp byte ptr [esi+15h], 0
+//      jnz   short skip     ; s->link0 is the leaf sentinel -> skip
+//      mov [esi+4], edx     ; s->link0->link1 = node
+//  skip:
+//      mov esi, [edx+4]     ; node->link1 (the parent)
+//      mov [eax+4], esi     ; s->link1 = the parent
+//      mov ecx, [ecx+18h]   ; ecx = obj->root (the sentinel)
+//      pop esi
+//      cmp edx, [ecx+4]     ; node == sentinel->link1 (the root)?
+//      jnz   short notRoot
+//      mov [ecx+4], eax     ; sentinel->link1 = s
+//      mov [eax], edx       ; s->link0 = node
+//      mov [edx+4], eax     ; node->link1 = s
+//      retn 4
+//  notRoot:
+//      mov ecx, [edx+4]     ; the parent
+//      cmp edx, [ecx]       ; node == parent->link0?
+//      jnz   short parentRight
+//      mov [ecx], eax       ; parent->link0 = s
+//      mov [eax], edx / mov [edx+4], eax / retn 4
+//  parentRight:
+//      mov [ecx+8], eax     ; parent->link2 = s
+//      mov [eax], edx / mov [edx+4], eax / retn 4
+//
+//  thiscall (obj in ECX, node on the stack, callee-cleanup retn 4, the risen
+//  node in EAX); declared object-first per the project convention -- C++
+//  callers go through the F3OptionRotateFn __thiscall pointer cast (the
+//  naked body keeps the original's thiscall layout, not the cdecl one the
+//  plain declaration would compile calls with).
+__declspec(naked) F3OptionNode *OptionTreeRotateLeft(F3OptionMap *obj, F3OptionNode *node)
+{
+    __asm {
+        mov    edx, [esp+4]        ; node
+        mov    eax, [edx+8]        ; s = node->link2
+        push   esi
+        mov    esi, [eax]
+        mov    [edx+8], esi        ; node->link2 = s->link0
+        mov    esi, [eax]
+        cmp    byte ptr [esi+15h], 0
+        jnz    rotlSkipParent
+        mov    [esi+4], edx        ; s->link0->link1 = node
+    rotlSkipParent:
+        mov    esi, [edx+4]        ; the parent
+        mov    [eax+4], esi        ; s->link1 = the parent
+        mov    ecx, [ecx+18h]      ; ecx = obj->root (the sentinel)
+        pop    esi
+        cmp    edx, [ecx+4]        ; node == sentinel->link1 (the root)?
+        jnz    rotlNotRoot
+        mov    [ecx+4], eax        ; sentinel->link1 = s
+        mov    [eax], edx          ; s->link0 = node
+        mov    [edx+4], eax        ; node->link1 = s
+        retn   4
+    rotlNotRoot:
+        mov    ecx, [edx+4]        ; the parent
+        cmp    edx, [ecx]          ; node == parent->link0?
+        jnz    rotlParentRight
+        mov    [ecx], eax          ; parent->link0 = s
+        mov    [eax], edx
+        mov    [edx+4], eax
+        retn   4
+    rotlParentRight:
+        mov    [ecx+8], eax        ; parent->link2 = s
+        mov    [eax], edx
+        mov    [edx+4], eax
+        retn   4
+    }
+}
+
+
+//  OptionTreeRotateRight  (0x410FB0 - 0x411002)  -- sub_1_410FA0
+//
+//  The option tree's right rotation -- the mirror of OptionTreeRotateLeft:
+//  `node`'s LEFT child rises (its right subtree becomes node's left child),
+//  the risen child adopts node's parent link and re-hangs node beneath it,
+//  and the root pointer follows when node was the root.  Returns the risen
+//  node.  [BYTE-IDENTICAL] no E8 / E9 / 0F 8x long conditional, no high-VA
+//  refs -- naked asm emits the original 82 bytes exactly (the same shape as
+//  OptionTreeRotateLeft with the link0 / link2 sides swapped:
+//  `cmp edx, [ecx+8]` picks parent->link2 in the not-root branch).
+//  thiscall (obj in ECX, node on the stack, callee-cleanup retn 4) -- C++
+//  callers go through the F3OptionRotateFn __thiscall pointer cast.
+__declspec(naked) F3OptionNode *OptionTreeRotateRight(F3OptionMap *obj, F3OptionNode *node)
+{
+    __asm {
+        mov    edx, [esp+4]        ; node
+        mov    eax, [edx]          ; s = node->link0
+        push   esi
+        mov    esi, [eax+8]
+        mov    [edx], esi          ; node->link0 = s->link2
+        mov    esi, [eax+8]
+        cmp    byte ptr [esi+15h], 0
+        jnz    rotrSkipParent
+        mov    [esi+4], edx        ; s->link2->link1 = node
+    rotrSkipParent:
+        mov    esi, [edx+4]        ; the parent
+        mov    [eax+4], esi        ; s->link1 = the parent
+        mov    ecx, [ecx+18h]      ; ecx = obj->root (the sentinel)
+        pop    esi
+        cmp    edx, [ecx+4]        ; node == sentinel->link1 (the root)?
+        jnz    rotrNotRoot
+        mov    [ecx+4], eax        ; sentinel->link1 = s
+        mov    [eax+8], edx        ; s->link2 = node
+        mov    [edx+4], eax        ; node->link1 = s
+        retn   4
+    rotrNotRoot:
+        mov    ecx, [edx+4]        ; the parent
+        cmp    edx, [ecx+8]        ; node == parent->link2?
+        jnz    rotrParentLeft
+        mov    [ecx+8], eax        ; parent->link2 = s
+        mov    [eax+8], edx
+        mov    [edx+4], eax
+        retn   4
+    rotrParentLeft:
+        mov    [ecx], eax          ; parent->link0 = s
+        mov    [eax+8], edx
+        mov    [edx+4], eax
+        retn   4
+    }
+}
+
+
+//  OptionPairPredecessorCore  (the in-place pair-predecessor body behind
+//  OptionPairPredecessor 0x755CD0 / sub_1_755CC0, the int map's clone
+//  sub_1_776170 0x776180 and FloatOptionPairPredecessor 0x776210 /
+//  sub_1_776200)
+//
+//  The three originals are byte-identical clones (137 bytes each; the ONLY
+//  differing bytes are the rel32 displacements of the
+//  __invalid_parameter_noinfo call and of its tail-jmp, which differ because
+//  each copy sits at its own address), so one body serves all three and each
+//  original address keeps a thin named wrapper -- the same shape as the
+//  OptionPairSuccessorCore / OptionPairEqualCore pairs below.
+//
+//  The in-place in-order predecessor of the {wrapper, node} pair's node: the
+//  largest node sorting before it -- the max of its left subtree, else the
+//  first ancestor climbed while the node hangs off the RIGHT side.  The
+//  wrapper word is validated non-null only (the invalid-parameter call
+//  returns and the walk continues, as in the original).  A leaf (sentinel)
+//  node's predecessor is the tree's max node (sentinel->link2); a leaf max
+//  is the invalid-parameter trap.  thiscall + plain `retn` in the original
+//  (the pair pointer in ECX), declared object-first per the project
+//  convention.  [NOT byte-identical] placement-dependent (the relative E8
+//  calls to the invalid-parameter handler).
+static void OptionPairPredecessorCore(F3OptionPair *pair)
+{
+    if (pair->wrapper == 0)
+        F3InvalidParam();
+
+    F3OptionNode *node = pair->node;
+    if (node->leaf != 0)
+    {
+        // the sentinel: its predecessor is the tree's max node
+        F3OptionNode *max = node->link2;
+        pair->node = max;
+        if (max->leaf == 0)
+            return;
+        F3InvalidParam();
+        return;
+    }
+
+    F3OptionNode *left = node->link0;
+    if (left->leaf != 0)
+    {
+        // no left child: climb to the first ancestor the node hangs off the
+        // right side of (past the root this lands on the sentinel)
+        F3OptionNode *climb = node->link1;
+        while (climb->leaf == 0)
+        {
+            if (pair->node != climb->link0)
+                break;
+            pair->node = climb;
+            climb = climb->link1;
+        }
+        if (pair->node->leaf != 0)
+        {
+            F3InvalidParam();
+            return;
+        }
+        pair->node = climb;
+    }
+    else
+    {
+        // the max of the left subtree
+        F3OptionNode *walk = left->link2;
+        while (walk->leaf == 0)
+        {
+            left = walk;
+            walk = walk->link2;
+        }
+        pair->node = left;
+    }
+}
+
+
+//  OptionPairPredecessor  (0x755CD0 - 0x755D59)  -- sub_1_755CC0
+//  The detail map's / the shared in-place pair-predecessor entry point --
+//  OptionPairPredecessorCore over the shared body (the searched fallback and
+//  the hinted insert dispatchers call it; the int map's clone sub_1_776170
+//  0x776180 and the float map's FloatOptionPairPredecessor 0x776210 are the
+//  two byte-identical siblings).
+void OptionPairPredecessor(F3OptionPair *pair)
+{
+    OptionPairPredecessorCore(pair);
+}
+
+
+//  FloatOptionPairPredecessor  (0x776210 - 0x776299)  -- sub_1_776200
+//  The float-option map's in-place pair-predecessor clone -- byte-identical
+//  to OptionPairPredecessor 0x755CD0 (137 bytes each; the only differing
+//  bytes the two invalid-parameter rel32 displacements) and to the int map's
+//  sub_1_776170 0x776180, so it is a thin wrapper over the shared core.
+//  Its callers are the float map's own insert machinery -- the searched
+//  fallback FloatOptionSearchInsert (sub_1_776A80, 0x776A90) and the hinted
+//  red-black insert FloatOptionInsertHinted (sub_1_776DD0, 0x776DE0) -- which
+//  call it exactly where OptionSearchInsertCore / OptionInsertHintedCore call
+//  OptionPairPredecessor (the "refine the candidate to the last node's
+//  predecessor" step), so the shared cores reach it through the float map's
+//  own clone.  thiscall + plain `retn` in the
+//  original (the pair pointer in ECX), declared object-first per the project
+//  convention.  [NOT byte-identical] placement-dependent (the relative E8
+//  calls to the invalid-parameter handler).
+static void FloatOptionPairPredecessor(F3OptionPair *pair)
+{
+    OptionPairPredecessorCore(pair);
+}
+
+
+//  OptionPairSuccessorCore  (the in-place pair-successor body behind
+//  OptionPairSuccessor 0x411500 / sub_1_4114F0 and FloatOptionPairSuccessor
+//  0x411490 / sub_1_411480)
+//
+//  The two originals are byte-identical (99 bytes each; the ONLY differing
+//  bytes are the rel32 displacements of the two __invalid_parameter_noinfo
+//  call / tail-jmp, which differ because each copy sits at its own address),
+//  so one body serves both and each original address keeps a thin named
+//  wrapper -- the same shape as the OptionPairEqualCore trio further below.
+//
+//  The in-place in-order successor of the pair's node -- the min of its
+//  right subtree, else the first ancestor climbed while the node hangs off
+//  the LEFT side (past the root this lands on the sentinel).  The wrapper
+//  word is validated non-null; a leaf node is the invalid-parameter trap
+//  (the pair is left untouched).  thiscall + plain `retn` in the original,
+//  declared object-first per the project convention.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls to the invalid-parameter
+//  handler).
+static void OptionPairSuccessorCore(F3OptionPair *pair)
+{
+    if (pair->wrapper == 0)
+        F3InvalidParam();
+
+    F3OptionNode *node = pair->node;
+    if (node->leaf != 0)
+    {
+        F3InvalidParam();
+        return;
+    }
+
+    F3OptionNode *right = node->link2;
+    if (right->leaf != 0)
+    {
+        // no right child: climb to the first ancestor the node hangs off the
+        // left side of (past the root this lands on the sentinel)
+        F3OptionNode *climb = node->link1;
+        while (climb->leaf == 0)
+        {
+            if (pair->node != climb->link2)
+                break;
+            pair->node = climb;
+            climb = climb->link1;
+        }
+        pair->node = climb;
+    }
+    else
+    {
+        // the min of the right subtree
+        F3OptionNode *walk = right->link0;
+        while (walk->leaf == 0)
+        {
+            right = walk;
+            walk = walk->link0;
+        }
+        pair->node = right;
+    }
+}
+
+
+//  OptionPairSuccessor  (0x411500 - 0x411563)  -- sub_1_4114F0
+//  The detail map's / the shared in-place pair-successor entry point --
+//  OptionPairSuccessorCore over the shared body (the hinted insert
+//  dispatchers call it; the float map's byte-identical clone is the wrapper
+//  FloatOptionPairSuccessor below).
+void OptionPairSuccessor(F3OptionPair *pair)
+{
+    OptionPairSuccessorCore(pair);
+}
+
+
+//  FloatOptionPairSuccessor  (0x411490 - 0x4114F3)  -- sub_1_411480
+//  The float-option map's in-place pair-successor clone -- byte-identical to
+//  OptionPairSuccessor 0x411500 (99 bytes each, the only differing bytes the
+//  two invalid-parameter rel32 displacements; the int map's third copy,
+//  sub_1_411410 0x411420, stays unported per the RemainingFunctions note), so
+//  it is a thin wrapper over the shared core.  Its callers are the float map's
+//  erase cluster (sub_1_40EED0 0x40EEE0 / sub_1_40FDB0 0x40FDC0, both still
+//  stubs) and the float map's hinted red-black insert FloatOptionInsertHinted
+//  (sub_1_776DD0, 0x776DE0), which binds it as the dispatcher's successor walk.
+//  thiscall + plain `retn` in the original (the pair pointer in ECX), declared
+//  object-first per the project convention.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls to the invalid-parameter
+//  handler).
+static void FloatOptionPairSuccessor(F3OptionPair *pair)
+{
+    OptionPairSuccessorCore(pair);
+}
+
+
+//  OptionPairEqualCore  (the {wrapper, node} pair equality behind
+//  DetailOptionPairEqual 0x410A20 - 0x410A49 / sub_1_410A10,
+//  IntOptionPairEqual 0x4108C0 - 0x4108E9 / sub_1_4108B0 and
+//  FloatOptionPairEqual 0x410970 - 0x410999 / sub_1_410960)
+//
+//  The three originals are byte-identical (41 bytes each; the ONLY differing
+//  bytes are the rel32 E8 displacement into __invalid_parameter_noinfo, which
+//  differs because each copy sits at its own address), so one body serves all
+//  three and each map's hinted dispatcher calls its own clone -- the
+//  F3OptionPairEqualFn pointer OptionInsertHintedCore dispatches through, the
+//  same way it takes each map's node builder / searched fallback.
+//
+//  The {wrapper, node} pair equality: the first pair's wrapper must be
+//  non-null and equal to the second pair's wrapper (the invalid-parameter
+//  call returns and the comparison still runs, as in the original), and the
+//  result is the node-word equality.  thiscall + `retn 4` in the original (the
+//  first pair in ECX, the second on the stack); declared object-first per the
+//  project convention.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to the
+//  invalid-parameter handler).
+static char OptionPairEqualCore(F3OptionPair *pair1, F3OptionPair *pair2)
+{
+    if (pair1->wrapper == 0 || pair1->wrapper != pair2->wrapper)
+        F3InvalidParam();
+    return pair1->node == pair2->node ? 1 : 0;
+}
+
+
+//  The three per-map pair-equality entry points (the F3OptionPairEqualFn
+//  shape the hinted dispatcher dispatches through).  DetailOptionPairEqual
+//  (0x410A20 - 0x410A49)  -- sub_1_410A10: the detail map's clone, the one
+//  DetailOptionInsertHinted calls.
+static char DetailOptionPairEqual(F3OptionPair *pair1, F3OptionPair *pair2)
+{
+    return OptionPairEqualCore(pair1, pair2);
+}
+
+
+//  IntOptionPairEqual  (0x4108C0 - 0x4108E9)  -- sub_1_4108B0
+//  The int map's clone, the one IntOptionInsertHinted calls.
+static char IntOptionPairEqual(F3OptionPair *pair1, F3OptionPair *pair2)
+{
+    return OptionPairEqualCore(pair1, pair2);
+}
+
+
+//  FloatOptionPairEqual  (0x410970 - 0x410999)  -- sub_1_410960
+//  The float-option map's clone.  Its sole caller is the float map's hinted
+//  red-black insert FloatOptionInsertHinted (sub_1_776DD0, 0x776DE0), which
+//  runs it over the successor pair against the {obj->wrapper, obj->root}
+//  anchor exactly like the two ported maps -- it is bound as
+//  OptionInsertHintedCore's F3OptionPairEqualFn for the float map.
+static char FloatOptionPairEqual(F3OptionPair *pair1, F3OptionPair *pair2)
+{
+    return OptionPairEqualCore(pair1, pair2);
+}
+
+
+//  OptionInsertNodeCore  (the node builder behind DetailOptionInsertNode
+//  0x75C9D0 - 0x75CC38 / sub_1_75C9C0, IntOptionInsertNode 0x776470 -
+//  0x7766CF / sub_1_776460 and FloatOptionInsertNode 0x7766D0 - 0x77692F /
+//  sub_1_7766C0)
+//
+//  The three originals are byte-shape clones (616 / 607 / 607 bytes) whose only
+//  real difference is the fresh node's +0x10 value cell: the detail map refs it
+//  out of the caller's slot pair, the int and float maps copy the word raw
+//  (the float copy is `fld` / `fstp` instead of two `mov`s -- the same 4-byte
+//  word move; the int and float originals are instruction-for-instruction
+//  identical, 199 instructions each) -- `refValueCell` selects which
+//  (DetailOptionInsertNode / IntOptionInsertNode / FloatOptionInsertNode below
+//  are the per-map named entry points; the search-insert fallback and the
+//  hinted dispatcher take the caller's map's node builder as a function
+//  pointer, the way each original map's trio calls its own clones).
+//
+//  The node builder: LHAlloc(24) the fresh node (both nil links
+//  to the sentinel, the parent link to `parent`, the key and the value cell
+//  reffed out of the caller's adjacent {key, value} slot pair via
+//  RefSharedSlot, red, non-leaf), bump the count, splice it under `parent`
+//  (`leftSide` != 0 -> the parent's LEFT child, else the right; the
+//  sentinel's min / max links follow when the parent was the boundary node,
+//  and an empty-tree parent == the sentinel sets root / min / max at once),
+//  then run the CLRS red-black fixup over the parent chain -- uncle-red
+//  recolor + climb, or the black-uncle straighten (rotate the parent) +
+//  recolor + rotate x->link1->link1 -- painting the root
+//  (sentinel->link1) black at the end.  out = {obj->wrapper, node}.
+//  The count >= 0x1FFFFFFE guard throws (OptionTreeTooLong).  thiscall +
+//  `retn 10h` in the original (obj in ECX, out / flag / parent / slots on
+//  the stack); declared object-first per the project convention.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  rotations / RefSharedSlot / the throw; the security-cookie prologue is
+//  not reproduced).
+static F3OptionPair *OptionInsertNodeCore(F3OptionMap *obj, F3OptionPair *out,
+                                          char leftSide, F3OptionNode *parent,
+                                          F3SharedBuffer **slots, char refValueCell)
+{
+    if ((unsigned int)obj->count >= 0x1FFFFFFE)
+        OptionTreeTooLong();
+
+
+    F3OptionNode *sentinel = obj->root;
+    F3OptionNode *node = (F3OptionNode *)LHAlloc(24);
+    if (node != 0)
+    {
+        node->link0 = sentinel;
+        node->link2 = sentinel;
+        node->link1 = parent;
+        RefSharedSlot(&node->key, slots);                 // the key copy
+        if (refValueCell != 0)
+            RefSharedSlot((F3SharedBuffer **)&node->keyLen, slots + 1);   // the detail map's ref'd value slot
+        else
+            node->keyLen = (DWORD)slots[1];               // the int map's raw value word
+        node->color = 0;                                  // red
+        node->leaf = 0;
+    }
+    ++obj->count;
+
+    if (parent == sentinel)
+    {
+        sentinel->link1 = node;                           // the root
+        sentinel->link0 = node;                           // the min
+        sentinel->link2 = node;                           // the max
+    }
+    else if (leftSide != 0)
+    {
+        parent->link0 = node;
+        if (parent == sentinel->link0)
+            sentinel->link0 = node;                       // the new min
+    }
+    else
+    {
+        parent->link2 = node;
+        if (parent == sentinel->link2)
+            sentinel->link2 = node;                       // the new max
+    }
+
+    // the CLRS insert fixup (the original's exact recolor / rotate order --
+    // note the black-uncle branches recolor x->link1 black and
+    // x->link1->link1 red and rotate x->link1->link1, re-read after the
+    // case-2 straighten)
+    F3OptionNode *x = node;
+    while (x->link1->color == 0)                          // the parent is red
+    {
+        F3OptionNode *p = x->link1;
+        F3OptionNode *g = p->link1;
+        if (p == g->link0)                                // the parent is the left child
+        {
+            F3OptionNode *uncle = g->link2;
+            if (uncle->color == 0)                        // case 1: the uncle is red
+            {
+                p->color = 1;
+                uncle->color = 1;
+                g->color = 0;
+                x = g;
+            }
+            else                                          // cases 2 + 3: the uncle is black
+            {
+                if (x == p->link2)                        // case 2: straighten
+                {
+                    x = p;
+                    ((F3OptionRotateFn)OptionTreeRotateLeft)(obj, p);
+                }
+                x->link1->color = 1;
+                x->link1->link1->color = 0;
+                ((F3OptionRotateFn)OptionTreeRotateRight)(obj, x->link1->link1);
+            }
+        }
+        else                                              // the parent is the right child
+        {
+            F3OptionNode *uncle = g->link0;
+            if (uncle->color == 0)
+            {
+                p->color = 1;
+                uncle->color = 1;
+                g->color = 0;
+                x = g;
+            }
+            else
+            {
+                if (x == p->link0)
+                {
+                    x = p;
+                    ((F3OptionRotateFn)OptionTreeRotateRight)(obj, p);
+                }
+                x->link1->color = 1;
+                x->link1->link1->color = 0;
+                ((F3OptionRotateFn)OptionTreeRotateLeft)(obj, x->link1->link1);   // inlined in the original
+            }
+        }
+    }
+    sentinel->link1->color = 1;                           // the root goes black
+
+    out->wrapper = obj->wrapper;
+    out->node = node;
+    return out;
+}
+
+
+//  The per-map node-builder entry points (the F3OptionInsertNodeFn shape the
+//  search-insert fallback and the hinted dispatcher dispatch through -- each
+//  original map's trio calls its own clone, so the shared cores take the map's
+//  builder as a pointer instead of hard-coding one).  F3OptionSearchInsertFn
+//  is the same idea one level up: the hinted dispatcher calls its own map's
+//  searched fallback (DetailOptionSearchInsert / IntOptionSearchInsert, both
+//  defined at the end of this section).
+typedef F3OptionPair *(*F3OptionInsertNodeFn)(F3OptionMap *obj, F3OptionPair *out,
+                                              char leftSide, F3OptionNode *parent,
+                                              F3SharedBuffer **slots);
+typedef F3OptionInsertResult *(*F3OptionSearchInsertFn)(F3OptionMap *obj,
+                                                        F3OptionInsertResult *out,
+                                                        F3SharedBuffer **slots);
+//  F3OptionPairEqualFn is the same idea one level down: the pair-equality
+//  test the hinted dispatcher runs over the successor pair (each original map
+//  calls its own clone -- DetailOptionPairEqual / IntOptionPairEqual /
+//  FloatOptionPairEqual, all defined next to OptionPairEqualCore above).
+typedef char (*F3OptionPairEqualFn)(F3OptionPair *pair1, F3OptionPair *pair2);
+
+static F3OptionInsertResult *DetailOptionSearchInsert(F3OptionMap *obj,
+                                                      F3OptionInsertResult *out,
+                                                      F3SharedBuffer **slots);
+static F3OptionInsertResult *IntOptionSearchInsert(F3OptionMap *obj,
+                                                   F3OptionInsertResult *out,
+                                                   F3SharedBuffer **slots);
+
+
+//  DetailOptionInsertNode  (0x75C9D0 - 0x75CC38)  -- sub_1_75C9C0
+//  The detail map's node builder: OptionInsertNodeCore with the +0x10 value
+//  cell RefSharedSlot'd out of the caller's slot pair (the detail map's value
+//  is a shared slot, like the string maps').
+static F3OptionPair *DetailOptionInsertNode(F3OptionMap *obj, F3OptionPair *out,
+                                            char leftSide, F3OptionNode *parent,
+                                            F3SharedBuffer **slots)
+{
+    return OptionInsertNodeCore(obj, out, leftSide, parent, slots, 1);
+}
+
+
+//  IntOptionInsertNode  (0x776470 - 0x7766CF)  -- sub_1_776460
+//  The int map's node builder: OptionInsertNodeCore with the +0x10 value word
+//  copied RAW out of the caller's slot pair (the int map's value is a plain
+//  int -- FindIntOptionValue hands the +0x10 word straight back as DWORD* and
+//  ReadIntOptionSection stores into it).
+static F3OptionPair *IntOptionInsertNode(F3OptionMap *obj, F3OptionPair *out,
+                                         char leftSide, F3OptionNode *parent,
+                                         F3SharedBuffer **slots)
+{
+    return OptionInsertNodeCore(obj, out, leftSide, parent, slots, 0);
+}
+
+
+//  FloatOptionInsertNode  (0x7766D0 - 0x77692F)  -- sub_1_7766C0
+//  The float map's node builder: OptionInsertNodeCore with the +0x10 value
+//  word copied RAW out of the caller's slot pair -- the float map's value is a
+//  plain float (FindFloatOptionValue hands the +0x10 cell back as DWORD* and
+//  ReadFloatOptionSection stores a float into it), so the copy is the int map's
+//  raw word move re-typed.  Verified against the original: this function and
+//  IntOptionInsertNode 0x776470 are instruction-for-instruction identical
+//  (199 instructions, 607 bytes each) -- the only differing encodings are the
+//  rel32 E8 displacements (placement + each map's own callee) and the value
+//  copy itself, `fld dword ptr [edx+4]` / `fstp dword ptr [ebp+4]` here
+//  against the int map's `mov eax, [edx+4]` / `mov [ebp+4], eax`.
+//  The float map's own rotation clones (sub_1_410D40 0x410D50 / sub_1_410DD0
+//  0x410DE0, called at 0x77685C / 0x77687B) are byte-identical to the shared
+//  OptionTreeRotateLeft 0x410F20 / OptionTreeRotateRight 0x410FB0 (78 / 82
+//  bytes, zero differing encodings -- the int map's sub_1_410B30 / sub_1_410BC0
+//  are byte-identical too), which is why the shared core's rotation calls serve
+//  this map unchanged.
+static F3OptionPair *FloatOptionInsertNode(F3OptionMap *obj, F3OptionPair *out,
+                                           char leftSide, F3OptionNode *parent,
+                                           F3SharedBuffer **slots)
+{
+    return OptionInsertNodeCore(obj, out, leftSide, parent, slots, 0);
+}
+
+
+//  OptionSearchInsertCore  (the generic search-insert fallback behind
+//  DetailOptionSearchInsert 0x75DC10 - 0x75DD6A / sub_1_75DC00,
+//  IntOptionSearchInsert 0x776930 - 0x776A8A / sub_1_776920 and
+//  FloatOptionSearchInsert 0x776A90 - 0x776BEA / sub_1_776A80)
+//
+//  The three originals are byte-identical (346 bytes each, the only differing
+//  bytes being the rel32 E8 displacements into their own map's node builder /
+//  predecessor clone), so one body serves all three and `buildNode` is the
+//  caller's map's node builder (DetailOptionInsertNode / IntOptionInsertNode /
+//  FloatOptionInsertNode).
+//
+//  The generic search-insert fallback (the original's sub_75EE70 LABEL_27
+//  target): descend the tree toward the slot's key
+//  (the descent test equal-blocks -> right, null slot -> left, otherwise
+//  compare(slot, node) < 0 -> left), remembering the last internal node and
+//  the last direction.  When the descent ended going LEFT, the candidate is
+//  refined to that node's predecessor (the gap between the predecessor and
+//  the node is where the key belongs); when the candidate's key block still
+//  matches the slot's or sorts after it (null slot -> the candidate wins),
+//  the candidate is returned as the hit (inserted = 0); otherwise the fresh
+//  node is spliced under the last visited node on the last direction
+//  (inserted = 1).  An empty tree (leaf root) inserts at the sentinel.
+//  out = {wrapper, node, inserted}.  thiscall + `retn 8` in the original
+//  (obj in ECX, out / slots on the stack); declared object-first per the
+//  project convention.  [NOT byte-identical] placement-dependent (the
+//  relative E8 calls to the compare / the insert / the predecessor walk).
+static F3OptionInsertResult *OptionSearchInsertCore(F3OptionMap *obj,
+                                                    F3OptionInsertResult *out,
+                                                    F3SharedBuffer **slots,
+                                                    F3OptionInsertNodeFn buildNode)
+{
+    F3OptionNode *sentinel = obj->root;
+    F3OptionNode *child = sentinel->link1;                // the root
+    F3OptionNode *last = sentinel;                        // the last internal node
+    char wentLeft = 1;
+
+    if (child->leaf == 0)
+    {
+        F3SharedBuffer *slotKey = *slots;
+        for (;;)
+        {
+            F3SharedBuffer *nodeKey = child->key;
+            last = child;
+            wentLeft = (nodeKey == slotKey) ? 0
+                     : (slotKey == 0
+                        || (nodeKey != 0 && SpeechBankStrCompare(slotKey->data, nodeKey->data) < 0));
+            child = (wentLeft != 0) ? child->link0 : child->link2;
+            if (child->leaf != 0)
+                break;
+        }
+    }
+
+    DWORD *wrapper = obj->wrapper;
+    F3OptionNode *candidate = last;
+
+    if (wentLeft != 0)
+    {
+        if (wrapper == 0 || wrapper != obj->wrapper)
+            F3InvalidParam();
+        if (last == sentinel)
+        {
+            // empty tree -- splice at the sentinel
+            buildNode(obj, (F3OptionPair *)out, 1, sentinel, slots);
+            out->inserted = 1;
+            return out;
+        }
+        // refine the candidate to the last node's predecessor
+        F3OptionPair pair;
+        pair.wrapper = wrapper;
+        pair.node = last;
+        OptionPairPredecessor(&pair);
+        candidate = pair.node;
+    }
+
+    F3SharedBuffer *slotKey = *slots;
+    F3SharedBuffer *candidateKey = candidate->key;
+    if (slotKey == candidateKey
+        || (candidateKey != 0
+            && (slotKey == 0 || SpeechBankStrCompare(candidateKey->data, slotKey->data) >= 0)))
+    {
+        // the candidate hits (or sorts after the slot's key) -- return it
+        out->wrapper = wrapper;
+        out->node = candidate;
+        out->inserted = 0;
+    }
+    else
+    {
+        // splice under the last visited node on the last direction
+        buildNode(obj, (F3OptionPair *)out, wentLeft, last, slots);
+        out->inserted = 1;
+    }
+    return out;
+}
+
+
+//  OptionInsertHintedCore  (the hinted insert dispatcher behind
+//  DetailOptionInsertHinted 0x75EE80 - 0x75F066 / sub_1_75EE70,
+//  IntOptionInsertHinted 0x776BF0 - 0x776DD6 / sub_1_776BE0 and
+//  FloatOptionInsertHinted 0x776DE0 - 0x776FC6 / sub_1_776DD0)
+//
+//  The three originals are byte-identical (486 bytes each; the only differing
+//  bytes are the rel32 E8 displacements into their own map's insert trio and
+//  pair-walk clones), so one body serves all three -- `buildNode` /
+//  `searchInsert` are the caller's map's node builder and searched fallback,
+//  and `pairEqual` is the caller's map's pair-equality clone (DetailOptionPair
+//  Equal 0x410A20 / IntOptionPairEqual 0x4108C0 / FloatOptionPairEqual
+//  0x410970).
+//
+//  The hinted insert dispatcher -- the insert half that
+//  FindDetailOptionValue / FindIntOptionValue drive with the lookup result as
+//  the hint.  `wrapper` is the caller's obj->wrapper copy, re-validated
+//  against the map's own at two points (the min-hint path validates once,
+//  every other hint path twice -- the original's exact check placement).
+//  `slots` is the adjacent {key, value} slot pair the new node copies from.
+//  Writes {wrapper, node} to out.  The pair-equality check is the last
+//  dispatchable clone: each original calls its own map's copy, so it arrives
+//  as a function pointer too.  thiscall + `retn 10h` in the original (obj
+//  in ECX, out / wrapper / hint / slots on the stack); declared object-first
+//  per the project convention.
+//
+//  - empty tree            -> splice at the sentinel (left side)
+//  - hint == the min node  -> slot < hint ? splice as hint's left child
+//                            : the searched fallback
+//  - hint == the sentinel  -> max < slot ? splice as max's right child
+//                            : the searched fallback
+//  - slot < hint:          pred = predecessor(hint); pred < slot ?
+//                            pred's right child live ? splice as pred's
+//                            right : splice as hint's left : the searched
+//                            fallback (the re-test below fails)
+//  - the re-test (hint < slot) fails -> the searched fallback; it succeeds
+//    (the slot sorts after the hint) -> succ = successor(hint); unless the
+//    pair check says succ is the sentinel (with the wrappers matching),
+//    slot < succ is required; then hint's right child live ? splice as
+//    hint's right : splice as succ's left
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  compare / the insert trio / the pair walk; the security-cookie prologue
+//  is not reproduced).
+static void OptionInsertHintedCore(F3OptionMap *obj, F3OptionPair *out,
+                                   DWORD *wrapper, F3OptionNode *hint,
+                                   F3SharedBuffer **slots,
+                                   F3OptionInsertNodeFn buildNode,
+                                   F3OptionSearchInsertFn searchInsert,
+                                   F3OptionPairEqualFn pairEqual)
+{
+    if (obj->count == 0)
+    {
+        buildNode(obj, out, 1, obj->root, slots);
+        return;
+    }
+
+    if (wrapper == 0 || wrapper != obj->wrapper)
+        F3InvalidParam();
+
+    if (hint == obj->root->link0)                         // the min node
+    {
+        if (OptionKeyLess(slots, &hint->key))             // slot < hint
+        {
+            buildNode(obj, out, 1, hint, slots);
+            return;
+        }
+    }
+    else
+    {
+        if (wrapper == 0 || wrapper != obj->wrapper)
+            F3InvalidParam();
+
+        if (hint == obj->root)                            // the sentinel
+        {
+            F3OptionNode *max = obj->root->link2;
+            if (OptionKeyLess(&max->key, slots))          // max < slot
+            {
+                buildNode(obj, out, 0, max, slots);
+                return;
+            }
+        }
+        else                                              // an inner hint
+        {
+            if (OptionKeyLess(slots, &hint->key))         // slot < hint
+            {
+                F3OptionPair pair;
+                pair.wrapper = wrapper;
+                pair.node = hint;
+                OptionPairPredecessor(&pair);
+                F3OptionNode *pred = pair.node;
+                if (OptionKeyLess(&pred->key, slots))     // pred < slot
+                {
+                    if (pred->link2->leaf != 0)           // pred's right is live
+                        buildNode(obj, out, 0, pred, slots);
+                    else
+                        buildNode(obj, out, 1, hint, slots);
+                    return;
+                }
+                // pred >= slot: fall through to the re-test, which fails
+            }
+            if (OptionKeyLess(&hint->key, slots))         // hint < slot
+            {
+                F3OptionPair pair2;
+                pair2.wrapper = wrapper;
+                pair2.node = hint;
+                OptionPairSuccessor(&pair2);
+                F3OptionNode *succ = pair2.node;
+                F3OptionPair anchor;
+                anchor.wrapper = obj->wrapper;
+                anchor.node = obj->root;
+                char pairSame = pairEqual(&pair2, &anchor);
+                if (pairSame || OptionKeyLess(slots, &succ->key))   // slot < succ
+                {
+                    if (hint->link2->leaf != 0)           // hint's right is live
+                        buildNode(obj, out, 0, hint, slots);
+                    else
+                        buildNode(obj, out, 1, succ, slots);
+                    return;
+                }
+            }
+        }
+    }
+
+    // the searched fallback (the original's sub_75DC00 / sub_776920 call,
+    // whose result's first two words are copied into out)
+    {
+        F3OptionInsertResult result;
+        result.wrapper = 0;
+        result.node = 0;
+        result.inserted = 0;
+        searchInsert(obj, &result, slots);
+        out->wrapper = result.wrapper;
+        out->node = result.node;
+    }
+}
+
+
+// ============================================================
+//  The per-map searched-fallback + hinted-dispatcher entry points.  Each
+//  option map carries its own copy of the insert trio; the bodies above are
+//  shared, so these thin named wrappers pin each original's address and bind
+//  it to its own map's node builder:
+//    Detail map  DetailOptionInsertNode    0x75C9D0  (ref'd value cell)
+//                DetailOptionSearchInsert  0x75DC10
+//                DetailOptionInsertHinted  0x75EE80
+//                DetailOptionPairEqual     0x410A20
+//    Int map     IntOptionInsertNode       0x776470  (raw int value word)
+//                IntOptionSearchInsert     0x776930
+//                IntOptionInsertHinted     0x776BF0
+//                IntOptionPairEqual        0x4108C0
+//    Float map   FloatOptionInsertNode     0x7766D0  (raw float value word)
+//                FloatOptionSearchInsert   0x776A90
+//                FloatOptionInsertHinted   0x776DE0
+//                FloatOptionPairEqual      0x410970
+//                FloatOptionPairSuccessor  0x411490
+//                FloatOptionPairPredecessor 0x776210
+//  (the int map's pair-predecessor clone sub_1_776170 0x776180 stays unported;
+//  every other member of the float map's insert family is now ported.)
+// ============================================================
+
+
+//  DetailOptionSearchInsert  (0x75DC10 - 0x75DD6A)  -- sub_1_75DC00
+//  The detail map's searched fallback (OptionSearchInsertCore over
+//  DetailOptionInsertNode).
+static F3OptionInsertResult *DetailOptionSearchInsert(F3OptionMap *obj,
+                                                      F3OptionInsertResult *out,
+                                                      F3SharedBuffer **slots)
+{
+    return OptionSearchInsertCore(obj, out, slots, DetailOptionInsertNode);
+}
+
+
+//  IntOptionSearchInsert  (0x776930 - 0x776A8A)  -- sub_1_776920
+//  The int map's searched fallback (OptionSearchInsertCore over
+//  IntOptionInsertNode).
+static F3OptionInsertResult *IntOptionSearchInsert(F3OptionMap *obj,
+                                                   F3OptionInsertResult *out,
+                                                   F3SharedBuffer **slots)
+{
+    return OptionSearchInsertCore(obj, out, slots, IntOptionInsertNode);
+}
+
+
+//  FloatOptionSearchInsert  (0x776A90 - 0x776BEA)  -- sub_1_776A80
+//  The float map's searched fallback (OptionSearchInsertCore over
+//  FloatOptionInsertNode).  Its two FloatOptionInsertNode call sites
+//  (0x776B53 / 0x776BB5) and its FloatOptionPairPredecessor call (0x776B68) sit
+//  at exactly the offsets IntOptionSearchInsert's corresponding calls do.
+static F3OptionInsertResult *FloatOptionSearchInsert(F3OptionMap *obj,
+                                                     F3OptionInsertResult *out,
+                                                     F3SharedBuffer **slots)
+{
+    return OptionSearchInsertCore(obj, out, slots, FloatOptionInsertNode);
+}
+
+
+//  DetailOptionInsertHinted  (0x75EE80 - 0x75F066)  -- sub_1_75EE70
+//  The detail map's hinted insert dispatcher (OptionInsertHintedCore over the
+//  detail map's node builder + searched fallback).
+static void DetailOptionInsertHinted(F3OptionMap *obj, F3OptionPair *out,
+                                     DWORD *wrapper, F3OptionNode *hint,
+                                     F3SharedBuffer **slots)
+{
+    OptionInsertHintedCore(obj, out, wrapper, hint, slots,
+                           DetailOptionInsertNode, DetailOptionSearchInsert,
+                           DetailOptionPairEqual);
+}
+
+
+//  IntOptionInsertHinted  (0x776BF0 - 0x776DD6)  -- sub_1_776BE0
+//  The int map's hinted insert dispatcher (OptionInsertHintedCore over the
+//  int map's node builder + searched fallback) -- the insert half
+//  FindIntOptionValue drives.
+static void IntOptionInsertHinted(F3OptionMap *obj, F3OptionPair *out,
+                                  DWORD *wrapper, F3OptionNode *hint,
+                                  F3SharedBuffer **slots)
+{
+    OptionInsertHintedCore(obj, out, wrapper, hint, slots,
+                           IntOptionInsertNode, IntOptionSearchInsert,
+                           IntOptionPairEqual);
+}
+
+
+//  FloatOptionInsertHinted  (0x776DE0 - 0x776FC6)  -- sub_1_776DD0
+//  The float map's hinted insert dispatcher (OptionInsertHintedCore over the
+//  float map's node builder + searched fallback) -- the insert half
+//  FindFloatOptionValue drives.  Its seven FloatOptionInsertNode call sites
+//  (0x776E09 / 0x776E5A / 0x776EA6 / 0x776EF8 / 0x776F0A / 0x776F86 / 0x776F91),
+//  its FloatOptionPairPredecessor / FloatOptionPairSuccessor /
+//  FloatOptionPairEqual calls (0x776ECE / 0x776F46 / 0x776F54) and its
+//  FloatOptionSearchInsert fallback call (0x776FA0) bind this map's own clones
+//  exactly where OptionInsertHintedCore dispatches the three function pointers.
+static void FloatOptionInsertHinted(F3OptionMap *obj, F3OptionPair *out,
+                                    DWORD *wrapper, F3OptionNode *hint,
+                                    F3SharedBuffer **slots)
+{
+    OptionInsertHintedCore(obj, out, wrapper, hint, slots,
+                           FloatOptionInsertNode, FloatOptionSearchInsert,
+                           FloatOptionPairEqual);
 }
 
 
@@ -495,11 +1577,10 @@ static DWORD *FindFloatOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
 //  - insert path: the original null-inits a slot (InitSharedSlot, g_Addend++), copies the key
 //    into a fresh slot (RefSharedSlot over the key, g_Addend++), copies the fresh null slot
 //    into another slot (RefSharedSlot, g_Addend++), and then builds the new node through
-//    sub_75EE80 (the seek-free red-black insert over the whole option tree).  [remaining stub]
-//    the insert machinery (sub_75EE80 / sub_75C9D0 / sub_412180 / sub_75DC10 / sub_755CD0 /
-//    sub_411500 / sub_410A20) is out of scope, so the three slots are created and released
-//    exactly the way the original does (keeping the g_Addend accounting) and the value store
-//    lands in a static word exactly like the sibling option readers.
+//    DetailOptionInsertHinted (0x75EE80, the hinted red-black insert over the whole option
+//    tree -- the machinery above), releases the three slots, and returns the fresh node's
+//    value cell through the shared epilogue: the wrapper block must be live and its
+//    back-pointer's root must differ from the result node (the sentinel trap).
 //  The __invalid_parameter_noinfo checks are reproduced as F3InvalidParam (a no-op stand-in;
 //  the original never returns).  The security-cookie prologue is not reproduced (project
 //  convention).  Note the original runs the lookup before the obj-null check (the lookup
@@ -532,34 +1613,58 @@ extern DWORD *FindDetailOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot)
             && (slotKey == 0
                 || (nodeKey != 0 && F3OptionStrCompare(slotKey->data, nodeKey->data) < 0)));
 
-    if (!needInsert)
+    F3OptionPair result;
+    result.wrapper = 0;
+    result.node = 0;
+
+    if (needInsert)
     {
-        // found path -- the value lives at node + 0x10 (the detail map's value slot, a
-        // 4-byte slot cell like the sibling readers); the sentinel case is the
-        // invalid-parameter trap in the original (never reachable here).
-        if (node == sentinel)
-        {
-            F3InvalidParam();
-            return 0;
-        }
-        return (DWORD *)((BYTE *)node + 0x10);
+        // the original's three-slot dance: the null slot (InitSharedSlot),
+        // the key copy (RefSharedSlot over the caller's slot), and the copy
+        // of the null slot -- the adjacent {key, value} pair the node builder
+        // refs from, all released after the insert (the original's g_Addend /
+        // refcount behavior).
+        F3SharedBuffer *slotPair[2];
+        slotPair[0] = 0;
+        slotPair[1] = 0;
+        F3SharedBuffer *nullSlot = 0;
+        InitSharedSlot(&nullSlot);                       // &v11
+        RefSharedSlot(&slotPair[0], keySlot);            // &v9  -- the key copy
+        RefSharedSlot(&slotPair[1], &nullSlot);          // &v10 -- the null-slot copy
+        F3OptionPair insertOut;
+        insertOut.wrapper = 0;
+        insertOut.node = 0;
+        DetailOptionInsertHinted(obj, &insertOut, wrapper, node, slotPair);
+        ReleaseSharedSlot(&slotPair[1]);                 // &v10
+        ReleaseSharedSlot(&slotPair[0]);                 // &v9
+        ReleaseSharedSlot(&nullSlot);                    // &v11
+        result = insertOut;
+    }
+    else
+    {
+        // found path -- the value lives at node + 0x10 (the detail map's value
+        // slot, a 4-byte slot cell like the sibling readers); the sentinel
+        // case is the invalid-parameter trap in the original (never reachable
+        // here).
+        result.wrapper = wrapper;
+        result.node = node;
     }
 
-    // insert path: the null-slot InitSharedSlot + the key copy (RefSharedSlot around the insert)
-    // + the surrounding releases -- the actual node build is the remaining stub.
-    F3SharedBuffer *slotA = 0;
-    InitSharedSlot(&slotA);                   // &v11 -- null the slot, g_Addend++
-    F3SharedBuffer *slotB = 0;
-    RefSharedSlot(&slotB, keySlot);           // &v9  -- copy the key, g_Addend++
-    F3SharedBuffer *slotC = 0;
-    RefSharedSlot(&slotC, &slotA);            // &v10 -- copy the null slot, g_Addend++
-    // sub_75EE80(this=obj, &v13, wrapper, node, &slotB) -- remaining stub: the
-    // red-black insert machinery (sub_75EE80 / sub_75C9D0 / sub_412180 / sub_75DC10 /
-    // sub_755CD0 / sub_411500 / sub_410A20) is out of scope.
-    ReleaseSharedSlot(&slotC);                // &v10
-    ReleaseSharedSlot(&slotB);                // &v9
-    ReleaseSharedSlot(&slotA);                // &v11
-    return &g_stubDetailValue;
+    // the original's shared epilogue: the wrapper block must be live and its
+    // back-pointer's root must differ from the result node (the sentinel
+    // trap); the value cell lives at node + 0x10.
+    if (result.wrapper == 0)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+    F3OptionMap *map = *(F3OptionMap **)result.wrapper;   // *wrapper = &obj
+    if (result.node == map->root)
+    {
+        F3InvalidParam();
+        return 0;
+    }
+    return (DWORD *)((BYTE *)result.node + 0x10);
 }
 
 

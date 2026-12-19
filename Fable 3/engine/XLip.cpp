@@ -234,9 +234,12 @@ F3AString *F3AStringAssign(F3AString *s, const char *src, unsigned int len)
     return s;
 }
 
-// sub_50AD00 (the append variant of the F3AString family, the same growth /
-// null-terminate semantics as F3AStringAssign): append (src, len) to the
-// string's current contents.  SSO: copy in place past the current len; heap:
+// F3AStringAppend  (0x50AD00 - 0x50AE08, sub_1_50ACF0) -- the append variant of
+// the F3AString family, the same growth / null-terminate semantics as
+// F3AStringAssign: append (src, len) to the string's current contents.
+// [NOT byte-identical] the original's mid-buffer insert fast path (the
+// sub_1_50B070 shift helper) and the reserve / StringTooLongThrow chain are
+// approximated by the plain append + reserve below.  SSO: copy in place past the current len; heap:
 // reallocate newLen + 1 bytes, copy the old data, free the old buffer, and
 // null-terminate.  Returns the string (this).  [NOT byte-identical]
 // placement-dependent (the LHAlloc / LHFree E8 calls).

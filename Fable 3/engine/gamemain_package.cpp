@@ -1956,8 +1956,8 @@ void CVersionTableDtor(void *obj)
 // ============================================================
 
 // Forward references into the rest of the file (defined below):
-static void CPackageDataBuildCollectionEntry(void *obj, int *out, int a3,
-                                             void *bufferEntry);   // sub_765330
+static void *CPackageDataBuildCollectionEntry(void *obj, int *out, int a3,
+                                              void *bufferEntry);  // sub_765330
 
 static void *F3ListRangeMovePair(void *obj, void *out, DWORD node, DWORD head0,
                                  DWORD node2, DWORD head);         // sub_76E7B0
@@ -2442,6 +2442,144 @@ static void F3ListTreeRotateRight(void *obj, void *x)
 
 
 // ============================================================
+//  F3ListTreeRightmost_0  (0x767C60 - 0x767C7C)  -- rightmost node of the
+//  subtree rooted at `node` -- the *second compilation* of the rightmost
+//  walk, emitted for the F3ListTreeEraseNode_0 (0x76DB90) /
+//  F3ListTreeInsertNode_0 (0x76CFA0) erase/insert pair.
+//  [NOT byte-identical] placement-dependent (the relative self-branch loop).
+//
+//  void *F3ListTreeRightmost_0(void *node)  -- cdecl, one arg, returns the node
+//
+//  Walks the right child (+0x08) links, stopping at the last non-sentinel
+//  node. Body twin of F3ListTreeRightmost (0x768360).
+// ============================================================
+static void *F3ListTreeRightmost_0(void *node)
+{
+    char *cur = (char *)node;
+    for (;;)
+    {
+        char *right = (char *)*(void **)(cur + 8);
+        if (*(BYTE *)(right + 0x19) != 0)     // the sentinel
+            break;
+        cur = right;
+    }
+    return cur;
+}
+
+
+// ============================================================
+//  F3ListTreeLeftmost_0  (0x767C80 - 0x767C9C)  -- leftmost node of the
+//  subtree rooted at `node` -- the *second compilation* of the leftmost
+//  walk, emitted for the F3ListTreeEraseNode_0 (0x76DB90) /
+//  F3ListTreeInsertNode_0 (0x76CFA0) erase/insert pair.
+//  [NOT byte-identical] placement-dependent (the relative self-branch loop).
+//
+//  void *F3ListTreeLeftmost_0(void *node)  -- cdecl, one arg, returns the node
+//
+//  Walks the left child (+0x00) links, stopping at the last non-sentinel
+//  node. Body twin of F3ListTreeLeftmost (0x767D40).
+// ============================================================
+static void *F3ListTreeLeftmost_0(void *node)
+{
+    char *cur = (char *)node;
+    for (;;)
+    {
+        char *left = (char *)*(void **)cur;
+        if (*(BYTE *)(left + 0x19) != 0)      // the sentinel
+            break;
+        cur = left;
+    }
+    return cur;
+}
+
+
+// ============================================================
+//  F3ListTreeRotateLeft_0  (0x767FE0 - 0x76802E)  -- red-black rotate-left
+//  -- the *second compilation* of the rotation pair, emitted for the
+//  F3ListTreeEraseNode_0 (0x76DB90) / F3ListTreeInsertNode_0 (0x76CFA0)
+//  erase/insert pair.
+//  [NOT byte-identical] placement-dependent (refs the tree's sentinel at
+//  obj+0x18 for the root update).
+//
+//  void F3ListTreeRotateLeft_0(void *obj, void *x)  -- thiscall + retn 4
+//
+//  Body twin of F3ListTreeRotateLeft (0x7698B0): y = x->right takes x's
+//  place, x becomes y's left child.
+// ============================================================
+static void F3ListTreeRotateLeft_0(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = (char *)*(void **)(X + 8);          // y = x->right
+    char *yl = (char *)*(void **)Y;               // y->left
+
+    *(void **)(X + 8) = yl;                        // x->right = y->left
+    if (*(BYTE *)(yl + 0x19) == 0)
+        *(void **)(yl + 4) = X;                    // y->left->parent = x
+
+    char *xp = (char *)*(void **)(X + 4);          // x->parent
+    *(void **)(Y + 4) = xp;                        // y->parent = x->parent
+
+    char *sent = (char *)*(void **)((char *)obj + 0x18);
+    if (X == *(void **)(sent + 4)) {               // x was the root
+        *(void **)(sent + 4) = Y;                  // root = y
+        *(void **)Y = X;                           // y->left = x
+        *(void **)(X + 4) = Y;                     // x->parent = y
+    } else if (X == *(void **)(xp)) {              // x was the left child
+        *(void **)xp = Y;                          // parent->left = y
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    } else {                                       // x was the right child
+        *(void **)(xp + 8) = Y;                    // parent->right = y
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    }
+}
+
+
+// ============================================================
+//  F3ListTreeRotateRight_0  (0x768030 - 0x76807E)  -- red-black rotate-right
+//  -- the *second compilation* of the rotation pair, emitted for the
+//  F3ListTreeEraseNode_0 (0x76DB90) / F3ListTreeInsertNode_0 (0x76CFA0)
+//  erase/insert pair.
+//  [NOT byte-identical] placement-dependent (refs the tree's sentinel at
+//  obj+0x18 for the root update).
+//
+//  void F3ListTreeRotateRight_0(void *obj, void *x)  -- thiscall + retn 4
+//
+//  Body twin of F3ListTreeRotateRight (0x7680B0): y = x->left takes x's
+//  place, x becomes y's right child.
+// ============================================================
+static void F3ListTreeRotateRight_0(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = (char *)*(void **)X;                // y = x->left
+    char *yr = (char *)*(void **)(Y + 8);         // y->right
+
+    *(void **)X = yr;                             // x->left = y->right
+    if (*(BYTE *)(yr + 0x19) == 0)
+        *(void **)(yr + 4) = X;                   // y->right->parent = x
+
+    char *xp = (char *)*(void **)(X + 4);         // x->parent
+    *(void **)(Y + 4) = xp;                       // y->parent = x->parent
+
+    char *sent = (char *)*(void **)((char *)obj + 0x18);
+    if (X == *(void **)(sent + 4)) {              // x was the root
+        *(void **)(sent + 4) = Y;                 // root = y
+        *(void **)(Y + 8) = X;                    // y->right = x
+        *(void **)(X + 4) = Y;                    // x->parent = y
+    } else if (X == *(void **)(xp + 8)) {         // x was the right child
+        *(void **)(xp + 8) = Y;                   // parent->right = y
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    } else {                                       // x was the left child
+        *(void **)xp = Y;                          // parent->left = y
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    }
+}
+
+
+// ============================================================
 //  F3ListTreeEraseNode  (0x76DEF0 - 0x76E248)  -- erase one 28-byte
 //  tree-list node (the third compilation of the MSVC _Rb_tree erase
 //  template, over the ref-block-carrying 28-byte nodes)
@@ -2656,6 +2794,239 @@ edi_right:
         eax = (char *)*(void **)eax;
         *(BYTE *)(eax + 0x18) = 1;
         F3ListTreeRotateRight(obj, esi);
+        goto rebalance_done;
+
+advance:
+        edi = esi;                                // climb to the parent
+        esi = (char *)*(void **)(esi + 4);
+        if (edi == *(void **)(sent + 4))          // reached the root
+            goto rebalance_done;
+    }
+
+rebalance_done:
+    *(BYTE *)(edi + 0x18) = 1;                    // mark the node black
+
+free_node:
+    // The 28-byte nodes carry a ref block at +0x14: release it through the
+    // shared idiom, zero the node's +0x10/+0x14 words, and free the node.
+    F3ReleaseRefBlock(*(DWORD *)(N + 0x14));
+    *(DWORD *)(N + 0x10) = 0;
+    *(DWORD *)(N + 0x14) = 0;
+    LHFree(N);
+    {
+        unsigned int count = *(DWORD *)(m + 0x1C);
+        if (count > 0)
+            *(DWORD *)(m + 0x1C) = count - 1;
+    }
+    *(void **)((char *)out + 4) = node;           // out[1] = successor
+    *(void **)(out) = *(void **)(m);              // out[0] = obj->node
+    return out;
+}
+
+
+// ============================================================
+//  F3ListTreeEraseNode_0  (0x76DB90 - 0x76DEE8)  -- erase one 28-byte
+//  tree-list node -- the *second compilation* of the MSVC _Rb_tree erase
+//  template (the F3ListTree twin of F3ListTreeEraseNode, 0x76DEF0), the
+//  erase half of the F3ListTreeInsertNode_0 (0x76CFA0) insert family and
+//  the per-entry worker of F3ListRangeMovePair (0x76E7B0).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  PackageEntryAdvanceNext / F3ListTreeLeftmost_0 / F3ListTreeRightmost_0 /
+//  F3ListTreeRotateLeft_0 / F3ListTreeRotateRight_0 / F3ReleaseRefBlock /
+//  LHFree) and refs the high-VA exception machinery (dword_1DDCFC8, the
+//  std::out_of_range vtable, F3AStringAssign / sub_401BD0 / std::_Throw) --
+//  the invalid-iterator throw is simplified to a plain std::out_of_range
+//  (the F3ListTreeThrowOutOfRange precedent).
+//
+//  void *F3ListTreeEraseNode_0(void *obj, void *out, void *tag, void *node)
+//  -- thiscall + `retn 0xC`, exactly as F3ListTreeEraseNode: the body is
+//  the same unlink / successor-relink / black-fix-up / ref-block-release
+//  walk, only driven through this family's own helper instantiations
+//  (PackageEntryAdvanceNext instead of PackageEntryAdvance, and the
+//  *_0 leftmost / rightmost / rotate twins above).
+// ============================================================
+static void *F3ListTreeEraseNode_0(void *obj, void *out, void *tag, void *node)
+{
+    char *m    = (char *)obj;
+    char *sent = (char *)*(void **)(m + 0x18);    // the sentinel head node
+
+    if (*(BYTE *)((char *)node + 0x19) != 0)
+        F3ListTreeThrowOutOfRange();              // throws; does not return
+
+    char *N = (char *)node;                       // the original node (ebp)
+
+    // Advance the {tag, node} iterator to the in-order successor (staged in
+    // an adjacent 2-dword local so the successor lands in `node` for out[1]).
+    {
+        void *it[2];
+        it[0] = tag;
+        it[1] = node;
+        PackageEntryAdvanceNext(it);
+        node = it[1];                             // node <- successor
+    }
+
+    // Register-style locals mirroring the original's working registers.
+    char *eax = 0, *ecx = 0, *edx = 0, *esi = 0, *edi = 0;
+    unsigned char dl = 0;
+    char *left = 0, *right = 0;
+
+    // ---- pick the node `edi` to splice in / relink, and relink the tree ----
+    ecx = (char *)*(void **)N;                    // N->left
+    if (*(BYTE *)(ecx + 0x19) != 0) {             // N->left is the sentinel
+        edi = (char *)*(void **)(N + 8);          // edi = N->right
+        goto splice;
+    }
+    edx = (char *)*(void **)(N + 8);              // N->right
+    if (*(BYTE *)(edx + 0x19) != 0) {             // N->right is the sentinel
+        edi = ecx;                                // edi = N->left
+        goto splice;
+    }
+    // N has both children: the successor `S` moves into N's position.
+    eax = (char *)node;                           // S (the advanced node)
+    edi = (char *)*(void **)(eax + 8);            // S->right
+    if (eax == N)                                 // degenerate (S == N)
+        goto splice;
+    goto relink_s;
+
+splice:
+    esi = (char *)*(void **)(N + 4);              // esi = N->parent
+    if (*(BYTE *)(edi + 0x19) == 0)               // splice in a real child
+        *(void **)(edi + 4) = esi;                // (edi)->parent = N->parent
+
+    // relink `edi` into N's position
+    if (*(void **)(sent + 4) == N)                // N was the root
+        *(void **)(sent + 4) = edi;
+    else if (*(void **)(esi) == N)                // N was the left child
+        *(void **)(esi) = edi;
+    else                                          // N was the right child
+        *(void **)(esi + 8) = edi;
+
+    // update the sentinel's leftmost / rightmost pointers
+    if (*(void **)(sent) == N) {
+        if (*(BYTE *)(edi + 0x19) != 0)
+            *(void **)(sent) = esi;
+        else
+            *(void **)(sent) = F3ListTreeLeftmost_0(edi);
+    }
+    if (*(void **)(sent + 8) == N) {
+        if (*(BYTE *)(edi + 0x19) != 0)
+            *(void **)(sent + 8) = esi;
+        else
+            *(void **)(sent + 8) = F3ListTreeRightmost_0(edi);
+    }
+    goto rebalance;
+
+relink_s:
+    // S (=eax) takes N's spot; S's old position is spliced in S->right.
+    *(void **)((char *)ecx + 4) = eax;            // (N->left)->parent = S
+    ecx = (char *)*(void **)N;                    // N->left
+    *(void **)eax = ecx;                          // S->left = N->left
+    if (eax != *(void **)(N + 8)) {               // S is not directly N->right
+        esi = (char *)*(void **)(eax + 4);        // esi = S->parent
+        if (*(BYTE *)(edi + 0x19) == 0)
+            *(void **)(edi + 4) = esi;            // (S->right)->parent
+        *(void **)(esi) = edi;                    // (S->parent)->left = S->right
+        *(void **)(eax + 8) = *(void **)(N + 8);  // S->right = N->right
+        *(void **)((char *)*(void **)(N + 8) + 4) = eax;  // (N->right)->parent = S
+        // esi stays = S->parent (the node above the erased node)
+    } else {
+        esi = eax;                                // esi = S (S is N->right)
+    }
+
+    // relink S (in N's spot) against N's parent
+    {
+        char *Nparent = (char *)*(void **)(N + 4);
+        if (*(void **)(sent + 4) == N)             // N was the root
+            *(void **)(sent + 4) = eax;
+        else if (*(void **)(Nparent) == N)
+            *(void **)(Nparent) = eax;
+        else
+            *(void **)(Nparent + 8) = eax;
+        *(void **)(eax + 4) = Nparent;             // S->parent = N->parent
+    }
+
+    // S takes N's color (N is freed below)
+    {
+        unsigned char c = *(BYTE *)(N + 0x18);
+        *(BYTE *)(N + 0x18) = *(BYTE *)(eax + 0x18);
+        *(BYTE *)(eax + 0x18) = c;
+    }
+    goto rebalance;
+
+rebalance:
+    if (*(BYTE *)(N + 0x18) != 1)                 // N was red -> no fix-up
+        goto free_node;
+    if (edi == *(void **)(sent + 4))              // edi is the root
+        goto rebalance_done;
+    for (;;) {
+        if (*(BYTE *)(edi + 0x18) != 1)           // edi is red
+            goto rebalance_done;
+
+        // ---- the sibling is `eax` (left or right of `esi` = N->parent) ----
+        eax = (char *)*(void **)esi;               // esi->left
+        if (edi != eax)
+            goto edi_right;
+
+        // edi == esi->left: the sibling is esi->right
+        eax = (char *)*(void **)(esi + 8);
+        if (*(BYTE *)(eax + 0x18) == 0) {         // sibling is red
+            *(BYTE *)(eax + 0x18) = 1;
+            *(BYTE *)(esi + 0x18) = 0;
+            F3ListTreeRotateLeft_0(obj, esi);
+            eax = (char *)*(void **)(esi + 8);
+        }
+        if (*(BYTE *)(eax + 0x19) != 0)           // sibling is the sentinel
+            goto advance;
+        left = (char *)*(void **)eax;
+        right = (char *)*(void **)(eax + 8);
+        if (*(BYTE *)(left + 0x18) == 1 && *(BYTE *)(right + 0x18) == 1) {
+            *(BYTE *)(eax + 0x18) = 0;            // both children black
+            goto advance;
+        }
+        if (*(BYTE *)(right + 0x18) == 1) {       // far nephew black: swap
+            *(BYTE *)(left + 0x18) = 1;
+            *(BYTE *)(eax + 0x18) = 0;
+            F3ListTreeRotateRight_0(obj, eax);
+            eax = (char *)*(void **)(esi + 8);
+        }
+        // recolor and rotate-left, then done
+        dl = *(BYTE *)(esi + 0x18);
+        *(BYTE *)(eax + 0x18) = dl;
+        *(BYTE *)(esi + 0x18) = 1;
+        eax = (char *)*(void **)(eax + 8);
+        *(BYTE *)(eax + 0x18) = 1;
+        F3ListTreeRotateLeft_0(obj, esi);
+        goto rebalance_done;
+
+edi_right:
+        // edi == esi->right: the sibling is esi->left
+        if (*(BYTE *)(eax + 0x18) == 0) {         // sibling is red
+            *(BYTE *)(eax + 0x18) = 1;
+            *(BYTE *)(esi + 0x18) = 0;
+            F3ListTreeRotateRight_0(obj, esi);
+            eax = (char *)*(void **)esi;
+        }
+        if (*(BYTE *)(eax + 0x19) != 0)           // sibling is the sentinel
+            goto advance;
+        left = (char *)*(void **)eax;
+        right = (char *)*(void **)(eax + 8);
+        if (*(BYTE *)(left + 0x18) == 1 && *(BYTE *)(right + 0x18) == 1) {
+            *(BYTE *)(eax + 0x18) = 0;            // both children black
+            goto advance;
+        }
+        if (*(BYTE *)(left + 0x18) == 1) {        // near nephew black: swap
+            *(BYTE *)(right + 0x18) = 1;
+            *(BYTE *)(eax + 0x18) = 0;
+            F3ListTreeRotateLeft_0(obj, eax);
+            eax = (char *)*(void **)esi;
+        }
+        // recolor and rotate-right, then done
+        dl = *(BYTE *)(esi + 0x18);
+        *(BYTE *)(eax + 0x18) = dl;
+        *(BYTE *)(esi + 0x18) = 1;
+        eax = (char *)*(void **)eax;
+        *(BYTE *)(eax + 0x18) = 1;
+        F3ListTreeRotateRight_0(obj, esi);
         goto rebalance_done;
 
 advance:
@@ -3436,17 +3807,246 @@ static char CPackageDataValidateImport(void *targetObj, DWORD handle)
 }
 
 
-// sub_76F7C0 (0x76F7C0 - 0x76F8A6): find / insert the target entry in the
-// tree list and return the target pair. [remaining stub] the hinted-insert
-// machinery (sub_76F000 / sub_7678E0) is out of scope -- the real helper is
-// unreachable in this build (count is always 0), so this degrades to a
-// null target (which makes the pair copy a no-op).  (F3ListTreeInsertNode /
-// F3ListTreeIterPrev / F3ListTreeInsertKeyValue -- sub_76D210 / sub_769970 /
-// sub_76E8A0 -- are now implemented above; sub_76F000 stays a stub.)
-static DWORD *CPackageDataInsertPair(void *list15, int *newSize)
+// ============================================================
+//  F3ListTreeIterEq  (sub_7678D0, 0x7678E0 - 0x767909)  -- F3ListTree28
+//  in-order iterator equality
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  __invalid_parameter_noinfo through the high-VA IAT slot).
+//
+//  int F3ListTreeIterEq(void *it0, void *it1)   -- thiscall + retn 4
+//
+//  Both iterators' tag words (+0x00) must be non-null and equal (the tree's
+//  head word) or the original traps through __invalid_parameter_noinfo;
+//  the result is whether the two node words (+0x04) match.  Twin of
+//  engine/gamemain_banks.cpp BankCacheTreeIterEq (0x61E160) and
+//  engine/banktree.cpp MapIterEqual (0x61E780) over the same MSVC _Rb_tree
+//  {tag, node} iterator pair.
+// ============================================================
+static int F3ListTreeIterEq(void *it0, void *it1)
 {
-    (void)list15; (void)newSize;
-    return 0;
+    if (*(void **)it0 == 0 || *(void **)it0 != *(void **)it1)
+        F3InvalidParam();                     // original: call, falls through
+    return *(void **)((char *)it0 + 4) == *(void **)((char *)it1 + 4);
+}
+
+
+// ============================================================
+//  F3ListTreeInsertHinted  (sub_1_76EFF0, 0x76F000 - 0x76F195)  -- the
+//  F3ListTree28 hinted find-or-insert (the third compilation of the MSVC
+//  _Rb_tree insert template; the twin of engine/gamemain_banks.cpp
+//  BankCacheTreeInsertHinted (0x626AA0) over the 28-byte nodes)
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  F3ListTreeInsertNode / F3ListTreeInsertKeyValue / F3ListTreeIterPrev /
+//  PackageEntryAdvance / F3ListTreeIterEq + the __security_cookie prologue).
+//
+//  void *F3ListTreeInsertHinted(void *obj, void *out, void *tag,
+//                               void *hint, void *value)
+//  -- thiscall + `retn 0x10` in the original (the tree object in ECX, four
+//  stack args), declared object-first per the project convention.
+//
+//  `out` receives the {tag, node} iterator pair and is returned; `hint` is
+//  the caller's tree-walk anchor (the head block included) and `value` is
+//  the 12-byte {key +0x00, word +0x04, ref block +0x08} record the new node
+//  copies (F3ListTreeInsertNode refs the block).
+//
+//  An empty tree (the +0x1C size word == 0) inserts straight under the head
+//  block.  Otherwise the hint's position picks the outcome:
+//   - hint == the leftmost: a key sorting before it links as the new
+//     leftmost, anything else falls through to the refuse path.
+//   - hint == the head block: a key sorting after the rightmost links as the
+//     new rightmost, anything else refuses.
+//   - hint->key > key: step back to the predecessor (F3ListTreeIterPrev);
+//     when its key is still below the key it takes the slot (as the
+//     predecessor's right child when that child is real, otherwise as the
+//     hint's left child), else the refuse path.
+//   - hint->key == key: refuse.
+//   - hint->key < key: step forward to the successor (PackageEntryAdvance);
+//     unless that runs off the end (F3ListTreeIterEq against the
+//     {head word, head block} pair) the successor already covers the key and
+//     the insert refuses, otherwise the new node links as the hint's right
+//     child when the hint has one, else as the successor's left child.
+//  The refuse path runs the full root-walk insert (F3ListTreeInsertKeyValue)
+//  and copies its {tag, node} pair into `out`.
+// ============================================================
+static void *F3ListTreeInsertHinted(void *obj, void *out, void *tag,
+                                    void *hint, void *value)
+{
+    char *m        = (char *)obj;
+    char *head     = *(char **)(m + 0x18);    // the head / sentinel block
+    void *headWord = *(void **)m;             // the tree's iterator tag
+    unsigned key   = *(unsigned *)value;
+
+    if (*(DWORD *)(m + 0x1C) == 0)            // the empty tree
+    {
+        F3ListTreeInsertNode(obj, out, 1, head, value);
+        return out;
+    }
+
+    char *leftmost = *(char **)head;          // head[0]
+    if (tag == 0 || tag != headWord)
+        F3InvalidParam();                     // the iterator-tag guard
+
+    if (hint == (void *)leftmost)             // the hint is the leftmost
+    {
+        if (key < *(unsigned *)(leftmost + 0x0C))
+        {
+            F3ListTreeInsertNode(obj, out, 1, leftmost, value);
+            return out;
+        }
+        goto locate;
+    }
+
+    if (tag == 0 || tag != headWord)          // the original repeats the guard
+        F3InvalidParam();
+
+    if (hint == (void *)head)                 // the hint is the head block
+    {
+        char *rightmost = *(char **)(head + 8);
+        if (*(unsigned *)(rightmost + 0x0C) < key)
+        {
+            F3ListTreeInsertNode(obj, out, 0, rightmost, value);
+            return out;
+        }
+        goto locate;
+    }
+
+    if (*(unsigned *)((char *)hint + 0x0C) > key)   // the predecessor side
+    {
+        void *it[2];
+        it[0] = tag;
+        it[1] = hint;
+        F3ListTreeIterPrev(it);
+        char *pred = (char *)it[1];
+        if (*(unsigned *)(pred + 0x0C) < key)
+        {
+            if (*(const BYTE *)(pred + 8 + 0x19) == 0)   // pred->right is real
+            {
+                F3ListTreeInsertNode(obj, out, 0, pred, value);
+                return out;
+            }
+            F3ListTreeInsertNode(obj, out, 1, hint, value);
+            return out;
+        }
+        // pred->key >= key: falls into the shared successor block below.
+    }
+    else if (*(unsigned *)((char *)hint + 0x0C) >= key)   // hint->key == key
+    {
+        goto locate;
+    }
+
+    // The shared successor block (0x76F100).
+    {
+        void *it[2];
+        it[0] = tag;
+        it[1] = hint;
+        void *cmpPair[2];                     // the original's {head word, head}
+        cmpPair[0] = headWord;
+        cmpPair[1] = head;
+        PackageEntryAdvance(it);              // it[1] = the in-order successor
+        if (!F3ListTreeIterEq(it, cmpPair)
+            && key >= *(unsigned *)((char *)it[1] + 0x0C))
+            goto locate;                      // the successor covers the key
+        if (*(const BYTE *)((char *)hint + 8 + 0x19) == 0)   // hint->right is real
+            F3ListTreeInsertNode(obj, out, 0, hint, value);
+        else
+            F3ListTreeInsertNode(obj, out, 1, (char *)it[1], value);
+        return out;
+    }
+
+locate:
+    {
+        void *scratch[2];
+        void **r = (void **)F3ListTreeInsertKeyValue(obj, scratch, value);
+        ((DWORD *)out)[0] = (DWORD)r[0];
+        ((DWORD *)out)[1] = (DWORD)r[1];
+    }
+    return out;
+}
+
+
+// ============================================================
+//  CPackageDataInsertPair  (0x76F7C0 - 0x76F8AD)  -- locate (or insert)
+//  the package-collection pair in the CPackageData +0x18 F3ListTree28 map
+//  and return the value slot of the node it landed on
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  F3ListTreeInsertHinted / InterlockedDecrement / LHFree / the
+//  __invalid_parameter_noinfo slot + the __security_cookie prologue).
+//
+//  void *CPackageDataInsertPair(void *obj, int *keyPtr)  -- thiscall +
+//  `retn 4` in the original (the map object in ECX, the key pointer on the
+//  stack); declared object-first per the project convention.
+//
+//  obj is the 32-byte F3ListTree28 map (+0x00 the iterator tag, +0x18 the
+//  head block, +0x1C the size).  Descends from the root (head->parent),
+//  tracking the last node whose LEFT subtree was entered (the anchor) and
+//  stopping on the head block (byte +0x19).  When the tree is empty or the
+//  key sorts before the anchor's key, the 12-byte value {key, 0, 0} is
+//  inserted through F3ListTreeInsertHinted and the returned iterator's node
+//  replaces the anchor; the value's +0x08 ref block (the original's
+//  lpAddend local) is then dropped through the
+//  InterlockedDecrement == 0 -> handler(arg) + LHFree idiom -- the insert
+//  helper never writes that word, so the release is dead in practice but is
+//  kept for fidelity.  Otherwise the anchor node stands.  Either way the
+//  {tag, node} pair is validated (a null tag, or a node that is the tree's
+//  head block, traps through __invalid_parameter_noinfo) and the node's
+//  value slot (node + 0x10) is returned -- the 8-byte {object, ref block}
+//  pair CPackageDataCopyRefPair copies out of.
+// ============================================================
+static void *CPackageDataInsertPair(void *obj, int *keyPtr)
+{
+    char *m      = (char *)obj;
+    char *head   = *(char **)(m + 0x18);
+    char *node   = *(char **)(head + 4);      // the root (head->parent)
+    char *anchor = head;
+
+    while (*(const BYTE *)(node + 0x19) == 0) // stop on the head block
+    {
+        if (*(unsigned *)(node + 0x0C) >= (unsigned)*keyPtr)
+        {
+            anchor = node;
+            node   = *(char **)node;          // the left child
+        }
+        else
+        {
+            node = *(char **)(node + 8);      // the right child
+        }
+    }
+
+    void *tag = *(void **)m;
+    if (tag == 0)
+        F3InvalidParam();
+
+    char *result = anchor;
+    if (anchor == head
+        || (unsigned)*keyPtr < (unsigned)*(unsigned *)(anchor + 0x0C))
+    {
+        DWORD value[3];                       // {key, 0, ref block}
+        value[0] = (DWORD)*keyPtr;
+        value[1] = 0;
+        value[2] = 0;
+        void *it[2];
+        F3ListTreeInsertHinted(m, it, tag, anchor, value);
+        result = (char *)it[1];
+        tag    = it[0];
+        F3PackageSehBlock *block = (F3PackageSehBlock *)value[2];
+        if (block != 0)
+        {
+            if (InterlockedDecrement(&block->refcount) == 0)
+            {
+                block->handler(block->arg);
+                LHFree(block);
+            }
+        }
+    }
+
+    char *checked = (char *)tag;
+    if (checked == 0)
+        F3InvalidParam();
+    checked = *(char **)checked;
+    if (result == *(char **)(checked + 0x18))
+        F3InvalidParam();                     // the node must not be the head
+
+    return result + 0x10;
 }
 
 
@@ -3562,7 +4162,7 @@ static int CPackageDataImportCollections(void *obj, void *buffer, int count,
             if (CPackageDataValidateImport(buffer, savedHandle) != 0)
             {
                 int newSize = (int)tree->size + 1;
-                DWORD *targetPair = CPackageDataInsertPair(tree, &newSize);
+                DWORD *targetPair = (DWORD *)CPackageDataInsertPair(tree, &newSize);
                 CPackageDataCopyRefPair(targetPair, pair);
             }
 
@@ -3599,15 +4199,531 @@ static int CPackageDataImportCollections(void *obj, void *buffer, int count,
 }
 
 
-// sub_765330 (0x765330 - 0x7654AE): build one package-collection entry from
-// an enumerated buffer entry. [remaining stub] no-op in this build (the
-// import loop never runs). The out-param is written through the caller's
-// address; the stub still signals "no entry built" via *out = 0.
-static void CPackageDataBuildCollectionEntry(void *obj, int *out, int a3,
-                                             void *bufferEntry)
+// ============================================================
+//  CPackageDataBuildCollectionEntry  (sub_765330, 0x765330 - 0x7654AE)
+//  -- build one package-collection entry from an enumerated content buffer
+//  entry, and its helper chain.
+//
+//  Dormant in this build: CPackageManagerLoadPackageCollections gates the
+//  enumeration on g_byte_1DBD03D == 0 (it is 0xFF), so count is always 0 and
+//  CPackageDataImportCollections's loop -- the only caller -- never runs.
+//  The helpers below are implemented per IDA so the body is faithful; the
+//  deepest cross-subsystem leaf (sub_76F1D0's rebalance chain) stays a
+//  documented [remaining stub], matching this file's convention.
+//  [NOT byte-identical] placement-dependent (the relative E8 chain, the
+//  __security_cookie prologue, and the vtable dispatches).
+// ============================================================
+
+//  SerialisationTopBitIndex / SerialisationEnsureBufferCapacity / SlotAppendChar
+//  -- local static copies of the file-static helpers in
+//  engine/gamemain_sharedslot.cpp (sub_4040C0 / sub_403DB0) and the banks /
+//  gui clones: SlotAppendChar needs them and the originals are not exposed.
+static int SerialisationTopBitIndex(unsigned int x)
 {
-    (void)obj; (void)a3; (void)bufferEntry;
+    if (x == 0)
+        return -1;
+    if (x >= 0x80000000u)
+        return 31;
+    int r = 0;
+    while (x >= 2) { x >>= 1; ++r; }
+    return r;
+}
+
+static void SerialisationEnsureBufferCapacity(F3SharedBuffer *blk, unsigned int needed)
+{
+    unsigned int aligned = (needed + 4) & 0xFFFFFFFCu;
+    unsigned int cap     = blk->capacity;
+    if (aligned <= (cap & 0x7FFFFFFFu))
+        return;
+    unsigned int newsz;
+    if ((cap & 0x80000000u) == 0)
+        newsz = aligned;
+    else if (aligned == 0)
+        newsz = 0;
+    else
+    {
+        unsigned int v = aligned * 2u - 1u;
+        newsz = 1u << SerialisationTopBitIndex(v);
+    }
+    char *newdata = (char *)LHAlloc(newsz);
+    unsigned int len  = blk->length;
+    unsigned int tail = len + 1;
+    unsigned int pad  = ((len + 4) & 0xFFFFFFFCu) - tail;
+    if (pad)
+        memset(newdata + tail, 0, pad);
+    memcpy(newdata, blk->data, len);
+    newdata[len] = 0;
+    if (blk->data != 0)
+    {
+        LHFree(blk->data);
+        blk->data = 0;
+    }
+    blk->data = newdata;
+    blk->capacity = (cap & 0x80000000u) | (newsz & 0x7FFFFFFFu);
+}
+
+//  SlotAppendChar  (sub_1A01790, 0x1A01790 - 0x1A01871) -- append one char to
+//  the ANSI shared slot (thiscall + retn 4). [NOT byte-identical].
+static F3SharedBuffer **SlotAppendChar(F3SharedBuffer **slot, char c)
+{
+    if (*slot != 0)
+    {
+        DetachSharedSlot(slot);
+        F3SharedBuffer *blk = *slot;
+        SerialisationEnsureBufferCapacity(blk, blk->length + 1);
+        blk->data[blk->length] = c;
+        blk->length++;
+        blk->data[blk->length] = 0;
+        unsigned int pad = ((blk->length + 4) & 0xFFFFFFFCu) - (blk->length + 1);
+        memset(blk->data + blk->length + 1, 0, pad);
+        return slot;
+    }
+    F3SharedBuffer *nb = 0;
+    if (c != 0)
+    {
+        nb = (F3SharedBuffer *)LHAlloc(16);
+        if (nb != 0)
+        {
+            nb->data = 0;
+            nb->length = 0;
+            nb->capacity = 0;
+            SharedBufferAssign(nb, &c, 1);
+            nb->refcount = 1;
+        }
+    }
+    if (*slot != 0)
+    {
+        if (InterlockedDecrement(&(*slot)->refcount) <= 0 && *slot != 0)
+            SharedBufferFree(*slot);
+        *slot = 0;
+    }
+    if (nb != 0)
+        *slot = nb;
+    return slot;
+}
+
+//  DetachToUpperSharedSlot_0  (sub_1A01B20, 0x1A01B20 - 0x1A01BD7) -- release
+//  the slot's current block and replace it with a fresh counted buffer built
+//  from (src, len) when src is non-empty. (The distinct DetachToUpperSharedSlot
+//  at 0x1A01B80 has a different (src, out) signature.)  [NOT byte-identical].
+static void SharedSlotReplaceFromBytes(F3SharedBuffer **slot, const char *src,
+                                       unsigned int len)
+{
+    F3SharedBuffer *nb = 0;
+    if (src != 0 && *src != 0)
+        nb = SharedBufferCreate(src, (int)len);
+    if (*slot != 0)
+    {
+        if (InterlockedDecrement(&(*slot)->refcount) <= 0 && *slot != 0)
+            SharedBufferFree(*slot);
+        *slot = 0;
+    }
+    if (nb != 0)
+        *slot = nb;
+}
+
+//  F3ListSizeAdd_0  (sub_76CD60, 0x76CD60 - 0x76CDFF) -- list size increment
+//  (the 0x07FFFFFF-threshold twin of F3ListSizeAdd, 0x76CE80). The second
+//  argument lands in EBX in the original (userpurge) but is only read on the
+//  (unreachable) overflow path; the reachable path adds n to the size word at
+//  obj+0x18 and returns n.  [NOT byte-identical].
+static int F3ListSizeAdd_0(void *obj, int a2, int n)
+{
+    (void)a2;
+    unsigned *size = (unsigned *)((char *)obj + 0x18);
+    if (0x07FFFFFFu - *size < (unsigned)n)
+    {
+        std::length_error err("list<T> too long");
+        if (g_dword_1DDCFC8 != 0)
+            g_dword_1DDCFC8(&err);
+        throw err;
+    }
+    *size += (unsigned)n;
+    return n;
+}
+
+//  PackageListAllocEntry  (sub_76A460, 0x76A470 - 0x76A497) -- allocate a
+//  40-byte list node: [0]=a1, [4]=a2, and copy a3's 32 bytes into [8..0x28].
+//  stdcall (the callee cleans). Returns the node (0 on OOM).  [NOT byte-ident.
+static void *__stdcall PackageListAllocEntry(void *a1, int a2, void *a3)
+{
+    void *r = LHAlloc(40);
+    if (r == 0)
+        return r;
+    DWORD *d = (DWORD *)r;
+    d[0] = (DWORD)a1;
+    d[1] = (DWORD)a2;
+    const DWORD *s = (const DWORD *)a3;
+    d[2] = s[0];
+    d[3] = s[1];
+    d[4] = s[2];
+    d[5] = s[3];
+    return r;
+}
+
+//  RefSlotAssign  (sub_767650, 0x767660 - 0x76765E) -- intrusive smart-pointer
+//  assign through two object slots: AddRef *srcSlot, Release the old *thisSlot,
+//  then *thisSlot = *srcSlot.  [NOT byte-identical].
+static void *RefSlotAssign(void **thisSlot, void **srcSlot)
+{
+    if (*srcSlot != 0)
+        ((void (__stdcall *)(void *))F3_VT(*srcSlot)[1])(*srcSlot);
+    if (*thisSlot != 0)
+        ((void (__stdcall *)(void *))F3_VT(*thisSlot)[2])(*thisSlot);
+    *thisSlot = *srcSlot;
+    return thisSlot;
+}
+
+//  RefAssignObject  (sub_767620, 0x767630 - 0x76765B) -- the same assign with
+//  the source passed as the object itself (AddRef src, Release old *thisSlot,
+//  *thisSlot = src).  [NOT byte-identical].
+static void *RefAssignObject(void **thisSlot, void *src)
+{
+    if (src != 0)
+        ((void (__stdcall *)(void *))F3_VT(src)[1])(src);
+    if (*thisSlot != 0)
+        ((void (__stdcall *)(void *))F3_VT(*thisSlot)[2])(*thisSlot);
+    *thisSlot = src;
+    return thisSlot;
+}
+
+//  CPackageDataSetEntryFlag  (sub_EED4C0, 0xEED4D0 - 0xEED4D8) -- store the
+//  entry's flag word at +0x34 (the setter twin of CPackageDataEntryFlag).
+static int CPackageDataSetEntryFlag(DWORD *entry, int flag)
+{
+    entry[13] = (DWORD)flag;
+    return flag;
+}
+
+//  F3ListTreeLowerBoundPair  (sub_76BEB0, 0x76BEC0 - 0x76BF67) -- descend the
+//  F3ListTree28 red-black tree (the obj+0x40 list) for the search key *a3,
+//  tracking the last real node, and write the {list cursor, node-or-head}
+//  pair to a2.  Node layout: left@+0x00, right@+0x08, key@+0x0C, the
+//  is-sentinel byte at +0x15.  [NOT byte-identical].
+static void *F3ListTreeLowerBoundPair(void *obj, void *a2, void *a3)
+{
+    DWORD **header = (DWORD **)((DWORD *)obj)[6];   // this[6] = the head/sentinel
+    DWORD *node    = (DWORD *)header[1];            // header[1] = the root
+    DWORD *parent  = (DWORD *)header;
+    while (*((BYTE *)node + 0x15) == 0)
+    {
+        if ((unsigned)node[3] >= *(unsigned *)a3)
+        {
+            parent = node;
+            node   = (DWORD *)node[0];
+        }
+        else
+        {
+            node = (DWORD *)node[2];
+        }
+    }
+    DWORD head0   = ((DWORD *)obj)[0];              // *this = the cursor field
+    DWORD headPtr = ((DWORD *)obj)[6];
+    if (head0 == 0)
+        F3InvalidParam();
+    DWORD out0 = head0;
+    DWORD out1;
+    if (parent == (DWORD *)headPtr || *(unsigned *)a3 < (unsigned)parent[3])
+        out1 = headPtr;                             // the key sorts before parent
+    else
+        out1 = (DWORD)parent;
+    ((DWORD *)a2)[0] = out0;
+    ((DWORD *)a2)[1] = out1;
+    return a2;
+}
+
+//  F3ListTreeRebalance  (sub_76F1D0, 0x76F1E0 - 0x76F375) -- the deep tree
+//  rebalance / hinted-insert behind F3ListTreeFindOrInsert (sub_76D560 /
+//  sub_76EA60 / sub_767ED0 / sub_767960 / sub_768220).  [remaining stub] out
+//  of scope -- unreachable in this build (the whole collection-import path is
+//  dormant).  Degrades to echoing the inputs back through the out pair so the
+//  caller's post-conditions stay well-formed.
+static void *F3ListTreeRebalance(void *out, void *head0, void *node, void **keyPtr)
+{
+    (void)keyPtr;
+    ((DWORD *)out)[0] = (DWORD)head0;
+    ((DWORD *)out)[1] = (DWORD)node;
+    return out;
+}
+
+//  F3ListTreeFindOrInsert  (sub_76F900, 0x76F910 - 0x76F9E0) -- descend the
+//  tree for *a2 (tracking the last real node), run the rebalance when the key
+//  sorts at/before the parent, and return the resulting node iterator (node+4).
+//  [NOT byte-identical] (depends on the stubbed F3ListTreeRebalance).
+static void *F3ListTreeFindOrInsert(void *obj, void *a2)
+{
+    DWORD **header = (DWORD **)((DWORD *)obj)[6];
+    DWORD *node    = (DWORD *)header[1];
+    DWORD *parent  = (DWORD *)header;
+    if (*((BYTE *)node + 0x15) == 0)
+    {
+        do
+        {
+            if ((unsigned)node[3] >= *(unsigned *)a2)
+            {
+                parent = node;
+                node   = (DWORD *)node[0];
+            }
+            else
+            {
+                node = (DWORD *)node[2];
+            }
+        } while (*((BYTE *)node + 0x15) == 0);
+    }
+    DWORD head0   = ((DWORD *)obj)[0];
+    DWORD headPtr = ((DWORD *)obj)[6];
+    if (head0 == 0)
+        F3InvalidParam();
+    DWORD v12 = 0;
+    if (parent == (DWORD *)headPtr || *(unsigned *)a2 < (unsigned)parent[3])
+    {
+        DWORD keyVal = *(unsigned *)a2;
+        DWORD outv[2];
+        DWORD *v9 = (DWORD *)F3ListTreeRebalance(outv, (void *)head0,
+                                                 (void *)parent, (void **)&keyVal);
+        head0 = v9[0];
+        parent = (DWORD *)v9[1];
+        if (v12 != 0)
+            ((void (__stdcall *)(void *))F3_VT((void *)v12)[2])((void *)v12);
+    }
+    DWORD *vv8 = (DWORD *)head0;
+    if (vv8 == 0)
+        F3InvalidParam();
+    vv8 = (DWORD *)*vv8;
+    if (vv8 == 0)
+        F3InvalidParam();
+    if (parent == (DWORD *)vv8[6])
+        F3InvalidParam();
+    return (char *)parent + 4;
+}
+
+//  ContentDeviceCreate  (sub_ED49D0, 0xED49E0 - 0xEDA1C) -- allocate the
+//  8-byte LHVFS::CXContentDevice (the CAddRelQueryImp base store at +0 is
+//  immediately overwritten by the CXContentDevice vtable), null +4, AddRef it,
+//  and write it through *out.  [NOT byte-identical].
+static void **ContentDeviceCreate(void **out)
+{
+    void *v1 = LHAlloc(8);
+    if (v1 != 0)
+    {
+        ((DWORD *)v1)[0] = 0x01B37D5C;   // LHVFS::CXContentDevice vftable
+        ((DWORD *)v1)[1] = 0;
+    }
+    *out = v1;
+    if (v1 != 0)
+        ((void (__stdcall *)(void *))F3_VT(v1)[1])(v1);
+    return out;
+}
+
+//  ContentFileSystemCtor  (sub_EED4D0, 0xEED4E0 - 0xEED54F) -- build the
+//  56-byte LHVFS::CXContentFileSystem: create the content device
+//  (ContentDeviceCreate), AddRef the request-manager slot
+//  (GetRequestManagerSlot), Win32FileSystemCtor the base over
+//  (srcPath, manager, device), release the two temp refs, then re-vtable to
+//  CXContentFileSystem and store the path size (+0x30) and the context (+0x34).
+//  [NOT byte-identical].
+static void *ContentFileSystemCtor(void *obj, int pathSize, void *srcPath,
+                                   int context)
+{
+    void *device = 0;
+    ContentDeviceCreate(&device);                 // sub_ED49D0(&device) -> device
+    void *mgrRef = 0;                             // the original's v8 temp
+    void **reqSlot = GetRequestManagerSlot(&mgrRef);
+    Win32FileSystemCtor(obj, (F3WString28 *)srcPath, (void *)*reqSlot, device);
+    if (mgrRef != 0)
+        ((void (__stdcall *)(void *))F3_VT(mgrRef)[2])(mgrRef);
+    if (device != 0)
+        ((void (__stdcall *)(void *))F3_VT(device)[2])(device);
+    ((DWORD *)obj)[12] = (DWORD)pathSize;         // +0x30
+    ((DWORD *)obj)[0]  = 0x01B38A78;              // LHVFS::CXContentFileSystem vftable
+    ((DWORD *)obj)[13] = (DWORD)context;          // +0x34
+    return obj;
+}
+
+//  ContentDescReset  (sub_435990, 0x4359A0 - 0x4359D0) -- reset the 28-byte
+//  source-path descriptor: free the heap buffer (the dword_2075AE4+0x10 slot)
+//  when the capacity >= 8, restore cap = 7, and zero len + the SSO low word.
+//  [NOT byte-identical].
+static int ContentDescReset(void *obj)
+{
+    DWORD *d = (DWORD *)obj;
+    if (d[6] >= 8u)
+        LHFree((void *)d[1]);
+    d[6] = 7;
+    d[5] = 0;
+    *(WORD *)((char *)obj + 4) = 0;
+    return 0;
+}
+
+//  PackageEntryBuildFromContent  (sub_EED660, 0xEED670 - 0xEED828) -- build the
+//  collection-entry object from an enumerated content buffer entry. The
+//  original is a usercall (a1 in EBX, the result in EAX); declared object-
+//  first per the project convention. Resolves the content path
+//  (XLiveContentGetPath + "\\content"), allocates a pBuffer descriptor
+//  (XLivePBufferAllocate), creates the access handle
+//  (XLiveContentCreateAccessHandle), reads the byte array
+//  (XLivePBufferGetByteArray), and on success LHAlloc(56)'s a
+//  CXContentFileSystem (ContentFileSystemCtor over an F3DescInitSource'd
+//  descriptor), then folds the result through the access handle
+//  (RefAssignObject) and resets the descriptor (ContentDescReset). Writes the
+//  built object to *a2 and the status to *a5 (87 = "no entry" on the a4 == 0
+//  path, the XLive result code otherwise).  [NOT byte-identical].
+static int *PackageEntryBuildFromContent(int a1, int *a2, int a3, int a4, int *a5)
+{
+    int *v5 = a2;
+    int v6  = 0;                 // the built object
+    int v22 = 0;                 // the pBuffer handle (the original passes 0)
+    *a5 = 87;
+    if (a4 != 0)
+    {
+        int v24 = 2048;
+        // The original frame carries an adjacent Destination (the content path)
+        // and Source (the F3DescInitSource input) wide buffer; XLiveContentGetPath
+        // fills the path and wcscat_s appends "\\content". We use one buffer for
+        // both (the path is the descriptor source); the +2-wchar offset matches
+        // the original's &v28+2 string start.
+        wchar_t pathBuf[0x804];
+        wchar_t *dest = pathBuf + 2;
+        int Path = XLiveContentGetPath(a3, a4, dest, &v24);
+        if (Path >= 0)
+        {
+            wcscat_s(dest, 0x800, L"\\content");
+            int v21 = 0;
+            int v8 = XLivePBufferAllocate(28, &v21);
+            int v9 = v8;
+            if (v8 >= 0)
+            {
+                int v23 = -1;
+                int v10 = XLiveContentCreateAccessHandle(a3, a4, 1, v21, 0, &v23, 0);
+                v9 = v10;
+                if (v10 >= 0)
+                {
+                    DWORD ba[7];                   // the 28-byte byte-array desc
+                    ba[0] = ba[1] = ba[2] = ba[3] = 0;
+                    ba[4] = 0; ba[5] = 0; ba[6] = 0;
+                    int byteArray = XLivePBufferGetByteArray(v22, 0, (int *)ba, 28);
+                    v9 = byteArray;
+                    if (byteArray >= 0)
+                    {
+                        int v12 = (int)ba[6];       // HIDWORD(v28)
+                        int *v13 = (int *)LHAlloc(56);
+                        int v14 = 0;
+                        int *v16 = 0;
+                        int srcDesc[7];             // the 28-byte source descriptor
+                        if (v13 != 0)
+                        {
+                            v14 = 1;
+                            F3DescInitSource(srcDesc, dest);
+                            v16 = (int *)ContentFileSystemCtor(v13, v24, srcDesc, v12);
+                        }
+                        else
+                        {
+                            v16 = 0;
+                        }
+                        RefAssignObject((void **)&v23, v16);   // sub_767620
+                        if ((v14 & 1) != 0)
+                            ContentDescReset(srcDesc);
+                        v6 = v23;
+                    }
+                }
+                XLivePBufferFree(v22);
+            }
+            int v17 = v9;
+            v5 = a2;
+            *a5 = v17;
+            *a2 = v6;
+            if (v6 != 0)
+            {
+                ((void (__stdcall *)(void *))F3_VT((void *)v6)[1])((void *)v6);
+                ((void (__stdcall *)(void *))F3_VT((void *)v6)[2])((void *)v6);
+            }
+        }
+        else
+        {
+            *a5 = (unsigned short)Path;
+            *a2 = 0;
+        }
+    }
+    else
+    {
+        *a2 = 0;
+    }
+    return v5;
+}
+
+
+// sub_765330 (0x765330 - 0x7654AE): build one package-collection entry from
+// an enumerated buffer entry. Returns the out slot (a2). Writes *out = 0 up
+// front; on a successfully built entry (status 0) it links the entry into the
+// obj+0x40 tree by the name CRC and stores it through *out, and on the
+// "not-found" status (1392) it splices a raw copy into the obj+0x38 list.
+static void *CPackageDataBuildCollectionEntry(void *obj, int *out, int a3,
+                                              void *bufferEntry)
+{
+    DWORD *o = (DWORD *)obj;
     *out = 0;
+
+    F3SharedBuffer *slot = 0;                        // v18
+    InitSharedSlot(&slot);
+    // DetachToUpperSharedSlot_0(&slot, bufferEntry+12, 0x14): a private buffer
+    // over the entry's 20-byte name key.
+    SharedSlotReplaceFromBytes(&slot, (const char *)((char *)bufferEntry + 12), 0x14);
+    SlotAppendChar(&slot, 0);
+    unsigned int crc = SharedSlotCrc32(&slot, 0);    // v20
+
+    int entry = 0;                                   // v19 (the built object)
+    int status = 1392;                               // v21 (0x570)
+    PackageEntryBuildFromContent((int)bufferEntry, &entry, a3,
+                                 (int)bufferEntry, &status);
+
+    if (status == 1392)
+    {
+        // ---- branch A: splice a raw copy into the obj+0x38 list ----
+        DWORD *list38 = o + 0x38 / 4;                // this[0x38]
+        DWORD *node = (DWORD *)PackageListAllocEntry(list38, (int)list38[1],
+                                                     bufferEntry);
+        F3ListSizeAdd_0((char *)obj + 0x24, (int)node, 1);
+        list38[1] = (DWORD)node;
+        *(DWORD *)node[1] = (DWORD)node;             // link the old head back
+        goto l4_cleanup;
+    }
+    if (status != 0)
+        goto l4_cleanup;
+    {
+        // ---- branch B: link the entry into the obj+0x40 tree by CRC ----
+        DWORD v16 = o[0x58 / 4];                     // this[22] = *(obj+0x58)
+        DWORD v8  = o[0x40 / 4];                     // this[16] = *(obj+0x40)
+        F3ListTree28 *tree = (F3ListTree28 *)((char *)obj + 0x40);
+        DWORD pair[2];                               // v17
+        DWORD *found = (DWORD *)F3ListTreeLowerBoundPair(tree, pair, &crc);
+        if (found[0] == 0 || found[0] != v8)
+            F3InvalidParam();
+        if ((DWORD)found[1] == v16)
+        {
+            // the key already exists: bind the tree slot and *out to entry
+            void *v14 = F3ListTreeFindOrInsert(tree, &crc);
+            RefSlotAssign((void **)v14, (void **)&entry);
+            RefSlotAssign((void **)out, (void **)&entry);
+        }
+        else
+        {
+            // adopt the existing tree entry, then copy entry's flag into it
+            void *v11 = F3ListTreeFindOrInsert(tree, &crc);
+            RefSlotAssign((void **)out, (void **)v11);
+            DWORD *dest = (DWORD *)*out;
+            int flag = CPackageDataEntryFlag((DWORD *)entry);
+            CPackageDataSetEntryFlag(dest, flag);
+        }
+    }
+l4_cleanup:
+    if (*out != 0)
+        ((void (__stdcall *)(void *))F3_VT((void *)*out)[2])((void *)*out);
+    *out = 0;
+    // LABEL_13
+    if (entry != 0)
+        ((void (__stdcall *)(void *))F3_VT((void *)entry)[2])((void *)entry);
+    ReleaseSharedSlot(&slot);
+    return out;
 }
 
 
@@ -3666,6 +4782,14 @@ static int CPackageDataCompareCollections(void *obj, void *list15)
 }
 
 
+// forward declarations -- the F3ListTree28 find-or-insert helpers are defined
+// further down this module (F3ListTreeLowerBound sub_76B780 / F3ListTreeValueSlot
+// sub_76F610) but CPackageDataWriteConfig (above them) drives the local
+// work-list build through both.
+static void *F3ListTreeLowerBound(void *treeObj, void *out, void *key);
+static void *F3ListTreeValueSlot(void *treeObj, void *key);
+
+
 // sub_766740 (0x766740 - 0x766B5E): write the VFS config for the package set
 //
 //  int CPackageDataWriteConfig(void *obj, void *listA, void *fileSubsys)
@@ -3673,21 +4797,28 @@ static int CPackageDataCompareCollections(void *obj, void *list15)
 //  thiscall + 2 stack args (retn 8), returns the accumulated flag (bit 0
 //  set once a matched entry is written). It builds a local 28-byte tree
 //  work list (sub_76C600 / F3ListStructCtor), then the first loop walks
-//  listA, tracking whether any entry's flag byte +0x15 bit 0 is set
-//  (PackageEntryFlagBit15; when set it runs sub_717C20 + ReleaseLipCultures). The
-//  second loop walks the local tree list's entries: for each, it looks the
-//  id up in the CPackageData+0x04 list (PackageEntryLookup); a match with a
-//  clear PackageEntryFlagBit15 flag loads "startup.vfsconfig" through the file
-//  subsystem (sub_1801990 + F3WStringFromAnsi + sub_1801350) and sets the
-//  return's bit 0 -- the file-subsystem deep paths are [remaining stub].
-//  Finally it folds the local list back together (F3ListRangeMovePair /
-//  sub_76E7B0) and frees its head + node. Both loops are empty on the test
-//  path, so it returns 0.
+//  listA and folds it into that tree: each entry is keyed by
+//  PackageEntryRefBlockArg(its +0x08 payload) and inserted-if-absent
+//  (F3ListTreeLowerBound sub_76B780 detects an existing key; F3ListTreeValueSlot
+//  sub_76F610 does the find-or-insert), merging the +0x0C ref block into the
+//  value slot.  A freshly-inserted entry whose payload has the +0x15 flag bit
+//  set marks anySet (PackageEntryFlagBit15; after the loop, when set it runs
+//  sub_717C20 + ReleaseLipCultures).  The second loop walks the local tree
+//  list's entries: for each, it looks the id up in the CPackageData+0x04 list
+//  (PackageEntryLookup); a match with a clear PackageEntryFlagBit15 flag
+//  registers the matched entry's file handle as one more VFS archive of the
+//  file subsystem (FileSubsysRegisterArchive, sub_1801990) and then loads
+//  "startup.vfsconfig" through it (F3WStringFromAnsi +
+//  FileSubsysLoadVfsConfigFileAndUnlock / sub_1801350 -- the wstring + lock +
+//  load + unlock + free sequence) and
+//  sets the return's bit 0.  Finally it folds the local
+//  list back together (F3ListRangeMovePair / sub_76E7B0) and frees its head +
+//  node.  Both loops are empty on the test path (listA is always empty --
+//  XContent enumeration produces no entries), so it returns 0.
 //  [NOT byte-identical] placement-dependent.
 static int CPackageDataWriteConfig(void *obj, void *listA, void *fileSubsys)
 {
     F3List28 *lA = (F3List28 *)listA;
-    (void)fileSubsys;
 
     // the local 28-byte tree work list (sub_76C600 = F3ListStructCtor)
     F3ListTree28 localB;
@@ -3701,25 +4832,62 @@ static int CPackageDataWriteConfig(void *obj, void *listA, void *fileSubsys)
     DWORD entry = *(DWORD *)lA->head;      // the first entry (v4)
     DWORD cursor = lA->node;               // the cursor block pointer (v5)
 
-    // ---- first loop: walk listA, accumulate any +0x15 flag bit
+    // ---- first loop: fold listA into the local tree work list ----
+    // For each listA entry: take a ref on its +0x0C ref block (v9), key it by
+    // PackageEntryRefBlockArg(the +0x08 payload), and insert-if-absent into
+    // the local 28-byte tree work list.  F3ListTreeLowerBound (sub_76B780)
+    // returns the head sentinel in the out pair when no node carries the key
+    // (an exact-match key returns the real node), and F3ListTreeValueSlot
+    // (sub_76F610) performs the find-or-insert.  A freshly-inserted entry
+    // whose payload has the +0x15 flag bit set marks anySet.  The ref taken
+    // at the top is then dropped through the InterlockedDecrement -> handler
+    // + LHFree idiom (F3SehReleaseBlock), matching the original's LABEL_33/35
+    // release.  Both branches converge on the same release, so the merge only
+    // stores when the slot's existing block differs from this entry's ref.
     for (;;)
     {
         if (cursor == 0)
             F3InvalidParam();
         if (entry == head)
             break;                          // empty list -> exit
-        // [remaining stub] sub_76B780 + sub_76F610 (the work-list insert, the
-        // ref-block increment/release, and the pair build) are not implemented
-        // in this build -- the deep tree-list machinery is out of scope and
-        // the loop degrades to the flag tracking.  The per-entry SEH ref-block
-        // (word at +0x0C) is only incremented by the (stubbed) insert path.
-        // the entry's flag payload (v47): the word at +0x08
-        DWORD payload = *(DWORD *)((char *)entry + 0x08);
-        if (payload != 0 && PackageEntryFlagBit15((const void *)(DWORD_PTR)payload) != 0)
-            anySet = 1;
+
+        DWORD refBlk = *(DWORD *)((char *)entry + 0x0C);   // v9 -- the +0x0C ref block
+        DWORD payload = *(DWORD *)((char *)entry + 0x08);  // v47 -- the +0x08 payload
+        if (refBlk != 0)
+            InterlockedIncrement((volatile LONG *)refBlk);
+
+        int key = PackageEntryRefBlockArg((const void *)(DWORD_PTR)payload);
+        DWORD found[2] = { 0, 0 };
+        F3ListTreeLowerBound(&localB, found, &key);
+        if (found[1] != (DWORD)localB.head)
+        {
+            // the key already exists -- just drop our ref and move on
+            F3SehReleaseBlock(refBlk);
+        }
+        else
+        {
+            // no existing key: F3ListTreeValueSlot inserts { key, 0 } and
+            // returns the value slot; merge in this entry's payload + ref
+            // block (releasing the slot's previous block when it differs).
+            if (payload != 0
+                && PackageEntryFlagBit15((const void *)(DWORD_PTR)payload) != 0)
+                anySet = 1;
+            char *vslot = (char *)F3ListTreeValueSlot(&localB, &key);
+            DWORD old = *(DWORD *)(vslot + 4);
+            if (old != refBlk)
+            {
+                F3SehReleaseBlock(old);
+                *(DWORD *)vslot = payload;
+                *(DWORD *)(vslot + 4) = refBlk;
+                if (refBlk != 0)
+                    InterlockedIncrement((volatile LONG *)refBlk);
+            }
+            // release the ref we took at the top (the original's LABEL_33)
+            F3SehReleaseBlock(refBlk);
+        }
+
         // advance the current entry
-        DWORD next = *(DWORD *)entry;
-        entry = next;
+        entry = *(DWORD *)entry;
     }
 
     if (anySet != 0)
@@ -3749,15 +4917,24 @@ static int CPackageDataWriteConfig(void *obj, void *listA, void *fileSubsys)
             // PackageEntryReleasePair -- the matched entry's +0x34 word + the vtable+4 dispatch
             int fileEntry = 0;
             PackageEntryReleasePair((void *)(DWORD_PTR)matched, &fileEntry);
-            // the startup.vfsconfig load -- [remaining stub] the deep
-            // file-subsystem load (sub_1801990 + F3WStringFromAnsi +
-            // sub_1801350) is not implemented in this build.
-            if (PackageEntryFlagBit15((const void *)(DWORD_PTR)matched) == 0 && fileEntry != 0)
+            // the startup.vfsconfig load: the file handle is first registered
+            // as one more VFS archive of the file subsystem
+            // (FileSubsysRegisterArchive, sub_1801990 -- the empty-name
+            // AddArchive + the dir-handle append), then the wstring build +
+            // the entry lock (vtable slot 1) +
+            // FileSubsysLoadVfsConfigFileAndUnlock (sub_1801350 -- the load +
+            // unlock) + the wstring free run.
+            if (PackageEntryFlagBit15((const void *)(DWORD_PTR)matched) == 0)
             {
+                FileSubsysRegisterArchive(fileSubsys,
+                                          (void *)(DWORD_PTR)fileEntry, 2);
                 F3WString ws;
                 F3WStringFromAnsi(&ws, "startup.vfsconfig");
+                if (fileEntry != 0)
+                    F3CallVtable((void *)(DWORD_PTR)fileEntry, 1);   // vtable slot 1 (lock)
+                FileSubsysLoadVfsConfigFileAndUnlock(fileSubsys,
+                                                     (void *)(DWORD_PTR)fileEntry, &ws);
                 F3WStringFree(&ws);
-                flags |= 1u;
             }
             // PackageEntrySetFlag18 -- set the matched entry's flag byte
             PackageEntrySetFlag18((void *)(DWORD_PTR)matched, 1);
@@ -3826,8 +5003,8 @@ static int CPackageDataCollectVersionFlags(void *obj, void *listB)
 //  (releasing every entry's ref block), resets the list to empty
 //  (head[1] = head[0] = head[2] = head, size = 0), and stores the out
 //  pair = {node, head} into out (out[0] = node, out[1] = head). The other
-//  path walks the range splicing each entry (PackageEntryAdvanceNext +
-//  F3ListSplice, sub_76DB90).
+//  path walks the range erasing each entry (F3ListTreeEraseNode_0,
+//  sub_76DB90, with the PackageEntryAdvanceNext pair advance).
 //  [NOT byte-identical] placement-dependent.
 static void *F3ListRangeMovePair(void *obj, void *out, DWORD node, DWORD head0,
                                  DWORD node2, DWORD head)
@@ -3846,14 +5023,28 @@ static void *F3ListRangeMovePair(void *obj, void *out, DWORD node, DWORD head0,
         *(DWORD *)out = l->node;
         return out;
     }
-    // [remaining stub] the range-walk path (PackageEntryAdvanceNext +
-    // F3ListSplice / sub_76DB90) is not implemented: the splice helper
-    // (0x76DB90) is not available in this build and is unreachable here
-    // (the one caller passes head0 == head[0] && head == head, so the
-    // fast path always runs). The out-pair shape matches the original:
-    // {node, end}.
-    *(DWORD *)out = l->node;
-    *(DWORD *)((char *)out + 4) = head;
+    // Range-walk path: erase each entry from head0 up to (but excluding)
+    // head -- F3ListTreeEraseNode_0 (sub_76DB90, the second compilation of
+    // the erase template) per entry, advancing the {tag = node, node} pair
+    // in place through PackageEntryAdvanceNext. The original captures the
+    // current node, advances the pair and erases the captured node; the
+    // erase's own out pair is never read here. The out pair is
+    // {obj->node, head} (the end node). Unreachable on the test path (the
+    // one caller passes head0 == head[0] && head == head, so the fast
+    // path always runs).
+    {
+        DWORD pair[2];
+        pair[0] = node;                           // the tag (the node block)
+        pair[1] = head0;                          // the current entry
+        while (pair[1] != head)
+        {
+            char scratch[8];                      // the erase out pair (unread)
+            F3ListTreeEraseNode_0(l, scratch, (void *)pair[0], (void *)pair[1]);
+            PackageEntryAdvanceNext(pair);
+        }
+        *(DWORD *)out = *(DWORD *)l;                  // out[0] = obj->node
+        *(DWORD *)((char *)out + 4) = head;           // out[1] = head
+    }
     return out;
 }
 
@@ -4228,20 +5419,1397 @@ static char PackageInfoSlotMatches(F3SharedBuffer *constant, F3SharedBuffer *val
 }
 
 
+// 0x1DD5B8C..0x1DD5BB8 -- the package_info.xml element-name slots (the
+// sub_EEBE60 walker).  The original initializes them in its CRT static ctors
+// (sub_1A7EA40 / sub_1A7EA60 / ... / sub_1A7EBA0: SetSharedSlot(slot, name, -1)
+// + an atexit ReleaseSharedSlot each) and releases them at exit
+// (sub_1ACA250 .. sub_1ACA300).  This build mirrors the ctor half in a static
+// initializer (the atexit releases are elided), exactly like
+// F3PackageInfoSlotsInit above.
+static F3SharedBuffer *g_dword_1DD5B8C = 0;    // "name"
+static F3SharedBuffer *g_dword_1DD5B90 = 0;    // "description"
+static F3SharedBuffer *g_dword_1DD5B94 = 0;    // "contentsDescription"
+static F3SharedBuffer *g_dword_1DD5B98 = 0;    // "bankName"
+static F3SharedBuffer *g_dword_1DD5B9C = 0;    // "packageUniqueId"
+static F3SharedBuffer *g_dword_1DD5BA0 = 0;    // "mountOrder"
+static F3SharedBuffer *g_dword_1DD5BA4 = 0;    // "isRequired"
+static F3SharedBuffer *g_dword_1DD5BA8 = 0;    // "needsRestart"
+static F3SharedBuffer *g_dword_1DD5BAC = 0;    // "installContentMask"
+static F3SharedBuffer *g_dword_1DD5BB0 = 0;    // "premiumContentMask"
+static F3SharedBuffer *g_dword_1DD5BB4 = 0;    // "dependencies"
+static F3SharedBuffer *g_dword_1DD5BB8 = 0;    // "version"
+
+struct F3PackageInfoXmlSlotsInit
+{
+    F3PackageInfoXmlSlotsInit()
+    {
+        SetSharedSlot(&g_dword_1DD5B8C, "name", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5B90, "description", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5B94, "contentsDescription", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5B98, "bankName", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5B9C, "packageUniqueId", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5BA0, "mountOrder", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5BA4, "isRequired", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5BA8, "needsRestart", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5BAC, "installContentMask", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5BB0, "premiumContentMask", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5BB4, "dependencies", 0xFFFFFFFF);
+        SetSharedSlot(&g_dword_1DD5BB8, "version", 0xFFFFFFFF);
+    }
+};
+
+static F3PackageInfoXmlSlotsInit g_packageInfoXmlSlotsInit;
+
+
+// ============================================================
+//  The CPackageDataParsePackageXml (sub_EECA60) helper chain.
+// ============================================================
+
+// sub_403660 (0x403660 - 0x40366B): the slot string's length (the
+// F3SharedBuffer +0x04 length word; 0 for a null slot).
+static unsigned int SlotByteLength(F3SharedBuffer **slot)
+{
+    F3SharedBuffer *block = (slot != 0) ? *slot : 0;
+    return (block != 0) ? block->length : 0;
+}
+
+
+// sub_1A00D20 twin (the gamemain_gui.cpp SlotSubstringIndex body): the slot
+// string's first occurrence index of `sub` (strstr semantics; -1 when absent).
+static int SlotIndexOf(F3SharedBuffer **slot, const char *sub)
+{
+    const char *s = GetSlotString(slot);
+    const char *p = (s != NULL) ? strstr(s, sub) : NULL;
+    return (p != NULL) ? (int)(p - s) : -1;
+}
+
+
+// sub_1A02340 (0x1A02340 - 0x1A023A4): the slot string's left trim -- skip the
+// leading whitespace (space / tab / CR / LF) and re-slice the slot through
+// SubstringSharedSlot + the release-old / keep-new assign dance.
+// [NOT byte-identical] placement-dependent (relative calls to SubstringSharedSlot /
+// InterlockedDecrement / SharedBufferFree / InterlockedIncrement /
+// ReleaseSharedSlot / SetSaveGamePath).
+static void SlotTrimLeft(F3SharedBuffer **slot)
+{
+    F3SharedBuffer *block = *slot;
+    if (block == 0)
+        return;
+    unsigned int len = block->length;
+    if (len == 0)
+        return;
+    int start = 0;
+    int total = (int)SlotByteLength(slot);
+    if (total <= 0)
+    {
+        SetSaveGamePath(slot, "");
+        return;
+    }
+    for (;;)
+    {
+        char c = block->data[start];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            break;
+        if (++start >= total)
+        {
+            SetSaveGamePath(slot, "");
+            return;
+        }
+    }
+    if (start > 0)
+    {
+        F3SharedBuffer *tmp = 0;
+        SubstringSharedSlot(slot, &tmp, start, (int)len);
+        if (&tmp != slot)
+        {
+            if (*slot != 0)
+            {
+                if (InterlockedDecrement(&(*slot)->refcount) <= 0 && *slot != 0)
+                    SharedBufferFree(*slot);
+                *slot = 0;
+            }
+            if (tmp != 0)
+            {
+                *slot = tmp;
+                InterlockedIncrement(&tmp->refcount);
+            }
+        }
+        ReleaseSharedSlot(&tmp);
+    }
+}
+
+
+// sub_1A02290 (0x1A02290 - 0x1A022F8): the slot string's right trim -- the
+// mirrored backwards whitespace scan + re-slice.
+// [NOT byte-identical] placement-dependent (same call family as SlotTrimLeft).
+static void SlotTrimRight(F3SharedBuffer **slot)
+{
+    F3SharedBuffer *block = *slot;
+    if (block == 0)
+        return;
+    unsigned int len = block->length;
+    if (len == 0)
+        return;
+    int end = (int)len;
+    for (;;)
+    {
+        char c = block->data[end - 1];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
+            break;
+        if (--end <= 0)
+        {
+            SetSaveGamePath(slot, "");
+            return;
+        }
+    }
+    if (end < (int)len)
+    {
+        F3SharedBuffer *tmp = 0;
+        SubstringSharedSlot(slot, &tmp, 0, end);
+        if (&tmp != slot)
+        {
+            if (*slot != 0)
+            {
+                if (InterlockedDecrement(&(*slot)->refcount) <= 0 && *slot != 0)
+                    SharedBufferFree(*slot);
+                *slot = 0;
+            }
+            if (tmp != 0)
+            {
+                *slot = tmp;
+                InterlockedIncrement(&tmp->refcount);
+            }
+        }
+        ReleaseSharedSlot(&tmp);
+    }
+}
+
+
+// sub_1A02580 (0x1A02580 - 0x1A02591): trim both ends (the sub_1A02340 left
+// trim then the sub_1A02290 right trim).
+static void SlotTrimBoth(F3SharedBuffer **slot)
+{
+    SlotTrimLeft(slot);
+    SlotTrimRight(slot);
+}
+
+
+// sub_55F120 (0x55F120 - 0x55F191): drain a 28-byte { node, head@0x14,
+// size@0x18 } list container -- self-link the head node, zero the size, then
+// walk the chain releasing each node's +0x08 slot (InterlockedDecrement the
+// refcount, SharedBufferFree on zero), dropping the live-slot count and
+// freeing the node through the [dword_2075AE4+0x10] free slot (LHFreeCore).
+// [NOT byte-identical] placement-dependent (the Interlocked IAT slots and the
+// high-VA g_Addend / dword_2075AE4 refs).
+static void F3ListDrainNodes(void *container)
+{
+    DWORD *head = *(DWORD **)((char *)container + 0x14);
+    DWORD *node = (DWORD *)*head;
+    *head = (DWORD)head;
+    head[1] = (DWORD)head;
+    *(DWORD *)((char *)container + 0x18) = 0;
+    while (node != head)
+    {
+        DWORD *next = (DWORD *)node[0];
+        if (node[2] != 0)
+        {
+            if (InterlockedDecrement((volatile LONG *)(node + 3)) <= 0
+                && node[2] != 0)
+                SharedBufferFree((F3SharedBuffer *)node[2]);
+            node[2] = 0;
+        }
+        InterlockedDecrement(&g_Addend);
+        node[2] = 0;
+        LHFreeCore((void *)node);
+        node = next;
+    }
+}
+
+
+// sub_55EAF0 twin (the luavm.cpp / gamemain_gui.cpp F3ListAppend family) over
+// a per-container list: the LHAlloc(12) { tail, old-next, slot-ref } node,
+// linked in behind the tail's +4 slot, the container's +0x18 size word bumped
+// under the 0x3FFFFFFF cap, the old next's [0] back-link rewritten.
+// [NOT byte-identical] placement-dependent (the relative E8 calls).
+static int F3ListAppendSlot(void *container, F3SharedBuffer **slot)
+{
+    int tailNode = *(int *)((char *)container + 0x14);
+    int next = *(int *)(tailNode + 4);
+    int *node = (int *)LHAlloc(12);
+    node[0] = tailNode;
+    node[1] = next;
+    RefSharedSlot((F3SharedBuffer **)&node[2], slot);
+    unsigned int *size = (unsigned int *)((char *)container + 0x18);
+    if (0x3FFFFFFFu - *size < 1u)
+        throw 1;                                 // std::length_error("list<T> too long")
+    *size += 1;
+    *(int *)(tailNode + 4) = (int)node;
+    *(int *)node[1] = (int)node;
+    return next;
+}
+
+
+// sub_55E4A0 (0x55E4A0 - 0x55E4DF): the 28-byte { node@0, head@0x14,
+// size@0x18 } list container ctor -- the LHAlloc(4) self-pointing anchor and
+// the LHAlloc(12) self-linked head node, size 0.
+// [NOT byte-identical] placement-dependent (the relative LHAlloc calls).
+static void F3ListSlotStructInit(void *obj)
+{
+    DWORD *m = (DWORD *)obj;
+    void *anchor = LHAlloc(4);
+    if (anchor != 0)
+        *(void **)anchor = obj;
+    else
+        anchor = 0;
+    m[0] = (DWORD)anchor;
+    DWORD *head = (DWORD *)LHAlloc(12);
+    if (head != 0)
+        head[0] = (DWORD)head;
+    if (head != (DWORD *)-4)
+        head[1] = (DWORD)head;
+    m[5] = (DWORD)head;      // +0x14
+    m[6] = 0;                // +0x18
+}
+
+
+// sub_55E4E0 (0x55E4E0 - 0x55E511): the matching dtor -- drain the chain
+// (F3ListDrainNodes) then free the head node and the anchor through the
+// [dword_2075AE4+0x10] free slot (LHFreeCore).
+static void F3ListSlotStructDtor(void *obj)
+{
+    DWORD *m = (DWORD *)obj;
+    F3ListDrainNodes(obj);
+    LHFreeCore((void *)m[5]);
+    DWORD *anchor = (DWORD *)m[0];
+    m[5] = 0;
+    LHFreeCore((void *)anchor);
+}
+
+
+// sub_A0ADC0 (0xA0ADC0 - 0xA0ADF4): the list container's first element's slot
+// (head[0] + 8; __invalid_parameter_noinfo on the empty list).
+static F3SharedBuffer **ListStructFirstSlot(void *obj)
+{
+    DWORD *head = *(DWORD **)((char *)obj + 0x14);
+    DWORD *anchor = *(DWORD **)obj;
+    DWORD *first = (DWORD *)*head;
+    if (anchor == 0)
+        F3InvalidParam();
+    if (first == head)
+        F3InvalidParam();
+    return (F3SharedBuffer **)(first + 2);
+}
+
+
+// sub_EEC5D0 (0xEEC5D0 - 0xEEC60F): the list container's last element's slot
+// (head[1] + 8; the same guards re-derived through the anchor).
+static F3SharedBuffer **ListStructLastSlot(void *obj)
+{
+    DWORD *anchor = *(DWORD **)obj;
+    if (anchor == 0)
+        F3InvalidParam();
+    DWORD *head = *(DWORD **)((char *)obj + 0x14);
+    DWORD *last = (DWORD *)head[1];
+    DWORD *container = *(DWORD **)anchor;
+    if (last == head)
+        F3InvalidParam();
+    if (container == 0)
+        F3InvalidParam();
+    if (last == *(DWORD **)((char *)container + 0x14))
+        F3InvalidParam();
+    return (F3SharedBuffer **)(last + 2);
+}
+
+
+// sub_EEBD10 (0xEEBD10 - 0xEEBE59): split a value slot on a separator slot
+// into the 28-byte list container -- drain the list first; an empty separator
+// appends the whole value; otherwise the cursor slot (a RefSharedSlot copy of
+// the value) is walked with SlotIndexOf, each [0..i) piece trimmed and
+// appended, the cursor re-sliced past the separator through
+// SubstringSharedSlot + CopySharedSlot, and the trimmed remainder appended at
+// the end.  (a1 = the value slot, a2 = the separator slot, a3 = the list.)
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// F3ListDrainNodes / F3ListAppendSlot / RefSharedSlot / GetSlotString /
+// SlotIndexOf / SubstringSharedSlot / SlotTrimBoth / CopySharedSlot /
+// ReleaseSharedSlot) and the __security_cookie frame.
+static void PackageDataSplitSlot(F3SharedBuffer **value, F3SharedBuffer **sep,
+                                 void *list)
+{
+    F3ListDrainNodes(list);
+    if (*sep == 0 || (*sep)->length == 0)
+    {
+        F3ListAppendSlot(list, value);
+        return;
+    }
+
+    F3SharedBuffer *cursor = 0;
+    RefSharedSlot(&cursor, value);
+    for (;;)
+    {
+        int i = SlotIndexOf(&cursor, GetSlotString(sep));
+        if (i == -1)
+            break;
+        if (i > 0)
+        {
+            F3SharedBuffer *piece = 0;
+            SubstringSharedSlot(&cursor, &piece, 0, i);
+            SlotTrimBoth(&piece);
+            F3ListAppendSlot(list, &piece);
+            ReleaseSharedSlot(&piece);
+        }
+        unsigned int curLen = (cursor != 0) ? cursor->length : 0;
+        F3SharedBuffer *rest = 0;
+        SubstringSharedSlot(&cursor, &rest, i + (int)SlotByteLength(sep), (int)curLen);
+        CopySharedSlot(&cursor, &rest);
+        ReleaseSharedSlot(&rest);
+    }
+    if (cursor != 0 && (int)cursor->length > 0)
+    {
+        SlotTrimBoth(&cursor);
+        F3ListAppendSlot(list, &cursor);
+    }
+    ReleaseSharedSlot(&cursor);
+}
+
+
+// sub_EEBB10 (0xEEBB10 - 0xEEBBC6): initialize the 88-byte package sub-object
+// (the LHAlloc(88) block CPackageDataParsePackageXml builds): the five empty
+// shared slots (+0x00 / +0x04 / +0x08 / +0x0C null-ctor / +0x10), the +0x14
+// word and +0x18..+0x34 zero fill (the +0x1A / +0x1B flag bytes 1), and the
+// +0x38 list container (the LHAlloc(4) self-pointing anchor + the
+// LHAlloc(12) self-linked head + the size 0, then a drain -- a no-op on the
+// fresh self-link).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// SetSharedSlot / InitSharedSlot / LHAlloc / F3ListDrainNodes).
+static void CPackageDataSub88Init(void *block)
+{
+    char *m = (char *)block;
+    SetSharedSlot((F3SharedBuffer **)m, "", 0xFFFFFFFF);
+    SetSharedSlot((F3SharedBuffer **)(m + 4), "", 0xFFFFFFFF);
+    SetSharedSlot((F3SharedBuffer **)(m + 8), "", 0xFFFFFFFF);
+    InitSharedSlot((F3SharedBuffer **)(m + 0x0C));
+    SetSharedSlot((F3SharedBuffer **)(m + 0x10), "", 0xFFFFFFFF);
+    *(DWORD *)(m + 0x14) = 0;
+    *(BYTE *)(m + 0x18) = 0;
+    *(BYTE *)(m + 0x19) = 0;
+    *(BYTE *)(m + 0x1A) = 1;
+    *(BYTE *)(m + 0x1B) = 1;
+    *(DWORD *)(m + 0x20) = 0;
+    *(DWORD *)(m + 0x24) = 0;
+    *(DWORD *)(m + 0x28) = 0;
+    *(DWORD *)(m + 0x2C) = 0;
+    *(DWORD *)(m + 0x30) = 0;
+    *(DWORD *)(m + 0x34) = 0;
+
+    void *anchor = LHAlloc(4);
+    if (anchor != 0)
+        *(void **)anchor = m + 0x38;
+    else
+        anchor = 0;
+    *(void **)(m + 0x38) = anchor;
+
+    DWORD *head = (DWORD *)LHAlloc(12);
+    if (head != 0)
+        head[0] = (DWORD)head;
+    if (head != (DWORD *)-4)
+        head[1] = (DWORD)head;
+    *(DWORD *)(m + 0x4C) = (DWORD)head;
+    *(DWORD *)(m + 0x50) = 0;
+    *(DWORD *)(m + 0x54) = 2;
+
+    F3ListDrainNodes(m + 0x38);
+}
+
+
+// sub_EEBBD0 (0xEEBBD0 - 0xEEBC2C): the 88-byte sub-object's destructor --
+// drain + free the +0x38 list container (the head node then the anchor),
+// release the +0x34 bank entry through its vtable slot 2, then drop the five
+// shared slots at +0x10 / +0x0C / +0x08 / +0x04 / +0x00, high slot first.
+static void CPackageDataSub88Dtor(void *block)
+{
+    char *m = (char *)block;
+    F3ListDrainNodes(m + 0x38);
+    DWORD *headSlot = (DWORD *)(m + 0x4C);
+    LHFree((void *)*headSlot);
+    *headSlot = 0;
+    LHFree(*(void **)(m + 0x38));
+    int bank = *(int *)(m + 0x34);
+    if (bank != 0)
+        ((void (__stdcall *)(int))(*(*(int **)bank + 8)))(bank);
+    ReleaseSharedSlot((F3SharedBuffer **)(m + 0x10));
+    ReleaseSharedSlot((F3SharedBuffer **)(m + 0x0C));
+    ReleaseSharedSlot((F3SharedBuffer **)(m + 0x08));
+    ReleaseSharedSlot((F3SharedBuffer **)(m + 0x04));
+    ReleaseSharedSlot((F3SharedBuffer **)m);
+}
+
+
+// sub_EED410 (0xEED410 - 0xEED42B): the 12-byte control block's release
+// function -- destruct + LHFree the held 88-byte sub-object (cdecl over the
+// block + the value; only the value is read).
+static void CPackageDataSub88Release(int unused, int value)
+{
+    (void)unused;
+    if (value != 0)
+    {
+        CPackageDataSub88Dtor((void *)value);
+        LHFree((void *)value);
+    }
+}
+
+
+// sub_EED450 (0xEED450 - 0xEED492): build the { value, control-block } hold
+// pair -- pair[0] = the value; a non-null value gets the LHAlloc(12)
+// { refcount = 1, handler = CPackageDataSub88Release, value } block in
+// pair[1] (0 on either failure path).
+static void CPackageDataHoldSub88(DWORD *pair, DWORD value)
+{
+    pair[0] = value;
+    if (value != 0)
+    {
+        DWORD *block = (DWORD *)LHAlloc(12);
+        if (block != 0)
+        {
+            block[0] = 1;
+            block[1] = (DWORD)CPackageDataSub88Release;
+            block[2] = (int)value;
+            pair[1] = (DWORD)block;
+        }
+        else
+            pair[1] = 0;
+    }
+    else
+        pair[1] = 0;
+}
+
+
+// sub_EEBA40 (0xEEBA40 - 0xEEBA7A): store the entry word into the +0x34 slot
+// -- release the incoming entry through its vtable slot 1 when non-null, the
+// old +0x34 word through its vtable slot 2, store the new word, then release
+// the new word through vtable slot 2.  (The sibling of PackageEntryReleasePair
+// / sub_EEBA80, which reads the +0x34 word out instead.)
+static void PackageEntryReplacePair(void *obj, int entry)
+{
+    if (entry != 0)
+        ((void (__stdcall *)(int))(*(*(int **)entry + 4)))(entry);
+    int old = *(int *)((char *)obj + 0x34);
+    if (old != 0)
+        ((void (__stdcall *)(int))(*(*(int **)old + 8)))(old);
+    *(int *)((char *)obj + 0x34) = entry;
+    if (entry != 0)
+        ((void (__stdcall *)(int))(*(*(int **)entry + 8)))(entry);
+}
+
+
+// sub_EEB960 (0xEEB970 - 0xEEB97A): the sub-object's +0x54 flag-word setter
+// (the target's +0x38 isLanguagePack / isTitleUpdate word).
+static void CPackageDataSetSub88Flag(void *obj, int flag)
+{
+    *(int *)((char *)obj + 0x54) = flag;
+}
+
+
+// sub_EEBC40 (0xEEBC40 - 0xEEBD04): look the sub-object's bank name up in the
+// file system and store the found bank into the sub-object's +0x34 slot.
+// (a3 = the bankName slot; a2 = the file-system query object.)  Converts the
+// slot string through F3WStringFromAnsi, runs LookupBnk, releases the found
+// handle through vtable slot 1, releases the old +0x34 word and the re-read
+// out value through vtable slot 2, stores the handle, returns whether the +0x34
+// slot ended up non-null, tears the wide string down (the cap >= 8 LHFree +
+// reset idiom) and finally releases the query object through vtable slot 2.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// GetSlotString / F3WStringFromAnsi / LookupBnk / LHFree + the vtable
+// dispatches) and the __security_cookie frame.
+static char CPackageDataLookupBank(void *sub88, void *fsObj,
+                                   F3SharedBuffer **bankNameSlot)
+{
+    const char *name = GetSlotString(bankNameSlot);
+    F3WString wide;
+    F3WStringFromAnsi(&wide, name);
+
+    void *outSlot = 0;
+    void *ret = LookupBnk(&outSlot, fsObj, &wide, 0);
+    int found = (ret != 0) ? *(int *)ret : 0;
+
+    if (found != 0)
+        ((void (__stdcall *)(int))(*(*(int **)found + 4)))(found);
+    int old = *(int *)((char *)sub88 + 0x34);
+    if (old != 0)
+        ((void (__stdcall *)(int))(*(*(int **)old + 8)))(old);
+    *(int *)((char *)sub88 + 0x34) = found;
+    int outValue = *(int *)&outSlot;
+    if (outValue != 0)
+        ((void (__stdcall *)(int))(*(*(int **)outValue + 8)))(outValue);
+    char result = (*(int *)((char *)sub88 + 0x34) != 0);
+
+    if (wide.cap >= 8)
+        LHFree((void *)wide.u.ptr);
+    wide.cap = 7;
+    wide.len = 0;
+    wide.u.buf[0] = 0;
+
+    if (fsObj != 0)
+        ((void (__stdcall *)(int))(*(*(int **)fsObj + 8)))((int)fsObj);
+    return result;
+}
+
+
+// sub_5AF180 (0x5AF180 - 0x5AF1D2): initialize the 36-byte F3WString from a
+// wide literal -- the reset (cap 7 / len 0 / first wchar 0), the (src,
+// wcslen(src)) assign and the separator normalization.
+// [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void F3WStringInitLiteral(F3WString *s, const wchar_t *src)
+{
+    F3WStringReset(s);
+    F3WStringAssign(s, src, (unsigned int)wcslen(src));
+    F3WStringNormalizeSeparators(s);
+}
+
+
+// sub_760F90 (0x760F90 - 0x760F95): the current game-version constant the
+// requiredGameVersion gate compares against (53; the same default
+// CPackageDataInitSubObject stores at +0x0C).
+static int PackageDataCurrentVersion(void)
+{
+    return 53;
+}
+
+
+// sub_76B780 (0x76B780 - 0x76B827): the F3ListTree28 lower-bound probe --
+// descend from the root (the sentinel's parent) taking the left branch while
+// the node's +0x0C key >= *key, remembering the last visited node; write the
+// { tag, node } pair: the sentinel when the candidate is the sentinel or the
+// key sorts below it, else the candidate.  (tree = the { tag@0, ..., 
+// sentinel@0x18 } object; retn 8 in the original.)
+// [NOT byte-identical] placement-dependent.
+static void *F3ListTreeLowerBound(void *treeObj, void *out, void *key)
+{
+    char *tree = (char *)treeObj;
+    char *head = *(char **)(tree + 0x18);
+    char *node = (char *)head[1];
+    char *candidate = head;
+
+    while (*(BYTE *)(node + 0x19) == 0)
+    {
+        if (*(DWORD *)(node + 0x0C) >= *(DWORD *)key)
+        {
+            candidate = node;
+            node = *(char **)node;
+        }
+        else
+            node = *(char **)(node + 8);
+    }
+
+    int tag = *(int *)tree;
+    if (tag == 0)
+        F3InvalidParam();
+
+    if (candidate == head || *(DWORD *)key < *(DWORD *)(candidate + 0x0C))
+    {
+        ((DWORD *)out)[0] = (DWORD)tag;
+        ((DWORD *)out)[1] = (DWORD)head;
+    }
+    else
+    {
+        ((DWORD *)out)[0] = (DWORD)tag;
+        ((DWORD *)out)[1] = (DWORD)candidate;
+    }
+    return out;
+}
+
+
+// sub_768ED0 (0x768EE0 - 0x768F06): the { tag, node } pair validator -- both
+// tags must agree (non-null), returning whether the nodes differ.
+static char F3ListTreePairNe(const void *pair, const void *other)
+{
+    if (*(const DWORD *)pair == 0 || *(const DWORD *)pair != *(const DWORD *)other)
+        F3InvalidParam();
+    return *(const DWORD *)((const char *)pair + 4)
+        != *(const DWORD *)((const char *)other + 4);
+}
+
+
+// sub_767930 (0x767930 - 0x767958): the same validator returning whether the
+// nodes are equal.
+static char F3ListTreePairEq(const void *pair, const void *other)
+{
+    if (*(const DWORD *)pair == 0 || *(const DWORD *)pair != *(const DWORD *)other)
+        F3InvalidParam();
+    return *(const DWORD *)((const char *)pair + 4)
+        == *(const DWORD *)((const char *)other + 4);
+}
+
+
+// sub_768DB0 (0x768DB0 - 0x768E01): assign the { value, ref-block } pair into
+// the destination pair's words -- release the old block (InterlockedDecrement;
+// on zero its handler(block[2]) + LHFree), store the new pair and
+// InterlockedIncrement the new block.  (retn 4 in the original.)
+static void *F3ListTreeAssignPair(void *slotPair, void *valuePair)
+{
+    char *slot = (char *)slotPair;
+    DWORD newValue = *(DWORD *)valuePair;
+    DWORD *newBlock = *(DWORD **)((char *)valuePair + 4);
+    DWORD *oldBlock = *(DWORD **)(slot + 4);
+    if (oldBlock != newBlock)
+    {
+        if (oldBlock != 0 && InterlockedDecrement((volatile LONG *)oldBlock) == 0)
+        {
+            ((void (__cdecl *)(int))oldBlock[1])((int)oldBlock[2]);
+            LHFree((void *)oldBlock);
+        }
+        *(DWORD *)slot = newValue;
+        *(DWORD *)(slot + 4) = (DWORD)newBlock;
+        if (newBlock != 0)
+            InterlockedIncrement((volatile LONG *)newBlock);
+    }
+    return slotPair;
+}
+
+
+// sub_768190 (0x7681A0 - 0x768228): the F3ListTree28 in-order PREDECESSOR
+// step over the { tag, node } pair -- a sentinel node moves to its right
+// child; a node with a real left child moves to the left subtree's rightmost
+// node; otherwise it climbs the parent chain while it is a left child.
+// [NOT byte-identical] placement-dependent (the high-VA
+// __invalid_parameter_noinfo IAT ref).
+static void F3ListTreeStepPrev(void *pairObj)
+{
+    if (*(DWORD *)pairObj == 0)
+        F3InvalidParam();
+    char *node = *(char **)((char *)pairObj + 4);
+    if (*(BYTE *)(node + 0x19) != 0)
+    {
+        char *next = *(char **)(node + 8);
+        *(char **)((char *)pairObj + 4) = next;
+        if (*(BYTE *)(next + 0x19) == 0)
+            return;
+        F3InvalidParam();
+        return;
+    }
+    char *left = *(char **)node;
+    if (*(BYTE *)(left + 0x19) != 0)
+    {
+        // no left subtree: climb while the node is a left child
+        char *i = *(char **)(node + 4);
+        while (*(BYTE *)(i + 0x19) == 0)
+        {
+            if (*(char **)((char *)pairObj + 4) != *(char **)i)
+                break;
+            *(char **)((char *)pairObj + 4) = i;
+            i = *(char **)(i + 4);
+        }
+        if (*(BYTE *)(*(char **)((char *)pairObj + 4) + 0x19) != 0)
+        {
+            F3InvalidParam();
+            return;
+        }
+        *(char **)((char *)pairObj + 4) = i;
+    }
+    else
+    {
+        // real left subtree: the rightmost node of it
+        char *j = *(char **)(left + 8);
+        while (*(BYTE *)(j + 0x19) == 0)
+        {
+            left = j;
+            j = *(char **)(j + 8);
+        }
+        *(char **)((char *)pairObj + 4) = left;
+    }
+}
+
+
+// sub_76E6C0 (0x76E6D0 - 0x76E7A6): the lower-bound / insert-or-locate walk
+// -- the same descent as F3ListTreeLowerBound, but on a last-comparison-less
+// outcome the candidate is stepped back through F3ListTreeStepPrev, and a
+// node whose key sorts below *key gets a fresh insert through
+// F3ListTreeInsertNode.  The 12-byte out = { word0, node, inserted-flag }.
+// (retn 8 in the original.)  [NOT byte-identical] placement-dependent.
+static void *F3ListTreeLowerOrInsert(void *treeObj, void *out, void *key)
+{
+    char *tree = (char *)treeObj;
+    char *head = *(char **)(tree + 0x18);
+    char *node = (char *)head[1];
+    char *candidate = head;
+    char lastLess = 1;
+    char hint = 1;
+
+    if (*(BYTE *)(node + 0x19) == 0)
+    {
+        do
+        {
+            candidate = node;
+            lastLess = (*(DWORD *)key < *(DWORD *)(node + 0x0C));
+            hint = lastLess;
+            if (*(DWORD *)key >= *(DWORD *)(node + 0x0C))
+                node = *(char **)(node + 8);
+            else
+                node = *(char **)node;
+        } while (*(BYTE *)(node + 0x19) == 0);
+    }
+
+    int tag = *(int *)tree;
+    char *v8 = candidate;
+    char *v9 = candidate;
+
+    if (lastLess)
+    {
+        char *leftmost = *(char **)head;
+        if (tag == 0)
+            F3InvalidParam();
+        if (candidate == leftmost)
+        {
+            char *inserted = (char *)F3ListTreeInsertNode(tree, out, 1,
+                                                          candidate, key);
+            ((DWORD *)out)[0] = *(DWORD *)inserted;
+            v9 = (char *)inserted[1];
+            ((DWORD *)out)[2] = 1;
+            ((DWORD *)out)[1] = (DWORD)v9;
+            return out;
+        }
+        DWORD stepPair[2];
+        stepPair[0] = (DWORD)tag;
+        stepPair[1] = (DWORD)candidate;
+        F3ListTreeStepPrev(stepPair);
+        v8 = (char *)stepPair[1];
+    }
+
+    if (*(DWORD *)(v9 + 0x0C) >= *(DWORD *)key)
+    {
+        ((DWORD *)out)[0] = (DWORD)v8;
+        ((DWORD *)out)[2] = 0;
+        ((DWORD *)out)[1] = (DWORD)v9;
+        return out;
+    }
+
+    char *inserted = (char *)F3ListTreeInsertNode(tree, out, (int)hint,
+                                                  candidate, key);
+    ((DWORD *)out)[0] = *(DWORD *)inserted;
+    v9 = (char *)inserted[1];
+    ((DWORD *)out)[2] = 1;
+    ((DWORD *)out)[1] = (DWORD)v9;
+    return out;
+}
+
+
+// sub_76EE10 (0x76EE20 - 0x76EFA8+): the hinted find-or-insert over the
+// F3ListTree28 (retn 0x10: the tree in ECX, four stack args).  The empty tree
+// inserts at the root; the parent == leftmost / parent == sentinel cases
+// insert directly or fall through to F3ListTreeLowerOrInsert; otherwise the
+// { tag, node } pair is stepped (PackageEntryAdvanceNext / F3ListTreeStepPrev)
+// and the insert lands at the stepped node or the original parent per the
+// right-child / key comparison.
+// [NOT byte-identical] placement-dependent.
+static void *F3ListTreeInsertFind(void *treeObj, void *out, int tag,
+                                  void *parentArg, void *value)
+{
+    char *tree = (char *)treeObj;
+    char *head = *(char **)(tree + 0x18);
+    char *parent = (char *)parentArg;
+
+    if (*(DWORD *)(tree + 0x1C) == 0)
+    {
+        F3ListTreeInsertNode(tree, out, 1, head, value);
+        return out;
+    }
+
+    char *leftmost = *(char **)head;
+    if (tag == 0 || (DWORD)tag != *(DWORD *)tree)
+        F3InvalidParam();
+
+    if (parent == leftmost)
+    {
+        if (*(DWORD *)value < *(DWORD *)(leftmost + 0x0C))
+        {
+            F3ListTreeInsertNode(tree, out, 1, parent, value);
+            return out;
+        }
+        goto label27;
+    }
+
+    if (tag == 0 || (DWORD)tag != *(DWORD *)tree)
+        F3InvalidParam();
+
+    if (parent == head)
+    {
+        char *rightNode = *(char **)(head + 8);
+        if (*(DWORD *)(rightNode + 0x0C) >= *(DWORD *)value)
+            goto label27;
+        F3ListTreeInsertNode(tree, out, 0, rightNode, value);
+        return out;
+    }
+    goto label22;
+
+label27:
+    {
+        DWORD tmpOut[3];
+        tmpOut[0] = 0;
+        tmpOut[1] = 0;
+        tmpOut[2] = 0;
+        F3ListTreeLowerOrInsert(tree, tmpOut, value);
+        ((DWORD *)out)[0] = tmpOut[0];
+        ((DWORD *)out)[1] = tmpOut[1];
+        return out;
+    }
+
+label22:
+    {
+        char lessThan = (*(DWORD *)(parent + 0x0C) < *(DWORD *)value);
+        if (*(DWORD *)(parent + 0x0C) <= *(DWORD *)value)
+        {
+            if (!lessThan)
+                goto label27;
+            DWORD stepPair[2];
+            DWORD refPair[2];
+            stepPair[0] = (DWORD)tag;
+            stepPair[1] = (DWORD)parent;
+            refPair[0] = *(DWORD *)tree;
+            refPair[1] = (DWORD)head;
+            PackageEntryAdvanceNext(stepPair);
+            char *stepped = (char *)stepPair[1];
+            if (!F3ListTreePairEq(stepPair, refPair)
+                && *(DWORD *)value >= *(DWORD *)(stepped + 0x0C))
+                goto label27;
+            if (*(BYTE *)(*(char **)(parent + 8) + 0x19) == 0)
+            {
+                F3ListTreeInsertNode(tree, out, 1, stepped, value);
+                return out;
+            }
+            F3ListTreeInsertNode(tree, out, 0, parent, value);
+            return out;
+        }
+        // the parent's key sorts above the value: step back first, then
+        // re-enter the <= comparison with the original parent
+        {
+            DWORD stepPair[2];
+            stepPair[0] = (DWORD)tag;
+            stepPair[1] = (DWORD)parent;
+            F3ListTreeStepPrev(stepPair);
+            char *stepped = (char *)stepPair[1];
+            if (*(DWORD *)(stepped + 0x0C) >= *(DWORD *)value)
+                goto label22;
+            if (*(BYTE *)(*(char **)(stepped + 8) + 0x19) != 0)
+                F3ListTreeInsertNode(tree, out, 0, stepped, value);
+            else
+                F3ListTreeInsertNode(tree, out, 1, parent, value);
+            return out;
+        }
+    }
+}
+
+
+// sub_76F600 (0x76F610 - 0x76F6F6+): the key lookup / insert over the
+// F3ListTree28 returning the found (or inserted) node's +0x10 value-region
+// pointer (retn 4: the key slot on the stack).  The same descent as
+// F3ListTreeLowerBound; on a below-candidate key the node is inserted through
+// F3ListTreeInsertFind with the { key, 0 } value, and the result's tag / node
+// are validated (the tag must dereference to the tree header whose +0x18
+// sentinel differs from the node).
+// [NOT byte-identical] placement-dependent.
+static void *F3ListTreeValueSlot(void *treeObj, void *key)
+{
+    char *tree = (char *)treeObj;
+    char *head = *(char **)(tree + 0x18);
+    char *node = (char *)head[1];
+    char *candidate = head;
+
+    while (*(BYTE *)(node + 0x19) == 0)
+    {
+        if (*(DWORD *)(node + 0x0C) >= *(DWORD *)key)
+        {
+            candidate = node;
+            node = *(char **)node;
+        }
+        else
+            node = *(char **)(node + 8);
+    }
+
+    int tag = *(int *)tree;
+    if (tag == 0)
+        F3InvalidParam();
+
+    if (candidate == head || *(DWORD *)key < *(DWORD *)(candidate + 0x0C))
+    {
+        DWORD insertValue[2];
+        insertValue[0] = *(DWORD *)key;
+        insertValue[1] = 0;
+        DWORD outPair[2];
+        outPair[0] = 0;
+        outPair[1] = 0;
+        // (the original's post-insert lpAddend release idiom runs over a local
+        // that is always null here -- the insert writes no ref block)
+        F3ListTreeInsertFind(tree, outPair, tag, candidate, insertValue);
+        tag = (int)outPair[0];
+        candidate = (char *)outPair[1];
+    }
+
+    if (tag == 0)
+        F3InvalidParam();
+    char *header = *(char **)tag;
+    if (candidate == *(char **)(header + 0x18))
+        F3InvalidParam();
+    return candidate + 0x10;
+}
+
+
+// sub_EEBE60 (0xEEBE60 - 0xEEC53F): the package_info.xml walker -- the deep
+// element parser CPackageDataValidatePackageInfo (sub_EEC540) runs over the
+// freshly opened package_info.xml stream on the 88-byte sub-object.
+//
+//  char CPackageDataParsePackageInfoXml(void *sub88, F3XmlStream *stream)
+//
+//  Interns the empty string (the out handle is never read), requires the root
+//  element to be "package" (XmlCheckRootSection, the vtable slot 2 dispatch),
+//  then walks the child elements with the intern / resolve / SetSharedSlot /
+//  PackageInfoSlotMatches / ReleaseSharedSlot idiom against the
+//  0x1DD5B8C..0x1DD5BB8 name-slot table, in this order:
+//
+//    "name"                -> XmlInternElementValue + SetSaveGamePath(+0x00)
+//    "description"         -> SetSaveGamePath(+0x04)
+//    "contentsDescription" -> SetSaveGamePath(+0x08)
+//    "bankName"            -> SetSaveGamePath(+0x10)
+//    "mountOrder"          -> vtable[8] XmlReadAttrValue64 into +0x30
+//    "packageUniqueId"     -> vtable[8] XmlReadAttrValue64 into +0x14
+//    "isRequired"          -> vtable[5] XmlReadBool into the +0x1A byte
+//    "needsRestart"        -> vtable[5] XmlReadBool into the +0x1B byte
+//    "installContentMask"  -> vtable[8] XmlReadAttrValue64 into +0x20
+//    "premiumContentMask"  -> vtable[8] XmlReadAttrValue64 into +0x24
+//    "dependencies"        -> PackageDataSplitSlot over "," into the +0x38 list
+//    "version"             -> PackageDataSplitSlot over "." into a local list;
+//                             with exactly 2 pieces, +0x28 / +0x2C = the two
+//                             atoi(GetSlotString(...)) halves, else both 0
+//
+//  Each child iteration ends with the vtable[3] XmlAdvance; after the walk
+//  there is one more XmlAdvance and the function returns 1.  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls and the
+//  __security_cookie prologue); dormant in this build (the LHXML parse is a
+//  remaining stub, so the root check never succeeds).
+static char CPackageDataParsePackageInfoXml(void *subObj, F3XmlStream *stream)
+{
+    char *sub = (char *)subObj;
+
+    // the empty-string intern -- the out handle is never read
+    DWORD unusedHandle = 0;
+    InternXmlString(&unusedHandle, "");
+
+    if (XmlCheckRootSection(stream, "package") == 0)
+        return 0;
+
+    while (XmlCheckCurrentSection(stream) != 0)
+    {
+        const char *nodeName = XmlCurrentNodeName(stream);
+        if (nodeName == 0)
+            nodeName = "";
+        DWORD nameHandle = 0;
+        InternXmlString(&nameHandle, nodeName);
+
+        F3SharedBuffer *nameSlot = 0;
+        char matched;
+
+        // "name" -> the +0x00 path slot
+        SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+        matched = PackageInfoSlotMatches(g_dword_1DD5B8C, nameSlot);
+        ReleaseSharedSlot(&nameSlot);
+        if (matched != 0)
+        {
+            DWORD valueHandle = 0;
+            XmlInternElementValue(stream, &valueHandle);
+            SetSaveGamePath((F3SharedBuffer **)sub,
+                            ResolveXmlString(&valueHandle));
+        }
+        else
+        {
+            // "description" -> the +0x04 path slot
+            SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+            matched = PackageInfoSlotMatches(g_dword_1DD5B90, nameSlot);
+            ReleaseSharedSlot(&nameSlot);
+            if (matched != 0)
+            {
+                DWORD valueHandle = 0;
+                XmlInternElementValue(stream, &valueHandle);
+                SetSaveGamePath((F3SharedBuffer **)(sub + 4),
+                                ResolveXmlString(&valueHandle));
+            }
+            else
+            {
+                // "contentsDescription" -> the +0x08 path slot
+                SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                matched = PackageInfoSlotMatches(g_dword_1DD5B94, nameSlot);
+                ReleaseSharedSlot(&nameSlot);
+                if (matched != 0)
+                {
+                    DWORD valueHandle = 0;
+                    XmlInternElementValue(stream, &valueHandle);
+                    SetSaveGamePath((F3SharedBuffer **)(sub + 8),
+                                    ResolveXmlString(&valueHandle));
+                }
+                else
+                {
+                    // "bankName" -> the +0x10 path slot
+                    SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                    matched = PackageInfoSlotMatches(g_dword_1DD5B98, nameSlot);
+                    ReleaseSharedSlot(&nameSlot);
+                    if (matched != 0)
+                    {
+                        DWORD valueHandle = 0;
+                        XmlInternElementValue(stream, &valueHandle);
+                        SetSaveGamePath((F3SharedBuffer **)(sub + 0x10),
+                                        ResolveXmlString(&valueHandle));
+                    }
+                    else
+                    {
+                        // "mountOrder" -> the vtable[8] 64-bit attr read into +0x30
+                        SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                        matched = PackageInfoSlotMatches(g_dword_1DD5BA0, nameSlot);
+                        ReleaseSharedSlot(&nameSlot);
+                        if (matched != 0)
+                            XmlReadAttrValue64(stream, (DWORD *)(sub + 0x30));
+                        else
+                        {
+                            // "packageUniqueId" -> the vtable[8] read into +0x14
+                            SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                            matched = PackageInfoSlotMatches(g_dword_1DD5B9C, nameSlot);
+                            ReleaseSharedSlot(&nameSlot);
+                            if (matched != 0)
+                                XmlReadAttrValue64(stream, (DWORD *)(sub + 0x14));
+                            else
+                            {
+                                // "isRequired" -> the vtable[5] bool into +0x1A
+                                SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                                matched = PackageInfoSlotMatches(g_dword_1DD5BA4, nameSlot);
+                                ReleaseSharedSlot(&nameSlot);
+                                if (matched != 0)
+                                {
+                                    BYTE flag = 0;
+                                    ((void (__thiscall *)(F3XmlStream *, BYTE *))
+                                        XmlReadBool)(stream, (BYTE *)(sub + 0x1A));
+                                }
+                                else
+                                {
+                                    // "needsRestart" -> the vtable[5] bool into +0x1B
+                                    SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                                    matched = PackageInfoSlotMatches(g_dword_1DD5BA8, nameSlot);
+                                    ReleaseSharedSlot(&nameSlot);
+                                    if (matched != 0)
+                                    {
+                                        BYTE flag = 0;
+                                        ((void (__thiscall *)(F3XmlStream *, BYTE *))
+                                            XmlReadBool)(stream, (BYTE *)(sub + 0x1B));
+                                    }
+                                    else
+                                    {
+                                        // "installContentMask" -> +0x20
+                                        SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                                        matched = PackageInfoSlotMatches(g_dword_1DD5BAC, nameSlot);
+                                        ReleaseSharedSlot(&nameSlot);
+                                        if (matched != 0)
+                                            XmlReadAttrValue64(stream, (DWORD *)(sub + 0x20));
+                                        else
+                                        {
+                                            // "premiumContentMask" -> +0x24
+                                            SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                                            matched = PackageInfoSlotMatches(g_dword_1DD5BB0, nameSlot);
+                                            ReleaseSharedSlot(&nameSlot);
+                                            if (matched != 0)
+                                                XmlReadAttrValue64(stream, (DWORD *)(sub + 0x24));
+                                            else
+                                            {
+                                                // "dependencies" -> split on ","
+                                                // into the +0x38 list
+                                                SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                                                matched = PackageInfoSlotMatches(g_dword_1DD5BB4, nameSlot);
+                                                ReleaseSharedSlot(&nameSlot);
+                                                if (matched != 0)
+                                                {
+                                                    DWORD valueHandle = 0;
+                                                    XmlInternElementValue(stream, &valueHandle);
+                                                    F3SharedBuffer *valueSlot = 0;
+                                                    SetSharedSlot(&valueSlot,
+                                                                  ResolveXmlString(&valueHandle),
+                                                                  0xFFFFFFFF);
+                                                    F3SharedBuffer *sepSlot = 0;
+                                                    SetSharedSlot(&sepSlot, ",", 0xFFFFFFFF);
+                                                    PackageDataSplitSlot(&valueSlot, &sepSlot,
+                                                                         sub + 0x38);
+                                                    ReleaseSharedSlot(&sepSlot);
+                                                    ReleaseSharedSlot(&valueSlot);
+                                                }
+                                                else
+                                                {
+                                                    // "version" -> split on "." into
+                                                    // a local list; the two atoi halves
+                                                    SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                                                    matched = PackageInfoSlotMatches(g_dword_1DD5BB8, nameSlot);
+                                                    ReleaseSharedSlot(&nameSlot);
+                                                    if (matched != 0)
+                                                    {
+                                                        DWORD valueHandle = 0;
+                                                        XmlInternElementValue(stream, &valueHandle);
+                                                        F3SharedBuffer *valueSlot = 0;
+                                                        SetSharedSlot(&valueSlot,
+                                                                      ResolveXmlString(&valueHandle),
+                                                                      0xFFFFFFFF);
+                                                        DWORD localList[7];    // 28 bytes
+                                                        F3ListSlotStructInit(localList);
+                                                        F3SharedBuffer *sepSlot = 0;
+                                                        SetSharedSlot(&sepSlot, ".", 0xFFFFFFFF);
+                                                        PackageDataSplitSlot(&valueSlot, &sepSlot,
+                                                                             localList);
+                                                        ReleaseSharedSlot(&sepSlot);
+                                                        int minor = 0;
+                                                        if (*(DWORD *)((char *)localList + 0x18) == 2)
+                                                        {
+                                                            F3SharedBuffer **firstSlot =
+                                                                ListStructFirstSlot(localList);
+                                                            *(DWORD *)(sub + 0x28) =
+                                                                atoi(GetSlotString(firstSlot));
+                                                            F3SharedBuffer **lastSlot =
+                                                                ListStructLastSlot(localList);
+                                                            minor = atoi(GetSlotString(lastSlot));
+                                                        }
+                                                        else
+                                                        {
+                                                            minor = 0;
+                                                            *(DWORD *)(sub + 0x28) = 0;
+                                                        }
+                                                        *(DWORD *)(sub + 0x2C) = minor;
+                                                        F3ListSlotStructDtor(localList);
+                                                        ReleaseSharedSlot(&valueSlot);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ((int (__thiscall *)(F3XmlStream *))XmlAdvance)(stream);
+    }
+    ((int (__thiscall *)(F3XmlStream *))XmlAdvance)(stream);
+    return 1;
+}
+
+
+// sub_EEC540 (0xEEC540 - 0xEEC5C7): validate the sub-object's package_info.xml
+// -- re-open the file entry into a fresh CXMLReadStream and run the
+// CPackageDataParsePackageInfoXml walker over it, releasing the entry through
+// its vtable slot 2 (retn 4 in the original: the file entry on the stack).
+// [NOT byte-identical] placement-dependent (the relative E8 calls + the
+// __security_cookie frame).
+static char CPackageDataValidatePackageInfo(void *sub88, void *fileEntry)
+{
+    if (fileEntry == 0)
+        return 0;
+
+    F3XmlStream stream;
+    CXMLReadStreamCtor(&stream);
+    char ok = 1;
+    if (ReopenXmlFileBlock(&stream, fileEntry) == 0
+        || CPackageDataParsePackageInfoXml(sub88, &stream) == 0)
+        ok = 0;
+    CXMLReadStreamDtor(&stream);
+
+    ((void (__stdcall *)(int))(*(*(int **)fileEntry + 8)))((int)fileEntry);
+    return ok;
+}
+
+
 // sub_EECA60 (0xEECA60 - 0xEECE07, 935 bytes): the nested "package" element
-// parser (thiscall: the target object in ECX, the stream on the stack; the
-// return value is discarded by the caller). [remaining stub] the deep chain
-// is out of scope -- the "name" / "bankName" sub-walk, the 88-byte sub-object
-// build (LHAlloc(88) + sub_EEBB10 / sub_EED450), the shared-slot copies
-// (j_CopySharedSlot_1 / sub_EEB840 / sub_EEB970 / sub_EEBA40 / sub_EEBC40 /
-// sub_EEC540) and the tree splices (sub_76B780 / sub_768EE0 / sub_76F610 /
-// sub_768DB0) are unimplemented; the original's element walk never finds an
-// element in this build either, so both return the same dormant result.
+// parser -- CPackageDataParseCollectionXml runs it on each "package" child of
+// package_collection_info.xml.  (thiscall: the target object in ECX, the
+// stream on the stack, retn 4; the return value is discarded by the caller.)
+//
+//  char CPackageDataParsePackageXml(void *obj, F3XmlStream *stream)
+//
+//  Walks the child elements with the intern / resolve / SetSharedSlot /
+//  PackageInfoSlotMatches / ReleaseSharedSlot idiom against the
+//  0x1DD5BC4 ("name") / 0x1DD5BD8 ("bankName") name slots -- the "name" value
+//  lands in the local +0x14 slot (its value handle in its own +0x54 slot),
+//  the "bankName" value in the local +0x10 slot (its value handle reusing the
+//  slot itself), each iteration ending with the vtable[3] XmlAdvance.
+//
+//  Then, when the name slot holds a non-empty string and either the target's
+//  +0x38 flag word is 1 (isLanguagePack) or the bankName slot is non-empty:
+//  builds the 88-byte sub-object (LHAlloc(88) + CPackageDataSub88Init) in the
+//  CPackageDataHoldSub88 { value, control-block } pair, copy-assigns the name
+//  slot into sub+0x00 and the target's +0x08 slot into sub+0x0C, stores the
+//  target's +0x38 flag word at sub+0x54, releases the target's +0x14 file
+//  system through vtable slot 1 (twice on both branches), and -- for the
+//  isLanguagePack case -- stores the file system into sub+0x34 through
+//  PackageEntryReplacePair, else looks the bank name up through
+//  CPackageDataLookupBank (clearing the success flag when not found).  The
+//  version gate (target+0x0C requiredGameVersion <= 53) then, when the flag
+//  survives, reads the sub-object's +0x34 bank word out through
+//  PackageEntryReleasePair, opens "package_info.xml" through the file entry's
+//  vtable[4] (the F3WStringInitLiteral path + the cap >= 8 buffer release),
+//  validates it through CPackageDataValidatePackageInfo, and on success
+//  splices the hold pair into the target's +0x18/+0x30 entry tree
+//  (F3ListTreeLowerBound + the F3ListTreePairNe assertion + F3ListTreeValueSlot
+//  + F3ListTreeAssignPair, keyed by the sub-object's +0x14 id).  The tail
+//  releases the file-entry word (vtable slot 2), the target's +0x14 file
+//  system (vtable slot 2) and the hold pair's control block (the
+//  InterlockedDecrement == 0 -> handler(arg) + LHFree idiom), then releases
+//  the two local slots and returns the success flag.
+//
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  InternXmlString / ResolveXmlString / SetSharedSlot / ReleaseSharedSlot /
+//  XmlInternElementValue / SetSaveGamePath / SpeechBankStrCompare /
+//  InterlockedIncrement / InterlockedDecrement / LHAlloc / LHFree and the
+//  vtable dispatches) and the __security_cookie prologue.  Dormant in this
+//  build (the LHXML parse is a remaining stub, so the element walk never
+//  finds an element and CPackageDataParseCollectionXml's "package" handler
+//  is never reached).
 static char CPackageDataParsePackageXml(void *obj, F3XmlStream *stream)
 {
-    (void)obj;
-    (void)stream;
-    return 1;
+    char *target = (char *)obj;
+
+    F3SharedBuffer *slotName = 0;    // the E-0x14 local (InitSharedSlot)
+    F3SharedBuffer *slotBank = 0;    // the E-0x10 local (InitSharedSlot)
+    InitSharedSlot(&slotName);
+    InitSharedSlot(&slotBank);
+
+    char ok = 1;                     // the E-0x55 success-flag byte
+
+    if (XmlCheckCurrentSection(stream) != 0)
+    {
+        do
+        {
+            const char *nodeName = XmlCurrentNodeName(stream);
+            if (nodeName == 0)
+                nodeName = "";
+            DWORD nameHandle = 0;
+            InternXmlString(&nameHandle, nodeName);
+
+            F3SharedBuffer *nameSlot = 0;
+            char matched;
+
+            // "name" -> the local name slot; the value handle lands in its
+            // own scratch dword (the E-0x54 slot)
+            SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+            matched = PackageInfoSlotMatches(g_dword_1DD5BC4, nameSlot);
+            ReleaseSharedSlot(&nameSlot);
+            if (matched != 0)
+            {
+                DWORD valueHandle = 0;
+                XmlInternElementValue(stream, &valueHandle);
+                SetSaveGamePath(&slotName, ResolveXmlString(&valueHandle));
+            }
+            else
+            {
+                // "bankName" -> the local bankName slot; the value handle
+                // reuses the slot itself (the E-0x10 slot)
+                SetSharedSlot(&nameSlot, ResolveXmlString(&nameHandle), 0xFFFFFFFF);
+                matched = PackageInfoSlotMatches(g_dword_1DD5BD8, nameSlot);
+                ReleaseSharedSlot(&nameSlot);
+                if (matched != 0)
+                {
+                    XmlInternElementValue(stream, (DWORD *)&slotBank);
+                    const char *valueText = ResolveXmlString((DWORD *)&slotBank);
+                    SetSaveGamePath(&slotBank, valueText);
+                }
+            }
+            ((int (__thiscall *)(F3XmlStream *))XmlAdvance)(stream);
+        } while (XmlCheckCurrentSection(stream) != 0);
+    }
+
+    if (slotName != 0 && slotName->length != 0
+        && (*(DWORD *)(target + 0x38) == 1
+            || (slotBank != 0 && *(DWORD *)((char *)slotBank + 4) != 0)))
+    {
+        // the 88-byte sub-object + its hold pair
+        DWORD sub88 = (DWORD)LHAlloc(88);
+        if (sub88 != 0)
+            CPackageDataSub88Init((void *)sub88);
+        else
+            sub88 = 0;
+        DWORD holdPair[2];
+        CPackageDataHoldSub88(holdPair, sub88);
+        DWORD *subObj = (DWORD *)holdPair[0];
+
+        CopySharedSlot((F3SharedBuffer **)subObj, &slotName);
+        CopySharedSlot((F3SharedBuffer **)((char *)subObj + 0x0C),
+                       (F3SharedBuffer **)(target + 8));
+        CPackageDataSetSub88Flag(subObj, *(DWORD *)(target + 0x38));
+
+        int bankObj = *(int *)(target + 0x14);
+        if (bankObj != 0)
+            ((void (__stdcall *)(int))(*(*(int **)bankObj + 4)))(bankObj);
+        if (*(DWORD *)(target + 0x38) == 1)
+            PackageEntryReplacePair(subObj, bankObj);
+        else if (!CPackageDataLookupBank(subObj, (void *)bankObj, &slotBank))
+            ok = 0;
+
+        // the version gate (the original runs the dead
+        // GetGameEngine / GetGameEngineVersionTable pair first)
+        GetGameEngine();
+        GetGameEngineVersionTable(GetGameEngine());
+        if (*(DWORD *)(target + 0x0C) > (DWORD)PackageDataCurrentVersion())
+            ok = 0;
+
+        int fileEntry = 0;
+        if (ok != 0)
+        {
+            PackageEntryReleasePair(subObj, &fileEntry);
+
+            F3WString pathStr;
+            F3WStringInitLiteral(&pathStr, L"package_info.xml");
+            void *outHandle = 0;
+            ((void (__thiscall *)(int, void **, F3WString *, int))
+                (*(*(int **)fileEntry + 4)))
+                (fileEntry, &outHandle, &pathStr, 1);
+            if (pathStr.cap >= 8)
+                LHFree((void *)pathStr.u.ptr);
+
+            if (outHandle != 0)
+            {
+                ((void (__stdcall *)(int))(*(*(int **)outHandle + 4)))
+                    ((int)outHandle);
+                if (CPackageDataValidatePackageInfo(subObj, outHandle))
+                {
+                    // splice the hold pair into the target's entry tree
+                    int id = PackageEntryGetId(subObj);
+                    DWORD keyPair = (DWORD)id;
+                    DWORD tagSlot = *(DWORD *)(target + 0x18);
+                    DWORD outPair[2];
+                    F3ListTreeLowerBound(target + 0x18, outPair, &keyPair);
+                    F3ListTreePairNe(outPair, &tagSlot);
+                    keyPair = (DWORD)PackageEntryGetId(subObj);
+                    char *valueSlot = (char *)F3ListTreeValueSlot(target + 0x18,
+                                                                  &keyPair);
+                    F3ListTreeAssignPair(valueSlot, holdPair);
+                }
+                else
+                    ok = 0;
+                ((void (__stdcall *)(int))(*(*(int **)outHandle + 8)))
+                    ((int)outHandle);
+            }
+        }
+
+        // the tail releases
+        if (fileEntry != 0)
+            ((void (__stdcall *)(int))(*(*(int **)fileEntry + 8)))(fileEntry);
+        if (bankObj != 0)
+            ((void (__stdcall *)(int))(*(*(int **)bankObj + 8)))(bankObj);
+        if (holdPair[1] != 0)
+        {
+            if (InterlockedDecrement((volatile LONG *)holdPair[1]) == 0)
+            {
+                DWORD *block = (DWORD *)holdPair[1];
+                ((void (__cdecl *)(int))block[1])((int)block[2]);
+                LHFree((void *)block);
+            }
+        }
+    }
+    else
+        ok = 0;
+
+    ReleaseSharedSlot(&slotBank);
+    ReleaseSharedSlot(&slotName);
+    return ok;
 }
 
 
@@ -4276,8 +6844,8 @@ static char CPackageDataParsePackageXml(void *obj, F3XmlStream *stream)
 //                                  byte; when set, targetObj + 0x38 = 1
 //    "isTitleUpdate"            -> vtable[5] XmlReadBool into a scratch
 //                                  byte; when set, targetObj + 0x38 = 8
-//    "package"                  -> sub_EECA60 (the nested package parser,
-//                                  [remaining stub] above)
+//    "package"                  -> sub_EECA60 (CPackageDataParsePackageXml,
+//                                  implemented -- see its own row / body)
 //
 //  Each child iteration ends with the vtable[3] XmlAdvance; when the child
 //  walk ends there is one more XmlAdvance, and then the target's entry tree

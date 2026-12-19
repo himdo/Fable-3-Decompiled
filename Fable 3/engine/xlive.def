@@ -19,6 +19,11 @@ EXPORTS
     XLiveOnResetDevice@4 @5007
     XContentCreateEnumerator@16 @5360
     XEnumerate@20 @5256
+    XLivePBufferAllocate@8 @5016
+    XLivePBufferFree@4 @5017
+    XLivePBufferGetByteArray@16 @5294
+    XLiveContentCreateAccessHandle@28 @5350
+    XLiveContentGetPath@16 @5355
     XUserReadGamerpictureByKey@24 @5273
     XUserReadProfileSettings@28 @5331
     XUserReadProfileSettingsByXuid@36 @5339

@@ -212,6 +212,22 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `GdbStateEntryInsertWorker` | `GdbStateEntryInsertWorker` (renamed from `sub_50C8D0`) | `0x50C8D0 – 0x50C9E4` | `Fable 3/engine/gamemain.cpp:8626` |
 
+| `GdbStateEntryRebase` | `GdbStateEntryRebase` (renamed from `sub_1_50C8A0`) | `0x50C8B0 – 0x50C8CB` | `Fable 3/engine/gamemain_videos.cpp:1096` |
+
+| `SpanVectorResize` | `SpanVectorResize` (renamed from `sub_1_4F2410`) | `0x4F2420 – 0x4F24E4` | `Fable 3/engine/gamemain_videos.cpp:1073` |
+
+| `SpanVectorReserve` | `SpanVectorReserve` (renamed from `sub_1_4F2640`) | `0x4F2650 – 0x4F2828` | `Fable 3/engine/gamemain_videos.cpp:1000` |
+
+| `SpanVectorFill` | `SpanVectorFill` (renamed from `sub_1_4F2DF0`) | `0x4F2E00 – 0x4F2E2A` | `Fable 3/engine/gamemain_videos.cpp:950` |
+
+| `SpanVectorMoveSpan` | `SpanVectorMoveSpan` (renamed from `sub_1_4F30B0`) | `0x4F30C0 – 0x4F30DE` | `Fable 3/engine/gamemain_videos.cpp:961` |
+
+| `SpanVectorThrowTooLong` | `SpanVectorThrowTooLong` (renamed from `sub_1_480490`) | `0x4804A0 – 0x480529` | `Fable 3/engine/gamemain_videos.cpp:926` |
+
+| `SpanVectorRangeCheck` | `SpanVectorRangeCheck` (renamed from `sub_1_4F2C60`; folded into `SpanVectorResize` in the code) | `0x4F2C70 – 0x4F2CD2` | `Fable 3/engine/gamemain_videos.cpp:1073` |
+
+| `SpanVectorTailInsert` | `SpanVectorTailInsert` (renamed from `sub_1_4831C0`; folded into `SpanVectorResize` in the code) | `0x4831D0 – 0x48324B` | `Fable 3/engine/gamemain_videos.cpp:1073` |
+
 | `NetSaveMapCtor11` | `sub_533920` | `0x533920 – 0x533950` | `Fable 3/engine/gamethread.cpp:1097` |
 
 | `ManagerListCtor` | not stated — likely `sub_55B4F0` | `0x55B4F0 – 0x55B53A` | `Fable 3/engine/gamemain.cpp:14348` |
@@ -1855,6 +1871,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `FileSubsysErase` | `sub_1801700` | `0x1801700 – 0x18017B0` | `Fable 3/engine/XLip.cpp:275` |
 
 | `FileSubsysRegisterDir` | `sub_1801890` | `0x1801890 – 0x1801990` | `Fable 3/engine/gamemain.cpp:22281` |
+
+| `FileSubsysRegisterArchive` | `sub_1801990` | `0x1801990 – 0x1801A25` | `Fable 3/engine/gamemain_filesys.cpp:15547` |
 
 | `FileSubsysCtor` | `sub_1801A30` | `0x1801A30 – 0x1801A95` | `Fable 3/engine/gamemain.cpp:21147` |
 

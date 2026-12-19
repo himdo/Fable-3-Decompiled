@@ -1524,6 +1524,45 @@ static void VfsNameKeyEnsureRoom(VfsEntryVector *v, unsigned int total)
 }
 
 
+//  VfsNameKeyEraseRange  (sub_5B3080 - 0x5B310E, 145 bytes)  -- the erase
+//  tail of the VfsNameKeyEnsureRoom dispatcher (sub_5B2F30): re-bound the
+//  vector's live range so that the elements in [from, end) start at `pos`
+//  instead -- the tail is moved by (pos - from) bytes and the end is
+//  re-based to pos + 8 * ((end - from) >> 3).  When pos == from nothing
+//  moves and the end is left alone, so (a) the EnsureRoom erase path --
+//  where from is the end and pos is an iterator advanced by the erase
+//  count -- just shrinks the size, and (b) VirtualFileSystemRebuildNodeMap,
+//  which calls it with (pos = begin, from = end), simply clears the index
+//  while keeping its capacity and its proxy block.  The out-iterator pair
+//  {v->node, pos} the original writes (and the duplicated node arguments)
+//  are dead at both call sites.
+static void VfsNameKeyEraseRange(VfsEntryVector *v, char *pos, char *from)
+{
+    if (v->begin > (void *)pos || pos > v->end)
+        F3InvalidParam();
+    if (v->begin > from || from > v->end)
+        F3InvalidParam();
+
+    // the original's cached-proxy identity check (pair.node == v->node),
+    // which can only fail when the head carries no proxy block
+    if (v->node == 0)
+        F3InvalidParam();
+
+    if (pos != from)
+    {
+        char *last  = (char *)v->end;
+        char *moved = pos + VFS_NAMEKEY_BYTES * VfsDiv8((int)(last - from));
+        char *s;
+
+        // the original's forward 8-byte element move (PODs, and the
+        // destination only ever moves left at these two call sites)
+        for (s = from; s != last; s += VFS_NAMEKEY_BYTES)
+            memcpy(s + (pos - from), s, VFS_NAMEKEY_BYTES);
+        v->end = moved;
+    }
+}
+
+
 //  VfsNameKeyAppend  (sub_5B2890 - 0x5B28F8)  -- push one element onto
 //  the end of the vector: copy it into the spare slot and bump the end
 //  when there is capacity, otherwise grow through sub_5B2FE0 (which
@@ -1801,6 +1840,11 @@ static long VirtualFileSystemReindexArchives(void *archive, void *vfs,
                                              int entryCount,
                                              F3WString *name, int flags);
 
+// forward declaration (VirtualFileSystemReindexArchives' stale-index path
+// and the vt[3] / vt[4] / vt[6] dispatchers below all call it; non-static so
+// the test driver can drive it directly)
+extern long VirtualFileSystemRebuildNodeMap(void *self);
+
 
 //  VirtualFileSystemReindexArchives  (sub_18A9C60 - 0x18AA181)  --
 //  rebuild the VFS's +0x38 name index for one archive.
@@ -1844,9 +1888,7 @@ static long VirtualFileSystemReindexArchives(void *archive, void *vfs,
 //  LHAlloc / LHFree / EnterCriticalSection / LeaveCriticalSection /
 //  GetWideStringHash and the name-index cluster, the high-VA free slot
 //  dword_2075AE4 + 16 modelled as LHFree, the indirect vtable dispatches)
-//  plus the __security_cookie prologue.  The RebuildNodeMap head still
-//  returns 0 -- sub_18AA2D0 is itself a stub in this build, and
-//  VirtualFileSystemCtor always sets +0x50 to 1 so the branch is dead.
+//  plus the __security_cookie prologue.
 static long VirtualFileSystemReindexArchives(void *archive, void *vfs,
                                              int entryCount,
                                              F3WString *name, int flags)
@@ -1861,10 +1903,15 @@ static long VirtualFileSystemReindexArchives(void *archive, void *vfs,
 
     if (((BYTE *)vfs)[0x50] == 0)
     {
-        // the "node map not built yet" path -- dead in this build:
-        // VirtualFileSystemCtor (sub_18A98F0) always sets +0x50 to 1.
+        // the "node map not built yet" path -- rebuild the whole index and
+        // hand back the rebuild's result.  Live again now that
+        // VirtualFileSystemRebuildNodeMap is implemented: a
+        // VirtualFileSystemRemoveArchive clears +0x50, and the next
+        // re-dispatch (or query) takes this branch.  No recursion: the
+        // rebuild sets +0x50 back to 1 before it walks the archive vector.
+        long rebuilt = VirtualFileSystemRebuildNodeMap(vfs);
         LeaveCriticalSection(cs);
-        return 0;
+        return rebuilt;
     }
 
     {
@@ -2228,18 +2275,160 @@ static long __stdcall F3VfsStub(void)
 }
 
 
-//  VirtualFileSystemRebuildNodeMap  (sub_18AA2D0, 490 bytes)  -- the
-//  LHVFS::CVirtualFileSystem node-map rebuild, run lazily by
-//  VirtualFileSystemResolveEntry (and by VirtualFileSystemReindexArchives,
-//  which models its call inline) whenever the +0x50 "node map built" byte
-//  is clear.  [remaining stub]: it sets +0x50 and re-dispatches
-//  VirtualFileSystemReindexArchives over every +0x20 archive entry in the
-//  original; VirtualFileSystemCtor always sets +0x50 to 1, so the lazy
-//  path is dead in this build and the stand-in just returns 0.
-static long VirtualFileSystemRebuildNodeMap(void *self)
+//  TickRateCalibrate  (sub_18A2820 - 0x18A28DB, 188 bytes)  -- the TSC
+//  tick-rate calibration.  Reads QueryPerformanceFrequency + the QPC
+//  counter, samples __rdtsc, sleeps 500 ms, samples __rdtsc again, then
+//  reads the frequency / counter pair once more and publishes
+//
+//    dbl_4_2075500   = (tscEnd - tscStart) /
+//                      (counter2 / frequency2 - counter1 / frequency1)
+//                      -- the TSC ticks per second (an FPU divide chain:
+//                      fild tscDelta / fild counter2 / fild frequency2 /
+//                      fdivp / fild counter1 / fild frequency1 / fdivp /
+//                      fsubp / fdivp, then fst)
+//    unk_4_2075508   = 0.001 * that   -- ticks per millisecond (the
+//                      high-VA qword_3_1BF9378 constant)
+//    qword_4_2122DE0 = (long long)that -- the original's __ftol2 truncate
+//
+//  Its only caller in this image is VirtualFileSystemRebuildNodeMap (the
+//  un-analysed stub cluster at 0x5B21E0 / 0x5B2230 stores the same debug
+//  name onto a profiling object before the same call).  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls to
+//  QueryPerformanceFrequency / QueryPerformanceCounter / Sleep / __ftol2
+//  and the three high-VA globals).
+static double  g_dbl_2075500   = 0.0;      // dbl_4_2075500
+static double  g_dbl_2075508   = 0.0;      // unk_4_2075508
+static __int64 g_qword_2122DE0 = 0;        // qword_4_2122DE0
+
+static void TickRateCalibrate(void)
 {
-    (void)self;
-    return 0;
+    LARGE_INTEGER frequency1, counter1, counter2, frequency2;
+    __int64 tickStart, tickEnd, tickDelta;
+    double  rate;
+
+    QueryPerformanceFrequency(&frequency1);
+    QueryPerformanceCounter(&counter1);
+    tickStart = __rdtsc();
+    Sleep(500);
+    tickEnd = __rdtsc();
+    QueryPerformanceFrequency(&frequency2);
+    QueryPerformanceCounter(&counter2);
+
+    tickDelta = tickEnd - tickStart;
+    rate = (double)tickDelta /
+           ((double)counter2.QuadPart / (double)frequency2.QuadPart -
+            (double)counter1.QuadPart / (double)frequency1.QuadPart);
+
+    g_dbl_2075500   = rate;
+    g_dbl_2075508   = 0.001 * rate;
+    g_qword_2122DE0 = (__int64)rate;       // the original's __ftol2
+}
+
+
+//  VirtualFileSystemRebuildNodeMap  (sub_18AA2D0 - 0x18AA4BA, 490 bytes)
+//  -- the LHVFS::CVirtualFileSystem node-map rebuild, run lazily by the
+//  vt[3] / vt[4] / vt[6] dispatchers (VirtualFileSystemResolveEntry /
+//  VirtualFileSystemOpen / VirtualFileSystemNameExists /
+//  VirtualFileSystemGetFileList) and by VirtualFileSystemReindexArchives
+//  whenever the +0x50 "node map built" byte is clear (a
+//  VirtualFileSystemRemoveArchive clears it; VirtualFileSystemCtor sets
+//  it).  It is a thiscall with the object in ECX and no stack arguments
+//  (a plain `retn`).  Routing:
+//
+//    - enters the object's +8 critical section and initialises the result
+//      to 0, then runs TickRateCalibrate (sub_18A2820 -- the one live
+//      side effect of the frame head; the debug name
+//      "LHVFS::CVirtualFileSystem::RebuildNodeMap" at 0x1BF7708 and the
+//      two __rdtsc stamps around the body are dead stores, not
+//      reproduced);
+//    - clears the +0x38 name index through VfsNameKeyEraseRange
+//      (sub_5B3080, called with pos = begin / from = end -- the vector is
+//      emptied but keeps its capacity and proxy block), running the
+//      original's two MSVC container-proxy range guards first;
+//    - sets the +0x50 "node map built" byte (so the re-dispatched
+//      reindex calls below take the normal path);
+//    - walks the +0x20 archive vector one 36-byte VfsArchiveEntry at a
+//      time (keeping the original's inline MSVC iterator debug checks --
+//      the cached proxy identity and the begin / end bounds guards via
+//      F3InvalidParam, and re-reading begin / end every iteration since
+//      the callee may append) and re-dispatches
+//      VirtualFileSystemReindexArchives for each entry with
+//      (the entry's archive handle, the VFS object, the entry's index in
+//      the vector, the entry's name, the entry's flags).  A negative
+//      result aborts the walk with 0x80004005 (E_NOTIMPL);
+//    - leaves the critical section and returns the result.
+//
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  EnterCriticalSection / LeaveCriticalSection / TickRateCalibrate /
+//  VfsNameKeyEraseRange / VirtualFileSystemReindexArchives / F3InvalidParam
+//  and the high-VA IAT slots) plus the __security_cookie prologue.
+//
+//  Non-static (declared in engine/gamemain_internal.h) so test_engine.cpp's
+//  NameIndexProbe can drive it directly.
+extern long VirtualFileSystemRebuildNodeMap(void *self)
+{
+    LPCRITICAL_SECTION cs = (LPCRITICAL_SECTION)((char *)self + 8);
+    VfsEntryVector *nameIndex = (VfsEntryVector *)((char *)self + 0x38);
+    VfsEntryVector *archives  = (VfsEntryVector *)((char *)self + 0x20);
+    long result;
+
+    EnterCriticalSection(cs);
+
+    result = 0;
+    TickRateCalibrate();
+
+    // the original's two iterator range guards over the name index
+    if (nameIndex->begin > nameIndex->end)
+        F3InvalidParam();
+    if (nameIndex->node == 0)
+        F3InvalidParam();
+    VfsNameKeyEraseRange(nameIndex, (char *)nameIndex->begin,
+                                    (char *)nameIndex->end);
+
+    ((BYTE *)self)[0x50] = 1;             // the "node map built" byte
+
+    {
+        void *proxy = archives->node;     // cached before the loop (the original's EDI)
+        char *cursor = (char *)archives->begin;
+
+        for (;;)
+        {
+            char *begin, *end;
+            VfsArchiveEntry *entry;
+
+            end = (char *)archives->end;
+            if ((char *)archives->begin > end)
+                F3InvalidParam();
+            if (proxy == 0 || proxy != archives->node)
+                F3InvalidParam();
+            if (cursor == end)
+                break;
+
+            begin = (char *)archives->begin;
+            if (begin > end)
+                F3InvalidParam();
+            if (proxy == 0 || proxy != archives->node)
+                F3InvalidParam();
+
+            entry = (VfsArchiveEntry *)cursor;
+
+            if (VirtualFileSystemReindexArchives(entry->archive, self,
+                                                 VfsDiv36((int)(cursor - begin)),
+                                                 VFS_ENTRY_NAME(entry),
+                                                 entry->flags) < 0)
+            {
+                result = 0x80004005;      // E_NOTIMPL
+                break;
+            }
+
+            if (proxy == 0 || proxy != archives->node)
+                F3InvalidParam();
+            cursor += VFS_ENTRY_BYTES;
+        }
+    }
+
+    LeaveCriticalSection(cs);
+    return result;
 }
 
 
@@ -3436,6 +3625,115 @@ static void *RequestListInit(void *holder)
 }
 
 
+// 0x1BE777C: `??_7CThread@LHThread@@6B@` -- the base LHThread::CThread
+// vtable both worker dtors below re-store over their derived vtables once the
+// members are gone (the original writes the rdata tag directly).
+static const DWORD kCThreadVftable = 0x01BE777C;
+
+
+//  CThreadKillThread  (IDA sub_1_18C5A10 at 0x18C5A20 - 0x18C5A5B)  -- the
+//  base LHThread::CThread kill (the object in ESI in the original): force the
+//  +0x0C thread state to 2, TerminateThread the +0x04 handle (exit code -1)
+//  when it is not the -1 "never spawned" marker, then CloseHandle it and
+//  reset the slot to -1; returns whether the TerminateThread itself
+//  succeeded.  [NOT byte-identical] placement-dependent (the relative E8
+//  calls, the TerminateThread / CloseHandle IAT slots).  The two other call
+//  sites (inside 0x5A9C60 and 0x18C5A90) are out of scope.
+static int CThreadKillThread(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    DWORD handle = o[1];                        // +0x04 the thread handle
+    o[3] = 2;                                   // +0x0C the thread state
+    if (handle == (DWORD)-1)
+        return 0;
+    int terminated = TerminateThread((HANDLE)handle, (DWORD)-1) != 0;
+    if (o[1] != (DWORD)-1)
+    {
+        CloseHandle((HANDLE)o[1]);
+        o[1] = (DWORD)-1;
+    }
+    return terminated;
+}
+
+
+//  RequestListEraseRange  (IDA sub_1_5BD0D0 at 0x5BD0F0 - 0x5BD1CE)  -- the
+//  request-list container erase behind RequestListHolderRelease (the original
+//  is a __userpurge over EAX + five stack args, `retn 0x14`): validate the
+//  (holder / sentinel / iterator) quadruple through __invalid_parameter_noinfo
+//  and either reset the self-linked sentinel (the free walk sub_5BDA70, the
+//  +0x00 / +0x04 / +0x08 re-links, the count zero) or erase the [a4, a6)
+//  iterator range through sub_5BD4A0 / sub_5BD550.
+//  [remaining stub] the erase walk (sub_5BD550 alone is 858 bytes of the
+//  map/set machinery) is out of scope, so the body is empty -- in this build
+//  the list only ever holds the RequestListInit sentinel, which the caller
+//  frees right after the call anyway.
+static void *RequestListEraseRange(void *holder, void *out,
+                                   DWORD a3, DWORD a4, DWORD a5, DWORD a6)
+{
+    (void)holder; (void)out; (void)a3; (void)a4; (void)a5; (void)a6;
+    return 0;
+}
+
+
+//  RequestListHolderRelease  (IDA sub_1_5BC4E0 at 0x5BC4F0 - 0x5BC53B)  --
+//  tear down the "+0x18 self-ref wrapper block + the request list" holder
+//  (the original takes it in ESI): run the container erase (sub_5BD0F0) over
+//  the sentinel, free the +0x18 sentinel node through the heap, zero the
+//  +0x18 / +0x1C pair and free the holder's own +0x00 block (the self-ref
+//  cell RequestManagerCtor built) through the heap.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls, the sub_5BD0F0 call and the
+//  [dword_2075AE4 + 0x10] heap-table free slots).
+static void RequestListHolderRelease(void *holder)
+{
+    char *h = (char *)holder;
+    void *node = *(void **)(h + 0x18);          // the request-list sentinel
+    DWORD nodeHead = (node != 0) ? *(DWORD *)node : 0;   // the original reads it unconditionally
+    DWORD ownerCell = *(DWORD *)h;              // the +0x18 self-ref block
+    void *pair[2];                              // the 8-byte out pair the original passes
+
+    RequestListEraseRange(holder, pair, ownerCell, nodeHead, ownerCell,
+                          (DWORD)(UINT_PTR)node);
+
+    LHFree(node);
+    *(DWORD *)(h + 0x18) = 0;
+    *(DWORD *)(h + 0x1C) = 0;
+    LHFree(*(void **)h);
+}
+
+
+//  CBasicRequestFinalizerDtor  (IDA sub_1_5BBD50 at 0x5BBD60 - 0x5BBDB0)  --
+//  the embedded worker's complete-object dtor (the original takes the
+//  CBasicRequestFinalizer in EAX and moves it to ESI): free the +0xA0
+//  completion-queue items (the +0x08 next-pointer walk, every item through
+//  the heap), CloseHandle the +0x94 shutdown event unconditionally, re-store
+//  the base LHThread::CThread vtable at +0x00 and -- when the +0x0C state is
+//  neither 2 (the thread already ran / the spawn failed) nor 0 (never
+//  spawned) -- CThreadKillThread the live worker.  Returns the object.
+//  [NOT byte-identical] placement-dependent (the two E8 calls and the
+//  [dword_2075AE4 + 0x10] heap-table free slot).
+static void *CBasicRequestFinalizerDtor(void *obj)
+{
+    char *o = (char *)obj;
+
+    void *item = *(void **)(o + 0xA0);          // the +0xA0 queue head
+    while (item != 0)
+    {
+        void *next = *(void **)((char *)item + 0x08);
+        LHFree(item);
+        item = next;
+    }
+
+    CloseHandle((HANDLE)(*(DWORD *)(o + 0x94)));
+
+    *(DWORD *)o = kCThreadVftable;              // +0x00 back to the base vtable
+
+    DWORD state = *(DWORD *)(o + 0x0C);
+    if (state != 2 && state != 0)
+        CThreadKillThread(obj);
+    return obj;
+}
+
+
 // ---- the manager vtable's slots ----
 // The original keeps the three vtables of this cluster in one contiguous
 // .rdata array at 0x1BF7AE4: [0..2] the CBasicRequestFinalizer vtable
@@ -3443,17 +3741,19 @@ static void *RequestListInit(void *holder)
 // [6..8] the embedded COM base vtable (0x1BF7AFC).  The split below keeps
 // that layout (the base vtable is the tail of the manager array).
 
+static void *CBasicRequestManagerDtor(void *obj);   // 0x18A4740, below the vtable
+
 //  CBasicRequestManagerDeletingDtor  (sub_5BBD20 - 0x5BBD20 - 0x5BBD43)  --
 //  the manager vt[0] deleting dtor (thiscall + retn 4, the free flag on the
-//  stack): run the complete-object dtor sub_18A4740, then free the object
-//  through the heap when the flag bit is set; return the object.
-//  [NOT byte-identical] placement-dependent (the two E8 calls).  The
-//  complete-object dtor sub_18A4740 (re-store both vtables, sub_5BBD60, the
-//  +0x40 queue-item free walk, sub_5BC4F0 and the CThread stop / join)
-//  stays a [remaining stub] -- this path only runs when the very first
-//  CreateThread of the singleton fails.
+//  stack): run the complete-object dtor CBasicRequestManagerDtor (0x18A4740,
+//  below), then free the object through the heap when the flag bit is set;
+//  return the object.  This is the vt[0](obj, 1) teardown
+//  GetRequestManagerSlot runs when the very first CreateThread of the
+//  singleton fails.  [NOT byte-identical] placement-dependent (the two E8
+//  calls and the [dword_2075AE4 + 0x10] heap-table free slot).
 static void *CBasicRequestManagerDeletingDtor(void *obj, int freeFlag)
 {
+    CBasicRequestManagerDtor(obj);
     if (freeFlag & 1)
         LHFree(obj);
     return obj;
@@ -3592,23 +3892,67 @@ static long WINAPI RequestManagerBaseSlot4(void *obj, unsigned int n)
 }
 
 
+//  The MSVC RTTI Complete Object Locator (??_R4): the five-word
+//  {signature, offset, cdOffset, typeDescriptor, hierarchyDescriptor} record
+//  the compiler emits per class.  sub_1C6E044 / sub_1C6E058 / sub_1C6E06C
+//  are three of the original image's locators for the request-manager COM
+//  base cluster -- RTTI data, not functions (each sits in .rdata and each is
+//  referenced exactly once, from one of the vtable slots below).  The project
+//  keeps RTTI unmodelled (no dynamic_cast / typeid reaches these vtables), so
+//  the locators are carried as named statics whose words match the original
+//  .rdata bytes; the type- and hierarchy-descriptor pointers are the
+//  original's high-VA addresses, which nothing follows here, and the three
+//  vtable slots that reference them are never dispatched.
+typedef struct
+{
+    unsigned int signature;             // +0x00, always 0
+    unsigned int offset;                // +0x04, the base-class byte offset
+    unsigned int cdOffset;              // +0x08, always 0
+    const void *typeDescriptor;         // +0x0C, the ??_R0 type descriptor
+    const void *hierarchyDescriptor;    // +0x10, the ??_R3 class hierarchy descriptor
+} F3CompleteObjectLocator;
+
+//  sub_1C6E044 (0x1C6E044) -- the ??_R4 locator for the COM base class
+//  CSingletonAddRelQueryImp<IRequestOperationManager@LHVFS,
+//  CNULLCompose@LHCOMUtils, CNULLCompose, CNULLCompose, LHCOMUtils> (the
+//  embedded COM base of LHVFS::CBasicRequestManager); the COM base vtable's
+//  vt[5] (0x1BF7B10) is its only reference.  pTD 0x1DBC700 / pCHD 0x1C6E0FC.
+static const F3CompleteObjectLocator kRttiColRequestOperationManagerComBase =
+{ 0u, 0u, 0u, (const void *)0x01DBC700, (const void *)0x01C6E0FC };
+
+//  sub_1C6E058 (0x1C6E058) -- the ??_R4 locator for the CBasicRequestManager
+//  COM-base sub-object (offset 0x14); the manager vtable's vt[2] (0x1BF7AF8)
+//  is its only reference.  pTD 0x1DBC778 / pCHD 0x1C6E080.
+static const F3CompleteObjectLocator kRttiColCBasicRequestManagerComBase =
+{ 0u, 0x14u, 0u, (const void *)0x01DBC778, (const void *)0x01C6E080 };
+
+//  sub_1C6E06C (0x1C6E06C) -- the ??_R4 locator for LHVFS::CBasicRequestManager
+//  itself (offset 0); the finalizer vtable's vt[2] (0x1BF7AEC) is its only
+//  reference.  pTD 0x1DBC778 / pCHD 0x1C6E080.
+static const F3CompleteObjectLocator kRttiColCBasicRequestManager =
+{ 0u, 0u, 0u, (const void *)0x01DBC778, (const void *)0x01C6E080 };
+
+
 // The LHVFS::CBasicRequestManager vtable (the original 0x1BF7AF0): the first
-// three slots are the manager vtable (vt[0] the deleting dtor, vt[1] the
-// worker thread body, vt[2] sub_1C6E058), the rest the embedded COM base
-// vtable (the original 0x1BF7AFC), which is exactly the tail of this array
-// -- the object's +0x14 member points at entry 3 below.  The COM base's
-// vt[3] (the publish operation) is dispatched for real by the CWin32File
-// publish fallback, and the array MUST stay long enough to cover every slot
-// the COM-base view dispatches: the six-entry version read its vt[3] one
-// dword past the array end and picked up the adjacent finalizer vtable's
-// 0x005BBF20 stub literal as the call target (the crash-#46 fault).
-// [remaining stub] vt[2] (the releasing-deleting dtor pair's second half) and
-// the COM base vt[5] (sub_1C6E044) -- nothing dispatches them in this build.
+// two slots are the manager vtable's functions (vt[0] the deleting dtor,
+// vt[1] the worker thread body), and the rest are the embedded COM base
+// vtable's functions (the original 0x1BF7AFC: QI / AddRef / Release / the
+// publish operation / the constant guard) -- the object's +0x14 member points
+// at entry 3 below.  The COM base's vt[3] (the publish operation) is
+// dispatched for real by the CWin32File publish fallback, and the array MUST
+// stay long enough to cover every slot the COM-base view dispatches: the
+// six-entry version read its vt[3] one dword past the array end and picked up
+// the adjacent finalizer vtable's 0x005BBF20 stub literal as the call target
+// (the crash-#46 fault).  Entries [2] and [8] are NOT functions -- they are
+// the original image's ??_R4 RTTI Complete Object Locators the compiler packed
+// into the same .rdata region (the manager vtable has two functions and the
+// COM base five, so neither COL slot is ever dispatched); they are carried as
+// the named statics above.
 static void *g_CBasicRequestManagerVtable[9] =
 {
     (void *)CBasicRequestManagerDeletingDtor,    // [0] sub_5BBD20
     (void *)CBasicRequestManagerThread,          // [1] sub_18A47A0
-    (void *)0x01C6E058,                          // [2] sub_1C6E058 [STUB]
+    (void *)&kRttiColCBasicRequestManagerComBase,// [2] 0x1C6E058 -- the ??_R4 COL (not a function)
     // [3..8] the embedded COM base vtable (the original 0x1BF7AFC), which is
     // exactly the tail of this array -- the object's +0x14 member points at
     // entry 3 below.
@@ -3617,8 +3961,51 @@ static void *g_CBasicRequestManagerVtable[9] =
     (void *)CBasicRequestManagerRelease,         // [5] sub_5BC370
     (void *)RequestManagerPublishOperation,      // [6] sub_18A4570 (the COM base vt[3])
     (void *)RequestManagerBaseSlot4,             // [7] sub_18A42F0 (the COM base vt[4])
-    (void *)0x01C6E044                           // [8] sub_1C6E044 [STUB] (the COM base vt[5])
+    (void *)&kRttiColRequestOperationManagerComBase // [8] 0x1C6E044 (sub_1C6E044) -- the ??_R4 COL (the COM base vt[5]; not a function)
 };
+
+
+//  CBasicRequestManagerDtor  (IDA CBasicRequestManagerThread_0 at
+//  0x18A4740 - 0x18A479D)  -- the 304-byte LHVFS::CBasicRequestManager
+//  complete-object dtor, the body CBasicRequestManagerDeletingDtor (0x5BBD20)
+//  runs before the heap free: re-store both vtables (the manager vtable and
+//  the +0x14 COM base -- the original writes the 0x1BF7AF0 / 0x1BF7AFC rdata
+//  tags, the two stores are NOT folded here because the finalizer teardown
+//  below still dispatches through the derived vt[0]), tear the embedded
+//  CBasicRequestFinalizer worker down (0x5BBD60), free the +0x40
+//  completion-queue items (+0x08 next-pointer walk, every item through the
+//  heap), release the "+0x18 self-ref block + the request list" holder
+//  (0x5BC4F0), re-store the base LHThread::CThread vtable at +0x00 and --
+//  when the +0x0C state is neither 2 nor 0 -- CThreadKillThread the worker.
+//  Returns the object.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls, the
+//  [dword_2075AE4 + 0x10] heap-table free slot and the high-VA vtable refs).
+static void *CBasicRequestManagerDtor(void *obj)
+{
+    char *o = (char *)obj;
+
+    *(DWORD *)o       = (DWORD)g_CBasicRequestManagerVtable;        // +0x00
+    *(DWORD *)(o + 0x14) = (DWORD)g_CBasicRequestManagerVtable + 12; // +0x14 the COM base
+
+    CBasicRequestFinalizerDtor(o + 0x68);      // 0x5BBD60, the embedded worker
+
+    void *item = *(void **)(o + 0x40);         // the +0x40 queue head
+    while (item != 0)
+    {
+        void *next = *(void **)((char *)item + 0x08);
+        LHFree(item);
+        item = next;
+    }
+
+    RequestListHolderRelease(o + 0x18);        // 0x5BC4F0
+
+    *(DWORD *)o = kCThreadVftable;             // +0x00 back to the base vtable
+
+    DWORD state = *(DWORD *)(o + 0x0C);
+    if (state != 2 && state != 0)
+        CThreadKillThread(obj);
+    return obj;
+}
 
 
 // ---- the finalizer worker ----
@@ -3643,13 +4030,16 @@ static __declspec(naked) int CBasicRequestFinalizerThread(void)
 }
 
 // 0x1BF7AE4: the LHVFS::CBasicRequestFinalizer vtable (3 slots): vt[0]
-// sub_5BBF20, vt[1] the finalizer thread body, vt[2] sub_1C6E06C.
-// [remaining stub] vt[0] / vt[2] -- nothing dispatches them in this build.
+// sub_5BBF20 [remaining stub], vt[1] the finalizer thread body, and vt[2] --
+// not a function but the original image's ??_R4 RTTI Complete Object Locator
+// for LHVFS::CBasicRequestManager (0x1C6E06C, the sub_1C6E06C the compiler
+// packed into the same .rdata region), carried as the named static above.
+// Nothing dispatches vt[0] / vt[2] in this build.
 static void *g_CBasicRequestFinalizerVtable[3] =
 {
     (void *)0x005BBF20,                          // [0] sub_5BBF20 [STUB]
     (void *)CBasicRequestFinalizerThread,        // [1] sub_18A4420
-    (void *)0x01C6E06C                           // [2] sub_1C6E06C [STUB]
+    (void *)&kRttiColCBasicRequestManager        // [2] 0x1C6E06C -- the ??_R4 COL (not a function)
 };
 
 
@@ -4340,6 +4730,11 @@ extern const CLSID g_rclsid_1B6FAF8 = { 0x3EDA9B49, 0x2085, 0x498B,
 extern const IID   g_riid_1B6FAE8  = { 0x581FCF8B, 0xE79F, 0x8345,
     { 0x8A, 0xC6, 0xE2, 0xAD, 0xC4, 0x65, 0xC8, 0xBB } };   // 0x1B6FAE8: the audio-comms IID
 
+// 0x1B7146C: the XMA2 engine CLSID queried by AudioEngineCreateChain; the IID
+// it asks for is the plain g_riid_1BF7604 IUnknown above.
+extern const CLSID g_rclsid_1B7146C = { 0xCECEC95A, 0xD894, 0x491A,
+    { 0xBE, 0xE3, 0x10, 0x5E, 0x2D, 0x9F, 0xB5, 0x6F } };   // 0x1B7146C: the XMA2 engine CLSID
+
 // AudioSystemIsRunning  (0x148CD70 - 0x148CD74)  -- the CLSystemCommon/CLSystemXAudio2
 //  vtable[29] slot: return the +0x68 "initialized" byte (thiscall; ECX = the object).
 //  [BYTE-IDENTICAL] placement-independent (no calls, no refs).
@@ -4412,15 +4807,271 @@ static void *AudioVectorRangeCtor(void *vec, DWORD *out, DWORD a3, DWORD a4)
     return out;
 }
 
-// AudioSystemShutdown  (0x14938B0 - 0x1493BD0)  -- the vtable[28] slot: the
-//  CLSystemXAudio2 teardown walk (the voice / node list drains under the
-//  +0x68 flag).  Only reachable on a re-init (the comms object already alive
-//  at AudioCommsInit entry, which never happens on the single VfsCacheQuery
-//  bring-up), so the deep drain leaves are documented [remaining stub]s:
-//  returns 1 exactly like the original's tail.
+// AudioMixListErase  (0x1493BE0 - 0x1493C4D)  -- thiscall + retn 4: unlink one
+//  node of the intrusive list whose two-word head pair sits at obj (+0x00 = the
+//  "forward" end, the node whose +0x28 word is 0; +0x04 = the "back" end, the
+//  node whose +0x24 word is 0) and whose nodes carry
+//  {+0x24 back, +0x28 forward, +0x2C owning head}.  No-op unless the node's
+//  +0x2C owner word still points at this head; on a match the two neighbours
+//  are spliced together (or the head end is retargeted / cleared when the node
+//  sits at one end) and the node's three words are zeroed.  Shared with the
+//  0x1492770 / 0x1492F6A / 0x1493447 list-maintenance paths.  [NOT
+//  byte-identical] placement-dependent (the four unlink cases branch out into
+//  their own retn-4 epilogues in the original).
+static void AudioMixListErase(void *obj, void *node)
+{
+    DWORD *h = (DWORD *)obj;
+    DWORD *n = (DWORD *)node;
+    if (n[0x2C / 4] != (DWORD)h)
+        return;
+    DWORD fwd = n[0x28 / 4];
+    DWORD bwd = n[0x24 / 4];
+    if (fwd != 0)
+    {
+        if (bwd != 0)
+        {
+            *(DWORD *)((char *)fwd + 0x24) = bwd;
+            *(DWORD *)((char *)bwd + 0x28) = fwd;
+        }
+        else
+        {
+            h[1] = fwd;
+            *(DWORD *)((char *)fwd + 0x24) = 0;
+        }
+    }
+    else
+    {
+        if (bwd != 0)
+        {
+            h[0] = bwd;
+            *(DWORD *)((char *)bwd + 0x28) = 0;
+        }
+        else
+        {
+            h[0] = 0;
+            h[1] = 0;
+        }
+    }
+    n[0x24 / 4] = 0;
+    n[0x28 / 4] = 0;
+    n[0x2C / 4] = 0;
+}
+
+// AudioMixListUnlink  (0x1493D30 - 0x1493D9D)  -- thiscall + retn 4: the same
+//  head-pair unlink for the sibling node layout {+0x04 back, +0x08 forward,
+//  +0x0C owning head} (+0x00 / +0x04 head pair).  Same owner-word gate and the
+//  same four unlink cases as AudioMixListErase.  Shared with the 0x1492843 /
+//  0x14929BD / 0x1492AC1 / 0x1493013 paths (0x1492A30 among them).
+//  [NOT byte-identical] placement-dependent (same branch-out epilogue shape).
+static void AudioMixListUnlink(void *obj, void *node)
+{
+    DWORD *h = (DWORD *)obj;
+    DWORD *n = (DWORD *)node;
+    if (n[0x0C / 4] != (DWORD)h)
+        return;
+    DWORD fwd = n[0x08 / 4];
+    DWORD bwd = n[0x04 / 4];
+    if (fwd != 0)
+    {
+        if (bwd != 0)
+        {
+            *(DWORD *)((char *)fwd + 0x04) = bwd;
+            *(DWORD *)((char *)bwd + 0x08) = fwd;
+        }
+        else
+        {
+            h[1] = fwd;
+            *(DWORD *)((char *)fwd + 0x04) = 0;
+        }
+    }
+    else
+    {
+        if (bwd != 0)
+        {
+            h[0] = bwd;
+            *(DWORD *)((char *)bwd + 0x08) = 0;
+        }
+        else
+        {
+            h[0] = 0;
+            h[1] = 0;
+        }
+    }
+    n[0x04 / 4] = 0;
+    n[0x08 / 4] = 0;
+    n[0x0C / 4] = 0;
+}
+
+// AudioMixVoiceRelease  (0x1512E20 - 0x1512E60)  -- thiscall: tear one node of
+//  the +0x70 / +0x78 / +0x80 lists down.  Releases the +0x1C slot through the
+//  CLSystemXAudio2 getter sub_146D840 (0x146D840 -- `mov eax, [g_dword_1DDCCD8]`
+//  / `retn`, inlined here) feeding sub_1_1492A20 (0x1492A30, thiscall + retn 4;
+//  [remaining stub]), releases the +0x20 object through its vtable[18], then
+//  CloseHandle(+0x30).  The original returns the CloseHandle result; every
+//  caller discards it, so this is void.  Shared with 0x1492033.  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls).
+static void AudioMixVoiceRelease(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    if (o[0x1C / 4] != 0)
+    {
+        void *sys = (void *)g_dword_1DDCCD8;        // sub_146D840 (0x146D840)
+        ((void (__thiscall *)(void *, int))(void *)0x01492A30)(sys, (int)o[0x1C / 4]);
+        o[0x1C / 4] = 0;
+    }
+    if (o[0x20 / 4] != 0)
+    {
+        F3CallVtable((void *)o[0x20 / 4], 18);
+        o[0x20 / 4] = 0;
+    }
+    CloseHandle((HANDLE)o[0x30 / 4]);
+}
+
+// AudioMixVoiceListDrain  (inlined x3 in the original, 0x1493963 - 0x14939F0)
+//  -- drain the head pair at obj+offset: pop the head word, AudioMixListErase
+//  the node out, AudioMixVoiceRelease + LHFree it, repeat until the head word
+//  is 0.  [NOT byte-identical] placement-dependent.
+static void AudioMixVoiceListDrain(void *obj, int offset)
+{
+    DWORD *head = (DWORD *)((char *)obj + offset);
+    DWORD *node = (DWORD *)head[0];
+    while (node != 0)
+    {
+        AudioMixListErase(head, node);
+        if (node != 0)
+        {
+            AudioMixVoiceRelease(node);
+            LHFree(node);
+        }
+        node = (DWORD *)head[0];
+    }
+}
+
+// AudioMixReleaseListDrain  (inlined x3 in the original, 0x14939F2 - 0x1493A7A)
+//  -- the same drain for the +0x88 / +0x90 / +0x98 lists, whose nodes are
+//  released through the deleting destructor vtable[0](node, 1) instead of
+//  AudioMixVoiceRelease + LHFree.  [NOT byte-identical] placement-dependent.
+static void AudioMixReleaseListDrain(void *obj, int offset)
+{
+    DWORD *head = (DWORD *)((char *)obj + offset);
+    DWORD *node = (DWORD *)head[0];
+    while (node != 0)
+    {
+        AudioMixListUnlink(head, node);
+        if (node != 0)
+            F3CallVtable(node, 0);                  // the releasing-deleting dtor
+        node = (DWORD *)head[0];
+    }
+}
+
+// AudioMixElementVectorPush  (0x1495120 - 0x1495184)  -- thiscall + retn 4:
+//  push the word at *value onto the std::vector triple at vec
+//  {+0x00 bx allocator block, +0x0C _Myfirst, +0x10 _Mylast, +0x14 _Myend}.
+//  With room (_Mylast - _Myfirst < _Myend - _Myfirst) it stores the word and
+//  bumps _Mylast; otherwise the original runs the _Myfirst > _Mylast bound
+//  check (__invalid_parameter_noinfo) and tail-calls the grow helper
+//  sub_1_1495070 (0x1495070, thiscall + retn 10h -- the bx-bucket reallocate /
+//  move-insert, itself calling sub_1_1494E80; [remaining stub], reached only
+//  through its single caller).  The grow branch's out-iterator pair is a
+//  dead local here, exactly as in the original.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the grow tail call).
+static void AudioMixElementVectorPush(void *vec, void *value)
+{
+    DWORD *v = (DWORD *)vec;
+    DWORD first = v[0x0C / 4];
+    DWORD last = v[0x10 / 4];
+    int room = (first != 0) ? ((int)(v[0x14 / 4] - first) >> 2) : 0;
+    if (((int)(last - first) >> 2) < room)
+    {
+        *(DWORD *)last = *(DWORD *)value;
+        v[0x10 / 4] = last + 1;
+        return;
+    }
+    if (first > last)
+        F3InvalidParam();
+    DWORD outIter[2];                               // the original's dead var_8
+    ((void (__thiscall *)(void *, void *, void *, void *, void *))
+        (void *)0x01495070)(vec, outIter, (void *)v[0], (void *)last, value);
+}
+
+// AudioMixElementRelease  (0x15133E0 - 0x1513435)  -- thiscall: tear one node
+//  of the +0x14C element list down.  Frees the +0x150 slot (the 1-byte
+//  nullsub_184 (0x1512DC0) `retn` no-op "dtor" then LHFree), then releases the
+//  +0x18C slot through the CLSystemXAudio2 getter sub_146D840 (inlined) feeding
+//  sub_1_1492760 (0x1492770, thiscall + retn 4; [remaining stub]).  The
+//  original returns that release result; the single caller discards it.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void AudioMixElementRelease(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    if (o[0x150 / 4] != 0)
+    {
+        DWORD slot = o[0x150 / 4];
+        if (slot != 0)
+        {
+            ((void (__thiscall *)(void *))(void *)0x01512DC0)((void *)slot);
+            LHFree((void *)slot);
+        }
+        o[0x150 / 4] = 0;
+    }
+    if (o[0x18C / 4] != 0)
+    {
+        void *sys = (void *)g_dword_1DDCCD8;        // sub_146D840 (0x146D840)
+        ((void (__thiscall *)(void *, int))(void *)0x01492770)(sys, (int)o[0x18C / 4]);
+        o[0x18C / 4] = 0;
+    }
+}
+
+// AudioSystemShutdown  (0x14938C0 - 0x1493A83)  -- the vtable[28] slot: the
+//  CLSystemXAudio2 teardown.  Gated on the +0x68 "initialized" byte: clears
+//  +0x64 and +0x68 and the cached sample-rate word at +0x1A8, then drains the
+//  +0x14C element list (per node: the vtable[9](node, 1, 0) / vtable[11](node)
+//  pair under the (+0x2FE == 0 || +0x2FF == 0) && +0x300 == 0 test, then
+//  AudioMixElementVectorPush onto the +0x15C vector and AudioMixElementRelease;
+//  the walk ends when a node's +0x0C owner word stops matching &obj[0x14C]),
+//  then the three +0x70 / +0x80 / +0x78 voice-list drains
+//  (AudioMixVoiceListDrain) and the three +0x88 / +0x98 / +0x90
+//  releasing-delete drains (AudioMixReleaseListDrain), in that order.  Always
+//  returns 1.  Reachable only on a re-init (the comms object already alive at
+//  AudioCommsInit entry), which never happens on the single VfsCacheQuery
+//  bring-up.  [NOT byte-identical] placement-dependent (the relative E8 calls,
+//  the peeled first-iteration guards on the six drains, and the security-cookie
+//  frame).
 static int AudioSystemShutdown(void *obj)
 {
-    (void)obj;
+    DWORD *o = (DWORD *)obj;
+    if (*(BYTE *)((char *)obj + 0x68) == 0)
+        return 1;
+
+    o[0x64 / 4] = 0;                                // +0x64
+    *(BYTE *)((char *)obj + 0x68) = 0;              // +0x68
+    o[0x1A8 / 4] = 0;                               // +0x1A8 (the cached rate)
+
+    // the +0x14C element-list drain (the list head word lives at +0x14C and
+    // every node points its +0x0C owner word back at it).
+    DWORD *headRef = (DWORD *)((char *)obj + 0x14C);
+    DWORD *node = (DWORD *)o[0x14C / 4];
+    while (node != 0)
+    {
+        BYTE *b = (BYTE *)node;
+        if ((b[0x2FE] == 0 || b[0x2FF] == 0) && b[0x300] == 0)
+        {
+            ((void (__stdcall *)(void *, int, int))(((DWORD **)node)[9]))(node, 1, 0);
+            F3CallVtable(node, 11);
+        }
+        AudioMixElementVectorPush((char *)obj + 0x15C, &node);
+        AudioMixElementRelease(node);
+        if (node[0x0C / 4] != (DWORD)headRef)
+            break;                                  // the owner word moved on
+        node = (DWORD *)node[0x04 / 4];
+    }
+
+    AudioMixVoiceListDrain(obj, 0x70);
+    AudioMixVoiceListDrain(obj, 0x80);
+    AudioMixVoiceListDrain(obj, 0x78);
+    AudioMixReleaseListDrain(obj, 0x88);
+    AudioMixReleaseListDrain(obj, 0x98);
+    AudioMixReleaseListDrain(obj, 0x90);
     return 1;
 }
 
@@ -4551,7 +5202,7 @@ static void *CLSystemCommonCtor(void *obj, DWORD rwlock)
     return obj;
 }
 
-// CLSystemXAudio2Ctor  (0x1493720 - 0x14938B0)  -- thiscall + retn 4: the
+// CLSystemXAudio2Ctor  (0x1493720 - 0x14938B1)  -- thiscall + retn 4: the
 //  432-byte NLHAudio::NMixer::CLSystemXAudio2 constructor.  Runs the
 //  CLSystemCommon base ctor, installs the CLSystemXAudio2 vftable, zeroes the
 //  +0x70.. / +0x14C.. blocks, builds the +0x15C wrapper pair (the 4-byte heap
@@ -4632,28 +5283,289 @@ static int AudioEngineObjectFlush(void)
     return result;
 }
 
-// AudioEngineCreateChain  (0x14902D0 - 0x1490440)  -- the XMA2 engine create
-//  chain (the CoCreateInstance + the two vtable[9]-style parameter passes +
-//  the sub_148FE80 reverb-parameter conversion).  [remaining stub] the deep
-//  sub_148FE80 leaf does not decompile in IDA; treated as its success value
-//  (1) so the gate at AudioEngineChainInit closes, matching a successful
-//  XMA2 bring-up.
+// AudioEngineParamsLevel  (inlined in the original, 0x148FF0B - 0x148FF2C) --
+//  the log10-derived level byte: the original truncates the scaled log10 with
+//  `cvttss2si` and then clamps (n + 8) into [0, 8] through the
+//  `cmp eax,-8 / jge / mov eax,-8 / add eax,8` pair.  Kept as its own helper
+//  because the pattern appears twice (the >= 1.0 and the < 1.0 branch).
+static BYTE AudioEngineParamsLevel(int n)
+{
+    if (n >= 0)
+        return 8;
+    if (n < -8)
+        return 0;
+    return (BYTE)(n + 8);
+}
+
+// AudioEngineParamsConvert  (0x148FE90 - 0x1490060)  -- the 52-byte audio
+//  engine parameter-block conversion (cdecl: the source descriptor, then the
+//  destination block; the result is unused by all three callers).  Reads the
+//  52-byte descriptor (mixed float / int words -- the +0x04/+0x08/+0x18/+0x20
+//  words are converted with `cvtsi2ss`, every other float word with
+//  `movss`/`fld`) and writes the 52-byte engine block:
+//    +0x00 f  = src[+0x00] f                                    (copy)
+//    +0x04 d  = clamp(src[+0x1C] f * 1000, 1, 299) truncated      (x87 round-toward-zero)
+//    +0x08 b  = min(src[+0x24] f * 1000, 84) truncated
+//    +0x09 b  = 5,  +0x0A/+0x0B b = 6,  +0x0C/+0x0D b = 27         (constants)
+//    +0x0E/+0x0F b = (BYTE)(src[+0x28] f * 0.15)
+//    +0x10 b / +0x12 b  the log10 level pair: for src[+0x14] f >= 1.0 the
+//              (log10(src[+0x14]) * -4) level at +0x10 with +0x12 = 8; else
+//              +0x10 = 8 with the (log10(src[+0x14]) * 4) level at +0x12
+//              (AudioEngineParamsLevel)
+//    +0x11 b  = 4,  +0x13 b = 6                                   (constants)
+//    +0x14 f  = src[+0x30] f
+//    +0x18 f  = src[+0x04] * 0.01      (int -> float)
+//    +0x1C f  = src[+0x08] * 0.01
+//    +0x20 f  = src[+0x18] * 0.01
+//    +0x24 f  = src[+0x20] * 0.01
+//    +0x28 f  = src[+0x10] * src[+0x14] (the >= 1.0 path) / src[+0x10] (else)
+//    +0x2C f  = src[+0x2C] f                                    (copy)
+//    +0x30 f  = 100.0                                            (constant)
+//  The other two callers (sub_1_14905F0 / sub_1_1490780, both remaining stubs)
+//  build the same descriptor from an engine descriptor record / from the same
+//  fixed default table and hand the block to sub_146D830.
+//  [NOT byte-identical] placement-dependent (the three relative E8 calls to
+//  ___libm_sse2_log10, AudioEngineParamsLevel and the fld/fstp copies) and
+//  refs the high-VA rdata float constants (0.01 / -4.0 / 1.0 / 4.0 / 1000.0 /
+//  300.0 / 299.0 / 85.0 / 84.0 / 0.15 / 100.0) as immediates.
+static void AudioEngineParamsConvert(const DWORD *src, BYTE *dst)
+{
+    const float *sf = (const float *)src;
+    float *df = (float *)dst;
+
+    dst[0x09] = 5;
+    dst[0x0A] = 6;
+    dst[0x0B] = 6;
+    dst[0x0C] = 27;
+    dst[0x0D] = 27;
+    dst[0x11] = 4;
+    dst[0x13] = 6;
+
+    df[0x18 / 4] = (float)src[0x04 / 4] * 0.01f;
+    df[0x1C / 4] = (float)src[0x08 / 4] * 0.01f;
+    df[0x20 / 4] = (float)src[0x18 / 4] * 0.01f;
+    df[0x24 / 4] = (float)src[0x20 / 4] * 0.01f;
+
+    // The original narrows the log10 double to a float (`cvtsd2ss`) before the
+    // scaling multiply, so the scale happens in float precision.
+    float logv = (float)log10((double)sf[0x14 / 4]);
+    if (sf[0x14 / 4] < 1.0f)
+    {
+        int level = (int)(logv * 4.0f);
+        dst[0x10] = 8;
+        dst[0x12] = AudioEngineParamsLevel(level);
+        df[0x28 / 4] = sf[0x10 / 4];
+    }
+    else
+    {
+        int level = (int)(logv * -4.0f);
+        dst[0x10] = AudioEngineParamsLevel(level);
+        dst[0x12] = 8;
+        df[0x28 / 4] = sf[0x10 / 4] * sf[0x14 / 4];
+    }
+
+    {
+        // +0x04: clamp to [1.0, 299.0] then truncate (the original saves the
+        // control word, ORs 0xC00 in -- the round-toward-zero mode -- and uses
+        // `fistp`).
+        float v = sf[0x1C / 4] * 1000.0f;
+        if (v >= 300.0f)
+            v = 299.0f;
+        else if (v <= 1.0f)
+            v = 1.0f;
+        ((DWORD *)dst)[0x04 / 4] = (DWORD)(int)v;
+    }
+    {
+        // +0x08: saturate at 84.
+        float v = sf[0x24 / 4] * 1000.0f;
+        if (v >= 85.0f)
+            v = 84.0f;
+        dst[0x08] = (BYTE)(int)v;
+    }
+    {
+        BYTE v = (BYTE)(int)(sf[0x28 / 4] * 0.15f);
+        dst[0x0E] = v;
+        dst[0x0F] = v;
+    }
+
+    df[0x00 / 4] = sf[0x00 / 4];
+    df[0x2C / 4] = sf[0x2C / 4];
+    df[0x14 / 4] = sf[0x30 / 4];
+    df[0x30 / 4] = 100.0f;
+}
+
+// AudioEngineCreateChain  (0x1490060 - 0x14902D3)  -- the XMA2 engine create
+//  chain (cdecl: the comms object, then the 12-byte id descriptor from
+//  AudioEngineChainBuild; returns the last HRESULT).  CoCreateInstance the
+//  0x1B7146C engine CLSID as IUnknown, then drives two engine objects through
+//  the comms object's vtable[9] creator (kind 4 -> g_dword_1DDCD48, then kind
+//  3 -> g_dword_1DDCD44), wiring each one up through its vtable[16]:
+//    * the kind-4 object gets the vtable[16](obj, g_dword_1DDCD3C, 1, id, the
+//      eight-float 1.0 block, 0) attach, then the AudioEngineParamsConvert
+//      block through its vtable[6](obj, 0, block, 52);
+//    * the kind-3 object gets vtable[16](obj, g_dword_1DDCD48, id, 1, the
+//      zeroed block, 0).
+//  Each failure releases the object it just made through vtable[18] and nulls
+//  the global; the two vtable[9] creator calls take an eight-argument spec
+//  pair (the 28-byte kind block + the 20-byte ppv block), all four calls
+//  stdcall-clean their own arguments.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  CoCreateInstance / AudioEngineParamsConvert / F3CallVtableRet + the
+//  __security_cookie-free frame) and refs the high-VA CLSID/IID constants.
 static int AudioEngineCreateChain(void *a1, void *a2)
 {
-    (void)a1;
-    (void)a2;
+    const DWORD *id = (const DWORD *)a2;
+    DWORD spec[7];      // the kind block: +0x00 kind, +0x04 -> +0x0C, +0x08
+                        //   (never written by the original), +0x0C = 0,
+                        //   +0x10 = the owner (g_dword_1DDCD3C), +0x14/+0x18
+                        //   only for the kind-3 spec
+    DWORD out[5];       // +0x00 = 1, +0x04 -> +0x08, +0x08 = the ppv, +0x0C = 0,
+                        //   +0x10 = 1
+    float scale[8];     // the vtable[16] float block (all 1.0f, +0x0C = 0.0f)
+    BYTE  block[52];    // the AudioEngineParamsConvert destination
+    DWORD defaults[13]; // the fixed default descriptor table
+    float *df = (float *)defaults;
+    void *ppv = NULL;
+    int result;
+    int i;
+
+    result = CoCreateInstance(g_rclsid_1B7146C, NULL, 1, g_riid_1BF7604, &ppv);
+    if (result < 0)
+        return result;
+
+    spec[0] = 1;
+    spec[1] = (DWORD)&spec[3];
+    spec[3] = 0;
+    spec[4] = (DWORD)g_dword_1DDCD3C;
+    out[0] = 1;
+    out[1] = (DWORD)&out[2];
+    out[2] = (DWORD)ppv;
+    out[3] = 0;
+    out[4] = 1;
+
+    result = ((int (__stdcall *)(void *, DWORD *, int, int, int, int, DWORD *, DWORD *))
+              (((DWORD **)a1)[9]))(a1, (DWORD *)&g_dword_1DDCD48, 1, id[2], 0, 4,
+                                   spec, out);
+    if (result < 0)
+    {
+        g_dword_1DDCD48 = 0;
+        return result;
+    }
+
+    for (i = 0; i < 8; ++i)
+        scale[i] = 1.0f;
+    scale[3] = 0.0f;
+    result = ((int (__stdcall *)(void *, DWORD, int, int, float *, int))
+              (((DWORD **)g_dword_1DDCD48)[16]))((void *)g_dword_1DDCD48,
+              (DWORD)g_dword_1DDCD3C, 1, id[1], scale, 0);
+    if (result < 0)
+    {
+        result = F3CallVtableRet((void *)g_dword_1DDCD48, 18);
+        g_dword_1DDCD48 = 0;
+        return result;
+    }
+
+    df[0x00 / 4] = 100.0f;
+    defaults[0x04 / 4] = (DWORD)(int)-10000;
+    defaults[0x08 / 4] = 0;
+    df[0x0C / 4] = 0.0f;
+    df[0x10 / 4] = 1.0f;
+    df[0x14 / 4] = 0.5f;
+    defaults[0x18 / 4] = (DWORD)(int)-10000;
+    df[0x1C / 4] = 0.02f;
+    defaults[0x20 / 4] = (DWORD)(int)-10000;
+    df[0x24 / 4] = 0.04f;
+    df[0x28 / 4] = 100.0f;
+    df[0x2C / 4] = 100.0f;
+    df[0x30 / 4] = 5000.0f;
+    AudioEngineParamsConvert(defaults, block);
+    ((int (__stdcall *)(void *, int, BYTE *, int))
+     (((DWORD **)g_dword_1DDCD48)[6]))((void *)g_dword_1DDCD48, 0, block, 0x34);
+
+    spec[0] = 2;
+    spec[1] = (DWORD)&spec[3];
+    spec[3] = 0;
+    spec[4] = (DWORD)g_dword_1DDCD3C;
+    spec[5] = 0;
+    spec[6] = (DWORD)g_dword_1DDCD48;
+    result = ((int (__stdcall *)(void *, DWORD *, int, int, int, int, DWORD *, DWORD *))
+              (((DWORD **)a1)[9]))(a1, (DWORD *)&g_dword_1DDCD44, id[1], id[2], 0, 3,
+                                   spec, 0);
+    if (result < 0)
+    {
+        g_dword_1DDCD44 = 0;
+        return result;
+    }
+
+    for (i = 0; i < 8; ++i)
+        scale[i] = 0.0f;
+    result = ((int (__stdcall *)(void *, DWORD, int, int, float *, int))
+              (((DWORD **)g_dword_1DDCD44)[16]))((void *)g_dword_1DDCD44,
+              (DWORD)g_dword_1DDCD48, id[1], 1, scale, 0);
+    if (result >= 0)
+        return result;
+
+    result = F3CallVtableRet((void *)g_dword_1DDCD44, 18);
+    g_dword_1DDCD44 = 0;
+    return result;
+}
+
+// AudioEngineChainBuild  (0x14902E0 - 0x14903B5)  -- the engine-object chain
+//  bring-up behind the AudioEngineChainInit gate (cdecl: the comms object, then
+//  the descriptor object).  Reads the three-word id block out of the
+//  descriptor's vtable[0], creates the four engine objects through the comms
+//  object's vtable[9] creator -- kind 5 -> g_dword_1DDCD3C, kind 2 ->
+//  g_dword_1DDCD40, then the AudioEngineCreateChain sub-chain (which makes the
+//  kind-4 / kind-3 pair), then kind 2 -> g_dword_1DDCD4C -- nulling each global
+//  when its creation fails, and always returns 1.  The three dead stores into
+//  the unused 12-byte scratch block (the original's var_C / var_8 / var_4
+//  triple) are not reproduced.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  AudioEngineCreateChain + the vtable thunks).
+static int AudioEngineChainBuild(void *a1, void *a2)
+{
+    DWORD id[3];        // the descriptor vtable[0] out block (word 0 is unused)
+    DWORD spec[4];      // +0x00 = 1, +0x04 -> +0x08, +0x08 = 0, +0x0C = the owner
+    int result;
+
+    ((int (__stdcall *)(void *, DWORD *))(F3_VT(a2)[0]))(a2, id);
+
+    result = ((int (__stdcall *)(void *, DWORD *, int, int, int, int, DWORD *, DWORD *))
+              (((DWORD **)a1)[9]))(a1, (DWORD *)&g_dword_1DDCD3C, id[1], id[2], 0, 5, 0, 0);
+    if (result < 0)
+        g_dword_1DDCD3C = 0;
+
+    spec[0] = 1;
+    spec[1] = (DWORD)&spec[2];
+    spec[2] = 0;
+    spec[3] = (DWORD)g_dword_1DDCD3C;
+
+    result = ((int (__stdcall *)(void *, DWORD *, int, int, int, int, DWORD *, DWORD *))
+              (((DWORD **)a1)[9]))(a1, (DWORD *)&g_dword_1DDCD40, id[1], id[2], 0, 2,
+                                   spec, 0);
+    if (result < 0)
+        g_dword_1DDCD40 = 0;
+
+    AudioEngineCreateChain(a1, id);               // the result is discarded
+
+    result = ((int (__stdcall *)(void *, DWORD *, int, int, int, int, DWORD *, DWORD *))
+              (((DWORD **)a1)[9]))(a1, (DWORD *)&g_dword_1DDCD4C, id[1], id[2], 0, 2,
+                                   spec, 0);
+    if (result < 0)
+        g_dword_1DDCD4C = 0;
+
     return 1;
 }
 
-// AudioEngineChainInit  (0x1490440 - 0x149044C)  -- the gated engine-chain
+// AudioEngineChainInit  (0x1490440 - 0x149046A)  -- the gated engine-chain
 //  init: returns 1 when the g_byte_1DDCD50 gate is already set, otherwise
-//  runs AudioEngineCreateChain and closes the gate on success.  [NOT
+//  runs AudioEngineChainBuild and closes the gate on success.  [NOT
 //  byte-identical] placement-dependent (the relative E8 calls).
 static int AudioEngineChainInit(void *a1, void *a2)
 {
     if (g_byte_1DDCD50 != 0)
         return 1;
-    int result = AudioEngineCreateChain(a1, a2);
+    int result = AudioEngineChainBuild(a1, a2);
     if (result != 0)
     {
         g_byte_1DDCD50 = 1;

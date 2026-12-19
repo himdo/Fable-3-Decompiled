@@ -69,6 +69,28 @@ DWORD __stdcall XContentCreateEnumerator(DWORD dwFlags, const void *pCreateEnume
 DWORD __stdcall XEnumerate(HANDLE hContent, void *pBuffer, DWORD dwBufferSize,
                            DWORD *pdwNumEntries, DWORD dwFlags);
 
+// ---- xlive.dll content imports driven by CPackageDataBuildCollectionEntry's
+//      collection-entry builder (sub_1_EED660, 0xEED670) ----
+// XLiveContentGetPath ordinal 5355 stdcall @16
+// Resolve the content package's path for (hContent, titleId) into the caller's
+// wide path buffer (pBuffer, with its capacity in/out at *pdwSize). Returns a
+// non-negative index on success, a negative XCONTENTERROR on failure.
+int   __stdcall XLiveContentGetPath(int hContent, int dwTitleId,
+                                    wchar_t *pBuffer, int *pdwSize);
+// XLivePBufferAllocate ordinal 5016 stdcall @8
+// Allocate a pBuffer descriptor of dwSize bytes; *pdwHandle receives the
+// handle. Returns 0 / a negative XCONTENTERROR.
+int   __stdcall XLivePBufferAllocate(int dwSize, int *pdwHandle);
+// XLiveContentCreateAccessHandle ordinal 5350 stdcall @28
+int   __stdcall XLiveContentCreateAccessHandle(int hContent, int dwTitleId,
+                                    int dwUsage, int pBuffer, int dwOffset,
+                                    int *pdwBytes, int dwFlags);
+// XLivePBufferGetByteArray ordinal 5294 stdcall @16
+int   __stdcall XLivePBufferGetByteArray(int hPBuffer, int dwIndex,
+                                         int *pByteArray, int dwSize);
+// XLivePBufferFree ordinal 5017 stdcall @4
+int   __stdcall XLivePBufferFree(int hPBuffer);
+
 // ---- xlive.dll imports driven by GamerpicCacheUpdate (sub_D7A690) ----
 // XUserReadProfileSettings      ordinal 5331  stdcall @28
 // The original call shapes (0xD7A7E1 / 0xD7A868): the first read passes
