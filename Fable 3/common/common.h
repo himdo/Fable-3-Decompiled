@@ -403,6 +403,14 @@ void SharedBufferAssignWide(F3SharedBuffer *this_, unsigned int len);
 // length, set the capacity flag, then free the control block itself.
 void SharedBufferFree(F3SharedBuffer *this_);
 
+// F3GameHeapUsePageHeap - debug-build diagnostic (NOT part of the original).
+// Opt-in (env F3_PAGEHEAP, driven by main.cpp's EnablePageHeapIfRequested):
+// create a dedicated heap with page heap enabled and re-point the engine heap
+// table's alloc/free slots at it, so every game allocation gets a guard page
+// and the corrupting write breaks at the moment it happens.  Without this the
+// game heap is the CRT heap and page heap on GetProcessHeap() is a no-op.
+void F3GameHeapUsePageHeap(void);
+
 // SharedBufferCreate (0x1A01360) - allocate a fresh 16-byte counted buffer and
 // fill it from (src, size): zero data/length/capacity, SharedBufferAssign the
 // payload (size bytes, or the null-terminated length when size == -1), set the

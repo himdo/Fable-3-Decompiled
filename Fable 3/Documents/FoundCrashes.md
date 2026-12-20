@@ -2673,3 +2673,160 @@ the engine destroy runs on into the bank-container release.
   string buffer, which points the investigation at the shared-slot / F3WString
   buffer family (`SpeechBankWideResize` / `FormatSharedSlotWide` /
   `SharedBufferAssignWideCopy`) rather than at the tree links.
+
+## Crash #67 -- CLuaManagerImplCtor zeroed the +0xD8/+0xDC/+0xE0 words one slot high, so CLuaManagerImplDtor freed an uninitialised +0xD8 (the "ER.." text pointer) (2026-12-20)
+- **Symptom:** `Critical error detected c0000374` (heap corruption) raised from
+  inside `RtlFreeHeap`, breaking at `ntdll!RtlIsZeroMemory+0x98` (`int 3`), on
+  the game thread during engine cleanup (passes 82 / 84 / 85,
+  cdb_session82.log / cdb_session84.log / cdb_session85.log).
+- **Stack:**
+  ```
+  ntdll!RtlFreeHeap+0xca
+  Fable3!free+0x6e
+  Fable3!CLuaManagerImplDtor+0xabe      <- LHFree(this8[54])   (+0xD8)
+  Fable3!CLuaManagerDeletingDtor+0x11
+  Fable3!CGameEngineCleanup+0x58
+  Fable3!GameThread+0x36d
+  ```
+- **Evidence:** pass 85 attached with a symbol/disasm script.  `lm vm Fable3`
+  put the module at `0x00970000`, so `CLuaManagerImplDtor+0xabe` = `0x009DDC8E`,
+  the instruction after `call dword ptr [g_heapTable+0x10]` at `0x009DDC88`
+  whose argument was loaded at `0x009DDC77` from `[edi+0D8h]` -- i.e. the
+  `if (this8[54]) LHFree(this8[54])` free.  `dd @ebp` at the break showed
+  free's own frame: **the pointer being freed was `0x00520045`**, not 4-byte
+  aligned and reading as the UTF-16 pair `"ER"` (`45 00 52 00`) -- the same
+  "ERRO..." payload the open section below had already suspected.
+- **Root cause:** `CLuaManagerImplCtor` (`engine/luavm.cpp`) built the
+  owner-wrapper cluster at +0xCC and then zeroed the *wrong three words*:
+  ```c
+  this8[51] = (DWORD)OwnerSlotWrapper((DWORD *)((char *)obj + 0xCC));
+  this8[55] = 0; this8[56] = 0; this8[57] = 0;   // +0xDC / +0xE0 / +0xE4
+  ```
+  The original (`sub_6F7F60`, IDA `orig/Fable3.exe.i64`) stores the wrapper at
+  `[esi+0CCh]` (0x6F80D3 `mov [edi],eax`) and then zeroes the three words
+  *after* it: 0x6F80E1 / 0x6F80E4 / 0x6F80E7
+  `mov [edi+0Ch|10h|14h],ebx` with `edi = esi+0CCh` = **+0D8h / +0DCh / +0E0h**.
+  So +0D8h was never initialised, and the destructor's faithful
+  `if (this8[54]) LHFree(this8[54])` (original 0x6F7E12-0x6F7E25) freed
+  whatever `LHAlloc(708)` had left in that word.  Same one-word-high mistake as
+  the two earlier wrapper fixes in the destructor (`this8[85]`->`this8[133]`,
+  `this8[58]`->`this8[57]`), which is why c0000374 kept reappearing at
+  different `free` sites.
+- **Fix:** `engine/luavm.cpp`, `CLuaManagerImplCtor` --
+  `this8[54] = 0; this8[55] = 0; this8[56] = 0;` (+0xD8/+0xDC/+0xE0).
+  Dropping the `this8[57]` (+0xE4) zero is safe: `HandleMapEmptyInit(obj+0xE4,
+  0x1C)` on the next line writes `d[0]` (the head node) itself, exactly as the
+  original's `sub_708370` call at 0x6F80EA does.
+- **Verification:** pass 86 -- the run reaches `exit` / `NtTerminateProcess`
+  with **no c0000374 and no exception record at all** (cdb_session86.log); the
+  `CLuaManagerImplDtor+0xabe` free is gone.  Two instrumented runs before the
+  fix (82, 84) both broke at that exact free.
+- **Toolchain note (kept for the next hunt):** page heap is *not* reachable from
+  this loop -- `gflags` needs elevation (not elevated here), `heapapi.h` is
+  absent from SDK v7.1's Include, and the build is `/MT /DNDEBUG` so there is no
+  debug CRT for `_CrtSetDbgFlag(_CRTDBG_CHECK_ALWAYS_DF)`.  `main.cpp` therefore
+  carries a debug-only `EnablePageHeapIfRequested()` (env `F3_PAGEHEAP`) that
+  calls `HeapSetInformation(GetProcessHeap(), HeapDebuggingInfo, ...)`; it
+  reports its own success through `OutputDebugStringA` so a future run can tell
+  whether page heap actually took.
+
+## Open after pass 105 -- the `c0000374` finally has instrumentation, and the damage is not in any block (2026-12-20)
+The `F3_PAGEHEAP` hunt from crash #67's toolchain note is now wired up properly,
+and it changed what the `c0000374` *is*.
+
+**What was wrong with the old page-heap attempt.**  `EnablePageHeapIfRequested`
+called `HeapSetInformation(GetProcessHeap(), HeapDebuggingInfo, ...)` -- but the
+game heap is **not** the process heap: `LHAlloc` goes through `g_heapTable`,
+whose two slots are `malloc` / `free` (common/common.cpp), i.e. the CRT heap.
+Page heap was therefore enabled on a heap no game allocation ever came from,
+which is why it never moved a single break.
+
+**What the loop added (all gated behind `F3_PAGEHEAP`, so a normal run is
+untouched):**
+
+- `F3GameHeapUsePageHeap()` (common/common.cpp, declared in common.h, called
+  from `EnablePageHeapIfRequested` in main.cpp): creates a dedicated heap,
+  enables page heap on it and re-points `g_heapTable.alloc` / `.free` at it.
+  `Flags` **must be 1** (`PAGE_HEAP_NO_USER_FAST_FAIL`): `Flags = 0` is refused
+  with `ERROR_INVALID_PARAMETER` on both `GetProcessHeap()` and a fresh
+  `HeapCreate()` heap -- measured with a standalone VS2008 probe
+  (`%TEMP%\phtest\t.c`), not guessed.  The free slot stays tolerant so the
+  plain-`malloc` blocks (XLip, the file loaders) still release through the CRT.
+- A checked wrapper around every block: `raw+0` magic, `raw+4` size,
+  `raw+8/12` a snapshot of the heap's own 8-byte entry header, the user pointer
+  at `raw+16`, and a trailer magic at `raw+16+size`.  On free it reports
+  `OVERRUN` / `DOUBLE FREE` / `BAD HEADER` / `HEADER CLOBBERED` /
+  `HEAPVALIDATE-FAIL`, and walks the **whole** heap with `HeapValidate` every
+  8192nd free.  (`HeapValidate` takes the `HeapAlloc` block base -- passing the
+  wrapped user pointer fails for every block; that cost one pass.)
+
+**What the instrumented runs then measured:**
+
+| pass | result |
+| ---- | ------ |
+| 90 (plain) | the `c0000374` reproduced at `NameMapFreeSubtree+0x4e` <- `NameMapEraseRange` <- `XApiErrorReport` (the throw-away status-name tree), on the "Permanent Bank Mounter" thread -- the same open site as passes 66/67/72/74/77/79 |
+| 92 (13 244-stop trace) | the name-map free walk is **exact**: the status-name table has **1204** entries and 1204 x 11 = **13 244** node frees were traced -- no double free, no missing node, every node's `len`/`cap` consistent |
+| 98 / 101 / 102 | with the checked heap the game runs all the way to `exit()` / CRT `doexit`, and the `c0000374` now surfaces at the **last teardown free** (`SharedBufferFree` of the `HUD.bgf` path-key slot, from `HudBgfKeySlotAtExit` <- `doexit`).  **Every** in-block check passes for it and for every block before it: no overrun, no double free, no clobbered header, and `HeapValidate` (per block and whole-heap) clean -- yet `RtlFreeHeap` still calls the heap corrupt |
+| 103 | 18 `ENTRY HEADER CHANGED` reports, all in the *second* word of the entry header (`0800EFBC` -> `0800EFB6` and friends) -- that word is heap-maintained, so the check is noisy by construction and needs refining before it can be trusted |
+| 104 / 105 | 14 533 traced `NameMapTreeCopyNode` calls, every source node valid -- no fault |
+
+**Conclusion:** the corruption is no longer in any *block* the engine owns -- it
+is in the heap's own entry metadata (or in a write through a pointer to an
+already-freed block, which no in-block check can see).  Page heap with
+`PAGE_HEAP_NO_USER_FAST_FAIL` cannot catch that either: its guard page sits
+after the page-rounded size, so a few bytes past a 48-byte node fault on
+nothing.  The next lever is a use-after-free detector (poison freed blocks and
+re-check them, or decommit them), not more block-level checks.
+
+**Status:** open.  Pass 106 (plain, default configuration, no `F3_PAGEHEAP`)
+reproduced it again at a **new** site -- `free` <- `CGuiSubObjectTeardown+0x62`
+<- `CGuiTeardown` <- `CGuiRelease` <- `CGameEngineDestroy+0x1cb` <-
+`GameThread` (`cdb_session106.log`) -- i.e. the same moving-detection-site
+behaviour the table above has recorded since pass 63, now on the late teardown
+path rather than in the front end.
+
+> Log-numbering note: today's passes reused `cdb_session93.log` ..
+> `cdb_session106.log`, which earlier passes had already used, so those files
+> now hold today's runs and the older references (e.g. crash #28's "pass 93")
+> point at overwritten logs.
+
+## Crash #68 -- `NameMapTreeCopyNode` dereferenced a source child pointer of `1` (intermittent) (2026-12-20)
+- **Symptom:** `Access violation c0000005` reading `0x0000002E` --
+  `cmp byte ptr [ebx+2Dh],0` with `ebx = 00000001` -- at
+  `NameMapTreeCopyNode+0x5` (pass 103, `cdb_session103.log`), on the
+  "Permanent Bank Mounter" thread.  The stack is a deep recursion, so the bad
+  pointer is a *child* link of a node in the device's `+0x44` status-name map,
+  not the map's root:
+  ```
+  Fable3!NameMapTreeCopyNode+0x5      <- ebx (srcNode) = 1, reads [1+0x2D]
+  Fable3!NameMapTreeCopyNode+0x56     (x2, the left-child recursion)
+  Fable3!NameMapTreeCopyNode+0x63     (x11, the right-child recursion)
+  Fable3!NameMapTreeCopy+0x17
+  Fable3!XApiErrorReport+0xac
+  Fable3!Win32DeviceReportHandler+0x2b
+  Fable3!Win32FileSystemReportOpenFailure+0x91
+  Fable3!Win32FileSystemOpen+0x302
+  Fable3!CLegacyFileOpen+0x1ca
+  Fable3!SlotElementLazyCreate+0x77
+  Fable3!CGuiUiPanelsRefresh+0xe
+  Fable3!CGuiActivate+0xa2
+  Fable3!RebuildGuiObject+0x72
+  Fable3!MountPermanentBanks+0x1c2
+  Fable3!_callthreadstart+0x1b
+  ```
+- **Root cause:** not established.  `NameMapTreeCopyNode` only ever receives a
+  child word from a source node (`*(char **)srcNode` / `*(char **)(srcNode+8)`),
+  so the device's status-name map held a node whose left or right child was
+  `1`.  Nothing in `namemap.cpp` writes a small integer into a link, so the
+  leading suspects are (a) the map being mutated concurrently --
+  `Win32DeviceStatusNameFor` calls the *inserting* `NameMapTreeFindOrInsert` on
+  the device's own `+0x44` tree, and the installed error handlers run outside
+  `Win32DeviceReportHandler`'s `+0x0C` critical section -- or (b) the same heap
+  damage the open `c0000374` section describes showing up as a bogus link.
+- **Status:** open (intermittent).  Passes 104 / 105 traced 14 533
+  `NameMapTreeCopyNode` calls with every source node valid, so the fault did not
+  reproduce there; treat a clean pass as "not reproduced", not "fixed".
+- **Files touched while hunting it (no behaviour change without `F3_PAGEHEAP`):**
+  `common/common.cpp` (`F3GameHeapUsePageHeap` + the checked block wrapper),
+  `common/common.h` (its declaration), `main.cpp` (calls it from
+  `EnablePageHeapIfRequested`).

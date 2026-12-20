@@ -37,6 +37,172 @@ typedef struct F3HeapTable
 } F3HeapTable;
 static F3HeapTable g_heapTable = { 0, 0, f3_heap_alloc, 0, f3_heap_free };
 
+// ---- F3_PAGEHEAP: the page-heap-backed game heap ---------------------------
+//  The `c0000374` hunt needs page heap, but the game heap is the CRT heap
+//  (malloc / free above), not GetProcessHeap() -- which is why main.cpp's
+//  EnablePageHeapIfRequested (HeapSetInformation on the process heap) never
+//  took: it enabled page heap on a heap no game allocation ever came from.
+//
+//  So the opt-in instead creates a dedicated heap, turns page heap on for it
+//  (HeapDebuggingInfo, enum value 3 -- heapapi.h is absent from SDK v7.1) and
+//  re-points the two table slots at it.  Every guard page then catches the
+//  offending write / freed-block read at the moment it happens instead of at
+//  the next free that walks the damaged region.
+//
+//  The free slot stays tolerant: XLip and the file loaders allocate with a
+//  plain malloc and hand the block to the installed LHFree, so a block that is
+//  not from this heap falls back to the CRT free.
+static HANDLE          g_f3PageHeap   = 0;
+
+//  Page heap alone does NOT catch a small-block overrun: it places its guard
+//  page after the block's page-rounded size, so writing a few bytes past a
+//  48-byte name-map node lands inside the same page and faults on nothing.  So
+//  the opt-in also wraps every block in a checked header + trailer:
+//
+//      raw + 0   F3CHK_MAGIC
+//      raw + 4   the requested size
+//      raw + 8   (16 bytes of front pad, so LHAllocAligned's 8-byte header in
+//                front of its aligned pointer cannot reach the magic)
+//      raw + 16  <- the pointer handed out
+//      raw + 16 + size    F3CHK_MAGIC   (the trailer)
+//
+//  The trailer is re-checked on free, so the FIRST free of an over-run block
+//  names it -- which is what the bare c0000374 never did.  Blocks that are not
+//  ours (a plain malloc from XLip / the file loaders, freed through the same
+//  table slot) fail the header test and fall back to HeapFree / free.
+#define F3CHK_MAGIC 0x46334348u          // "F3CH" -- the block is live
+#define F3CHK_FREED 0x46334652u          // "F3FR" -- already released once
+static void *f3_heap_alloc_page(unsigned int size)
+{
+    char *raw = (char *)HeapAlloc(g_f3PageHeap, 0, (SIZE_T)(size + 24u));
+    if (raw == 0)
+        return 0;
+    *(DWORD *)(raw + 0) = F3CHK_MAGIC;
+    *(DWORD *)(raw + 4) = size;
+    // Snapshot the heap's own 8-byte entry header that sits immediately in
+    // front of the block: RtlValidateHeap rejects a block whose entry header is
+    // damaged even when every word inside the block is intact, and the entry
+    // header is the one thing the in-block checks never look at.
+    *(DWORD *)(raw + 8)  = *(DWORD *)(raw - 8);
+    *(DWORD *)(raw + 12) = *(DWORD *)(raw - 4);
+    *(DWORD *)(raw + 16u + size) = F3CHK_MAGIC;
+    return raw + 16u;
+}
+static void f3_report(const char *fmt, void *a, void *b, DWORD c)
+{
+    char msg[192];
+    wsprintfA(msg, fmt, a, b, (unsigned int)c);
+    OutputDebugStringA(msg);
+}
+
+static unsigned g_f3FreeCount = 0;
+
+static void f3_heap_free_page(void *q)
+{
+    char  *raw;
+    DWORD  size, hdr;
+    if (q == 0) return;
+    // every 8192nd free, walk the WHOLE heap once: that brackets the damage to
+    // a window of frees even when it sits in a free list rather than in a block
+    if ((++g_f3FreeCount & 0x1FFFu) == 0 && !HeapValidate(g_f3PageHeap, 0, NULL))
+        OutputDebugStringA("[Fable3] HEAPVALIDATE-FULL-FAIL (whole heap)\n");
+    raw = (char *)q - 16u;
+    hdr = *(DWORD *)(raw + 0);
+
+    if (hdr == F3CHK_FREED)
+    {
+        // released twice -- the classic c0000374 producer
+        f3_report("[Fable3] DOUBLE FREE: %p\n", q, 0, 0);
+        HeapFree(g_f3PageHeap, 0, raw);
+        return;
+    }
+    if (hdr != F3CHK_MAGIC)
+    {
+        if (HeapValidate(g_f3PageHeap, 0, (LPCVOID)raw))
+        {
+            // Still a block of this heap, so the header magic itself was
+            // written over -- the neighbour in front over-ran into it.  Name it
+            // instead of freeing it silently.
+            f3_report("[Fable3] HEADER CLOBBERED: block %p raw %p hdr=%08X\n",
+                      q, (void *)raw, (DWORD)hdr);
+            HeapFree(g_f3PageHeap, 0, raw);
+            return;
+        }
+        if (!HeapFree(g_f3PageHeap, 0, q))
+        {
+            // not one of ours and not a block of this heap: a foreign (plain
+            // malloc) pointer.
+            f3_report("[Fable3] BAD HEADER: %p hdr=%08X\n", q, 0, hdr);
+            free(q);
+        }
+        return;
+    }
+    size = *(DWORD *)(raw + 4);
+    if (*(DWORD *)(raw + 16u + size) != F3CHK_MAGIC)
+        f3_report("[Fable3] OVERRUN: block %p trailer=%08X size=%u\n",
+                  q, (void *)(DWORD)*(DWORD *)(raw + 16u + size), size);
+    if (*(DWORD *)(raw - 8) != *(DWORD *)(raw + 8) ||
+        *(DWORD *)(raw - 4) != *(DWORD *)(raw + 12))
+    {
+        char hmsg[192];
+        wsprintfA(hmsg,
+            "[Fable3] ENTRY HEADER CHANGED: block %p size=%u  was %08X %08X now %08X %08X\n",
+            q, (unsigned int)size,
+            *(DWORD *)(raw + 8), *(DWORD *)(raw + 12),
+            *(DWORD *)(raw - 8), *(DWORD *)(raw - 4));
+        OutputDebugStringA(hmsg);
+    }
+    // HeapValidate on the single block is cheap and names the block whose
+    // header / neighbour metadata the heap considers invalid -- the bare
+    // c0000374 only ever named the free that happened to notice.
+    // NB: it takes the HeapAlloc-returned block base (`raw`), NOT the wrapped
+    // user pointer -- passing `q` (raw + 16) fails for every block.
+    if (!HeapValidate(g_f3PageHeap, 0, (LPCVOID)raw))
+    {
+        char vmsg[160];
+        wsprintfA(vmsg, "[Fable3] HEAPVALIDATE-FAIL: block %p raw %p size=%u\n",
+                  q, (void *)raw, (unsigned int)size);
+        OutputDebugStringA(vmsg);
+    }
+    *(DWORD *)(raw + 0) = F3CHK_FREED;    // mark, so a second free is named
+    HeapFree(g_f3PageHeap, 0, raw);
+}
+
+void F3GameHeapUsePageHeap(void)
+{
+    if (g_f3PageHeap != 0)
+        return;
+    HANDLE h = HeapCreate(0, 0x100000u, 0);
+    if (h == 0)
+        return;
+    typedef struct { ULONG_PTR Flags; SIZE_T CommitThreshold; } F3HeapDebuggingInfo;
+    F3HeapDebuggingInfo info;
+    // Flags = 1 = PAGE_HEAP_NO_USER_FAST_FAIL.  This is the ONLY value this
+    // heap accepts: Flags = 0 ("let the guard-page AV break") is refused with
+    // ERROR_INVALID_PARAMETER on both GetProcessHeap() and a fresh HeapCreate()
+    // heap (measured with a standalone VS2008 probe).  Freed blocks therefore
+    // stay committed and get the 0xFD fill instead of faulting, while the
+    // guard page *after* a live block still catches the overflow write.
+    info.Flags          = 1;
+    info.CommitThreshold = 0;
+    BOOL ok = HeapSetInformation(h, (HEAP_INFORMATION_CLASS)3,   // HeapDebuggingInfo
+                                 &info, sizeof(info));
+    if (!ok)
+    {
+        OutputDebugStringA("[Fable3] game-heap HeapSetInformation(page) failed\n");
+        HeapDestroy(h);
+        return;
+    }
+    g_f3PageHeap = h;
+    g_heapTable.alloc = f3_heap_alloc_page;
+    g_heapTable.free  = f3_heap_free_page;
+    {
+        char msg[128];
+        wsprintfA(msg, "[Fable3] game heap -> page heap %p\n", (void *)h);
+        OutputDebugStringA(msg);
+    }
+}
+
 // ---- globals referenced by the allocator ----------------------------------
 static BYTE  g_byte_2075B30  = 0;  // 0x2075B30: heap info initialized
 static DWORD g_dword_1DADD10 = 0;  // 0x1DADD10: verbose / OOM-report flag

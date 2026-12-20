@@ -9652,7 +9652,16 @@ static void *CLuaManagerImplCtor(void *obj, void *luaModule, void *sortedMap, vo
 
     // owner-wrapper 0xCC, then +0xD8/0xDC/0xE0 = 0:
     this8[51] = (DWORD)OwnerSlotWrapper((DWORD *)((char *)obj + 0xCC));
-    this8[55] = 0; this8[56] = 0; this8[57] = 0;
+    // (It was this8[55]/[56]/[57] = +0xDC/+0xE0/+0xE4, one word high: the
+    // original zeroes the *words after the wrapper it just stored*, i.e.
+    // 0x6F80D3 `mov [edi],eax` (edi = esi+0CCh) then 0x6F80E1/0E4/0E7
+    // `mov [edi+0Ch|10h|14h],ebx` = +0D8h/+0DCh/+0E0h.  Leaving +0D8h
+    // un-initialised made CLuaManagerImplDtor's `if (this8[54]) LHFree(...)`
+    // free whatever LHAlloc had left there -- the heap manager reported it as
+    // c0000374 with the "freed" pointer 0x00520045, i.e. the UTF-16 text
+    // "ER..".  +0E4h needs no zeroing here: HandleMapEmptyInit below writes
+    // d[0] (the head node) itself.)
+    this8[54] = 0; this8[55] = 0; this8[56] = 0;
 
     HandleMapEmptyInit((char *)obj + 0xE4, 0x1C);       // sub_708370
 

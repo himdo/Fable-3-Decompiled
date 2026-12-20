@@ -97,6 +97,97 @@ static void WaitForDebuggerOrTimeout(void)
         Sleep(50);
     }
 }
+
+// ============================================================
+//  EnablePageHeapIfRequested  -- debug-build-only diagnostic (NOT part of
+//  the original).  The intermittent `Critical error detected c0000374`
+//  (heap corruption) has no stable detection site: it surfaces at whichever
+//  free() first walks the damaged region, so the break moves between runs.
+//  Page heap moves the break to the *offending* access instead (writes past
+//  the end of a block / reads of a freed block land on a guard page and fault
+//  immediately), which is what is needed to pin the corrupting write down.
+//
+//  HKLM Image-File-Execution-Options cannot be written here (gflags needs
+//  elevation and the loop shell is not elevated), so page heap is enabled at
+//  runtime on the process default heap instead, gated by F3_PAGEHEAP so a
+//  normal run is unaffected:
+//
+//      set F3_PAGEHEAP=1 && run_debug.bat
+//
+//  HeapEnableTerminationOnCorruption is set alongside it so the process still
+//  stops at the free that first notices the damage if page heap does not
+//  catch the write itself.
+//
+//  heapapi.h is absent from this SDK (v7.1 Include has no heapapi.h and
+//  WinNT.h's _HEAP_INFORMATION_CLASS stops at HeapEnableTerminationOnCorruption),
+//  so the two constants the diagnostic needs are declared locally.
+// ============================================================
+#define F3_HEAP_DEBUGGING_INFO          ((HEAP_INFORMATION_CLASS)3)  // HeapDebuggingInfo
+typedef struct _F3PageHeapEntry
+{
+    ULONG_PTR Flags;         // 0 = let the guard-page AV break
+    SIZE_T    CommitThreshold;
+} F3PageHeapEntry;
+
+//  Whether it took is reported through HeapQueryInformation into the debug
+//  output, because the build is /MT + /DNDEBUG (release static CRT, no debug
+//  heap): the _CrtSetDbgFlag route is not available here at all.
+static void ReportHeapState(const char *what)
+{
+    DWORD classBuf[8];
+    DWORD returnLength = 0;
+    HANDLE hHeap = GetProcessHeap();
+
+    if (hHeap != NULL &&
+        HeapQueryInformation(hHeap, (HEAP_INFORMATION_CLASS)3,   // HeapDebuggingInfo
+                             classBuf, sizeof(classBuf), &returnLength))
+    {
+        char msg[160];
+        wsprintfA(msg, "[Fable3] %s: page-heap Flags=%08X CommitThreshold=%Iu\n",
+                  what, classBuf[0], (unsigned int)classBuf[1]);
+        OutputDebugStringA(msg);
+    }
+    else
+    {
+        OutputDebugStringA("[Fable3] HeapQueryInformation(HeapDebuggingInfo) failed\n");
+    }
+}
+
+static void EnablePageHeapIfRequested(void)
+{
+    if (getenv("F3_PAGEHEAP") == NULL)
+        return;
+
+    HANDLE hHeap = GetProcessHeap();
+    if (hHeap == NULL)
+        return;
+
+    // The game heap is the CRT heap (common.cpp's malloc/free slots), not the
+    // process heap, so the process-heap call below alone never moved a single
+    // game allocation onto page heap.  Re-point the engine heap table at a
+    // dedicated page-heap heap as well.
+    F3GameHeapUsePageHeap();
+
+    F3PageHeapEntry pageHeap;
+    pageHeap.Flags = 0;                  // no PAGE_HEAP_NO_USER_FAST_FAIL
+    pageHeap.CommitThreshold = 0;
+    BOOL okPage = HeapSetInformation(hHeap, F3_HEAP_DEBUGGING_INFO,
+                                     &pageHeap, sizeof(pageHeap));
+
+    DWORD terminate = 1;
+    BOOL okTerm = HeapSetInformation(hHeap, HeapEnableTerminationOnCorruption,
+                                     &terminate, sizeof(terminate));
+
+    {
+        char msg[160];
+        wsprintfA(msg, "[Fable3] F3_PAGEHEAP: HeapSetInformation(page)=%d "
+                       "(err=%lu) termination=%d (err=%lu)\n",
+                  (int)okPage, GetLastError(), (int)okTerm, GetLastError());
+        OutputDebugStringA(msg);
+    }
+    ReportHeapState("after enable");
+}
+// ============================================================
 #endif // FABLE3_WAIT_FOR_DEBUGGER
 
 // ============================================================
@@ -116,6 +207,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 #ifdef FABLE3_WAIT_FOR_DEBUGGER
     // --- debug hook: pause until a debugger attaches (see above) ---
     WaitForDebuggerOrTimeout();
+
+    // --- debug hook: opt-in page heap for the c0000374 hunt (see above) ---
+    EnablePageHeapIfRequested();
 #endif
 
     // --- single-instance guard ---
