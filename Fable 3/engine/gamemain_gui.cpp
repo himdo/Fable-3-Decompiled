@@ -27022,12 +27022,13 @@ static int CGuiShutdown(void *obj)
     //  handle release (sub_6AE200, CGuiQueueDeferredRelease -- implemented).
     (void)CGuiMaybeReleaseHandle(*(DWORD *)(o + 0x40));   // sub_D9AFA0
 
-    //  +0x10: the vtable slot 0 release dispatch.
+    //  +0x10: the vtable slot 0 release dispatch.  cdecl cast (crash #27 /
+    //  crash #65): the CGameface holder's slot-0 body is a plain free function.
     void *obj10 = *(void **)(o + 0x10);
     if (obj10 != 0)
     {
-        void (__thiscall *release)(void *, int) =
-            (void (__thiscall *)(void *, int))*(DWORD *)*(DWORD *)obj10;
+        void (__cdecl *release)(void *, int) =
+            (void (__cdecl *)(void *, int))*(DWORD *)*(DWORD *)obj10;
         release(obj10, 1);
     }
     *(DWORD *)(o + 0x10) = 0;
@@ -27050,12 +27051,13 @@ static int CGuiShutdown(void *obj)
     }
     *(DWORD *)(o + 0x18) = 0;
 
-    //  +0x08: the vtable slot 0 release dispatch.
+    //  +0x08: the vtable slot 0 release dispatch.  cdecl cast (crash #27 /
+    //  crash #65), same reasoning as the +0x10 step above.
     void *obj8 = *(void **)(o + 0x08);
     if (obj8 != 0)
     {
-        void (__thiscall *release2)(void *, int) =
-            (void (__thiscall *)(void *, int))*(DWORD *)*(DWORD *)obj8;
+        void (__cdecl *release2)(void *, int) =
+            (void (__cdecl *)(void *, int))*(DWORD *)*(DWORD *)obj8;
         release2(obj8, 1);
     }
     *(DWORD *)(o + 0x08) = 0;
@@ -27946,13 +27948,22 @@ static void GuiRefBlockRelease(char *obj, int holderOffset)
 //  object's vt[0] is called with the free flag 1, then the slot is cleared).
 //  Same shape as CGuiShutdown's +0x10 / +0x08 steps.  [NOT byte-identical] a
 //  synthesised helper spanning the original's inlined sites.
+//
+//  cdecl dispatch cast (crash #27 / crash #65): the original's `(**v)(v, 1)`
+//  is a thiscall, but every slot-0 body this helper reaches -- CGuiInputBlock-
+//  Release, CF2RenderEngineRelease, CF2InputEngineRelease, CGamefaceRelease --
+//  is a plain cdecl free function (MSVC 2008 rejects __thiscall on free
+//  functions), so the object must travel as the first pushed argument.  A
+//  __thiscall cast staged it in ECX and left the free flag at [esp+4], where
+//  the body read it as its `obj` parameter (the crash-#65 `mov [esi],vtable`
+//  with ESI = 1) and left the pushed argument uncleaned.
 static void GuiVtableSlotRelease(char *obj, int offset)
 {
     void *p = *(void **)(obj + offset);
     if (p != 0)
     {
-        void (__thiscall *release)(void *, int) =
-            (void (__thiscall *)(void *, int))*(DWORD *)*(DWORD *)p;
+        void (__cdecl *release)(void *, int) =
+            (void (__cdecl *)(void *, int))*(DWORD *)*(DWORD *)p;
         release(p, 1);
     }
     *(DWORD *)(obj + offset) = 0;
@@ -28202,8 +28213,15 @@ static void GuiQueueLoaderStep(void *obj) { (void)obj; }
 //  sub_1_D7AAE0 / GuiPendingQueueBlockCtor): sub_1_D7A2F0 over the block, the free of the
 //  +0x50 block plus the +0x50 / +0x54 / +0x58 triple clear, sub_1_76AFF0 over
 //  this + 0x20 followed by the free of that word, then the sorted-container
-//  clear (GuiSlotTreeClear / sub_1_D7B4C0) + the shared tail over the this +
-//  0x18 container.
+//  clear (GuiSlotTreeClear / sub_1_D7B4C0) + the shared tail.
+//  Unlike the bank / hub / element blocks, this container's base is the BLOCK
+//  ITSELF: 0xD7A50D stages `mov ecx,esi` (not a `lea ecx,[esi+N]`), so the
+//  head word is [obj], the sentinel pair is obj+0x18 / obj+0x1C, the tail
+//  frees the obj+0x18 node (the 48-byte block GuiPendingQueueHeadCtor
+//  installed there) and finally the obj+0x00 self-box.  [crash #63] an
+//  earlier revision took the bank-block shape and read the pair through
+//  `obj + 0x18 + 0x18` = obj+0x30, a word GuiPendingQueueBlockCtor never
+//  writes -- LHAlloc does not zero -- so the tail freed stack garbage.
 static void GuiPendingQueueBlockRelease(char *obj)
 {
     GuiQueueStep(obj);                       // 0xD7A4C8: sub_1_D7A2F0
@@ -28215,12 +28233,14 @@ static void GuiPendingQueueBlockRelease(char *obj)
     GuiQueueLoaderStep((void *)(obj + 0x20));   // 0xD7A4ED: sub_1_76AFF0
     LHFree((void *)*(DWORD *)(obj + 0x20));
 
-    char *c = obj + 0x18;
-    GuiSlotTreeClear((void *)obj, 0, *(DWORD *)obj, **(DWORD **)(c + 0x18),
-                     *(DWORD *)obj, **(DWORD **)(c + 0x18));
-    LHFree((void *)*(DWORD *)(c + 0x18));
-    *(DWORD *)(c + 0x18) = 0;
-    *(DWORD *)(c + 0x1C) = 0;
+    //  0xD7A4FA..0xD7A526: the clear runs thiscall over the block itself with
+    //  a2 = a4 = the head word, a3 = *node and a5 = the node, then the tail
+    //  frees the node and clears the pair before freeing the head box.
+    GuiSlotTreeClear((void *)obj, 0, *(DWORD *)obj, **(DWORD **)(obj + 0x18),
+                     *(DWORD *)obj, *(DWORD *)(obj + 0x18));
+    LHFree((void *)*(DWORD *)(obj + 0x18));
+    *(DWORD *)(obj + 0x18) = 0;
+    *(DWORD *)(obj + 0x1C) = 0;
     LHFree((void *)*(DWORD *)obj);
 }
 
@@ -28304,7 +28324,7 @@ static void GuiCallbackHubBlockRelease(char *obj)
 //  of the subsystem-manager bundle from +0x68 down to +0x00, each with the
 //  helper its ctor (the GuiEngineCoreRebuild / GuiManagerBundleRebuild
 //  rebuild chain) installed:
-//    +0x68  the two inner slot pair + free      (sub_1_79EFE0 x2)
+//    +0x68  the two inner slot pair + free      (sub_1_79EFF0 x2, +0x10 / +0)
 //    +0x64  the edge-cue manager block          (GuiEdgeCueBlockRelease)
 //    +0x60  the relationship-bar block          (GuiRelationshipBarBlockRelease)
 //    +0x5C  the 44-byte ref-triple block        (GuiRefTripleBlockRelease)
@@ -28319,7 +28339,7 @@ static void GuiCallbackHubBlockRelease(char *obj)
 //    +0x34  the plain 40-byte block             (LHFree)
 //    +0x30  the bank block                      (GuiBankBlockRelease)
 //    +0x2C  the 208-byte block + its container  (GuiSlotTreeClear + tail)
-//    +0x28  the two inner slot pair + free      (sub_1_79EFE0 x2)
+//    +0x28  the two inner slot pair + free      (sub_1_79EFF0 x2, +0x10 / +0)
 //    +0x24 / +0x20 / +0x1C  the plain blocks    (LHFree)
 //    +0x18  the two root-slot text holders + the shared-slot pair
 //    +0x14  the pause-sub block                 (GuiPauseSubBlockRelease)
@@ -28334,13 +28354,17 @@ static int CGuiSubObjectTeardown(void *obj)
     char *o = (char *)obj;
     void *p;
 
-    //  +0x68: the two inner slot releases (block + 4, then the block), free.
+    //  +0x68: the two inner slot releases (block + 0x10, then the block), free.
+    //  0x6B6681 stages `lea ecx,[edi+10h]`, and GuiManagerBundleRebuild's own
+    //  rebuild-time copy of this step already uses +0x10 (the ctor puts the
+    //  two reader-writer locks at +0x08 / +0x18).
     if ((p = *(void **)(o + 0x68)) != 0)
     {
-        GuiInnerSlotRelease((char *)p + 4);
+        GuiInnerSlotRelease((char *)p + 0x10);
         GuiInnerSlotRelease(p);
         LHFree(p);
     }
+    *(DWORD *)(o + 0x68) = 0;                //  0x6B6699
 
     //  +0x64: the edge-cue manager block.
     if ((p = *(void **)(o + 0x64)) != 0)
@@ -28452,22 +28476,30 @@ static int CGuiSubObjectTeardown(void *obj)
         LHFree(p);
     }
 
-    //  +0x28: the two inner slot releases, free.
+    //  +0x28: the two inner slot releases (block + 0x10, then the block), free.
     if ((p = *(void **)(o + 0x28)) != 0)
     {
-        GuiInnerSlotRelease((char *)p + 4);
+        GuiInnerSlotRelease((char *)p + 0x10);
         GuiInnerSlotRelease(p);
         LHFree(p);
     }
+    *(DWORD *)(o + 0x28) = 0;                //  0x6B6868
 
-    //  +0x18: the two root-slot text-holder blocks (the words at the block's
-    //  +0x28 and +0x10: sub_1_489540 over each, then LHFree of the word), then
-    //  the shared-slot pair (+4, +0), then the block itself.
+    //  +0x18: the two root-slot text containers, then the shared-slot pair
+    //  (+4, +0), then the block itself.  The containers are EMBEDDED in the
+    //  block: 0x6B68A0 / 0x6B68B3 stage `lea ebp,[edi+28h]` / `lea ebp,
+    //  [edi+10h]` and pass those ADDRESSES thiscall to sub_1_489540, so the
+    //  holder GuiRootSlotTextRelease walks is the block's +0x28 / +0x10 sub-object
+    //  (its own +0xC / +0x10 / +0x14 words live at block+0x34 and block+0x1C),
+    //  and only the FOLLOW-UP LHFree takes the word at +0x28 / +0x10 (the
+    //  4-byte owner box GuiRootSlotBlockCtor allocated there).  [crash #64]
+    //  passing the word instead made the holder read the box pointer's
+    //  contents as its own +0xC buffer word and free that.
     if ((p = *(void **)(o + 0x18)) != 0)
     {
-        GuiRootSlotTextRelease((char *)*(DWORD *)((char *)p + 0x28));
+        GuiRootSlotTextRelease((char *)p + 0x28);
         LHFree((void *)*(DWORD *)((char *)p + 0x28));
-        GuiRootSlotTextRelease((char *)*(DWORD *)((char *)p + 0x10));
+        GuiRootSlotTextRelease((char *)p + 0x10);
         LHFree((void *)*(DWORD *)((char *)p + 0x10));
         ReleaseSharedSlot((F3SharedBuffer **)((char *)p + 4));
         ReleaseSharedSlot((F3SharedBuffer **)p);
@@ -29108,6 +29140,16 @@ static void *(*g_off_4_1DADBFC)(void *) = CSceneManagerCreate;
 //  AKGamefaceFactory.cpp:66): the vtable store (0x1BE1A10), the "SceneList"
 //  array init, the +52 render-engine word and the +56..+272 216-byte zero
 //  fill.  Reached only through the g_off_4_1DADBFC pointer slot.
+//
+//  The embedded "SceneList" CArray starts at **+0x04**, not at +0x00
+//  (0x19F2903 `lea eax,[esi+4]` before the 0x19F290F F3NamedArrayInit_1
+//  call, with the vtable stored at [esi] at 0x19F2909) -- the same +4 skew
+//  CGamefaceCtor uses for its "DataStoreTables" array at +0x218 (0x19FAB27
+//  `lea ebp,[edi+214h]` / 0x19FAB2E `lea eax,[ebp+4]`).  F3NamedArrayInit
+//  writes a 32-byte name at +0 of the array, so passing the object itself
+//  overwrote the vtable with "Scen" and shifted the whole array by four.
+//  [crash #66] CGamefaceDtor then read the scene manager's vt[0] out of the
+//  name text.
 static void *CSceneManagerCreate(void *renderEngine)
 {
     void *obj = AkDebugAlloc(0x110, "class CSceneManager",
@@ -29116,7 +29158,7 @@ static void *CSceneManagerCreate(void *renderEngine)
     if (obj == 0)
         return 0;
     *(void **)obj = g_CSceneManagerVtable;
-    F3NamedArrayInit(obj, 0.0f, "SceneList");
+    F3NamedArrayInit((char *)obj + 4, 0.0f, "SceneList");
     ((DWORD *)obj)[13] = (DWORD)renderEngine;
     memset((char *)obj + 56, 0, 0xD8);
     return obj;

@@ -2508,3 +2508,168 @@ and post-#16 worker-thread faults only showed up on long idle passes.
 - **Verification:** the erase branch no longer jumps to 0; the game advances past
   CGuiTeardown's +0xC8 release into the next teardown step (the following stop is
   an ntdll-internal frame, RtlGetSystemTimeAndBias+0x1539).
+
+## Crash #63 -- GuiPendingQueueBlockRelease read the container pair 0x18 past the block base (2026-12-20)
+- **Symptom:** `Critical error detected c0000374` (heap corruption) inside
+  `RtlFreeHeap` from `free`, on the GameThread, at
+  `CGuiSubObjectTeardown+0x114` -- the `LHFree` of the +0x48 pending-queue
+  block's container word (pass 63, cdb_session63.log).
+- **Stack:**
+  ```
+  ntdll!RtlFreeHeap+0xca
+  Fable3!free+0x6e
+  Fable3!CGuiSubObjectTeardown+0x114
+  Fable3!CGuiTeardown+0x197
+  Fable3!CGuiRelease+0xc
+  Fable3!CGameEngineDestroy+0x1cb
+  Fable3!GameThread+0x3a4
+  ```
+- **Root cause:** the bank / hub / element container clears all take a
+  `lea`-computed base (`lea edi,[ebp+0A4h]`, `lea esi,[edi+28h]`,
+  `lea edi,[esi+0B8h]`) and read `{head, sentinel}` through it.  The
+  pending-queue original does **not**: 0xD7A50D stages `mov ecx,esi` -- the
+  block *is* the container -- so the head word is `[obj]`, the sentinel pair
+  is `obj+0x18` / `obj+0x1C`, and the tail frees `*(obj+0x18)` (the 48-byte
+  node `GuiPendingQueueHeadCtor` installed) and then `*(obj)`.  The
+  reconstruction introduced `char *c = obj + 0x18` and read the pair through
+  `c + 0x18` = `obj + 0x30`, a word `GuiPendingQueueBlockCtor` never writes
+  (`LHAlloc` does not zero), so `LHFree` was handed uninitialised heap
+  leftovers -- and the real node at `+0x18` leaked while `+0x30` / `+0x34`
+  were cleared instead of `+0x18` / `+0x1C`.
+- **Fix:** `engine/gamemain_gui.cpp`, `GuiPendingQueueBlockRelease` -- drop
+  the `c` indirection: `GuiSlotTreeClear(obj, 0, *obj, *(*(obj+0x18)), *obj,
+  *(obj+0x18))`, then `LHFree(*(obj+0x18))`, clear `obj+0x18` / `obj+0x1C`,
+  `LHFree(*obj)` (a3 = `*node`, a5 = `node`, per 0xD7A4FA-0xD7A50F).
+- **Same audit, second defect in the same function:** the +0x68 / +0x28
+  inner-slot steps called `GuiInnerSlotRelease(p + 4)` where the original
+  stages `lea ecx,[edi+10h]` (0x6B6681 / 0x6B6850) -- and
+  `GuiManagerBundleRebuild`'s own rebuild-time copy of the same step already
+  used `+0x10`.  Both now pass `p + 0x10`, and the two steps restore the
+  original's `mov [esi+68h],ebx` / `mov [esi+28h],ebx` slot clears.
+- **Verification:** pass 67 -- the `c0000374` break at
+  `CGuiSubObjectTeardown+0x114` is gone; the teardown now runs past the +0x48
+  step (the remaining `c0000374` reports move to the name-map free path, see
+  the passes 66-72 notes).
+
+## Crash #64 -- the +0x18 root-slot step passed the owner-box word, not the embedded container (2026-12-20)
+- **Symptom:** `c0000005` *writing* to `00000001`-area inside
+  `free` on the GameThread, at `CGuiSubObjectTeardown+0x281` (pass 68:
+  `free+0x6e <- CGuiSubObjectTeardown+0x281 <- CGuiTeardown+0x197`), faulting
+  on `cmp byte ptr [edi+7],5` with `edi = 0x800026f8` -- a text-block address,
+  not a heap block.
+- **Root cause:** 0x6B68A0 / 0x6B68B3 stage `lea ebp,[edi+28h]` /
+  `lea ebp,[edi+10h]` and pass those **addresses** thiscall to
+  `GuiRootSlotTextRelease` (sub_1_489540), which walks the holder's own
+  `+0xC` / `+0x10` / `+0x14` words; only the follow-up `LHFree` takes the
+  *word* at `+0x28` / `+0x10` (the 4-byte owner box
+  `GuiRootSlotBlockCtor` allocated there, whose contents point back into the
+  block).  The reconstruction passed the word to both, so the holder read the
+  box pointer's target as its own `+0xC` buffer word and freed that.
+- **Fix:** `engine/gamemain_gui.cpp`, `CGuiSubObjectTeardown` --
+  `GuiRootSlotTextRelease((char *)p + 0x28)` /
+  `GuiRootSlotTextRelease((char *)p + 0x10)`, keeping the two
+  `LHFree(*(p + 0x28))` / `LHFree(*(p + 0x10))` box frees as they were.
+- **Verification:** pass 70 -- the `free` AV at `CGuiSubObjectTeardown+0x281`
+  is gone; the teardown advances to the four vtable-slot-0 releases at the
+  foot of the function (crash #65).
+
+## Crash #65 -- GuiVtableSlotRelease dispatched the cdecl vt[0] releases through a `__thiscall` cast (2026-12-20)
+- **Symptom:** `c0000005` *writing* to address 1 at
+  `Fable3!CGuiInputBlockRelease+0xa` (`mov dword ptr [esi],offset
+  g_NUICGUIInputVtable` with `esi = 1`), reached from
+  `CGuiSubObjectTeardown+0x365` (pass 70, cdb_session70.log).
+- **Stack:**
+  ```
+  Fable3!CGuiInputBlockRelease+0xa
+  Fable3!CGuiSubObjectTeardown+0x365
+  Fable3!CGuiTeardown+0x197
+  Fable3!CGuiRelease+0xc
+  Fable3!CGameEngineDestroy+0x1cb
+  Fable3!GameThread+0x3a4
+  ```
+- **Root cause:** the crash-#27 convention -- MSVC 2008 rejects `__thiscall`
+  on free-function *definitions*, so every vtable-slot-0 body in this project
+  (`CGuiInputBlockRelease`, `CF2RenderEngineRelease`, `CF2InputEngineRelease`,
+  `CGamefaceRelease`) is a plain cdecl `(obj, freeIt)` free function and the
+  dispatch sites cast to cdecl.  `GuiVtableSlotRelease` (and the two inline
+  copies in `CGuiShutdown`) still used
+  `void (__thiscall *)(void *, int)`, so the object was staged in `ECX` and
+  the free flag was the only pushed argument; the callee then read its `obj`
+  parameter from `[esp+4]` -- **the flag `1`** -- and wrote its vtable store
+  through it (and left the argument uncleaned, which is also why the frames
+  stopped unwinding in `k`).  Confirmed in the disassembly: the call site is
+  `mov edx,[ecx] / mov eax,[edx] / push 1 / call eax` while the callee opens
+  with `test byte ptr [esp+8],1` + `mov esi,[esp+8]`.
+- **Fix:** `engine/gamemain_gui.cpp` -- `GuiVtableSlotRelease`, and the +0x10
+  and +0x08 dispatch steps inside `CGuiShutdown`, now cast to
+  `void (__cdecl *)(void *, int)` and pass the object as the first argument.
+- **Verification:** pass 73 -- the AV is gone and the teardown frames unwind
+  cleanly (`k` prints a full chain through `CGamefaceRelease`); the run
+  advances to the next of the four vt[0] releases (crash #66).
+
+## Crash #66 -- CSceneManagerCreate built the "SceneList" array over the vtable (2026-12-20)
+- **Symptom:** `c0000005` *reading* `0x6e656353` at
+  `Fable3!CGamefaceRelease+0x17` (`mov edx,dword ptr [ecx]`, `ecx =
+  0x6e656353` = the ASCII "Scen"), from `CGuiSubObjectTeardown+0x37c`
+  (pass 73, cdb_session73.log).
+- **Stack:**
+  ```
+  Fable3!CGamefaceRelease+0x17        <- CGamefaceDtor's scene-manager vt[0]
+  Fable3!CGuiSubObjectTeardown+0x37c
+  Fable3!CGuiTeardown+0x197
+  Fable3!CGuiRelease+0xc
+  Fable3!CGameEngineDestroy+0x1cb
+  Fable3!GameThread+0x3a4
+  ```
+- **Root cause:** the CSceneManager's embedded `CArray` starts at **+0x04**:
+  0x19F2903 is `lea eax,[esi+4]` before the 0x19F290F `F3NamedArrayInit_1`
+  call, with the vtable stored at `[esi]` at 0x19F2909 -- exactly the +4 skew
+  `CGamefaceCtor` uses for its own array (0x19FAB27 `lea ebp,[edi+214h]` /
+  0x19FAB2E `lea eax,[ebp+4]`, i.e. +0x218, already correct here).
+  `F3NamedArrayInit` writes a 32-byte name at +0 of the array, so passing the
+  object itself wrote "SceneList" over the vtable word and shifted the array
+  by four; `CGamefaceDtor` then read the scene manager's vt[0] out of the
+  name text.
+- **Fix:** `engine/gamemain_gui.cpp`, `CSceneManagerCreate` --
+  `F3NamedArrayInit((char *)obj + 4, 0.0f, "SceneList")`.
+- **Verification:** pass 74 -- the `CGamefaceRelease+0x17` "Scen" read is gone
+  and the whole four-release tail of `CGuiSubObjectTeardown` completes; the run
+  stops later, at the intermittent `c0000374` (see the open section below).
+  Pass 78 then showed the engine destroy running on past the GUI teardown into
+  `DestroyBankContainer`, and pass 76 ran the process all the way to `exit`.
+
+## Open after pass 78 -- the intermittent `c0000374`, and how far the run now gets
+
+The four fixes above (#63 - #66) removed every *deterministic* stop of the
+`CGuiSubObjectTeardown` chain.  What is left is the `Critical error detected
+c0000374` heap complaint, which no longer has a stable detection site -- it
+surfaces at whichever `free` first walks the damaged region, and the site moves
+between runs:
+
+| pass | detection site |
+| ---- | -------------- |
+| 63   | `CGuiSubObjectTeardown+0x114` (the +0x48 pending-queue free -- fixed by #63) |
+| 66 / 67 / 72 / 74 / 77 / 79 | `NameMapFreeSubtree` <- `NameMapEraseRange` <- `XApiErrorReport` (the throw-away status-name tree) |
+| 76   | no break at all -- the game ran to `exit` / `NtTerminateProcess` |
+| 78   | `DestroyBankContainer+0x8b` <- `ReleaseBankObject` <- `CGameEngineDestroy+0x29f` |
+
+Pass 78 is the furthest the process has ever got: the whole GUI teardown
+(`CGuiRelease` / `CGuiTeardown` / all four vt[0] releases) now completes and
+the engine destroy runs on into the bank-container release.
+
+**Status:** open.  Next-step notes for whoever picks this up:
+
+- Full page heap would pin the corrupting write down, but `gflags` needs
+  elevation here (`gflags /p /enable Fable3.exe /full` -> "Access is denied",
+  `_gflags.log`), so the HKLM Image-File-Execution-Options key is never written.
+  Either run the loop elevated once, or set
+  `HKLM\...\Image File Execution Options\Fable3.exe\GlobalFlag = 0x02020000`
+  by hand.
+- The break is timing-sensitive (pass 76's 13k-stop breakpoint trace changed the
+  worker-thread interleaving enough to miss it), so treat a clean pass as
+  "not reproduced", not "fixed".
+- The pass-75 dump of the block at the complaint (`edi = 0x0FBF4FC0`) showed
+  the payload text "ERRO..." -- i.e. the free being complained about was a wide
+  string buffer, which points the investigation at the shared-slot / F3WString
+  buffer family (`SpeechBankWideResize` / `FormatSharedSlotWide` /
+  `SharedBufferAssignWideCopy`) rather than at the tree links.
