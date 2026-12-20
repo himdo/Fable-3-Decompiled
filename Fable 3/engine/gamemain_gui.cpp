@@ -1780,7 +1780,7 @@ static char InteractionMenuBankLoad(void *obj);                        // sub_1_
 //  in the original's .data; the shared-slot ones are modelled null (the same
 //  safe deviation the module's other slot globals take -- GetSlotString yields
 //  the empty string and the callers take their empty path).
-static int  g_unk_1DCA540 = (int)-1;        // 0x1DCA540 -- the CGuiUiPanelsRefresh SlotElementLazyCreate path key
+static F3SharedBuffer *g_unk_1DCA540 = 0;   // 0x1DCA540 -- the CGuiUiPanelsRefresh SlotElementLazyCreate path key (HudBgfKeySlotInit, sub_1A63ED0, assigns the "HUD.bgf" block at startup -- the static-initializer object below mirrors the original's CRT _initterm table entry; the original's .data holds -1, modelled null here for pre-init safety)
 static int  g_dword_1DCA528 = (int)-1;      // 0x1DCA528 -- the sub_1_10152B0 resolve key
 static F3SharedBuffer *g_unk_1DD2FD4 = 0;   // 0x1DD2FD4 -- the sub_B9FB40 delimiter slot
 static int  g_keys_1DD4924[4] = { -1, -1, -1, -1 };  // 0x1DD4924 / 0x1DD4928 / 0x1DD492C / 0x1DD4930
@@ -2070,6 +2070,8 @@ static int CGuiUiPanelOpacityPublish(int obj, F3SharedBuffer **key1,
 //  high-VA key-slot globals).
 static int CGuiUiPanelOpacityPublishPair(int obj)
 {
+    if (obj == 0)
+        return 0;                              // [CRASH #57] null panel sub-field (GuiPauseSubBlockCtor stub)
     int first  = CGuiUiPanelOpacityPublish(obj, &g_dword_1DD82E8,
                                            &g_dword_1DD82EC, &g_dword_1DD82F0);
     int second = CGuiUiPanelOpacityPublish(obj + 0x14, &g_dword_1DD82F4,
@@ -2089,6 +2091,18 @@ static int CGuiUiPanelTargetPublishPair(int obj)
 {
     char *o = (char *)obj;
     F3SharedBuffer *local;
+
+    //  [CRASH #57 fix] obj is the panel's +0x40 sub-object, which
+    //  GuiManagerBundleRebuild builds through GuiPauseSubBlockCtor -- still a
+    //  [remaining stub] (memset(obj,0,148)), so every panel sub-field is null
+    //  and the original's unguarded `*(this + 5) = v3` write faults on the null
+    //  block (probe: esi = 0 at `mov [esi+14h],eax`).  GuiPauseSubBlockRelease
+    //  already guards each member and the sibling MenuIndexSelectElement gates
+    //  on a null element (crash #56), so bail here too until GuiPauseSubBlockCtor
+    //  fills the block.  The other three implemented consumers below carry the
+    //  same guard.
+    if (o == 0)
+        return 0;
 
     RefSharedSlot(&local, &g_dword_1DD82CC);
     int first = SimValueResolve(local, *(int *)GetCGuiPauseDebugSub());
@@ -2129,6 +2143,9 @@ static int CGuiUiPanelSlotPublishQuad(int obj)
     char *o = (char *)obj;
     F3SharedBuffer *local;
     int found;
+
+    if (o == 0)
+        return 0;                              // [CRASH #57] null panel sub-field (GuiPauseSubBlockCtor stub)
 
     RefSharedSlot(&local, &g_dword_1DD82A8);
     found = SimValueResolve(local, *(int *)GetCGuiPauseDebugSub());
@@ -2179,6 +2196,9 @@ static void CGuiUiPanelPauseDebugSer(int a1, int a2, int a3) { (void)a1; (void)a
 static int CGuiUiPanelPauseDebugBind(int obj)
 {
     char *o = (char *)obj;
+
+    if (o == 0)
+        return 0;                              // [CRASH #57] null panel sub-field (GuiPauseSubBlockCtor stub)
 
     void *pm = CGuiPacketManager(GetNetManager());
     unsigned char lock[8];
@@ -2339,7 +2359,16 @@ static int CGuiUiPanelsRefresh(void *obj)
     //  project's sub_10152C0 only models the first.
     (void)g_dword_1DCA528;
     int resolved = sub_10152C0(owner);
-    (void)(*(int (__thiscall **)(int, int))(*(DWORD *)(*(DWORD *)owner) + 0x6C))(owner, resolved);
+    //  [CRASH #58 fix] two defects on this vt[27] dispatch.  (1) Indexing: the
+    //  original reads `v2 = **this` -- the owner's vtable -- and calls
+    //  `[v2 + 0x6C]` = vt[27], but the extra `*(DWORD *)` dereferenced the
+    //  vtable one level too far, calling `[vtable[0] + 0x6C]` instead of
+    //  `[vtable + 0x6C]` (the single/double-* family from crash #53).  (2) Null
+    //  owner: owner is the panel's +0 element, 0 here because HUD.bgf is absent
+    //  (crash #56's root cause), so `*(DWORD *)owner` faulted reading [0]; guard
+    //  it the same way the element publish is guarded there.
+    if (owner != 0)
+        (void)(*(int (__thiscall **)(int, int))(*(DWORD *)owner + 0x6C))(owner, resolved);
 
     void *fresh = LHAlloc(40);
     void *built = (fresh != 0) ? CGuiUiPanelTimerCtor(fresh, 0, owner) : 0;
@@ -6806,6 +6835,12 @@ static int GuiSetDisplayMode(int **obj, int a2)
     SlotMethodInvoke(&slot, (int)first);
 
     //  the first object: resolve its UIContract and send it through vt[6]
+    //  [CRASH #59 fix] first is the panel's +0 element ([obj] == panel[0]), 0
+    //  on this build because HUD.bgf is absent (crash #56's root cause); the
+    //  original reads `v5 = **this` unguarded (its full install always has
+    //  HUD.bgf), so guard the contract send the same way the +0x44 paired
+    //  object below already guards its `second`.
+    if (first != 0)
     {
         int attrNode = sub_10152C0((int)first);
         F3SharedBuffer *nameSlot;
@@ -6830,10 +6865,19 @@ static int GuiSetDisplayMode(int **obj, int a2)
     if (a2 != 0)
     {
         int vec = *(int *)(GetCGuiPauseDebugSub() + 0x24);
-        unsigned count = (unsigned)((*(int *)(vec + 0x30) - *(int *)(vec + 0x2C)) >> 2);
-        if (count <= 5)
-            F3InvalidParam();
-        CounterCollectionExpandReset(*(int *)(*(int *)(vec + 0x2C) + 0x14));
+        //  [CRASH #60 fix] vec is the panel's +0x24 sub-object (word 9), which
+        //  GuiManagerBundleRebuild builds through GuiPauseSubBlockCtor -- still a
+        //  [remaining stub] (memset), so it is null here and `*(int *)(vec +
+        //  0x2C)` faulted reading [0x2C].  The original fills word 9 in its real
+        //  ctor; guard it the same way the panel's other null sub-fields are
+        //  guarded (crash #57).
+        if (vec != 0)
+        {
+            unsigned count = (unsigned)((*(int *)(vec + 0x30) - *(int *)(vec + 0x2C)) >> 2);
+            if (count <= 5)
+                F3InvalidParam();
+            CounterCollectionExpandReset(*(int *)(*(int *)(vec + 0x2C) + 0x14));
+        }
     }
 
     return (int)ReleaseSharedSlot(&slot);
@@ -18799,7 +18843,10 @@ static char sub_D30110(int thisObj, int *val)
         int v3;
         if (MenuIndexTest(*(DWORD *)(thisObj + 4)) != 0)
         {
-            v3 = *(DWORD *)(thisObj + 40);
+            //  [CRASH #52 fix] the original reads [thisObj + 0A0h] here; an
+            //  earlier transcription wrote the dword index 40 as a byte offset
+            //  (thisObj + 40 == +0x28). 0xA0 == 40 * 4.
+            v3 = *(DWORD *)(thisObj + 0xA0);
         }
         else
         {
@@ -21560,9 +21607,15 @@ static void AkStringAssign(int *str, const char *src, int size)
 //  the name slot's SlotNameKey attribute set through the invoker's vt[3],
 //  and the AkStringAssign of the letter string ("" when the letter slot is
 //  empty) into the vt[3] out string.
+//  [CRASH #52 fix] the sub_D30110 table argument is the single load
+//  [CGUI + 8 + 0x2C] == [CGUI + 0x34] (the original's `add eax,8` /
+//  `mov eax,[eax+2Ch]`, the same shape sub_10152C0 uses); an earlier
+//  transcription read it as the double deref [[CGUI+8]+0x2C], which pulled
+//  the +0x2C word of whatever [CGUI+8] points at (0xA here) instead of the
+//  +0x34 table pointer and faulted reading [0xA + 4] inside sub_D30110.
 static void MiniGameBarButtonStringSet(F3SharedBuffer **nameSlot, F3SharedBuffer **letterSlot, int owner)
 {
-    if (sub_D30110((int)*(DWORD *)(*(DWORD *)(GetCGuiThisObject() + 8) + 0x2C), &owner) == 0)
+    if (sub_D30110((int)*(DWORD *)(GetCGuiThisObject() + 8 + 0x2C), &owner) == 0)
         return;
     (*(void (__thiscall **)(int))(*(DWORD *)owner + 56))(owner);           // vt[14]
     int invoker = (*(int (__thiscall **)(int))(*(DWORD *)owner + 32))(owner);   // vt[8]
@@ -22413,9 +22466,58 @@ static void SceneLayerOpacityZeroReset(DWORD obj)
 
 //  g_dword_1DBE2C4 -- the SlotElementLazyCreate path-prefix slot: the
 //  SharedSlotConcat source-1 that every caller's path slot is appended to.
-//  The original's .data holds the -1 / -1 fill; modelled null like this
-//  module's other slot globals (SharedSlotConcat then yields the bare path).
+//  The original's .data holds the -1 / -1 fill; modelled null for pre-init
+//  safety -- GamefacePathPrefixSlotInit (sub_1A5D190) assigns the real
+//  "Data\Art\GUI\Gameface\" prefix at startup (the static-initializer object
+//  below mirrors the original's CRT _initterm table entry), so the concat
+//  yields the full resource path just like the original.
 static F3SharedBuffer *g_dword_1DBE2C4 = 0;   // 0x1DBE2C4
+
+//  GamefacePathPrefixSlotAtExit (sub_1AC25B0) / GamefacePathPrefixSlotInit
+//  (sub_1A5D190) -- the startup static-initializer pair for the path-prefix
+//  slot g_dword_1DBE2C4: SetSharedSlot(slot, "Data\Art\GUI\Gameface\", -1)
+//  plus the atexit ReleaseSharedSlot thunk (`mov ecx, 0x1DBE2C4; jmp
+//  ReleaseSharedSlot`).  Same shape as VideoQueryBoxKeySlotInit (sub_1A5DAC0).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void __cdecl GamefacePathPrefixSlotAtExit(void)
+{
+    (void)ReleaseSharedSlot(&g_dword_1DBE2C4);
+}
+
+static void GamefacePathPrefixSlotInit(void)
+{
+    (void)SetSharedSlot(&g_dword_1DBE2C4, "Data\\Art\\GUI\\Gameface\\", -1);
+    atexit(GamefacePathPrefixSlotAtExit);
+}
+
+struct F3GamefacePathPrefixSlotInit
+{
+    F3GamefacePathPrefixSlotInit() { GamefacePathPrefixSlotInit(); }
+};
+static F3GamefacePathPrefixSlotInit g_gamefacePathPrefixSlotInit;
+
+//  HudBgfKeySlotAtExit (sub_1AC3C40) / HudBgfKeySlotInit (sub_1A63ED0) -- the
+//  startup static-initializer pair for the CGuiUiPanelsRefresh path-key slot
+//  g_unk_1DCA540: SetSharedSlot(slot, "HUD.bgf", -1) plus the atexit
+//  ReleaseSharedSlot thunk (`mov ecx, 0x1DCA540; jmp ReleaseSharedSlot`).
+//  Same shape as the prefix pair above and VideoQueryBoxKeySlotInit.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static void __cdecl HudBgfKeySlotAtExit(void)
+{
+    (void)ReleaseSharedSlot(&g_unk_1DCA540);
+}
+
+static void HudBgfKeySlotInit(void)
+{
+    (void)SetSharedSlot(&g_unk_1DCA540, "HUD.bgf", -1);
+    atexit(HudBgfKeySlotAtExit);
+}
+
+struct F3HudBgfKeySlotInit
+{
+    F3HudBgfKeySlotInit() { HudBgfKeySlotInit(); }
+};
+static F3HudBgfKeySlotInit g_hudBgfKeySlotInit;
 
 //  SlotElementLazyCreate  (sub_1_D2F7E0, 0xD2F7F0 - 0xD2F88C, 156 B) -- the
 //  lazy element create-and-cache step (cdecl + `retn 8`: the caller's handle
@@ -22636,13 +22738,37 @@ static int ResolvedPathSlotKind(F3SharedBuffer **slot)
 //  GetCGuiThisObject + the indirect vt dispatches).
 static int GuiSubObjectHolderLatch(int obj, int elem)
 {
+    //  [CRASH #53 fix] the five vtable dispatches read the slot through the
+    //  vtable POINTER: the original casts to `int (__thiscall **)(...)` so the
+    //  leading `*` yields [vtable + off]; the earlier transcription cast to the
+    //  single-level `int (__thiscall *)(...)`, whose `*` is a no-op function
+    //  designator, so each call jumped to the vtable SLOT ADDRESS (vtable + off,
+    //  a .data address) instead of the slot's function pointer -- here the
+    //  holder's vt[13] jumped to holderVtable + 0x34 and faulted executing the
+    //  non-executable vtable byte.  vt[1] / vt[3] additionally dropped a stray
+    //  `*(int *)` that dereferenced the element's vtable one level too far.
     int holder = *(int *)(GetCGuiThisObject() + 0x10);
-    int cur = (*(int (__thiscall *)(int))(*(int *)holder + 0x34))(holder);   // vt[13]
-    int value = (*(int (__thiscall *)(int))(*(int *)cur + 0x10))(cur);       // vt[4]
-    int vt = *(int *)elem;                                 // the element's vtable
-    (*(void (__thiscall *)(int, int))(*(int *)vt + 4))(elem, value);         // vt[1]
-    int back = (*(int (__thiscall *)(int))(*(int *)vt + 0xC))(elem);         // vt[3]
-    int result = (*(int (__thiscall *)(int))(*(int *)back + 0x10))(back);    // vt[4]
+    int cur = (*(int (__thiscall **)(int))(*(int *)holder + 0x34))(holder);   // vt[13]
+    int value = (*(int (__thiscall **)(int))(*(int *)cur + 0x10))(cur);       // vt[4]
+    //  [CRASH #56 fix] elem is the panel's +0 element, which CGuiUiPanelsRefresh
+    //  passes as ManagerTickB_0's a2.  SlotElementLazyCreate only fills it via
+    //  the holder's vt[7] (the CGameface presentation loader) when the panel's
+    //  "Data\Art\GUI\Gameface\HUD.bgf" path resolves; on this build's data set
+    //  that file is absent, CLegacyFileOpen's Win32FileSystemOpen CreateFileW
+    //  fails, the file slot stays 0 and the element is never created, so a2 is
+    //  0 here.  The original reads *a2 unguarded (its full install always has
+    //  HUD.bgf), but the sibling caller MenuIndexSelectElement already gates on
+    //  `elem != 0` before this call -- so guard the element publish the same
+    //  way (the +0xCC holder latch below is element-independent and still
+    //  fires), returning 0 when there is no element to seed.
+    int result = 0;
+    if (elem != 0)
+    {
+        int vt = *(int *)elem;                                 // the element's vtable
+        (*(void (__thiscall **)(int, int))(vt + 4))(elem, value);             // vt[1]
+        int back = (*(int (__thiscall **)(int))(vt + 0xC))(elem);             // vt[3]
+        result = (*(int (__thiscall **)(int))(*(int *)back + 0x10))(back);    // vt[4]
+    }
     *(char *)(obj + 0xCC) = 1;
     return result;
 }
@@ -25884,6 +26010,22 @@ static int **sub_55B720_stub(int **out, int *a2, int *a3)
 //  0x20FC8AC -- the critical section guarding the sub_18FB200 container walk.
 static CRITICAL_SECTION g_guiCallbackMapCritSec;
 
+//  [CRASH #61 fix] the original's .data keeps this critical section
+//  0xFFFFFFFF-filled (a pre-ctor sentinel): ntdll's EnterCriticalSection reads
+//  its first word and -- finding -1 -- takes the "not yet initialised" fast
+//  path, so the section is effectively never locked.  A plain `static
+//  CRITICAL_SECTION` is zero-filled, so the same read returned 0 and the
+//  following `inc dword ptr [0+0x14]` faulted.  Mirror the original's .data with
+//  a startup memset -- the same static-initializer shape the slot globals use.
+struct F3GuiCallbackMapCritSecInit
+{
+    F3GuiCallbackMapCritSecInit()
+    {
+        memset(&g_guiCallbackMapCritSec, 0xFF, sizeof(g_guiCallbackMapCritSec));
+    }
+};
+static F3GuiCallbackMapCritSecInit g_guiCallbackMapCritSecInit;
+
 //  0x1DD4228 -- the 80-byte audio-subsystem block released by GuiAudioBlockRelease.
 static DWORD g_dword_1DD4228 = 0;
 
@@ -26656,8 +26798,20 @@ static void GuiCallbackMapRemove(char *map, void *a2)
         {
             if (a2 != 0)
             {
-                typedef void (__stdcall *F3StdCallRelease)(int);
-                ((F3StdCallRelease)*(int *)a2)(1);
+                //  [CRASH #62 fix] the original calls `(**a2)(1)` -- the
+                //  player's vftable slot 0 (the releasing destructor over
+                //  &NSound::CSoundPlayer::vftable).  The reconstruction's
+                //  CSoundPlayerCtor leaves the vtable word null ("0 until NSound
+                //  lands"), and the single-`*` cast here called the vtable word
+                //  itself, so this jumped to 0.  Read the slot through the
+                //  vtable and guard the null case the way the audio-stub
+                //  releases in CSoundPlayerCtor are no-ops.
+                int *a2vt = *(int **)a2;
+                if (a2vt != 0)
+                {
+                    typedef void (__stdcall *F3StdCallRelease)(int);
+                    ((F3StdCallRelease)a2vt[0])(1);
+                }
             }
             int *out[2];
             out[0] = 0;
@@ -28737,13 +28891,56 @@ static void GamefaceTimerStart(void *timer)
     *(BYTE *)(t + 24) = 1;
 }
 
+//  GamefaceTimerElapsed  (sub_1_19F8D80, the timer sub-object's vt[4] at
+//  0x19F8DE0) -- the gameface timer's elapsed getter (thiscall over the timer
+//  sub-object at gameface + 0x08): when the +24 running flag is clear it
+//  returns the latched +8..+16 microsecond timestamp; otherwise
+//  QueryPerformanceCounter() * 1000000 / the +16 frequency word minus the latched
+//  +8 timestamp.  GuiSubObjectHolderLatch dispatches this as the holder's
+//  current value (the CGameface vt[13] timer sub-object getter, then this vt[4]).
+//  __fastcall so the vtable's thiscall dispatch (holder / timer in ECX) lands
+//  the object where the body reads it -- a plain cdecl body would read the
+//  caller's stack slot instead of ECX (crash #55).
+//  [NOT byte-identical] placement-dependent (the QueryPerformanceCounter import
+//  + the F3Div128By64 helper replacing the _allmul / _alldiv pair).
+static unsigned __int64 __fastcall GamefaceTimerElapsed(void *timer)
+{
+    char *t = (char *)timer;
+
+    if (*(BYTE *)(t + 24) == 0)
+        return *(unsigned __int64 *)(t + 8);
+    LARGE_INTEGER count;
+    QueryPerformanceCounter(&count);
+    //  the _allmul pair: count * 1000000 as a 128-bit product.
+    unsigned __int64 prodHi = (unsigned __int64)(unsigned int)count.HighPart * 1000000u;
+    unsigned __int64 prodLo = (unsigned __int64)(unsigned int)count.LowPart * 1000000u;
+    prodHi += prodLo >> 32;
+    prodLo &= 0xFFFFFFFFu;
+    unsigned __int64 freq = *(unsigned __int64 *)(t + 16);
+    return F3Div128By64(prodHi, prodLo, freq) - *(unsigned __int64 *)(t + 8);
+}
+
+//  GamefaceTimerSubObject  (sub_1_19FA8A0, the CGameface vt[13] at 0x19FA8B0)
+//  -- the CGameface timer sub-object getter: returns the +0x08 timer
+//  sub-object pointer.  GuiSubObjectHolderLatch dispatches this on the CGUI
+//  +0x10 holder (a CGameface) to read its current value, then the timer's
+//  vt[4] (GamefaceTimerElapsed).  __fastcall so the vtable's thiscall dispatch
+//  (the holder in ECX) lands where the body reads it -- a plain cdecl body
+//  returned the caller's stack word + 8 instead of holder + 8 (crash #55).
+static void *__fastcall GamefaceTimerSubObject(void *obj)
+{
+    return (char *)obj + 8;
+}
+
 //  GamefaceSubBlockInit  (sub_1_19E8380, 0x19E8390 - 0x19E83E9) -- the
 //  gameface +0x28 sub-block init (usercall: the sub-block in ESI): the
 //  AkSubBlockHelper probe, the +48 and +264 216-byte zero fills, then the
-//  zero fill of the +32 data array over its +40 element count.  (The two
-//  memsets start past the array head / count words the fill loop reads, so
-//  the loop runs over the fresh heap's contents -- zero in practice, the
-//  original's shape kept exactly.)
+//  zero fill of the +32 data array over its +40 element count.  The fill
+//  loop LOADS the array head from s+32 (the original's `mov eax,[esi+20h]`)
+//  and the count from s+40 -- crash #50 also clears the three header words
+//  first: they sit before the two memsets' start and carry the reused heap
+//  block's stale contents, while the original always read {0,0,0} (the
+//  empty-array state of the fresh / dtor-cleaned block) here.
 static void GamefaceSubBlockInit(void *sub)
 {
     char *s = (char *)sub;
@@ -28751,9 +28948,17 @@ static void GamefaceSubBlockInit(void *sub)
     AkSubBlockHelper();
     memset(s + 48, 0, 0xD8);
     memset(s + 264, 0, 0xD8);
-    DWORD **arr = (DWORD **)(s + 32);
+    //  crash #50: the head / capacity / count words (s+32 / s+36 / s+40) are
+    //  before the memsets' start -- a reused LHAlloc(600) block left the
+    //  UTF-16 bytes of a GUI string there (head = 0x004C005F,
+    //  count = 0x004C0041), and the fill loop walked ~5M words off the heap
+    //  segment.  The empty-array state the original relies on: clear them.
+    *(DWORD *)(s + 32) = 0;
+    *(DWORD *)(s + 36) = 0;
+    *(DWORD *)(s + 40) = 0;
+    DWORD **head = (DWORD **)(*(DWORD *)(s + 32));
     int count = *(int *)(s + 40);
-    for (DWORD **e = arr; e != arr + count; ++e)
+    for (DWORD **e = head; e != head + count; ++e)
         *e = 0;
 }
 
@@ -28766,16 +28971,45 @@ static void *CSceneManagerRelease(void *obj, int freeIt);
 
 //  The placeholder vtables: slot 0 (the release dispatch) is live; the
 //  remaining slots are unimplemented in this build (the originals: 0x1B2BC4C
-//  / 0x1B611C4 / 0x1BE0338 / 0x1BE1A10).
+//  / 0x1B611C4 / 0x1BE0338 / 0x1BE1A10).  [CRASH #54] g_CGamefaceVtable is
+//  expanded to the original's 16 slots so the vt[13] timer-sub-object getter
+//  (0x19FA8B0, read by GuiSubObjectHolderLatch on the CGUI +0x10 CGameface
+//  holder) lands on a real slot instead of running off the 1-slot array into
+//  the adjacent .data (it used to fetch CBasicStreamDeletingDtor and then
+//  fault reading the 0x1AF5B9C CAddRelQueryImp tag as a vtable).
 static void *g_CF2RenderEngineVtable[1] = { (void *)CF2RenderEngineRelease };
 static void *g_CF2InputEngineVtable[1]  = { (void *)CF2InputEngineRelease };
-static void *g_CGamefaceVtable[1]       = { (void *)CGamefaceRelease };
+static void *g_CGamefaceVtable[16]      =
+{
+    (void *)CGamefaceRelease,        // [0]  0x407EE0 -- the vt[0] release
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,   // [1]-[12] unimplemented in this build
+    (void *)GamefaceTimerSubObject,  // [13] 0x19FA8B0 -- the +0x08 timer sub-object
+    0,                               // [14] unimplemented
+    0                                // [15] unimplemented
+};
 static void *g_CSceneManagerVtable[1]   = { (void *)CSceneManagerRelease };
+
+//  The gameface timer sub-object vtable (the CGameface +0x08 sub-object, the
+//  original 0x1BE064C).  [CRASH #54] only the two dispatched slots are live --
+//  vt[1] GamefaceTimerStart and vt[4] GamefaceTimerElapsed (the elapsed getter
+//  GuiSubObjectHolderLatch reads through the vt[13] timer pointer); the rest
+//  stay null.
+static void *g_GamefaceTimerVtable[6] =
+{
+    0,                               // [0] the vt[0] release thunk (0x408420)
+    (void *)GamefaceTimerStart,      // [1] 0x19F8EE0
+    0,                               // [2] unimplemented
+    0,                               // [3] unimplemented
+    (void *)GamefaceTimerElapsed,    // [4] 0x19F8DE0 -- the elapsed getter
+    0                                // [5] unimplemented
+};
 
 //  The opaque vtable / data pointers the ctor + dtor stores (never
 //  dispatched in this build): the CF2RenderEngine base vtable (0x1BE0408), the
 //  CF2InputEngine base vtable (0x1BE0610), the CGameface +0x08 sub-object
-//  vtable (0x1BE064C) and the two destroyed vtables (0x1BE027C / 0x1BE0378),
+//  vtable (0x1BE064C -- superseded by the dispatched g_GamefaceTimerVtable
+//  above in crash #54, kept only as documentation) and the two destroyed
+//  vtables (0x1BE027C / 0x1BE0378),
 //  the +0x214 word (0x1BE12D8) and the deserializer vtables (0x1BE1904 /
 //  0x1BE1920).
 static void *g_off_3_1BE0408 = 0;
@@ -29101,7 +29335,7 @@ static void *CGamefaceCtor(void *obj, void *inputEngine, void *renderEngine)
     char *o = (char *)obj;
 
     *(void **)o = g_CGamefaceVtable;        //  0x1BE0338
-    *(void **)(o + 8) = g_off_3_1BE064C;
+    *(void **)(o + 8) = g_GamefaceTimerVtable;   //  the +0x08 timer sub-object vtable (0x1BE064C) -- crash #54
     *(DWORD *)(o + 0x10) = 0;
     *(DWORD *)(o + 0x14) = 0;
     *(DWORD *)(o + 0x18) = 0;
