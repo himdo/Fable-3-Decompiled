@@ -1317,12 +1317,53 @@ static void *NameMapTreeCopyNode(void *obj, void *srcNode, void *destParent)
 //  (the _Rb_tree map copy ctor reached from SyncNameMapCollection's
 //  0x72DAB0 replay) clone one tree object into a fresh one.
 // ============================================================
+//  Diagnostic (crash #68 hunt): validate a name-map tree's links before the
+//  recursive clone reads them.  Every real node link (left / parent / right)
+//  is a heap pointer (the 48-byte node blocks or the sentinel), so any link
+//  below 0x10000 is the "1" family that faults NameMapTreeCopyNode at
+//  [1+0x2D].  Reports the offending node's address, key and full contents so
+//  the corruption source is identifiable -- the device's +0x44 status-name
+//  map is filled once and never mutated, so a bad link is heap damage, not a
+//  concurrent mutation.  Runs on every clone (every error report); the walk
+//  itself is 1204 pointer reads and only reports the rare bad node.
+static void NameMapValidateTree(char *sent, char *n)
+{
+    if (n == 0 || *(BYTE *)(n + 0x2D) != 0)
+        return;                                    // the sentinel: done
+    {
+        char *l = *(char **)n;
+        char *p = *(char **)(n + 4);
+        char *r = *(char **)(n + 8);
+        if ((unsigned int)l < 0x10000u || (unsigned int)p < 0x10000u ||
+            (unsigned int)r < 0x10000u)
+        {
+            char msg[512];
+            wsprintfA(msg,
+                "[Fable3] NameMap bad link: node %p key=%08X L=%p P=%p R=%p "
+                "w0=%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X\n",
+                (void *)n, *(unsigned int *)(n + 0x0C), (void *)l, (void *)p,
+                (void *)r,
+                *(DWORD *)(n + 0x00), *(DWORD *)(n + 0x04), *(DWORD *)(n + 0x08),
+                *(DWORD *)(n + 0x0C), *(DWORD *)(n + 0x10), *(DWORD *)(n + 0x14),
+                *(DWORD *)(n + 0x18), *(DWORD *)(n + 0x1C), *(DWORD *)(n + 0x20),
+                *(DWORD *)(n + 0x24), *(DWORD *)(n + 0x28), *(DWORD *)(n + 0x2C));
+            OutputDebugStringA(msg);
+        }
+    }
+    if ((unsigned int)(*(char **)n) >= 0x10000u)
+        NameMapValidateTree(sent, *(char **)n);
+    if ((unsigned int)(*(char **)(n + 8)) >= 0x10000u)
+        NameMapValidateTree(sent, *(char **)(n + 8));
+}
+
 void *NameMapTreeCopy(void *obj, void *src)
 {
     char *m       = (char *)obj;
     char *dstSent = *(char **)(m + 0x18);          // the destination sentinel
     char *srcSent = *(char **)((char *)src + 0x18);
     char *srcRoot = *(char **)(srcSent + 4);       // the source root
+
+    NameMapValidateTree(srcSent, srcRoot);         // report any "1" link first
 
     *(char **)(dstSent + 4) =
         (char *)NameMapTreeCopyNode(obj, srcRoot, dstSent);

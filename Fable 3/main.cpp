@@ -97,9 +97,13 @@ static void WaitForDebuggerOrTimeout(void)
         Sleep(50);
     }
 }
+#endif // FABLE3_WAIT_FOR_DEBUGGER  (the debugger-wait pause only -- the page-heap
+//       diagnostic below is compiled in BOTH configurations now: the Release
+//       build started crashing the same c0000374, and F3_PAGEHEAP gates it, so
+//       a normal run of either build is unaffected)
 
 // ============================================================
-//  EnablePageHeapIfRequested  -- debug-build-only diagnostic (NOT part of
+//  EnablePageHeapIfRequested  -- diagnostic (NOT part of
 //  the original).  The intermittent `Critical error detected c0000374`
 //  (heap corruption) has no stable detection site: it surfaces at whichever
 //  free() first walks the damaged region, so the break moves between runs.
@@ -187,8 +191,6 @@ static void EnablePageHeapIfRequested(void)
     }
     ReportHeapState("after enable");
 }
-// ============================================================
-#endif // FABLE3_WAIT_FOR_DEBUGGER
 
 // ============================================================
 //  WinMain  (0x005CF170 - 0x005CF2E1)  -- Fable 3 entry point
@@ -207,10 +209,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance,
 #ifdef FABLE3_WAIT_FOR_DEBUGGER
     // --- debug hook: pause until a debugger attaches (see above) ---
     WaitForDebuggerOrTimeout();
-
-    // --- debug hook: opt-in page heap for the c0000374 hunt (see above) ---
-    EnablePageHeapIfRequested();
 #endif
+
+    // --- diagnostic: opt-in page heap + checked game heap for the c0000374
+    //     hunt (see above; no-op unless F3_PAGEHEAP is set) ---
+    EnablePageHeapIfRequested();
 
     // --- single-instance guard ---
     HANDLE hMutex = CreateMutexA(NULL, TRUE, "Local\\FableIII");

@@ -4529,7 +4529,12 @@ static void ReqBucketMergeAll(void *bucket, int threshold)
         //  loop instead of dereferencing the null sentinel.  The real buckets
         //  (ReqBucketInit'd) always carry a self-looped sentinel, so this test
         //  never fires for them.
-        if (ph == 0)
+        //  Third form (pass 107, Release+F3_PAGEHEAP): a small-integer head --
+        //  the frame word at outSlot+0x14 was 0x2A, and ph->next then read
+        //  [0x2E] (c0000005 at ReqBucketMergeAll+0x16f, GameThread).  A real
+        //  sentinel is a 12-byte LHAlloc block -- never a sub-page integer --
+        //  so the same "no list to drain" break covers it.
+        if (ph == 0 || (unsigned int)ph < 0x10000u)
             break;
         own = p->cell;
         if (own != 0) own = *(void **)own;

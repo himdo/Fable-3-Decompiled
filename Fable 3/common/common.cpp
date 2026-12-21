@@ -7,6 +7,7 @@
 #include <string.h>
 #include <exception>
 #include <stdexcept>
+#include <excpt.h>       // _ReturnAddress (the UAF detector's free-site capture)
 
 // HeapSetInformation compatibility class is 0 in the original (see disasm of
 // LHAlloc: `push 0 ; HeapInformationClass`); define it locally so the
@@ -72,11 +73,130 @@ static HANDLE          g_f3PageHeap   = 0;
 //  table slot) fail the header test and fall back to HeapFree / free.
 #define F3CHK_MAGIC 0x46334348u          // "F3CH" -- the block is live
 #define F3CHK_FREED 0x46334652u          // "F3FR" -- already released once
+
+// ---- use-after-free detector: poison + re-check the freed blocks ----------
+//  Page heap with PAGE_HEAP_NO_USER_FAST_FAIL keeps freed blocks committed
+//  and fills them (0xFD), so a write through a stale pointer lands in the
+//  fill instead of faulting -- the one corruption class no in-block check
+//  (trailer, header snapshot, HeapValidate) can see.  Every freed block is
+//  therefore poisoned with 0xDD and recorded in a ring of recent frees; every
+//  1024th allocation re-walks the ring and re-reads the user area of every
+//  block that has not been reallocated (magic back to F3CHK_MAGIC) or
+//  touched by the page heap's own fill.  A word that is neither the poison
+//  nor the fill names the block and the first clobbered offset -- the write
+//  through the dangling pointer, at the moment it is noticed.
+#define F3_UAF_RING 8192
+#define F3CHK_POISON 0xDDDDDDDDu
+static char   *g_f3UafRaw[F3_UAF_RING];        // 0 = empty slot
+static unsigned g_f3UafSize[F3_UAF_RING];
+static void   *g_f3UafSite[F3_UAF_RING];       // the free's caller (code addr)
+static unsigned g_f3UafPos    = 0;
+static unsigned g_f3AllocSeq  = 0;
+static unsigned g_f3UafScans  = 0;
+static volatile LONG g_f3UafLock = 0;          // test-and-set spinlock
+
+//  The game heap is used from several threads (GameThread, the Permanent Bank
+//  Mounter, the D3D threads), so the ring needs a lock: an unlocked
+//  g_f3UafPos++ / slot write tears entries between threads (a {raw, size}
+//  pair from two different frees -> the scan re-reads one block with the
+//  other's size and reports phantom clobbers -- pass 107's first detector
+//  run reported 629 of those).  A plain test-and-set spinlock is enough:
+//  the critical sections are a handful of word writes / a bounded scan.
+static void f3_uaf_lock(void)
+{
+    while (InterlockedExchange(&g_f3UafLock, 1) != 0)
+        Sleep(0);
+}
+static void f3_uaf_unlock(void)
+{
+    InterlockedDecrement(&g_f3UafLock);
+}
+
+static void f3_uaf_note_freed(char *raw, unsigned int size, void *site)
+{
+    unsigned int slot;
+    f3_uaf_lock();
+    slot = g_f3UafPos % F3_UAF_RING;
+    g_f3UafPos++;
+    g_f3UafRaw[slot]  = raw;
+    g_f3UafSize[slot] = size;
+    g_f3UafSite[slot] = site;
+    f3_uaf_unlock();
+}
+
+//  The magic word (raw+0) is NOT checked any more: after HeapFree the heap's
+//  own free-list bookkeeping may legitimately rewrite the block's first word
+//  (pass 107: 629 "UAF WRITE (magic)" reports whose values were heap pointers,
+//  string fragments and code addresses -- the free-list links, not engine
+//  writes).  The user area (raw+16 ..) is what the engine can reach through a
+//  dangling pointer, and that is what the scan re-reads.
+static void f3_uaf_scan(void)
+{
+    unsigned int i;
+    f3_uaf_lock();
+    g_f3UafScans++;
+    for (i = 0; i < F3_UAF_RING; ++i)
+    {
+        char     *raw  = g_f3UafRaw[i];
+        unsigned  size = g_f3UafSize[i];
+        void     *site = g_f3UafSite[i];
+        unsigned  off;
+        if (raw == 0)
+            continue;
+        if (*(DWORD *)raw == F3CHK_MAGIC)
+        {
+            // reallocated since the free -- the poison is legitimately gone
+            g_f3UafRaw[i] = 0;
+            continue;
+        }
+        //  The block's live size word (raw+4, written by f3_heap_alloc_page)
+        //  must still match the recorded size.  If it does not, the block was
+        //  reallocated at a different size since this free and the entry is
+        //  stale: scanning `size` bytes would run past the now-smaller block
+        //  into the next block's header / magic -- the 46334348 "clobbers" of
+        //  the first pass-108 runs.  Drop it instead of reporting a phantom.
+        if (*(DWORD *)(raw + 4) != size)
+        {
+            g_f3UafRaw[i] = 0;
+            continue;
+        }
+        for (off = 0; off + 4u <= size; off += 4u)
+        {
+            DWORD w = *(DWORD *)(raw + 16u + off);
+            if (w != F3CHK_POISON && w != 0xFDFDFDFDu)
+            {
+                //  Rich report (pass 108): the magic word, the clobbering word
+                //  and the next three user words, plus whether the trailer is
+                //  still intact -- enough to tell a real dangling-pointer write
+                //  from heap free-list bookkeeping or a coalesced/stale block.
+                char m[352];
+                wsprintfA(m,
+                    "[Fable3] UAF WRITE: block %p size=%u first clobber +%u: %08X "
+                    "magic=%08X trailer=%08X site=%p words=%08X %08X %08X %08X\n",
+                    (void *)(raw + 16u), size, off, (unsigned int)w,
+                    (unsigned int)*(DWORD *)raw,
+                    (unsigned int)*(DWORD *)(raw + 16u + size),
+                    site,
+                    (off + 4u  <= size) ? *(DWORD *)(raw + 16u + off + 4u)  : 0,
+                    (off + 8u  <= size) ? *(DWORD *)(raw + 16u + off + 8u)  : 0,
+                    (off + 12u <= size) ? *(DWORD *)(raw + 16u + off + 12u) : 0,
+                    (off + 16u <= size) ? *(DWORD *)(raw + 16u + off + 16u) : 0);
+                OutputDebugStringA(m);
+                g_f3UafRaw[i] = 0;    // report once per free
+                break;
+            }
+        }
+    }
+    f3_uaf_unlock();
+}
+
 static void *f3_heap_alloc_page(unsigned int size)
 {
     char *raw = (char *)HeapAlloc(g_f3PageHeap, 0, (SIZE_T)(size + 24u));
     if (raw == 0)
         return 0;
+    if ((++g_f3AllocSeq & 0x3FFu) == 0)
+        f3_uaf_scan();
     *(DWORD *)(raw + 0) = F3CHK_MAGIC;
     *(DWORD *)(raw + 4) = size;
     // Snapshot the heap's own 8-byte entry header that sits immediately in
@@ -163,6 +283,24 @@ static void f3_heap_free_page(void *q)
         wsprintfA(vmsg, "[Fable3] HEAPVALIDATE-FAIL: block %p raw %p size=%u\n",
                   q, (void *)raw, (unsigned int)size);
         OutputDebugStringA(vmsg);
+    }
+    // poison the user area and record the block: the UAF scan re-reads it
+    // later and names any write that lands through a dangling pointer.  If
+    // the page heap's own free-fill (0xFD) lands on top of the poison that
+    // is fine -- the scan accepts either pattern as "untouched".
+    if (size != 0)
+        memset(raw + 16u, 0xDD, size);
+    //  LHFree / LHFreeCore are 11-byte `jmp [heaptable+10h]` tail thunks, so
+    //  this function's return address ([ebp+4]; the frame is present -- cdb
+    //  unwinds these frames) is the code that CALLED LHFree -- the owner that
+    //  released the block and the prime suspect for still holding a pointer to
+    //  it (the dangling writer the scan later catches).  VS2008 has no
+    //  _ReturnAddress intrinsic, so read the frame directly.
+    {
+        void *site;
+        __asm mov eax, [ebp+4]
+        __asm mov site, eax
+        f3_uaf_note_freed(raw, size, site);
     }
     *(DWORD *)(raw + 0) = F3CHK_FREED;    // mark, so a second free is named
     HeapFree(g_f3PageHeap, 0, raw);

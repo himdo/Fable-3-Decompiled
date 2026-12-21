@@ -19,6 +19,9 @@ rem ---- toolchain locations ----
 set "V90=D:\Program Files (x86)\Microsoft Visual Studio 9.0"
 set "V90BIN=%V90%\VC\bin"
 set "SDK=C:\Program Files\Microsoft SDKs\Windows\v7.1"
+rem VCINSTALLDIR is required for /Zi: without it cl emits C1902
+rem ("Program database manager mismatch") -- same as build_vs2008_debug.bat.
+set "VCINSTALLDIR=%V90%\VC\"
 set "RC=%SDK%\Bin\RC.Exe"
 set "ORIG=D:\projects\hacking\Windows\Fable 3\Fable3.exe"
 
@@ -37,11 +40,18 @@ set "PATH=%V90BIN%;%PATH%"
 
 rem ---- compiler flags: Release x86, static CRT, LTCG, C++ ----
 rem /I ..\..  adds the project root so modules include each other root-relative
-set "CLFLAGS=/nologo /c /I ..\.. /O2 /Ob2 /Oi /DNDEBUG /DWIN32 /D_WINDOWS /W3 /EHsc /GS /MT /GL /Z7 /Fds"
+rem /Zi (not /Z7): with /GL LTCG, /Z7 silently drops the PDB at link time --
+rem which is why Release\Win32\Fable3.pdb sat stale at 2026-11-20 while every
+rem Debug pass had fresh symbols.  /Fds is dropped for the same reason as in
+rem build_vs2008_debug.bat (VS2008's cl parses it as /Fd s).
+set "CLFLAGS=/nologo /c /I ..\.. /O2 /Ob2 /Oi /DNDEBUG /DWIN32 /D_WINDOWS /W3 /EHsc /GS /MT /GL /Zi"
 rem ---- objdiff base objects: same flags WITHOUT /GL (native machine code, not LTCG IR) ----
 set "CLFLAGS_NOGL=/nologo /c /I ..\.. /O2 /Ob2 /Oi /DNDEBUG /DWIN32 /D_WINDOWS /W3 /EHsc /GS /MT /Z7 /Fds"
 rem ---- linker flags: LTCG, GUI, x86, base 0x400000 ----
-set "LNKFLAGS=/nologo /LTCG /subsystem:windows /machine:x86 /base:0x400000 /DYNAMICBASE /NXCOMPAT"
+rem /DEBUG is required: without it the VS2008 linker strips all debug info
+rem and silently ignores /pdb: (no PDB is ever produced) -- same fix as
+rem build_vs2008_debug.bat.
+set "LNKFLAGS=/nologo /LTCG /DEBUG /subsystem:windows /machine:x86 /base:0x400000 /DYNAMICBASE /NXCOMPAT"
 
 set "OUTREL=%CFG%\%ARCH%"
 set "RES=..\\..\\res"

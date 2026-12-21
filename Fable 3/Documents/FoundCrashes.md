@@ -2830,3 +2830,98 @@ path rather than in the front end.
   `common/common.cpp` (`F3GameHeapUsePageHeap` + the checked block wrapper),
   `common/common.h` (its declaration), `main.cpp` (calls it from
   `EnablePageHeapIfRequested`).
+
+## Open after pass 112 -- the Release PDB, the UAF detector, the NameMap validator, and the still-moving `c0000374` site (2026-12-20)
+- **Toolchain fix (prerequisite):** `build_vs2008.bat` never emitted a usable
+  Release PDB -- `CLFLAGS` had `/GL /Z7 /Fds` (with `/GL` LTCG, `/Z7` silently
+  drops the PDB at link time) and `LNKFLAGS` had no `/DEBUG` (the VS2008 linker
+  then strips all debug info and ignores `/pdb:`), so `Release/Win32/Fable3.pdb`
+  stayed a month stale and every Release frame name was a nearest-symbol guess.
+  Fixed: `set "VCINSTALLDIR=%V90%\VC\"`, main `CLFLAGS` `/GL /Zi` (dropped
+  `/Fds`), `/DEBUG` added to `LNKFLAGS` (`CLFLAGS_NOGL` deliberately left on
+  `/Z7` -- objdiff reads the objs directly).  Rebuild produced a fresh PDB; from
+  there on the Release stacks below are trustworthy.
+- **`ReqBucketMergeAll` fake-bucket AV (fixed):** with the checked heap on, the
+  Release run broke `c0000005` reading `0x2E` at `ReqBucketMergeAll+0x16f`
+  (`mov esi,[eax]`, eax=0x2E): the device vtable slot `Win32DeviceHandlerDetach`
+  passes its outSlot argument straight to `ReqBucketMergeAll` as the "bucket",
+  and that outSlot is `&LookupBnk::a2` re-read as a 28-byte `F3ReqBucket`, so
+  `bucket+0x14` (head) is a caller frame word -- here the small integer `0x2A`.
+  The drain loop read `[0x2A+4]` and faulted.  Guard extended from
+  `if (ph == 0) break;` to `if (ph == 0 || (unsigned int)ph < 0x10000u) break;`
+  (a real `ReqBucketInit`'d bucket always carries a 12-byte LHAlloc sentinel --
+  a heap address, never a sub-page integer).  Third form of the crash-#41
+  fake-bucket family.
+- **Use-after-free detector (the new lever):** the block-level checks (trailer
+  magic, header snapshot, `HeapValidate`) all stayed clean while `c0000374`
+  persisted, because page heap with `PAGE_HEAP_NO_USER_FAST_FAIL` fills freed
+  blocks with `0xFD` and never faults -- a dangling-pointer write lands silently
+  in the fill.  `common/common.cpp` now poisons each freed block's user area
+  with `0xDD` (ring of 8192 `{raw,size}` slots, spin-locked -- the game heap is
+  used by several threads and an unlocked `g_f3UafPos++` tore entries, which
+  was the first run's 629-report noise) and re-reads every still-freed entry's
+  user area every 1024th allocation, reporting any word that is neither the
+  `0xDD` poison nor page heap's `0xFD`.  The magic word (raw+0) is no longer
+  checked: after `HeapFree` the heap's own free-list bookkeeping legitimately
+  rewrites it (the second run's 629 "UAF WRITE (magic)" reports were free-list
+  links, string fragments and code addresses, not engine writes).
+- **What the detector found (rel4 / rel6 / rel8 logs):** genuine dangling writes
+  into freed blocks -- 16-byte `F3SharedBuffer` control blocks (a 2-byte `0x0000`
+  write to the `data` field, i.e. a wide-string NUL through a dangling pointer),
+  48/64/80-byte blocks holding wide-string fragments (`"T_ENOUGH_S..."` -- a
+  status-name tail), consecutive small integers (22/23), heap pointers and code
+  addresses.  So the `c0000374` corruption mechanism is confirmed: **use-after-
+  free writes into freed blocks** (plus whatever lands in the heap's own entry
+  metadata).  The exact writer is not yet pinned down.
+- **`c0000374` reproduces and keeps moving:** plain Release (no `F3_PAGEHEAP`)
+  broke at `NameMapFreeSubtree+0x4e <- free` on the Permanent Bank Mounter
+  thread (rel5, `MountPermanentBanks -> RebuildGuiObject -> CGuiActivate ->
+  CGuiUiPanelsRefresh -> SlotElementLazyCreate -> CLegacyFileOpen ->
+  Win32FileSystemOpen -> ...ReportOpenFailure -> XApiErrorReport ->
+  NameMapEraseRange -> NameMapFreeSubtree`); the final-teardown free
+  (`SharedBufferFree <- HudBgfKeySlotAtExit <- doexit`, the "HUD.bgf" path-key
+  slot) broke in rel7 / rel8 and matches the 16:49 rel2 run.  Same moving-site
+  behaviour as every prior pass -- the corruption happens earlier, the detection
+  site is wherever the next free lands.
+- **Crash #68 REPRODUCED (rel6):** with the checked heap + UAF detector the
+  run broke exactly as #68 describes -- `NameMapTreeCopyNode+0x5`,
+  `cmp byte ptr [ebx+2Dh],0`, ebx=1, the same deep left/right recursion -- so
+  the intermittent `1` child link is back on the table under instrumentation.
+- **NameMap validator (added, `engine/namemap.cpp`):** `NameMapTreeCopy` now
+  walks the source tree before cloning and reports any node whose left/parent/
+  right link is below `0x10000` (the "1" family) with the node's key and full
+  contents.  It found **0 bad links** in rel7 / rel8 -- the device's `+0x44`
+  status-name map was clean for every clone those runs made -- confirming the
+  `1` link is intermittent heap damage, not a standing corruption.  (The device
+  map is filled once by `Win32DeviceFillStatusNames` and never mutated:
+  `Win32DeviceStatusNameFor` and both error handlers only search / clone it.)
+- **The free-site capture named the family (rel9).**  `f3_heap_free_page` now
+  records each freed block's caller (the `LHFree`/`LHFreeCore` 11-byte
+  `jmp [heaptable+10h]` tail thunks make `[ebp+4]` inside the free the original
+  caller; VS2008 has no `_ReturnAddress`, so it is read with `__asm mov`).  With
+  the stale-size guard (a block reallocated at a different size drops its ring
+  entry -- it had produced phantom `46334348` "clobbers" from reading past the
+  now-smaller block) the reports fell from 7378 to 3000, and **2951 of the 3000
+  name `NameMapFreeSubtree+0x30` / `+0x4e`** -- the two `LHFree`s of the name-map
+  free (the in-tree wide-string buffer at +0x30, the node at +0x4e).  So the
+  dominant use-after-free is **the name-map node / wide-string-buffer free**:
+  size=48 node blocks (1764) and size=64/80 buffer blocks (~1190) are freed by
+  `NameMapFreeSubtree` and then written through a dangling pointer -- clobber
+  values are `0x76xxxxxx` pointers, an `0x8000xxDD` pattern and small integers
+  (31/23/39, string lengths / caps).  That ties the `c0000374` / #68 name-map
+  family to one mechanism: the throw-away status-name tree the error handlers
+  clone-and-destroy on every file-open failure (`XApiErrorReport` /
+  `Win32DeviceLogErrorHandler` -> `NameMapClearStatusTree` ->
+  `NameMapEraseRange` fast path -> `NameMapFreeSubtree`), whose freed nodes and
+  buffers are later reached through a stale pointer.
+- **Status:** the `c0000374` / #68 family is still open.  Mechanism confirmed
+  (use-after-free) and the free family named (`NameMapFreeSubtree`); the exact
+  dangling *writer* is not yet pinned.  Next lever: a write watchpoint or an
+  alloc-site ring on the name-map blocks to name the owner that writes through
+  the stale node / buffer pointer after the throw-away tree is destroyed.
+- **Files touched:** `build_vs2008.bat` (PDB flags), `engine/gamemain_filesys.cpp`
+  (`ReqBucketMergeAll` guard), `common/common.cpp` (UAF detector: ring + lock +
+  rich report), `engine/namemap.cpp` (`NameMapValidateTree` + the `NameMapTreeCopy`
+  call), `main.cpp` (`ReportHeapState` / `EnablePageHeapIfRequested` moved out of
+  the `FABLE3_WAIT_FOR_DEBUGGER` ifdef so the checked heap + detector are in both
+  configurations, gated only by `F3_PAGEHEAP`).
