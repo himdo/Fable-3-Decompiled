@@ -1337,6 +1337,37 @@ static int GdbHashTableInsert(void *table, DWORD key, DWORD value)
 }
 
 
+//  GdbHashTableFind  (sub_1_50A3F0, 0x50A400 - 0x50A43C)  -- the
+//  linear-probe hash-table get over the 8-byte {key, value} entries: the
+//  initial slot is the hash of the key (key * 16777619, masked to
+//  capacity - 1), the probe linear-walks until a same-key match (returning
+//  the slot's value) or an empty slot (returning 0).  The get counterpart
+//  of GdbHashTableInsert; SplitChainNext (engine/gamemain_gui.cpp) resolves
+//  the splitter chain's next segment through the dword_2075E6C reader's
+//  +0x20 / +0x2C tables with it.
+//  [NOT byte-identical] placement-dependent (the thiscall convention is
+//  emulated via the object parameter).
+int GdbHashTableFind(void *table, unsigned int key)
+{
+    DWORD *obj = (DWORD *)table;
+    DWORD capacity = obj[1];
+    unsigned int slot = (key * 0x1000193u) & (capacity - 1);
+    DWORD *buf = (DWORD *)obj[0];
+
+    for (;;)
+    {
+        DWORD v = buf[2 * slot];
+        if (v == key)
+            return (int)buf[2 * slot + 1];
+        if (v == 0)
+            return 0;
+        ++slot;
+        if (slot == capacity)
+            slot = 0;
+    }
+}
+
+
 //  GdbHashTableRebuild  (0x50A310 - 0x50A3E5)  -- the hash-table rebuild: the
 //  capacity regrow (when the new capacity exceeds the old, allocate + zero a
 //  new 8*newCapacity buffer, re-insert the old entries into the new table,

@@ -1239,10 +1239,12 @@ static void AudioDelegateTickStep(void *obj) { (void)obj; }
 //  (at +4); when the current thread already holds it (same thread id at +8),
 //  increments the nesting count at +4 and returns.  A stale thread id on the
 //  empty-acquire path is an int 3 (a debug guard).  The sibling release is
-//  SpinlockRelease.
+//  SpinlockRelease.  Non-static: the NParticleSystem::ThreadedInterface
+//  message-queue poster cluster (the 0x20FC364 queue spinlock) in
+//  gamemain_gui.cpp calls it through the gamemain_internal.h extern.
 //  [NOT byte-identical] -- relative E8 calls / the CRT stack cookie; the spin
 //  loop and the thread-id stores are C++-visible.
-static DWORD SpinlockAcquire(DWORD *obj)
+DWORD SpinlockAcquire(DWORD *obj)
 {
     int retry = 0;
     for (;;)
@@ -1291,10 +1293,11 @@ static DWORD SpinlockAcquire(DWORD *obj)
 //  non-zero or an int 3; the nesting count at +4 is decremented; when it
 //  reaches 0 the lock is released (thread id at +8 = 0, CAS the lock word to
 //  0).  Otherwise (nesting remains) the lock stays held and the function just
-//  returns the current thread id.
+//  returns the current thread id.  Non-static: the message-queue poster cluster
+//  in gamemain_gui.cpp calls it through the gamemain_internal.h extern.
 //  [NOT byte-identical] -- relative E8 calls / the CRT stack cookie; the
 //  thread-id check and the release CAS are C++-visible.
-static DWORD SpinlockRelease(DWORD *obj)
+DWORD SpinlockRelease(DWORD *obj)
 {
     DWORD result = GetCurrentThreadId();
     if (obj[2] != result)

@@ -533,6 +533,13 @@ extern void *(*const g_F3StreamCopyFns[9])(void *, const void *, unsigned int);
 
 extern void F3InvalidParam(void);
 
+// The GDB hash-table get (sub_1_50A3F0, 0x50A400 - 0x50A43C, defined in
+// engine/gamemain_videos.cpp next to GdbHashTableInsert): the linear-probe
+// value resolve over the 8-byte {key, value} entries.  Used by
+// SplitChainNext (engine/gamemain_gui.cpp) through the dword_2075E6C
+// reader's +0x20 / +0x2C tables.
+extern int GdbHashTableFind(void *table, unsigned int key);
+
 // The +0x3D-sentinel-flag map/set iterator advance (sub_1_1467060,
 // engine/gamemain_banks.cpp); drives the 0x1DDC8CC zone map -- used by
 // AudioZoneEmitterFind (engine/gamemain_audio.cpp) and the file-subsystem
@@ -1192,6 +1199,14 @@ extern DWORD PauseDebugSharedNodeRef(DWORD *obj, DWORD a2);
 extern DWORD PauseDebugSharedNodeFinalize(DWORD *obj);
 
 extern void PauseDebugDNameNodeCtor(DWORD *obj);
+
+//  The spinlock acquire / release pair (0x18A6010 / 0x18A5F20, defined in
+//  gamemain_audio.cpp): the 3-word lock control block in the single argument.
+//  Exported for the NParticleSystem::ThreadedInterface message-queue poster
+//  cluster (the 0x20FC364 queue spinlock) in gamemain_gui.cpp.
+extern DWORD SpinlockAcquire(DWORD *obj);
+
+extern DWORD SpinlockRelease(DWORD *obj);
 
 extern int NetManagerHeld(void);
 

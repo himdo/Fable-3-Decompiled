@@ -74,7 +74,8 @@ int WorkerCommit(void);
 // until the worker signals the event, flush again when the channel started
 // un-flushed, and close the event.  Returns CloseHandle's BOOL (0 when the
 // channel does not exist in this build).  Called by WorkerWaitAndFlush's
-// non-owner-thread path and engine/gamemain_gui.cpp's sub_19E1D20 forward.
+// non-owner-thread path and engine/gamemain_gui.cpp's WorkerChannelSyncWait
+// forward (sub_19E1D20).
 int WorkerSyncWait(int index);
 
 // void WorkerChannelPostRelease(int index, int channel)   (sub_19D0C00,
@@ -231,5 +232,21 @@ int CharacterInteractionClosure7(int *funcRef, int a2, int a3, int *a4,
                                  int a5, int a6, int a7, int a8);
 int CharacterInteractionClosure5(int *funcRef, int a2, int a3, int *a4,
                                  int a5, int a6);
+
+// void KoreHeapSizeClassTableRelease(void *table)
+//      (sub_1_19FE500, 0x19FE510 - 0x19FE5B2, 162 bytes)
+// -- tear down one 20-byte Kore-heap size-class table: free every class head
+// in the +0x08 array (maxBlockSize >> 2 of them, _msize-accounted into
+// 0x2075C78), release the arena node's VirtualAlloc region chain through
+// KoreHeapArenaRegionRelease (sub_1_19FD520, luavm-internal), then free the
+// arena node (+0x0C), the class-head array (+0x08) and the per-size lookup
+// table (+0x04).  thiscall (the table in ECX), no stack args, no result.
+// The table is one of the two sub-objects of the 80-byte VM-heap object
+// KoreLuaHeapObjectCtor (sub_717370) builds: +0x00 (small sizes, max 0x40) and
+// +0x14 (large sizes, max 0x100); +0x28 is the region-list object released by
+// sub_1_19FEA20.  Declared here so engine/gamemain_gui.cpp's
+// GuiAudioBlockRelease (sub_1_D6FD70, 0xD6FD80) can release the two
+// sub-tables of the 80-byte audio VM-heap block at 0x1DD4228.
+void KoreHeapSizeClassTableRelease(void *table);
 
 #endif // F3_LUAVM_H

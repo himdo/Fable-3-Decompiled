@@ -206,6 +206,130 @@ static void KoreEnsureLuaHeapObject(void)
     }
 }
 
+// ============================================================
+//  The Kore-heap size-class table teardown pair.
+//
+//  The 80-byte VM-heap object KoreLuaHeapObjectCtor (sub_717370) builds is a
+//  pair of 20-byte size-class tables plus one region-list object:
+//    +0x00  the small-table (sizes 4 .. 0x40, max block 0x40)
+//    +0x14  the large-table (sizes 0x40 .. 0x100, max block 0x100)
+//    +0x28  the VirtualAlloc region-list object (sub_1_19FEA20)
+//  Each 20-byte table is laid out by sub_1_19FE340 (0x19FE350, allocated as a
+//  0x14-byte block by sub_1_405AE0):
+//    +0x00  DWORD maxBlockSize   -- the class count is maxBlockSize >> 2
+//    +0x04  int *                -- the per-size lookup table (classCount + 1
+//                                   words), written by sub_1_19FE460
+//    +0x08  void **              -- the class-head array (classCount words),
+//                                   one 0x1C-byte arena node per 4-byte class
+//    +0x0C  void *               -- the 0x24-byte arena node (sub_1_405ED0)
+//                                   whose +0x1C word heads the region chain
+// ============================================================
+
+// 0x2075C78 / 0x2075C40 / 0x2075C44: the three Kore-heap accounting words the
+// allocator family maintains.  0x2075C78 (IDA dword_4_2075C38) is the live
+// CRT-heap byte total -- every allocation adds _msize and every free
+// subtracts it (sub_1_19FD8E0, 0x19FD8F0, is its getter) -- and 0x2075C40 /
+// 0x2075C44 (IDA dword_4_2075C00 / dword_4_2075C04) are the two VirtualAlloc
+// reservation / commit totals the region chain tracks.  0x2075C7C
+// (dword_4_2075C3C) is the largest-single-block high-water mark.
+static int g_dword_2075C78 = 0;   // 0x2075C78: live CRT-heap bytes
+static int g_dword_2075C40 = 0;   // 0x2075C40: VirtualAlloc reserved bytes
+static int g_dword_2075C44 = 0;   // 0x2075C44: VirtualAlloc committed bytes
+
+//  KoreHeapArenaRegionRelease  (sub_1_19FD520, 0x19FD530 - 0x19FD594)
+//  -- release one arena node's VirtualAlloc region chain.  __usercall with the
+//  chain-holder in EAX: all four call sites (the 0x405F73 / 0x406003 / 0x406013
+//  arena-shrink steps and KoreHeapSizeClassTableRelease below) pass the arena
+//  node already offset by 0x10, so `regionList` is the arena node + 0x10 and
+//  the chain head is the word at regionList + 0x0C (the node's +0x1C).
+//  Each 0x1C-byte region node (built by sub_1_19FD020, 0x19FD030) carries its
+//  region base at +0x00 and its successor at +0x0C: query the region, take its
+//  size off both VirtualAlloc totals, MEM_RELEASE it, then take the node off
+//  the CRT-heap byte total and free it.  [NOT byte-identical] placement-
+//  dependent (the relative E8 calls to VirtualQuery / VirtualFree / _msize /
+//  free and the three high-VA accounting globals).
+static void KoreHeapArenaRegionRelease(char *regionList)
+{
+    char *node = *(char **)(regionList + 0x0C);
+
+    while (node != 0)
+    {
+        MEMORY_BASIC_INFORMATION info;
+        char *base = *(char **)node;
+        char *next = *(char **)(node + 0x0C);
+
+        VirtualQuery(base, &info, sizeof(info));
+        g_dword_2075C40 -= (int)info.RegionSize;
+        g_dword_2075C44 -= (int)info.RegionSize;
+        VirtualFree(base, 0, MEM_RELEASE);
+        g_dword_2075C78 -= (int)_msize(node);
+        free(node);
+        node = next;
+    }
+}
+
+//  KoreHeapSizeClassTableRelease  (sub_1_19FE500, 0x19FE510 - 0x19FE5B2)
+//  -- tear down one 20-byte Kore-heap size-class table (the +0x00 / +0x14
+//  sub-objects of the 80-byte VM-heap object; see the layout note above).
+//  thiscall, no stack args, no result.  The teardown order is the original's:
+//    1. every class head in the +0x08 array -- for i < (*(table) >> 2): take
+//       the head's _msize off the heap-byte total (only when non-null) and
+//       free it (free(NULL) on the empty classes, as the original does);
+//    2. KoreHeapArenaRegionRelease over table[0x0C] + 0x10 -- the region chain
+//       hanging off the arena node's +0x1C (unconditional: the original lea's
+//       the pointer and calls without a null test, so an unset +0x0C would
+//       fault in the original too);
+//    3. the arena node itself (table[0x0C]), the class-head array
+//       (table[0x08]) and the per-size lookup table (table[0x04]) -- each
+//       _msize-accounted and freed when non-null.
+//  The +0x00 max-block word and the +0x04 / +0x08 / +0x0C pointers are left
+//  un-zeroed (the table block itself is freed by the caller).  Two call sites
+//  drive it over the same 80-byte shape: sub_1_717AA0 (0x717AB0, the
+//  KoreEnsureLuaHeapObject counterpart over g_dword_1DC26E4) and
+//  GuiAudioBlockRelease (0xD6FD80) in engine/gamemain_gui.cpp.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  KoreHeapArenaRegionRelease / _msize / free and the high-VA g_dword_2075C78).
+//  Exported through luavm.h so GuiAudioBlockRelease can release the audio
+//  block's two sub-tables.  Replaces the sub_19FE500_stub in
+//  engine/gamemain_gui.cpp.  IDA renamed sub_1_19FE500 ->
+//  KoreHeapSizeClassTableRelease (plus sub_1_19FD520 ->
+//  KoreHeapArenaRegionRelease).
+void KoreHeapSizeClassTableRelease(void *table)
+{
+    char *obj = (char *)table;
+    unsigned int count = *(unsigned int *)obj >> 2;
+    unsigned int i;
+    void **classHeads = *(void ***)(obj + 0x08);
+    void *arenaNode = *(void **)(obj + 0x0C);
+    void *sizeIndex = *(void **)(obj + 0x04);
+
+    for (i = 0; i < count; ++i)
+    {
+        void *head = classHeads[i];
+        if (head != 0)
+            g_dword_2075C78 -= (int)_msize(head);
+        free(head);
+    }
+
+    KoreHeapArenaRegionRelease((char *)arenaNode + 0x10);
+
+    if (arenaNode != 0)
+    {
+        g_dword_2075C78 -= (int)_msize(arenaNode);
+        free(arenaNode);
+    }
+    if (classHeads != 0)
+    {
+        g_dword_2075C78 -= (int)_msize(classHeads);
+        free(classHeads);
+    }
+    if (sizeIndex != 0)
+    {
+        g_dword_2075C78 -= (int)_msize(sizeIndex);
+        free(sizeIndex);
+    }
+}
+
 // sub_5F1BB0 (0x5F1BB0 - 0x5F1C2E) -- KoreInitModuleConfig: seed the 18-word
 // config record with the "Main State" defaults -- the two registry pointers
 // (dword_1C841D4 / dword_1C841D8, the a1[12] / a1[13] words), the a1[4]
@@ -15869,7 +15993,8 @@ static int WorkerChannelPostSyncEvent(F3WorkerSyncInfo *info, int index)
 //  manual-reset event, resume the channel, then pump-wait in 1-second slices
 //  until the worker signals the event, flush again when the channel started
 //  un-flushed, and close the event.  2 callers: WorkerWaitAndFlush (the
-//  non-owner-thread path) and sub_19E1D20 (gamemain_gui.cpp's forward).
+//  non-owner-thread path) and WorkerChannelSyncWait (sub_19E1D20,
+//  gamemain_gui.cpp's forward).
 //
 //  BOOL WorkerSyncWait(int index)
 //

@@ -270,18 +270,6 @@
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_138E340@@YAHPAX@Z",
-"rva": 16311104,
-"size": 24,
-"source": "gamemain_gui"
-},
-{
-"name": "?sub_138C7C0@@YAHPAX@Z",
-"rva": 16304064,
-"size": 113,
-"source": "gamemain_gui"
-},
-{
 "name": "?sub_D30110@@YADHPAH@Z",
 "rva": 9634064,
 "size": 81,
@@ -357,6 +345,18 @@
 "name": "?sub_4268B0@@YAHPAK@Z",
 "rva": 157872,
 "size": 94,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_9EE8F0@@YAHH@Z",
+"rva": 6220016,
+"size": 8,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_659280@@YAHH@Z",
+"rva": 2462336,
+"size": 7,
 "source": "gamemain_gui"
 },
 {
