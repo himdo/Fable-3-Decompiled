@@ -236,6 +236,17 @@ static int g_dword_2075C78 = 0;   // 0x2075C78: live CRT-heap bytes
 static int g_dword_2075C40 = 0;   // 0x2075C40: VirtualAlloc reserved bytes
 static int g_dword_2075C44 = 0;   // 0x2075C44: VirtualAlloc committed bytes
 
+// 0x2075C28: the Kore 16-byte block-allocator context (lazily created by
+// sub_1_19FEA00, 0x19FEA10 -- still a [remaining stub] -- through
+// sub_1_405DA0, 0x405DB0).  A 16-byte malloc'd record laid out as
+// { +0x00: 16 (block size), +0x04: 255 (blocks per 4K page), +0x08: the
+// current-page / page-chain head, +0x0C: the spin lock }.  The locked
+// return-block core is KoreHeapReturnBlock below (sub_1_19FD680) and the
+// locked alloc counterpart is sub_1_19FD710 (0x19FD720, wrapped by
+// sub_1_19FE810, 0x19FE820); the spin-lock pair is sub_1_405910 (acquire,
+// 0x405920) / sub_1_405950 (release, 0x405960 -- KoreHeapUnlock below).
+static int *g_dword_2075C28 = 0;  // 0x2075C28: the 16-byte block-allocator ctx
+
 //  KoreHeapArenaRegionRelease  (sub_1_19FD520, 0x19FD530 - 0x19FD594)
 //  -- release one arena node's VirtualAlloc region chain.  __usercall with the
 //  chain-holder in EAX: all four call sites (the 0x405F73 / 0x406003 / 0x406013
@@ -328,6 +339,156 @@ void KoreHeapSizeClassTableRelease(void *table)
         g_dword_2075C78 -= (int)_msize(sizeIndex);
         free(sizeIndex);
     }
+}
+
+//  KoreHeapUnlock  (sub_1_405950, 0x405960 - 0x40596C, 12 bytes)
+//  -- release the Kore block-allocator spin lock.  The original is
+//  `push ecx; xchg eax,[esp]; mov [ecx],0; pop ecx; retn`: the xchg only
+//  shuffles the caller's EAX into ECX to honour the register-return
+//  convention (sub_1_19FE7E0 forwards it as its own result); the sole side
+//  effect is *lock = 0.  The acquire counterpart is sub_1_405910 (0x405920,
+//  the cmpxchg spin with the >0x28 SwitchToThread step).  The target below
+//  inlines the acquire and calls this only for the release.
+//  [NOT byte-identical] trivial body (the xchg register shuffle is dropped
+//  -- no caller of the target reads the shuffled value).
+static void KoreHeapUnlock(int *lock)
+{
+    *lock = 0;
+}
+
+//  KoreHeapReturnBlock  (sub_1_19FD680, 0x19FD690 - 0x19FD716, 134 bytes)
+//  -- the locked core of the Kore block free: __usercall with the block in
+//  EAX and the allocator context (g_dword_2075C28: {16, 255, page-chain
+//  head, lock}) in EDX.  page = block & ~0xFFF; --page[+0x08] is the page
+//  refcount:
+//    * 0    -- the page is last-referenced: unlink it from the ctx page
+//              chain (head at ctx[+0x08], link at page[+0x04]), VirtualQuery
+//              the page, take RegionSize off g_dword_2075C40 / g_dword_2075C44
+//              and MEM_RELEASE it.
+//    else   -- push the block on the page free list (link at block[+0x00],
+//              head at page[+0x00]) and, when page[+0x08] == ctx[+0x04] - 1
+//              (only one block still out of the 255), move the page to the
+//              head of the ctx chain (page[+0x04] = old head; head = page).
+//  Returns the VirtualFree BOOL on the free path, ctx[+0x04] - 1 otherwise
+//  (the push path's leftover EAX).  The spin-lock wrapper is sub_1_19FE7E0
+//  (0x19FE7F0: lock / this / KoreHeapUnlock); the alloc counterpart is
+//  sub_1_19FD710 (0x19FD720, wrapped by sub_1_19FE810, 0x19FE820).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  VirtualQuery / VirtualFree + the high-VA g_dword_2075C40 / g_dword_2075C44).
+static int KoreHeapReturnBlock(int block, int *ctx)
+{
+    int *page = (int *)(block & 0xFFFFF000);
+
+    if (--page[2] == 0)
+    {
+        int *node = (int *)ctx[2];
+        int *prev = 0;
+
+        while (node != page)
+        {
+            prev = node;
+            node = (int *)node[1];
+        }
+        int next = page[1];
+        MEMORY_BASIC_INFORMATION info;
+
+        if (prev != 0)
+            prev[1] = next;
+        else
+            ctx[2] = next;
+        VirtualQuery(page, &info, sizeof(info));
+        g_dword_2075C40 -= (int)info.RegionSize;
+        g_dword_2075C44 -= (int)info.RegionSize;
+        return (int)VirtualFree(page, 0, MEM_RELEASE);
+    }
+    *(int *)block = page[0];
+    page[0] = block;
+    if (page[2] == ctx[1] - 1)
+    {
+        page[1] = ctx[2];
+        ctx[2] = (int)page;
+    }
+    return ctx[1] - 1;
+}
+
+//  KoreHeapRegionListRelease  (sub_1_19FEA20, 0x19FEA30 - 0x19FEB22, 242 bytes)
+//  -- release the VirtualAlloc region-list object at +0x28 of the 80-byte
+//  VM-heap object (the third sub-object KoreLuaHeapObjectCtor, sub_717370,
+//  builds; see the layout note above).  thiscall (the object in ECX), no
+//  stack args, no used result.  The object is the arena-node pool: +0x08 is
+//  the per-node slot count (128) and +0x18 heads the region-node list
+//  (appended by sub_1_19FEF20, 0x19FEF30; each node built by sub_1_19FE920,
+//  0x19FE930: node +0x00 = the region base, node +0x04 = the inline slot
+//  array -- one free-block chain head per slot, chained through block +0x0C
+//  --, node +0x08 = the next node).  Per node:
+//    1. for i < obj[+0x08]: walk the arr[i] free-block chain and return
+//       every block to the 16-byte block allocator -- the inline spin lock
+//       at g_dword_2075C28 + 0x0C (cmpxchg 0->1, SwitchToThread once the
+//       spin count passes 0x28), KoreHeapReturnBlock (sub_1_19FD680), then
+//       KoreHeapUnlock (sub_1_405950).  The original re-reads the ctx global
+//       per block (the chain loop re-enters at 0x19FEA70), mirrored here.
+//    2. VirtualQuery the node base, take RegionSize off g_dword_2075C40 /
+//       g_dword_2075C44 and MEM_RELEASE it, then walk node[+0x08].
+//  The null-list early-out skips everything (the original jumps to the
+//  `pop ebp; add esp,2Ch; retn` tail).  Two call sites drive it over the
+//  same 80-byte shape: sub_1_717AA0 (0x717AB0, over g_dword_1DC26A4) and
+//  GuiAudioBlockRelease (0xD6FD80) in engine/gamemain_gui.cpp.  Exported
+//  through luavm.h.  Replaces the sub_19FEA20_stub in
+//  engine/gamemain_gui.cpp.  IDA renamed sub_1_19FEA20 ->
+//  KoreHeapRegionListRelease (plus sub_1_19FD680 -> KoreHeapReturnBlock /
+//  sub_1_405950 -> KoreHeapUnlock).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  SwitchToThread / KoreHeapReturnBlock / KoreHeapUnlock / VirtualQuery /
+//  VirtualFree and the high-VA g_dword_2075C28 / g_dword_2075C40 /
+//  g_dword_2075C44).
+void KoreHeapRegionListRelease(void *obj)
+{
+    int *o = (int *)obj;
+    int *node = (int *)o[6];               // obj + 0x18: the region-node list
+
+    if (node == 0)
+        return;
+    do
+    {
+        int count = o[2];                  // obj + 0x08: slots per node
+        int i = 0;
+
+        while (i < count)
+        {
+            int *arr = (int *)node[1];     // node + 0x04: the slot array
+            int block = arr[i];
+
+            if (block != 0)
+            {
+                do
+                {
+                    int next = *(int *)(block + 0x0C);   // the chain link
+                    int *ctx = (int *)g_dword_2075C28;
+                    int *lock = (int *)((char *)ctx + 0x0C);
+                    int spins = 0;
+
+                    while (_InterlockedCompareExchange((volatile long *)lock, 1, 0) != 0)
+                    {
+                        if (++spins > 0x28)
+                            SwitchToThread();
+                    }
+                    KoreHeapReturnBlock(block, ctx);
+                    KoreHeapUnlock(lock);
+                    block = next;
+                } while (block != 0);
+            }
+            ++i;
+        }
+        int base = node[0];
+        int next = node[2];
+        MEMORY_BASIC_INFORMATION info;
+
+        VirtualQuery((LPCVOID)base, &info, sizeof(info));
+        g_dword_2075C40 -= (int)info.RegionSize;
+        g_dword_2075C44 -= (int)info.RegionSize;
+        VirtualFree((LPVOID)base, 0, MEM_RELEASE);
+        node = (int *)next;
+    } while (node != 0);
 }
 
 // sub_5F1BB0 (0x5F1BB0 - 0x5F1C2E) -- KoreInitModuleConfig: seed the 18-word
@@ -16055,6 +16216,66 @@ int WorkerSyncWait(int index)
         WorkerChannelFlush((int)g_dword_20B6BB8[index], g_dbl_1E2E798[index]);
     return CloseHandle(hEvent) ? 1 : 0;
 }
+
+//  WorkerChannelFlushedFlag  (sub_1_19E1AC0, 0x19E1AD0 - 0x19E1ADE, 14 B)  --
+//  the worker command channel's +0x48 flushed/synced flag read by channel
+//  index (cdecl, plain retn): the original loads dword_20B6BB8[index] and
+//  returns the byte at channel +0x48 -- the same flag WorkerSyncWait reads as
+//  wasSynced, WorkerChannelResume clears and WorkerChannelFlush sets.  The
+//  engine-lock worker-join step (gamemain_gui.cpp's EngineLockWorkerJoin)
+//  gates its channel-1 resume / re-stamp pair on it.  Channel is
+//  null-guarded -- this build never creates the channels (g_dword_20B6BB8 is
+//  all zero), so the flag reads 0 on an un-created channel (the same
+//  degradation WorkerSyncWait documents; the original's unguarded [0+0x48]
+//  read would fault below the image base).  [NOT byte-identical]
+//  placement-dependent (the absolute dword_20B6BB8 base at 0x20B6BB8).
+//  IDA: sub_19E1AC0 -> WorkerChannelFlushedFlag.
+char WorkerChannelFlushedFlag(int index)
+{
+    char *ch = (char *)g_dword_20B6BB8[index];
+    if (ch == 0)
+        return 0;                                  // no channel created in this build
+    return *(char *)(ch + 0x48);
+}
+
+//  WorkerChannelResumeIndex  (sub_1_19E1D30, 0x19E1D40 - 0x19E1D4B, 11 B)  --
+//  the resume-by-index wrapper: loads dword_20B6BB8[index] and tail-jumps to
+//  WorkerChannelResume (the thiscall channel reload).  The engine-lock
+//  worker-join step (gamemain_gui.cpp's EngineLockWorkerJoin) calls it on
+//  channel 1 when the +0x48 flushed flag is set, before its join wait.  The
+//  channel is null-guarded -- this build never creates the channels
+//  (g_dword_20B6BB8 is all zero), so the resume is a documented no-op on an
+//  un-created channel (the same degradation WorkerSyncWait documents).
+//  [NOT byte-identical] placement-dependent (the relative E8 call and the
+//  absolute dword_20B6BB8 base at 0x20B6BB8).
+//  IDA: sub_19E1D30 -> WorkerChannelResumeIndex.
+void WorkerChannelResumeIndex(int index)
+{
+    char *ch = (char *)g_dword_20B6BB8[index];
+    if (ch != 0)
+        WorkerChannelResume((int)ch);
+}
+
+//  WorkerChannelFlushIndex  (sub_1_19E1B90, 0x19E1BA0 - 0x19E1BC1, 33 B)  --
+//  the flush-by-index wrapper: loads dword_20B6BB8[index] into ECX and calls
+//  WorkerChannelFlush(channel, time) with the double on the stack (the
+//  original re-stacks the frame around the x87 value -- an MSVC frame-pointer
+//  artifact).  The engine-lock worker-join step (gamemain_gui.cpp's
+//  EngineLockWorkerJoin) re-stamps channel 1 with a fresh GetEngineTime()
+//  after its join wait when the +0x48 flushed flag was set.  The channel is
+//  null-guarded -- this build never creates the channels (g_dword_20B6BB8 is
+//  all zero), so the flush is a documented no-op on an un-created channel
+//  (the same degradation WorkerSyncWait documents).  [NOT byte-identical]
+//  placement-dependent (the relative E8 call, the x87 fld/fstp re-stack and
+//  the absolute dword_20B6BB8 base at 0x20B6BB8).
+//  IDA: sub_19E1B90 -> WorkerChannelFlushIndex.
+int WorkerChannelFlushIndex(int index, double time)
+{
+    char *ch = (char *)g_dword_20B6BB8[index];
+    if (ch == 0)
+        return 0;                                  // no channel created in this build
+    return WorkerChannelFlush((int)ch, time);
+}
 //  WorkerChannelFlush  (sub_1_19C03F0, 0x19C0400 - 0x19C0512, 274 B)  -- the
 //  worker command channel's drain-flush + opcode-1 ("flush") emitter
 //  (thiscall in the original: the channel object in ECX, the per-channel
@@ -17585,21 +17806,691 @@ static int LuaSlunClosure(int *a1)
     return 0;
 }
 
-//  sub_6E7F20  (sub_6E7F10, 0x6E7F20 - 0x6E7F2C, 13 bytes) -- the VM-core
-//  +8 scheduler-proxy nested-thread-subscription count getter.  The result
-//  only feeds the sub_6E8E90 stub below.  [remaining stub]: returns 0.
-static int sub_6E7F20_stub(void)
+//  EngineScriptHandleManager  (sub_61A2C0, 0x61A2C0 - 0x61A2C7, 7 bytes) -- the
+//  engine's +0xC4 slot getter: thiscall `mov eax,[ecx+0C4h]; retn`.  The PDB
+//  names the slot Concurrency::details::SchedulerProxy::
+//  GetNumNestedThreadSubscriptions (the engine is typed as a PPL context), but
+//  ReinitEngineLua (sub_61A470) stores the 80-byte CEntityScriptHandleManager
+//  (sub_6E9620) here -- the same field gameengine.h models as member0xC4 -- so
+//  the slot is the engine's entity-script-handle manager.  Sibling of
+//  CGameEngineGetSerialiseTypesOwner (sub_61A2A0, +0xB8, above) and the
+//  EngineSlotA0 / EngineNetSaveGame / EngineSlot28 getters in
+//  engine/gamemain_gui.cpp.  [NOT byte-identical] the project keeps the trivial
+//  getters as plain C++.
+static int EngineScriptHandleManager(int engine)
 {
-    return 0;
+    return *(DWORD *)(engine + 0xC4);
 }
 
-//  sub_6E8E90  (sub_6E8E80, 0x6E8E90 - 0x6E90A6, 535 bytes) -- the value
-//  converter of the sub_6F99F0 / sub_630BC0 push helpers (thiscall over the
-//  sub_6E7F10 result + the value argument).  [remaining stub]: returns 0.
-static int sub_6E8E90_stub(int ctx, int value)
+//  CoreScriptHandleManager  (sub_6E7F20, 0x6E7F20 - 0x6E7F2D, 13 bytes) -- the
+//  VM-core thunk: `call KoreGetVMCore; mov ecx,[ecx+8]; jmp
+//  EngineScriptHandleManager` -- the engine (the VM core's +8 slot) entity-
+//  script-handle manager, exactly like CoreNetSaveGame (sub_673BD0).  The 29
+//  callers binary-wide feed the result into the sub_6E8E80 value converter
+//  (sub_6E8E90 -> ScriptValueConverter, implemented below) as its thiscall
+//  receiver (e.g.
+//  LuaStackPushConverted below, sub_630BC0 / sub_6F99F0, sub_C86FE0, ...).
+//  [NOT byte-identical] placement-dependent (the relative E8 call / E9 tail jmp).
+static int CoreScriptHandleManager(void)
 {
-    (void)ctx; (void)value;
-    return 0;
+    return EngineScriptHandleManager(*(int *)(KoreGetVMCore() + 8));
+}
+
+// =============================================================
+//  The CEntityScriptHandleManager entry-map cluster: the sub_6E8E90
+//  value converter (ScriptValueConverter) and the handle-tree /
+//  handle-wrapper helpers it runs (sub_6E7FD0 .. sub_6EDCA0).
+//
+//  The manager's +4 object is the MSVC-style red-black entry map built by
+//  CEntityScriptHandleManagerCtor's sub_6ECE40 (the self-cell head at +0,
+//  the 80-byte tree header at +0x18, the size word at +0x1C): 80-byte nodes
+//  {left +0, parent +4, right +8, 8-byte key +0xC, wrapper A +0x14, wrapper
+//  B +0x2C, use-count +0x44, init-flag +0x48, colour +0x4C, sentinel flag
+//  +0x4D}.  The query / value object (a2) carries the +0x18 8-byte key, the
+//  +0x94 entry object, the +0x9C shared slot and the +0xAC flag byte.
+//  ScriptValueConverter finds (or creates) the query's entry, bumps its
+//  use-count, lazily initialises the entry's wrapper B over the query object
+//  and returns the wrapper -- the pointer the LuaStackPushConverted
+//  (sub_6F99F0 / sub_630BC0) value-array slot keeps.
+// =============================================================
+
+//  Module-local externs: the pause-debug node helpers (declared in
+//  gamemain_internal.h, which this module does not include).
+extern void PauseDebugDNameNodeCtor(DWORD *obj);
+extern DWORD PauseDebugSharedNodeRef(DWORD *obj, DWORD a2);
+extern DWORD PauseDebugSharedNodeRelease(DWORD *obj);
+extern DWORD PauseDebugSharedNodeFinalize(DWORD *obj);
+
+//  The NTools::CTrackingPointer<CEntity> vftable (0x1AEA788) -- the
+//  module-local placeholder, the same modelling gamemain_gui.cpp uses.
+static void *g_NToolsCTrackingPointerCEntityVtable[1] = { 0 };
+
+//  EntryKeyLess  (0x77DCD0 - 0x77DD09) -- the 8-byte entry-key comparison
+//  (module-local copy of the gamemain_gui.cpp static): 1 when a[0] < b[0],
+//  or a[0] == b[0] and a[1] < b[1] -- word 0 dominates the ordering.
+static int EntryKeyLess(int *a, int *b)
+{
+    if ((unsigned)a[0] < (unsigned)b[0])
+        return 1;
+    if ((unsigned)a[0] > (unsigned)b[0])
+        return 0;
+    return (unsigned)a[1] < (unsigned)b[1];
+}
+
+//  HandleWrapperInit  (sub_1_6E7FC0, 0x6E7FD0 - 0x6E805C) -- the 0x18-byte
+//  handle-wrapper initialiser (thiscall): DNameNodeCtor, the CTrackingPointer
+//  vftable store, the PauseDebugSharedNodeRef share, the 8-byte
+//  _ReaderWriterLock (two-word zero), InitSharedSlot, the +0x14 flag clear
+//  and the live-count bump; when src != 0 the lock takes src's +0x18/+0x1C
+//  key pair, the slot copies src+0x9C and the flag latches when src's +0x94
+//  entry reports type 2 (vtable slot 20) with a +0x18 word clear.  Returns
+//  obj.  [NOT byte-identical] placement-dependent (the relative E8 calls +
+//  the push esi/edi/ebp/ebx prologue).
+static int *HandleWrapperInit(int *obj, int *src)
+{
+    PauseDebugDNameNodeCtor((DWORD *)obj);
+    obj[0] = (int)g_NToolsCTrackingPointerCEntityVtable;
+    PauseDebugSharedNodeRef((DWORD *)obj, (DWORD)src);
+    obj[2] = 0;                                        // the lock ctor's zero
+    obj[3] = 0;
+    InitSharedSlot((F3SharedBuffer **)(obj + 4));
+    *(unsigned char *)((char *)obj + 0x14) = 0;
+    ++g_dword_1DC265C;
+    if (src != 0)
+    {
+        obj[2] = src[6];                               // +0x18 key word 0
+        obj[3] = src[7];                               // +0x1C key word 1
+        CopySharedSlot((F3SharedBuffer **)(obj + 4), (F3SharedBuffer **)(src + 39));
+        int entryObj = src[37];                        // +0x94 entry object
+        if (entryObj != 0
+            && ((int (__thiscall *)(int))(*(int *)entryObj + 0x50))(entryObj) == 2
+            && *(unsigned char *)(entryObj + 0x18) == 0)
+            *(unsigned char *)((char *)obj + 0x14) = 1;
+    }
+    return obj;
+}
+
+//  HandleWrapperCopy  (sub_1_6E8050, 0x6E8060 - 0x6E80BF) -- the wrapper copy
+//  ctor (thiscall): DNameNodeCtor + vftable + the node resolution (when the
+//  source holder's node is live and its word nonzero, share that word; else
+//  release the source node; else share null) + the lock pair copy + the
+//  RefSharedSlot of the +0x10 slot + the flag copy + the live-count bump.
+//  Returns obj.  [NOT byte-identical] placement-dependent.
+static int *HandleWrapperCopy(int *obj, int *src)
+{
+    PauseDebugDNameNodeCtor((DWORD *)obj);
+    obj[0] = (int)g_NToolsCTrackingPointerCEntityVtable;
+    int *holder = (int *)src[1];
+    if (holder != 0 && *holder != 0)
+        holder = (int *)*holder;
+    else
+    {
+        PauseDebugSharedNodeRelease((DWORD *)src);
+        holder = 0;
+    }
+    PauseDebugSharedNodeRef((DWORD *)obj, (DWORD)holder);
+    obj[2] = src[2];
+    obj[3] = src[3];
+    RefSharedSlot((F3SharedBuffer **)(obj + 4), (F3SharedBuffer **)(src + 4));
+    *(unsigned char *)((char *)obj + 0x14) = *(unsigned char *)((char *)src + 0x14);
+    ++g_dword_1DC265C;
+    return obj;
+}
+
+//  HandleWrapperAssign  (sub_1_6EB910, 0x6EB920 - 0x6EB96E) -- the wrapper
+//  assign (thiscall): the same node resolution + share + lock pair copy as
+//  HandleWrapperCopy, but the +0x10 slot goes through CopySharedSlot (the
+//  destination's own slot is replaced) and there is no live-count bump.
+//  Returns obj.  [NOT byte-identical] placement-dependent.
+static int *HandleWrapperAssign(int *obj, int *src)
+{
+    int *holder = (int *)src[1];
+    if (holder != 0 && *holder != 0)
+        holder = (int *)*holder;
+    else
+    {
+        PauseDebugSharedNodeRelease((DWORD *)src);
+        holder = 0;
+    }
+    PauseDebugSharedNodeRef((DWORD *)obj, (DWORD)holder);
+    obj[2] = src[2];
+    obj[3] = src[3];
+    CopySharedSlot((F3SharedBuffer **)(obj + 4), (F3SharedBuffer **)(src + 4));
+    *(unsigned char *)((char *)obj + 0x14) = *(unsigned char *)((char *)src + 0x14);
+    return obj;
+}
+
+//  HandleTreeLowerBound  (sub_1_6EAAE0, 0x6EAAE0 - 0x6EAB19) -- the MSVC
+//  _Rb_tree lower-bound descent over the 80-byte-node handle map: starting
+//  at the root (*(obj + 0x18) + 4), while the node is internal (node + 0x4D
+//  sentinel flag clear) it descends right when the node key is < the query
+//  key and otherwise records the node as the last hit and descends left;
+//  returns the last recorded node (the first node whose key is >= the query
+//  key) or the header sentinel when no node qualifies.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the push esi/edi prologue).
+static int *HandleTreeLowerBound(int *obj, int *query)
+{
+    int *header = (int *)obj[6];                       // obj + 0x18
+    int *node = (int *)header[1];                      // header + 4 (the root)
+    int *last = header;
+    while ((*(unsigned char *)((char *)node + 0x4D)) == 0)
+    {
+        if (EntryKeyLess(node + 3, query))
+            node = (int *)node[2];         // node key < query -> right
+        else
+        {
+            last = node;
+            node = (int *)node[0];         // node key >= query -> left
+        }
+    }
+    return last;
+}
+
+//  HandleTreeFindExact  (sub_1_6ECA30, 0x6ECA40 - 0x6ECADA) -- the exact-key
+//  find over the handle map: runs the lower-bound descent and, when the
+//  landed node is the header sentinel or its key is strictly greater than the
+//  query key, reports a miss by writing {obj[0], obj[0x18]} to the out pair;
+//  on an exact hit it writes {obj[0], node}.  The container null /
+//  empty-head traps are the original's _Stl_checked __invalid_parameter_noinfo
+//  calls.  [NOT byte-identical] placement-dependent (the __security_cookie
+//  prologue).
+static int *HandleTreeFindExact(int *obj, int *out, int *key)
+{
+    int *node = HandleTreeLowerBound(obj, key);
+    if (obj == 0)
+        F3InvalidParam();
+    int first = obj[0];
+    int sentinel = obj[6];
+    if (first == 0)
+        F3InvalidParam();
+    if (node == (int *)sentinel || EntryKeyLess(key, node + 3))
+    {
+        out[0] = first;
+        out[1] = sentinel;
+    }
+    else
+    {
+        out[0] = first;
+        out[1] = (int)node;
+    }
+    return out;
+}
+
+//  HandleEntryInit  (sub_1_6E8270, 0x6E8280 - 0x6E8338) -- the 0x38-byte
+//  entry-holder ctor (thiscall): wrapper A via HandleWrapperInit over src,
+//  then the wrapper B block (DNameNodeCtor + vftable + the lock ctor's
+//  two-word zero + InitSharedSlot + the flag clear + the live-count bump),
+//  the +0x30 use-count / +0x34 flag clears; and when src carries the +0xAC
+//  bit-1 flag and its +0x94 entry reports type 2 with a +0x18 word clear, a
+//  temp wrapper over src is assigned into wrapper B (the temp then released +
+//  finalized).  Finally the +0x34 init-flag latches.  Returns obj.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  __security_cookie-free push esi/edi/ebx prologue).
+static int *HandleEntryInit(int *obj, int *src)
+{
+    HandleWrapperInit(obj, src);                       // wrapper A
+    PauseDebugDNameNodeCtor((DWORD *)(obj + 6));       // wrapper B at +0x18
+    obj[6] = (int)g_NToolsCTrackingPointerCEntityVtable;
+    obj[8] = 0;                                        // the lock ctor's zero
+    obj[9] = 0;
+    InitSharedSlot((F3SharedBuffer **)(obj + 10));
+    *(unsigned char *)((char *)obj + 0x2C) = 0;
+    ++g_dword_1DC265C;
+    obj[12] = 0;                                       // +0x30 use-count
+    *(unsigned char *)((char *)obj + 0x34) = 0;
+    if (src != 0 && (*(unsigned char *)((char *)src + 0xAC) & 2) != 0)
+    {
+        int entryObj = *(int *)(src + 0x94);
+        if (entryObj != 0
+            && ((int (__thiscall *)(int))(*(int *)entryObj + 0x50))(entryObj) == 2
+            && *(unsigned char *)(entryObj + 0x18) == 0)
+        {
+            int temp[6];                               // 0x18-byte scratch
+            HandleWrapperInit(temp, src);
+            HandleWrapperAssign(obj + 6, temp);
+            --g_dword_1DC265C;
+            ReleaseSharedSlot((F3SharedBuffer **)(temp + 4));
+            PauseDebugSharedNodeFinalize((DWORD *)temp);
+        }
+    }
+    *(unsigned char *)((char *)obj + 0x34) = 1;
+    return obj;
+}
+
+//  HandleEntryMove  (sub_1_6EC8B0, 0x6EC8C0 - 0x6EC937) -- the holder move
+//  (thiscall + plain retn): the holder's key pair goes into obj[0..1], its
+//  two wrappers are copy-ctor'd into obj+8 / obj+0x20 (HandleWrapperCopy),
+//  its +0x30 use-count and +0x34 flag copy over, and the holder's own
+//  wrappers are then destroyed (ReleaseSharedSlot + PauseDebugSharedNode
+//  Finalize, wrapper B first).  Returns obj.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls).
+static int *HandleEntryMove(int *obj, int *holder, int key0, int key1)
+{
+    obj[0] = key0;
+    obj[1] = key1;
+    HandleWrapperCopy(obj + 2, holder);                // +0x08 <- holder+0
+    HandleWrapperCopy(obj + 8, holder + 6);            // +0x20 <- holder+0x18
+    obj[12] = holder[12];                              // +0x30 use-count
+    *(unsigned char *)((char *)obj + 0x34) = *(unsigned char *)((char *)holder + 0x34);
+    ReleaseSharedSlot((F3SharedBuffer **)(holder + 10));
+    PauseDebugSharedNodeFinalize((DWORD *)(holder + 6));
+    ReleaseSharedSlot((F3SharedBuffer **)(holder + 4));
+    PauseDebugSharedNodeFinalize((DWORD *)holder);
+    return obj;
+}
+
+//  HandleNodeInit  (sub_1_6ECBF0, 0x6ECC00 - 0x6ECC61) -- the 80-byte tree
+//  node initialiser (thiscall): the {left, parent, right} links, the 8-byte
+//  key from entry[0..1], the two payload wrappers copy-ctor'd from entry+8 /
+//  entry+0x20 (HandleWrapperCopy), the +0x38 use-count / +0x3C flag copy,
+//  the +0x4C colour and the +0x4D sentinel clear.  Returns obj.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static int *HandleNodeInit(int *obj, int *left, int *parent, int *right,
+                           int *entry, int color)
+{
+    obj[0] = (int)left;
+    obj[1] = (int)parent;
+    obj[2] = (int)right;
+    obj[3] = *entry;
+    obj[4] = entry[1];
+    HandleWrapperCopy(obj + 5, entry + 2);             // +0x14 <- entry+0x08
+    HandleWrapperCopy(obj + 11, entry + 8);            // +0x2C <- entry+0x20
+    obj[0x11] = *(int *)((char *)entry + 0x38);        // +0x44 use-count
+    *(unsigned char *)((char *)obj + 0x48) = *(unsigned char *)((char *)entry + 0x3C);
+    *(unsigned char *)((char *)obj + 0x4C) = (unsigned char)color;
+    *(unsigned char *)((char *)obj + 0x4D) = 0;
+    return obj;
+}
+
+//  HandleTreeRotateLeft  (sub_1_6EA9A0, 0x6EA9B0 - 0x6EA9FE) -- the MSVC
+//  _Rb_tree single left rotation over the handle map (thiscall: obj = the
+//  map, a2 = the node): promotes the node's right child, relinks the
+//  header's root word / the parent's child slot and re-parents.  Returns the
+//  promoted node.  [NOT byte-identical] placement-dependent.
+static int *HandleTreeRotateLeft(int *obj, int *x)
+{
+    int *y = (int *)x[2];
+    x[2] = y[0];
+    if ((*(unsigned char *)((char *)y[0] + 0x4D)) == 0)
+        ((int *)y[0])[1] = (int)x;
+    y[1] = x[1];
+    int *header = (int *)obj[6];
+    if (x == (int *)header[1])
+    {
+        header[1] = (int)y;
+        y[0] = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *p = (int *)x[1];
+        if (x == (int *)p[0])
+            p[0] = (int)y;
+        else
+            p[2] = (int)y;
+        y[0] = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  HandleTreeRotateRight  (sub_1_6E9F80, 0x6E9F90 - 0x6E9FE2) -- the single
+//  right rotation (the mirror of HandleTreeRotateLeft).  Returns the
+//  promoted node.  [NOT byte-identical] placement-dependent.
+static int *HandleTreeRotateRight(int *obj, int *x)
+{
+    int *y = (int *)x[0];
+    x[0] = y[2];
+    if ((*(unsigned char *)((char *)y[2] + 0x4D)) == 0)
+        ((int *)y[2])[1] = (int)x;
+    y[1] = x[1];
+    int *header = (int *)obj[6];
+    if (x == (int *)header[1])
+    {
+        header[1] = (int)y;
+        x[2] = (int)y;
+        y[1] = (int)x;
+    }
+    else
+    {
+        int *p = (int *)x[1];
+        if (x == (int *)p[0])
+            p[0] = (int)y;
+        else
+            p[2] = (int)y;
+        x[2] = (int)y;
+        y[1] = (int)x;
+    }
+    return y;
+}
+
+//  HandleTreeTooLong  (the 0x6ED350 overflow throw) -- noreturn.
+//  The original builds the std::length_error("map/set<T> too long") record
+//  over the CRT source-string machinery (F3AStringAssign + AStringAssignRange
+//  + the dword_1DDCF88 report hook + the vftable slot-+8 dtor + std::_Throw);
+//  the count guard is never reached in this build, so a plain throw is
+//  functionally equivalent.
+static __declspec(noreturn) void HandleTreeTooLong(void)
+{
+    throw 1;
+}
+
+//  HandleTreeInsertNew  (sub_1_6ED330, 0x6ED340 - 0x6ED584) -- the workhorse
+//  insert: allocate the 80-byte node (HandleNodeInit over the entry), link it
+//  under `parent` (or rebuild the header triple when the tree was empty),
+//  run the MSVC insert fix-up (uncle-red recolor + climb, else the rotate
+//  pair with the original's "x = parent" trick before the first rotate),
+//  force the root colour, and write {*obj, node} to the out pair.  Returns
+//  out.  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  LHAlloc / HandleNodeInit / the rotate helpers / HandleTreeTooLong + the
+//  __security_cookie prologue).
+//
+//  `hintLeft` picks the child slot when the parent is a real node (1 = left,
+//  0 = right).
+static int *HandleTreeInsertNew(int *obj, int *out, int hintLeft,
+                                int *parent, int *entry)
+{
+    int *header = (int *)obj[6];
+    if ((unsigned)obj[7] >= 0x3FFFFFEu)
+        HandleTreeTooLong();                           // throws; does not return
+    int *node = (int *)LHAlloc(80);
+    if (node != 0)
+        HandleNodeInit(node, header, parent, header, entry, 0);
+    header = (int *)obj[6];
+    obj[7] = obj[7] + 1;
+    if (parent == header)
+    {
+        header[1] = (int)node;
+        header[0] = (int)node;
+        header[2] = (int)node;
+    }
+    else if (hintLeft != 0)
+    {
+        parent[0] = (int)node;
+        if (parent == (int *)header[0])
+            header[0] = (int)node;
+    }
+    else
+    {
+        parent[2] = (int)node;
+        if (parent == (int *)header[2])
+            header[2] = (int)node;
+    }
+    // ---- the insert fix-up (the disasm's rebalance loop) ----
+    int *x = node;
+    if ((*(unsigned char *)((char *)x[1] + 0x4C)) == 0)    // the parent is red
+    {
+        for (;;)
+        {
+            int *parent2 = (int *)x[1];
+            int *gparent = (int *)parent2[1];
+            int *uncle = (parent2 == (int *)gparent[0])
+                ? (int *)gparent[2] : (int *)gparent[0];
+            if ((*(unsigned char *)((char *)uncle + 0x4C)) != 0)   // uncle is black
+            {
+                if (parent2 == (int *)gparent[0])     // P == G->left
+                {
+                    if (x == (int *)parent2[2])       // x == P->right
+                    {
+                        x = parent2;                  // the original's trick
+                        HandleTreeRotateLeft(obj, parent2);
+                    }
+                    int *gp = (int *)x[1];
+                    (*(unsigned char *)((char *)gp + 0x4C)) = 1;
+                    int *g2 = (int *)gp[1];
+                    (*(unsigned char *)((char *)g2 + 0x4C)) = 0;
+                    HandleTreeRotateRight(obj, g2);
+                }
+                else                                  // P == G->right
+                {
+                    if (x == (int *)parent2[0])       // x == P->left
+                    {
+                        x = parent2;
+                        HandleTreeRotateRight(obj, parent2);
+                    }
+                    int *gp = (int *)x[1];
+                    (*(unsigned char *)((char *)gp + 0x4C)) = 1;
+                    int *g2 = (int *)gp[1];
+                    (*(unsigned char *)((char *)g2 + 0x4C)) = 0;
+                    HandleTreeRotateLeft(obj, g2);
+                }
+                break;
+            }
+            // uncle is red: recolor + climb
+            (*(unsigned char *)((char *)parent2 + 0x4C)) = 1;
+            (*(unsigned char *)((char *)uncle + 0x4C)) = 1;
+            (*(unsigned char *)((char *)gparent + 0x4C)) = 0;
+            x = gparent;
+            if ((*(unsigned char *)((char *)x[1] + 0x4C)) != 0)    // black -> done
+                break;
+        }
+    }
+    (*(unsigned char *)((char *)header[1] + 0x4C)) = 1;   // the root is forced
+    out[1] = (int)node;
+    out[0] = obj[0];
+    return out;
+}
+
+//  HandleTreeAdvanceLast  (sub_1_6EA410, 0x6EA420 - 0x6EA4A9) -- advance the
+//  {first, last} pair's `last` node in place (thiscall over the pair): a
+//  header-sentinel `last` becomes its right child (a sentinel right child is
+//  the original's invalid trap); otherwise, when the node has an internal
+//  left child the pair climbs the parent chain while `last` is the parent's
+//  left child, and when the left child is the sentinel it walks the right
+//  spine to its end.  [NOT byte-identical] placement-dependent (the
+//  __invalid_parameter_noinfo IAT-slot calls).
+static void HandleTreeAdvanceLast(int *obj)
+{
+    if (obj[0] == 0)
+        F3InvalidParam();
+    int *node = (int *)obj[1];
+    if ((*(unsigned char *)((char *)node + 0x4D)) != 0)    // the node is the header sentinel
+    {
+        int *right = (int *)node[2];
+        obj[1] = (int)right;
+        if ((*(unsigned char *)((char *)right + 0x4D)) == 0)
+            return;
+        F3InvalidParam();
+        return;
+    }
+    int *left = (int *)node[0];                        // node->left
+    if ((*(unsigned char *)((char *)left + 0x4D)) != 0)    // left is internal: climb
+    {
+        int *i = (int *)node[1];
+        while ((*(unsigned char *)((char *)i + 0x4D)) == 0)
+        {
+            if (obj[1] != i[0])
+                break;
+            obj[1] = i[0];
+            i = (int *)i[1];
+        }
+        if ((*(unsigned char *)((char *)obj[1] + 0x4D)) != 0)
+        {
+            F3InvalidParam();
+            return;
+        }
+        obj[1] = i[0];
+    }
+    else                                               // left is the sentinel
+    {
+        int *j = (int *)left[2];
+        while ((*(unsigned char *)((char *)j + 0x4D)) == 0)
+        {
+            node = j;
+            j = (int *)j[2];
+        }
+        obj[1] = (int)node;
+    }
+}
+
+//  HandleTreeFindOrInsert  (sub_1_6EDC90, 0x6EDCA0 - 0x6EDD9C) -- the
+//  find-or-insert walk (thiscall + retn 8: out, key): descends the tree
+//  remembering the last internal node (going left while key < node key),
+//  then -- on a landed-below hit -- either inserts a new node over the entry
+//  (HandleTreeInsertNew, the hint flag from the descent) or, after advancing
+//  the {first, last} pair, reports {first, last, 0}.  The out triple is
+//  {node-pair word 0, node-pair word 1, found-flag byte}.  Returns out.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  __security_cookie prologue).
+static int *HandleTreeFindOrInsert(int *obj, int *out, int *key)
+{
+    int *header = (int *)obj[6];
+    int *node = (int *)header[1];
+    int *last = header;
+    int found = 1;
+    if ((*(unsigned char *)((char *)node + 0x4D)) == 0)
+    {
+        for (;;)
+        {
+            found = EntryKeyLess(key, node + 3);
+            last = node;
+            node = found ? (int *)node[0] : (int *)node[2];
+            if ((*(unsigned char *)((char *)node + 0x4D)) != 0)
+                break;
+        }
+    }
+    int first = obj[0];
+    int lastSaved = (int)last;
+    if (found)
+    {
+        int *headLeft = (int *)header[0];
+        if (first == 0)
+            F3InvalidParam();
+        if (last != (int *)headLeft)
+        {
+            int pair[2];
+            pair[0] = first;
+            pair[1] = lastSaved;
+            HandleTreeAdvanceLast(pair);
+            last = (int *)pair[1];
+            if (EntryKeyLess(key, last + 3))
+            {
+                int res[2];
+                HandleTreeInsertNew(obj, res, found, last, key);
+                out[0] = res[0];
+                out[1] = res[1];
+                out[2] = 1;
+                return out;
+            }
+            out[0] = pair[0];
+            out[1] = (int)last;
+            out[2] = 0;
+            return out;
+        }
+        int res[2];
+        HandleTreeInsertNew(obj, res, 1, last, key);
+        out[0] = res[0];
+        out[1] = res[1];
+        out[2] = 1;
+        return out;
+    }
+    if (EntryKeyLess(key, last + 3))
+    {
+        int res[2];
+        HandleTreeInsertNew(obj, res, found, last, key);
+        out[0] = res[0];
+        out[1] = res[1];
+        out[2] = 1;
+        return out;
+    }
+    out[0] = first;
+    out[1] = lastSaved;
+    out[2] = 0;
+    return out;
+}
+
+//  ScriptValueConverter  (sub_1_6E8E80, 0x6E8E90 - 0x6E90A6, 535 bytes) --
+//  the value converter of the sub_6F99F0 / sub_630BC0 push helpers (thiscall
+//  over the sub_6E7F10 result + the value argument): find-or-create the
+//  value's entry in the manager's handle map, bump its use-count, lazily
+//  initialise the entry's wrapper B over the value object and return the
+//  wrapper (+0x2C).  On a map miss it builds a fresh entry holder over the
+//  value (HandleEntryInit), moves it into a scratch entry (HandleEntryMove),
+//  copy-ctors its two wrappers into a node-source record and runs the
+//  find-or-insert walk (HandleTreeFindOrInsert), destroying the intermediates
+//  (the four ReleaseSharedSlot / PauseDebugSharedNodeFinalize pairs over
+//  g_dword_1DC265C) before the common tail.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the __security_cookie
+//  prologue).
+static int ScriptValueConverter(int obj, int value)
+{
+    int key0 = 0;
+    int key1 = 0;
+    if (value != 0)
+    {
+        key0 = *(int *)(value + 0x18);
+        key1 = *(int *)(value + 0x1C);
+    }
+    int pair[2];
+    HandleTreeFindExact((int *)obj + 4, pair, &key0);
+    int head = pair[0];
+    int node = pair[1];
+    int header = *(int *)(obj + 4 + 0x18);
+    if (head == 0)
+        F3InvalidParam();
+    else if (head != *(int *)(obj + 4))
+        F3InvalidParam();
+    if (node == header)
+    {
+        //  the map miss: build a fresh entry over the value and insert it
+        int holder[14];                                // 0x38 bytes
+        HandleEntryInit(holder, (int *)value);
+        int moved[14];                                 // 0x38 bytes
+        HandleEntryMove(moved, holder, key0, key1);
+        int nodeSrc[16];                               // 0x40 bytes
+        nodeSrc[0] = moved[0];
+        nodeSrc[1] = moved[1];
+        HandleWrapperCopy(nodeSrc + 2, moved + 2);     // wrapper A copy
+        HandleWrapperCopy(nodeSrc + 8, moved + 8);     // wrapper B copy
+        nodeSrc[14] = moved[12];                       // +0x38 <- +0x30
+        *(unsigned char *)((char *)nodeSrc + 0x3C) =
+            *(unsigned char *)((char *)moved + 0x34);
+        int out8[3];
+        HandleTreeFindOrInsert((int *)obj + 4, out8, nodeSrc);
+        head = out8[0];
+        node = out8[1];
+        //  destroy the intermediates (wrapper B copies first)
+        --g_dword_1DC265C;
+        ReleaseSharedSlot((F3SharedBuffer **)(nodeSrc + 9));
+        PauseDebugSharedNodeFinalize((DWORD *)(nodeSrc + 8));
+        --g_dword_1DC265C;
+        ReleaseSharedSlot((F3SharedBuffer **)(nodeSrc + 3));
+        PauseDebugSharedNodeFinalize((DWORD *)(nodeSrc + 2));
+        --g_dword_1DC265C;
+        ReleaseSharedSlot((F3SharedBuffer **)(moved + 9));
+        PauseDebugSharedNodeFinalize((DWORD *)(moved + 8));
+        --g_dword_1DC265C;
+        ReleaseSharedSlot((F3SharedBuffer **)(moved + 3));
+        PauseDebugSharedNodeFinalize((DWORD *)(moved + 2));
+    }
+    if (head != 0)
+        head = *(int *)head;
+    else
+        F3InvalidParam();
+    if (node == *(int *)(head + 0x18))
+        F3InvalidParam();
+    ++*(int *)(node + 0x44);
+    int entry = node + 0x14;
+    if (value != 0 && (*(unsigned char *)((char *)value + 0xAC) & 2) != 0)
+    {
+        int entryObj = *(int *)(value + 0x94);
+        if (entryObj != 0
+            && ((int (__thiscall *)(int))(*(int *)entryObj + 0x50))(entryObj) == 2
+            && *(unsigned char *)(entryObj + 0x18) == 0)
+        {
+            if (*(unsigned char *)((char *)entry + 0x34) == 0)
+            {
+                int temp[6];                           // 0x18 bytes
+                HandleWrapperInit(temp, (int *)value);
+                HandleWrapperAssign((int *)entry + 6, temp);   // +0x14+0x18 = +0x2C
+                --g_dword_1DC265C;
+                ReleaseSharedSlot((F3SharedBuffer **)(temp + 4));
+                PauseDebugSharedNodeFinalize((DWORD *)temp);
+                *(unsigned char *)((char *)entry + 0x34) = 1;
+            }
+        }
+    }
+    return entry + 0x18;                               // +0x2C
 }
 
 //  sub_6F9A00 / sub_630BD0  (sub_6F99F0 / sub_630BC0 -- the 83-byte source-
@@ -17613,8 +18504,8 @@ static int sub_6E8E90_stub(int ctx, int value)
 static int LuaStackPushConverted(int table, int value)
 {
     int *slot = (int *)KoreValueArraySlot((void *)table, 4);
-    int ctx = sub_6E7F20_stub();
-    *slot = sub_6E8E90_stub(ctx, value);
+    int ctx = CoreScriptHandleManager();
+    *slot = ScriptValueConverter(ctx, value);
     EngineLuaSelectSerialiseType(16, table);
     int result = *(int *)(table + 28);
     if ((unsigned int)(result - 16) >= (unsigned int)*(int *)(table + 32))

@@ -91,6 +91,41 @@ extern void CsGuardRelease(F3CsGuard *g)
 }
 
 
+//  CsGuardLeave  (sub_1_1A22430, 0x1A22440 - 0x1A22458, 24 B)  -- the
+//  byte-twin of CsGuardRelease (0x1A22460): leave the guard's section when
+//  the held flag is set and clear the flag.  The EngineLockWorkerJoin
+//  engine-lock worker-join step drops the caller's guard through this slot
+//  before blocking on the worker's join event (and re-enters through
+//  CsGuardEnter below).  [NOT byte-identical] refs the Leave IAT slot at its
+//  original high VA.  IDA renamed sub_1_1A22430 -> CsGuardLeave.
+extern void CsGuardLeave(F3CsGuard *g)
+{
+    if (g->held != 0)
+    {
+        LeaveCriticalSection(g->cs);
+        g->held = 0;
+    }
+}
+
+
+//  CsGuardEnter  (sub_1_1A22410, 0x1A22420 - 0x1A22438, 24 B)  -- the
+//  blocking re-enter of an existing guard: when the held flag is clear,
+//  EnterCriticalSection the guard's section and set the flag (the
+//  CsGuardAcquire blocking path without the section store / tryIt flag).
+//  EngineLockWorkerJoin re-enters the caller's guard through it after its
+//  WaitForSingleObject join returns.  [NOT byte-identical] refs the Enter
+//  IAT slot at its original high VA.  IDA renamed sub_1_1A22410 ->
+//  CsGuardEnter.
+extern void CsGuardEnter(F3CsGuard *g)
+{
+    if (g->held == 0)
+    {
+        EnterCriticalSection(g->cs);
+        g->held = 1;
+    }
+}
+
+
 //  SlotPairSet  (0x61FDE0 - 0x61FE34)  -- atomically swap the 8-byte
 //  { value, 12-byte wrapper } slot pair: drop a reference on the current
 //  wrapper (running its { refcount, dtor, obj } destructor block + LHFree

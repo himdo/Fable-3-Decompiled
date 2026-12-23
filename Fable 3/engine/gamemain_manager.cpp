@@ -350,6 +350,50 @@ void PauseDebugRecordInitFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcS
 
 
 // ============================================================
+//  PauseDebugRecordAssign  (sub_1460010, 0x1460020 - 0x14600A3, 131 B)  --
+//  the record-to-record assignment (thiscall, the source record on the
+//  stack, `retn 4`)
+//
+//  void PauseDebugRecordAssign(PauseDebugStatusRecord *dst,
+//                              const PauseDebugStatusRecord *src)
+//
+//  Field-by-field copy: the +0x00 word, the +0x04 name slot via
+//  CopySharedSlot (the refcount bump), then the +0x08..+0x44 words / floats
+//  (the original moves the +0x14 qword and the +0x40..+0x41 byte pair as
+//  single moves).  Sole caller: the HeapManagerBucketLoad (0x18F90B0)
+//  bucket-staging tail in engine/gamemain_gui.cpp, which copies the acquire
+//  record into the manager's per-bucket +0x24 record slot.  [NOT
+//  byte-identical] placement-dependent (the relative E8 call to
+//  CopySharedSlot).  IDA renamed PauseDebugRecordInit_0 ->
+//  PauseDebugRecordAssign.
+// ============================================================
+void PauseDebugRecordAssign(PauseDebugStatusRecord *dst,
+                            const PauseDebugStatusRecord *src)
+{
+    dst->flags = src->flags;
+    CopySharedSlot((F3SharedBuffer **)&dst->nameSlot,
+                   (F3SharedBuffer **)&src->nameSlot);
+    dst->nameHashUpper = src->nameHashUpper;
+    dst->field0C = src->field0C;
+    dst->field10 = src->field10;
+    dst->field14 = src->field14;
+    dst->field18 = src->field18;
+    dst->field1C = src->field1C;
+    dst->kind = src->kind;
+    dst->field24 = src->field24;
+    dst->field28 = src->field28;
+    dst->field2C = src->field2C;
+    dst->field30 = src->field30;
+    dst->field34 = src->field34;
+    dst->field38 = src->field38;
+    dst->field3C = src->field3C;
+    dst->field40 = src->field40;
+    dst->field41 = src->field41;
+    dst->field44 = src->field44;
+}
+
+
+// ============================================================
 //  PauseDebugRecordHashUppercase  (0x1473A60 - 0x1473AA4)  -- FNV-32 of the
 //  slot string's uppercased private copy (thiscall, the slot in ECX)
 //

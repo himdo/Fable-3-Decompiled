@@ -259,9 +259,11 @@ static void BankTreeFreeSubtree(void *obj, void *node)
 //  node from the tree (relinking the successor into its place when it has two
 //  children), rebalances when the removed node was black, frees the node,
 //  decrements the tree's count (+0x1C), and writes {head, successor} to the
-//  out-iterator (returned).
+//  out-iterator (returned).  Non-static: shared with engine/gamemain_gui.cpp's
+//  RecordMapSetEntry (sub_1_872450), whose 0x89BB40 twin has byte-for-byte
+//  identical pseudocode modulo the helper addresses.
 // ============================================================
-static void *BankTreeEraseNode(void *obj, void *out, void *tag, void *node)
+void *BankTreeEraseNode(void *obj, void *out, void *tag, void *node)
 {
     char *m    = (char *)obj;
     char *sent = (char *)*(void **)(m + 0x18);    // the sentinel head node

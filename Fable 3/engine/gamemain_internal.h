@@ -518,6 +518,17 @@ extern F3CsGuard CsGuardAcquire(F3CsGuard *g, CRITICAL_SECTION *cs, char tryIt);
 
 extern void CsGuardRelease(F3CsGuard *g);
 
+// CsGuardLeave (sub_1_1A22430, 0x1A22440) -- the byte-twin of CsGuardRelease
+// (the EngineLockWorkerJoin worker-join step drops the caller's guard through
+// it before its WaitForSingleObject join; defined in gamemain_banks.cpp).
+extern void CsGuardLeave(F3CsGuard *g);
+
+// CsGuardEnter (sub_1_1A22410, 0x1A22420) -- the blocking re-enter of an
+// existing guard (EnterCriticalSection + the held flag when clear; the
+// EngineLockWorkerJoin re-acquire after its join; defined in
+// gamemain_banks.cpp).
+extern void CsGuardEnter(F3CsGuard *g);
+
 //  The LHVFS stream COM trio + the stream copy-function table live in
 //  engine/gamemain_gui.cpp next to the CBasicStream vtable, but the
 //  LHVFS::CBasicUncachedStream vftable (original 0x1BC81CC) reuses the very
@@ -883,6 +894,13 @@ extern void PauseDebugRecordInit(PauseDebugStatusRecord *rec);
 
 extern void PauseDebugRecordInitFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot);
 
+// PauseDebugRecordAssign (sub_1460010, 0x1460020) - the record-to-record
+// assignment (the +0x04 name slot via CopySharedSlot); implemented in
+// engine/gamemain_manager.cpp, called from the HeapManagerBucketLoad
+// bucket-staging tail in engine/gamemain_gui.cpp.
+extern void PauseDebugRecordAssign(PauseDebugStatusRecord *dst,
+                                   const PauseDebugStatusRecord *src);
+
 extern void PauseDebugRecordFill(PauseDebugStatusRecord *rec, F3SharedBuffer **srcSlot);
 
 extern void PauseDebugRecordSetKind(PauseDebugStatusRecord *rec, int kind);
@@ -1225,8 +1243,8 @@ extern int SendPauseGamePacket(void *obj, int a2, int a3);
 
 //  void *GetPauseDebugInstance(void)  (0x67E460) -- the one-time atexit-install
 //  + return of the pause-debug instance (defined in gamemain_net.cpp);
-//  EngineLockRelease's VM-state notify block feeds it to the sub_67CD10
-//  pause-debug step.
+//  EngineLockRelease's VM-state notify block feeds it to the PauseDebugSyncMode
+//  (sub_67CD10) pause-debug step.
 extern void *GetPauseDebugInstance(void);
 
 //  The pause-debug thunk helpers the CGuiFrameUpdate VM-state block runs

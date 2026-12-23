@@ -66,6 +66,25 @@ void WorkerWaitAndFlush(void);
 // dispatch.  Returns the thread id / dispatch result.
 int WorkerCommit(void);
 
+// char WorkerChannelFlushedFlag(int index)   (sub_19E1AC0, 0x19E1AD0)
+// -- the worker command channel's +0x48 flushed/synced flag read by channel
+// index (the flag WorkerSyncWait reads as wasSynced).  0 on an un-created
+// channel (this build never creates them).  Called by engine/gamemain_gui.cpp's
+// EngineLockWorkerJoin to gate its channel-1 resume / re-stamp pair.
+char WorkerChannelFlushedFlag(int index);
+
+// void WorkerChannelResumeIndex(int index)   (sub_19E1D30, 0x19E1D40)
+// -- the resume-by-index wrapper: WorkerChannelResume(dword_20B6BB8[index]).
+// No-op on an un-created channel.  Called by engine/gamemain_gui.cpp's
+// EngineLockWorkerJoin.
+void WorkerChannelResumeIndex(int index);
+
+// int WorkerChannelFlushIndex(int index, double time)   (sub_19E1B90,
+// 0x19E1BA0) -- the flush-by-index wrapper: WorkerChannelFlush(dword_20B6BB8[
+// index], time).  No-op on an un-created channel.  Called by
+// engine/gamemain_gui.cpp's EngineLockWorkerJoin.
+int WorkerChannelFlushIndex(int index, double time);
+
 // int WorkerSyncWait(int index)   (sub_19D1570, 0x19D1570 - 0x19D164A)
 // -- the per-slot wait/poll follow step: flush the worker command channel
 // at dword_20B6BB8[index] when it is not flushed, post the opcode-0x11 sync
@@ -248,5 +267,19 @@ int CharacterInteractionClosure5(int *funcRef, int a2, int a3, int *a4,
 // GuiAudioBlockRelease (sub_1_D6FD70, 0xD6FD80) can release the two
 // sub-tables of the 80-byte audio VM-heap block at 0x1DD4228.
 void KoreHeapSizeClassTableRelease(void *table);
+
+// void KoreHeapRegionListRelease(void *obj)
+//      (sub_1_19FEA20, 0x19FEA30 - 0x19FEB22, 242 bytes)
+// -- release the VirtualAlloc region-list object at +0x28 of the 80-byte
+// VM-heap object: for every region node on the obj[+0x18] list, return each
+// cached free block (the obj[+0x08]-slot arrays, chained through block
+// +0x0C) to the 16-byte block allocator at 0x2075C28 under its spin lock
+// (KoreHeapReturnBlock / KoreHeapUnlock, luavm-internal), then VirtualQuery
+// the node base, take RegionSize off the 0x2075C40 / 0x2075C44 totals and
+// MEM_RELEASE it.  thiscall (the object in ECX), no stack args, no used
+// result.  Declared here so engine/gamemain_gui.cpp's GuiAudioBlockRelease
+// (sub_1_D6FD70, 0xD6FD80) can release the third sub-object of the
+// 80-byte audio VM-heap block at 0x1DD4228.
+void KoreHeapRegionListRelease(void *obj);
 
 #endif // F3_LUAVM_H

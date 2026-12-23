@@ -53,6 +53,18 @@ void *InitBankTree(void *obj);
 // void *MapValueSlotFor(void *obj, void *keyp)
 void *MapValueSlotFor(void *obj, void *keyp);
 
+// sub_623630 (0x623630 - 0x623953, 806 B) -- erase one red-black tree node.
+// thiscall + `retn 0xC` (obj in ECX, the 8-byte {tag, node} out-iterator
+// scratch and the erase tag/node pair on the stack), declared object-first.
+// `node` must not be the sentinel (std::out_of_range otherwise); it advances
+// the {tag, node} iterator to the in-order successor, unlinks and frees the
+// node, decrements the count (+0x1C), and writes {head, successor} to the out
+// pair (returned).  Shared with engine/gamemain_gui.cpp's RecordMapSetEntry
+// (sub_1_872450) -- its 0x89BB40 twin is pseudocode-identical.
+//
+// void *BankTreeEraseNode(void *obj, void *out, void *tag, void *node)
+void *BankTreeEraseNode(void *obj, void *out, void *tag, void *node);
+
 // sub_61EC30 (0x61EC30 - 0x61EC92) -- advance a red-black tree in-order
 // iterator to its successor (in place).  `iter` is an adjacent {tag, node}
 // pair (the caller passes the address of its two stack slots): tag (iter+0)

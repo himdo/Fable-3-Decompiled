@@ -1055,12 +1055,13 @@ static int NetManagerSlot10(void *obj)
 // chain sub_9EDBB0 / sub_686DE0 / CApplicationPacketDtor) and refs the high-VA
 // PauseGamePacket vftable (0x1AEF9E0).
 //
-// [STUB] the packet-send chain (sub_686DE0: the CApplicationPacketHeader vftable
-// call, the CBinaryStreaming /
-// CWriteStream staging, the packet vftable[0] serialize call, and the send
-// tail-call sub_685930 (a3 = 1)) is unimplemented -- it dispatches the
-// PauseGamePacket vftable methods and the LIONHEAD packet-streaming stack,
-// which is out of scope for this build.  The packet is a stack local and is
+// [STUB] the packet-send chain (PacketManagerSendPacket sub_686DE0: the
+// CApplicationPacketHeader vftable call, the packet vftable[0] serialize call,
+// the CBinaryStreaming vftable[2] query and the send tail-call sub_685930
+// (a3 = 1)) is unimplemented -- sub_686DE0's own gate + staging are real now, but
+// every dispatch inside it goes through a zeroed placeholder vftable and the two
+// record-append paths (sub_685920 / sub_685A90) are still no-op stubs, so the
+// send has no observable effect.  The packet is a stack local and is
 // never read by the caller, so the send has no observable effect here; the
 // function's observable behavior is the gate (byte* +0x3C/+0x3E/+0x94) and
 // the +0x169 byte-clear, both preserved exactly.
