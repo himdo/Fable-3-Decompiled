@@ -150,12 +150,6 @@
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_9EFA20@@YAXH@Z",
-"rva": 6224416,
-"size": 8,
-"source": "gamemain_gui"
-},
-{
 "name": "?sub_673ED0@@YAHH@Z",
 "rva": 2571984,
 "size": 7,
@@ -189,6 +183,90 @@
 "name": "?sub_63C160@@YAHH@Z",
 "rva": 2343264,
 "size": 23,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_6E2C60@@YAHH@Z",
+"rva": 3026016,
+"size": 8,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_BBE630@@YAHHH@Z",
+"rva": 8119856,
+"size": 44,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_9FED60@@YAXH@Z",
+"rva": 6286688,
+"size": 8,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_7D50E0@@YAHXZ",
+"rva": 4018400,
+"size": 41,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_8DEF90@@YAHH@Z",
+"rva": 5107600,
+"size": 16,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_8DEFA0@@YAHH@Z",
+"rva": 5107616,
+"size": 16,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_908090@@YAHHH@Z",
+"rva": 5275792,
+"size": 150,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_870120@@YAHH@Z",
+"rva": 4653344,
+"size": 254,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_BFDD30@@YAHHH@Z",
+"rva": 8379696,
+"size": 98,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_BBE560@@YAHHH@Z",
+"rva": 8119648,
+"size": 70,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_9134F0@@YAHHH@Z",
+"rva": 5321968,
+"size": 17,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_913880@@YAHHH@Z",
+"rva": 5322880,
+"size": 13,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_8713E0@@YAHHM@Z",
+"rva": 4658144,
+"size": 211,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_8714C0@@YAHHM@Z",
+"rva": 4658368,
+"size": 28,
 "source": "gamemain_gui"
 },
 {
@@ -261,12 +339,6 @@
 "name": "?sub_6A6840@@YAHPAX@Z",
 "rva": 2779200,
 "size": 4,
-"source": "gamemain_gui"
-},
-{
-"name": "?sub_B81820@@YAXPAX@Z",
-"rva": 7870496,
-"size": 11,
 "source": "gamemain_gui"
 },
 {
@@ -360,9 +432,27 @@
 "source": "gamemain_gui"
 },
 {
+"name": "?sub_9EFA20@@YAXH@Z",
+"rva": 6224416,
+"size": 8,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_6449B0@@YAHHH@Z",
+"rva": 2378160,
+"size": 232,
+"source": "gamemain_gui"
+},
+{
 "name": "?sub_1016AB0@@YAXHHHD@Z",
 "rva": 12675760,
 "size": 104,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_644410@@YAHHH@Z",
+"rva": 2376720,
+"size": 8,
 "source": "gamemain_gui"
 },
 {

@@ -11914,15 +11914,17 @@ static int EngineLuaHashFnUpvalue(void *ctx) { (void)ctx; return 0; }
 
 // GdbGetRecord (0xE60730 - 0xE6087A) -- the "GetRecord" GDB builtin: over
 // the closure's argument cell, format the record name (KoreFormatValue /
-// sub_85F340), look it up through the sub_85F370 / sub_85F310 / sub_85F410
-// record-chain and push the result (sub_6E7C90).  Out of scope (the record
-// chain helpers are VM-internal): no-op stub.
+// sub_85F340), look it up through the GdbRecordSlotFromName (sub_85F370) /
+// CGuiWideSlotBuffer (sub_85F310) / sub_85F410 record-chain and push the
+// result (sub_6E7C90).  Out of scope (the record chain helpers are
+// VM-internal): no-op stub.
 static int GdbGetRecord(void *ctx) { (void)ctx; return 0; }
 
 // GdbRecordExists (0xE5FC40 - 0xE5FD98) -- the "RecordExists" GDB builtin:
-// the tag-2 path tests the record ID through sub_1A197C0, the tag-4 path
-// formats the name and tests it through the SpeechBankPrefixTest /
-// sub_1A196B0 chain, pushing the boolean.  Out of scope: no-op stub.
+// the tag-2 path tests the record ID through GdbReaderRecordFind (sub_1A197C0),
+// the tag-4 path formats the name and tests it through the
+// SpeechBankPrefixTest / GdbRecordIdFromName (sub_1A196B0) chain, pushing the
+// boolean.  Out of scope: no-op stub.
 static int GdbRecordExists(void *ctx) { (void)ctx; return 0; }
 
 // GdbRecordExistsInGlobalDatabase (0xE5FDA0 - 0xE5FE4E) -- the

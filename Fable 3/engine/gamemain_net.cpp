@@ -2309,7 +2309,7 @@ extern int ArmedPauseOnVMState(int a1)
 // slot-136/140 guard + sub_68F700, then the coop-failed branch (the one-time
 // CNetLiveSystem install + SetSharedSlot("GUI_SCREEN_COOP_FAILED") + the
 // Slot24 / sub_C1A150 / SetSaveGamePath chain + the VMStateByte / sub_6743D0 /
-// StartupComponentGateByte / sub_7D6E60 / GetCGuiThisObject / sub_B80A00 / sub_6743A0 screen
+// StartupComponentGateByte / GuiMessageScreenFlush (sub_7D6E60) / GetCGuiThisObject / sub_B80A00 / sub_6743A0 screen
 // dispatch + the CGameVersionCtor / GetGameEngine / sub_761110 / sub_68F6B0 /
 // sub_623280 tail + the final one-time CNetLiveSystem install).  [STUB] the
 // ~35 unimplemented VM-internal callees (sub_687050, KoreGetVMCore,
@@ -2318,7 +2318,7 @@ extern int ArmedPauseOnVMState(int a1)
 // sub_B73360, SharedSlotToWide, ReleaseSharedSlot, sub_68F700,
 // CNetLiveSystemCtor, CNetLiveSystemAtExit, SetSharedSlot,
 // CNetManagerGetSlot24, sub_C1A150, SetSaveGamePath, VMStateByte,
-// sub_6743D0, StartupComponentGateByte, sub_7D6E60, GetCGuiThisObject, sub_B80A00, sub_6743A0,
+// sub_6743D0, StartupComponentGateByte, GuiMessageScreenFlush (sub_7D6E60), GetCGuiThisObject, sub_B80A00, sub_6743A0,
 // CGameVersionCtor, GetGameEngine, GetGameEngineVersionTable, sub_761110,
 // sub_68F6B0, sub_623280, ReleaseSharedSlot, _invalid_parameter_noinfo) are
 // not implemented in this build -- the whole body is documented as a no-op
