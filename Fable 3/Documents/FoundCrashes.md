@@ -2925,3 +2925,78 @@ path rather than in the front end.
   call), `main.cpp` (`ReportHeapState` / `EnablePageHeapIfRequested` moved out of
   the `FABLE3_WAIT_FOR_DEBUGGER` ifdef so the checked heap + detector are in both
   configurations, gated only by `F3_PAGEHEAP`).
+
+## Open after the 2026-12-23 debug session -- the `c0000374` reproduces at the NameMapFreeSubtree site again, and the rel9 clobber values decode to capacity-family words (2026-12-23)
+- **Symptom:** the session's first plain pass (`cdb_session.log`, attach-by-PID
+  under cdb) broke exactly where passes 66/67/72/74/77/79/90 broke:
+  `Critical error detected c0000374` (heap corruption) raised from inside
+  `RtlFreeHeap`, on the "Permanent Bank Mounter" thread:
+  ```
+  ntdll!RtlFreeHeap+0xca
+  Fable3!free+0x6e
+  Fable3!NameMapFreeSubtree+0x4e      <- the node LHFree
+  Fable3!NameMapFreeSubtree+0x1d
+  Fable3!NameMapEraseRange+0xa6       <- the fast path
+  Fable3!XApiErrorReport+0x14b        <- NameMapClearStatusTree
+  Fable3!Win32DeviceReportHandler+0x2b
+  Fable3!Win32FileSystemReportOpenFailure+0x91
+  Fable3!Win32FileSystemOpen+0x302
+  Fable3!CLegacyFileOpen+0x1ca
+  ... <- MountPermanentBanks <- _callthreadstart
+  ```
+  Same moving-detection-site family as every prior pass; no new crash class.
+- **New evidence (rel9 re-analysis, `cdb_session_rel9.log`):** the 3000 UAF
+  WRITE reports split 1671 / 1280 between the two `NameMapFreeSubtree` LHFree
+  sites (0x003EFF70 / 0x003EFF8E) and 46 at 0x0037B65A/0x0037B663 (the
+  16-byte F3SharedBuffer control-block frees).  Decoding the dominant clobber
+  pattern on the 48/64/80-byte blocks:
+  - the first clobbered word at `+0` is `0xF / 0x17 / 0x1F / 0x27 / 0x2F`
+    (15/23/31/39/47) -- exactly the `newLen | 7` **capacity family** of
+    `SpeechBankWideResize`;
+  - for the buffer blocks the value equals the block's OWN capacity
+    (64 B = 2*(31+1) -> clobber 0x1F; 80 B = 2*(39+1) -> 0x27;
+    48 B = 2*(23+1) -> 0x17), i.e. a capacity/length word is written through
+    a dangling pointer INTO the freed buffer itself;
+  - `+4` reads `0xDDDD0001` on the 48-byte blocks -- a WORD write of 0x0001
+    landing on top of the 0xDD poison (a 2-byte write through the stale
+    pointer, the same signature as crash #67's "ER" pair and the rel4/6/8
+    2-byte-0x0000 data-field writes);
+  - the 16-byte control-block clobbers (`0x8000xxDD` family) are the same
+    partial-overwrite signature on the `data`/`capacity` words.
+  So the dangling writer is doing wide-string bookkeeping (capacity / length /
+  a 2-byte field) into blocks the throw-away status-name tree already freed --
+  consistent with the open section's conclusion, and it narrows the writer to
+  the `SpeechBankWideResize` / `F3WString` assign family operating through a
+  stale `F3WString *` (most likely one aliasing a freed tree node's +0x10
+  payload or its +0x14 buffer).
+- **Status:** open.  The exact writer is still not pinned; the next levers
+  remain the alloc-site ring / write watchpoint on a freed node's payload.
+
+## Crash #69 -- `CGuiUiPanelBindingListAppend` read the null pause-debug sub's +0x24 vector block (`c0000005` at [0x2C]) (2026-12-23)
+- **Symptom:** `Access violation c0000005` reading `0x0000002C` --
+  `mov eax,dword ptr [edx+2Ch]` with `edx = 0` -- at
+  `CGuiUiPanelsRefresh+0x47` (inlined `CGuiUiPanelBindingListAppend`,
+  `engine/gamemain_gui.cpp:3324`), on the "Permanent Bank Mounter" thread
+  (retry pass, `cdb_session.log`):
+  ```
+  Fable3!CGuiUiPanelsRefresh+0x47      <- mov eax,[edx+2Ch], edx = 0
+  Fable3!CGuiActivate+0xe1
+  Fable3!RebuildGuiObject+0x72
+  Fable3!MountPermanentBanks+0x1c2
+  Fable3!_callthreadstart+0x1b
+  ```
+- **Root cause:** `vec = *(int *)(GetCGuiPauseDebugSub() + 0x24)` -- the
+  pause-debug sub's +0x24 vector block, which `GuiManagerBundleRebuild`
+  builds through `GuiPauseSubBlockCtor`, still a [remaining stub] (memset) --
+  so `vec` is null and the unguarded `*(vec + 0x2C)` / `*(vec + 0x30)` reads
+  fault. The `count <= 7` guard before them is folded away (F3InvalidParam is
+  a no-op), so the +0x2C read is the first touch. Same null-sub-field family
+  as crashes #57 / #60 (the #60 site at the `CounterCollectionExpandReset`
+  chain carries the identical `[0x2C]` fault and the identical guard).
+- **Fix:** `engine/gamemain_gui.cpp` -- `if (vec == 0) return 0;` guards in
+  `CGuiUiPanelBindingListAppend` and in `CGuiUiPanelTargetPublishPair` (the
+  sibling with the same unguarded `vec` reads two lines later in the same
+  `CGuiUiPanelsRefresh` chain; its second `vec` re-read is covered by the
+  first bail). Bail-with-0 matches the #57/#60 convention until
+  `GuiPauseSubBlockCtor` fills the block.
+- **Verification:** retry pass after the rebuild (see the next section).

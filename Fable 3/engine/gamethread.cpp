@@ -1122,7 +1122,9 @@ static void NetSaveAppDataMapCtor(void *obj, void *a2, void *a3)
 // 1.0f, dword_1AE4618 = 1.5f), bytes {0,0,0,1,1,0} at +0x14..+0x19, { 1.5,
 // 1.5, 1.4 } at +0x1C..+0x28 (dword_1AE9F0C = 0x3F666666 = 1.4f), { 0, 2, 3 }
 // at +0x28..+0x34, and 0x44..0xAB zeroed.  thiscall + retn 4 (no args).
-static void NetSaveScreenParamsCtor(void *obj)
+// Non-static: ScreenParamsCacheFlagGet (sub_74F4C0) in gamemain_gui.cpp builds
+// the same stack block through the gamethread.h extern.
+void NetSaveScreenParamsCtor(void *obj)
 {
     char *b = (char *)obj;
 

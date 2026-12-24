@@ -1275,6 +1275,17 @@ extern DWORD PauseDebugUICtor(DWORD *obj);
 //  (sub_D300E0) is its in-module caller.
 extern int MenuIndexTest(int id);
 
+//  void *PauseDebugRecordPairBlockCtor(void *obj)  (sub_1_10D6480,
+//  0x10D6490 - 0x10D6550, 192 B) -- the ctor of the 40-byte record-pair block
+//  the pause-debug sub holds at +0x3C (defined in gamemain_gui.cpp): nulls the
+//  two 20-byte NUI record-array holders' { begin, end, cap } triples at +0x08
+//  and +0x1C and resizes each holder to two default 48-byte records through
+//  the family's NuiVecResizeFill (sub_1_10D7170).  Its in-module caller is
+//  GuiPauseSubBlockCtor's +0x3C rebuild step (0x84A823); declared here so the
+//  RecordPairProbe in test_engine.cpp can drive it directly (GameThread never
+//  rebuilds the GUI bundle).
+extern void *PauseDebugRecordPairBlockCtor(void *obj);
+
 extern void *g_CApplicationPacketVtable[6];
 
 //  void CApplicationPacketDtor(void *pkt)  (0x9EDB40 - 0x9EDB47) -- the

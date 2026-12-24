@@ -471,6 +471,74 @@ static void OptionInsertProbe(void)
 }
 
 
+// ---- PauseDebugRecordPairBlockCtor (sub_1_10D6480) record-pair probe ----
+// The pause-debug sub's +0x3C block: two 20-byte NUI record-array holders side
+// by side, each seeded with two default 48-byte records by the family's
+// NuiVecResizeFill (sub_1_10D7170).  Build one exactly the way
+// GuiPauseSubBlockCtor's +0x3C rebuild step does (LHAlloc(40) + the ctor),
+// dump both holders' { begin, end, cap } triples and both records, then tear
+// it down the way GuiPauseSubBlockRelease does (the two guarded frees +
+// triple clears + the block free).
+static void RecordPairDump(const char *tag, char *block)
+{
+    int half;
+
+    for (half = 0; half < 2; half++)
+    {
+        char *holder = block + 20 * half;
+        char *begin  = *(char **)(holder + 0x08);
+        char *end    = *(char **)(holder + 0x0C);
+        char *capEnd = *(char **)(holder + 0x10);
+        char *rec;
+        int slot = 0;
+
+        printf("RECPAIR %s holder%d@%p begin=%p end=%p capEnd=%p records=%d\n",
+               tag, half, (void *)holder, (void *)begin, (void *)end, (void *)capEnd,
+               begin ? (int)((end - begin) / 48) : 0);
+        for (rec = begin; rec && rec < end; rec += 48, slot++)
+            printf("RECPAIR %s holder%d record%d flag=%d f=(%g,%g,%g) quad=(%g,%g,%g,%g) i=(%d,%d)\n",
+                   tag, half, slot, (int)(unsigned char)rec[0],
+                   *(float *)(rec + 0x04), *(float *)(rec + 0x08), *(float *)(rec + 0x0C),
+                   *(float *)(rec + 0x10), *(float *)(rec + 0x14),
+                   *(float *)(rec + 0x18), *(float *)(rec + 0x1C),
+                   *(int *)(rec + 0x20), *(int *)(rec + 0x24));
+    }
+}
+
+static void RecordPairProbe(void)
+{
+    char *block = (char *)LHAlloc(40);
+
+    PauseDebugRecordPairBlockCtor(block);
+    RecordPairDump("built", block);
+
+    //  GuiPauseSubBlockRelease's +0x3C teardown: the guarded +0x1C free with
+    //  the +0x1C / +0x20 / +0x24 triple clear, the guarded +0x08 free with the
+    //  +0x08 / +0x0C / +0x10 triple clear, then the block free.
+    if (*(int *)(block + 0x1C) != 0)
+        LHFree((void *)*(int *)(block + 0x1C));
+    *(int *)(block + 0x1C) = 0;
+    *(int *)(block + 0x20) = 0;
+    *(int *)(block + 0x24) = 0;
+    if (*(int *)(block + 0x08) != 0)
+        LHFree((void *)*(int *)(block + 0x08));
+    *(int *)(block + 0x08) = 0;
+    *(int *)(block + 0x0C) = 0;
+    *(int *)(block + 0x10) = 0;
+    LHFree((void *)block);
+
+    //  a second build proves the family reallocates cleanly from a fresh block
+    block = (char *)LHAlloc(40);
+    PauseDebugRecordPairBlockCtor(block);
+    RecordPairDump("rebuild", block);
+    LHFree((void *)*(int *)(block + 0x1C));
+    LHFree((void *)*(int *)(block + 0x08));
+    LHFree((void *)block);
+
+    printf("RECPAIR probe done\n");
+}
+
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   // unbuffered (see output on crash)
@@ -498,6 +566,7 @@ int main(void)
     FrontendErrorProbe();
     MenuIndexProbe();
     OptionInsertProbe();
+    RecordPairProbe();
     printf("GAME_THREAD_OK\n");
     if (hMap) CloseHandle(hMap);
     return 0;

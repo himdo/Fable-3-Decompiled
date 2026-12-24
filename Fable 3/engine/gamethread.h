@@ -46,4 +46,12 @@ void *CNetSaveGameCtor(void *obj);
 // result (discarded by both callers). See gamethread.cpp.
 long CNetSaveGameDtor(void *obj);
 
+// NetSaveScreenParamsCtor (sub_747510, 0x747510 - 0x74760B) -- the 108-byte
+// screen-params struct ctor (CNetSaveGame +0x1EC; the 0x74DE00..0x750311
+// family builds the same struct): { 0.0, 1.0, 1.0, 1.0, 1.5 } at +0x00..+0x14,
+// bytes {0,0,0,1,1,0} at +0x14..+0x19, { 1.5, 1.5, 1.4 } at +0x1C..+0x28,
+// { 0, 2, 3 } at +0x28..+0x34 and 0x44..0x6B zeroed.  thiscall + retn 4.
+// Non-static for ScreenParamsCacheFlagGet (sub_74F4C0) in gamemain_gui.cpp.
+void NetSaveScreenParamsCtor(void *obj);
+
 #endif  // F3_GAMETHREAD_H

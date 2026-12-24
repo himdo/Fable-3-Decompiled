@@ -1296,6 +1296,34 @@ byte-identity table.)
 
 ## engine\gamemain_gui.cpp (273)
 
+(`sub_1_D83180` has left the list -- it is `PauseDebugCallbackBlockCtor`
+0xD83190 (0xD83190 - 0xD832B1, 289 B): the ctor of the 0x5C-byte pause-debug
+callback block the pause-debug sub holds at `+0x30` / `+0x34` (the release twin
+of `PauseDebugCallbackBlockRelease`), thiscall + `retn 4` over the 0 / 1
+selector, returning the block.  `GuiPauseSubBlockCtor`'s two rebuild steps
+(0x84A77F / 0x84A7B6) are the sole call sites.  It latches the `+0x00` live
+word, allocates the `+0x04` vector self-tag cell, zeroes the empty
+40-byte-entry vector triple plus the `+0x1C` / `+0x20` words, seeds `+0x24` =
+0.0f and the `+0x28` / `+0x2C` mood-overlay path pointers
+(`Art\GUI\mapoverlays\unhappy.tex` / `...veryunhappy.tex`), sets the `+0x30`
+flag byte / the `+0x31`..`+0x34` clears / the `+0x35` selector byte and the
+`+0x38` / `+0x3C` sentinel pair, builds the `+0x40` CGUIInputCallback and the
+`+0x50` CNetPacketCallback DNameNode pair over the placeholder vtables, runs
+the 40-byte entry descriptor and the vector index step, then registers the
+`+0x40` holder on the CGUI's `+0x48` input-callback manager through the
+`sub_1_D78F70` insert keyed `(selector != 0) + 12` and the `+0x50` callback on
+the net manager's packet manager as packet 309 through
+`PauseDebugRegisterPacket`.  Replaces the `sub_1_D83180_stub` in
+`engine\gamemain_gui.cpp`.  Not byte-identical: the relative E8 calls plus the
+high-VA vftable / `.rdata` path stores.  Its five callees stay on the list as
+new file-local stubs -- `sub_1_11332E0` 0x11332F0 (the 40-byte entry-descriptor
+ctor, ported field-for-field), `sub_1_D84320` 0xD84330 (the vector index /
+insert step, thiscall + `retn 2Ch` over the by-value descriptor), `sub_1_D83980`
+0xD83990 (the GUI-input handler), `sub_1_D83780` 0xD83790 (the packet-309 recv
+handler) and `sub_1_D83F10` 0xD83F20 (the packet-309 ser handler).  See the
+README byte-identity table.  IDA renamed sub_1_D83180 ->
+PauseDebugCallbackBlockCtor.)
+
 (`sub_458F90` has left the list -- the option-key set's red-black insert
 cluster is implemented: `OptionMapTreePredecessor` 0x458F90 (0x458F90 - 0x459019)
 the in-place {head tag, node} predecessor advance, plus `OptionMapFindOrInsert`
