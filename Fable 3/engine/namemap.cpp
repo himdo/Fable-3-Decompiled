@@ -1272,6 +1272,16 @@ static void *NameMapTreeCopyNode(void *obj, void *srcNode, void *destParent)
     char *sent   = *(char **)(m + 0x18);       // the destination sentinel
     char *result = sent;
 
+    //  [CRASH #68 guard] the device's +0x44 status-name map is filled once and
+    //  never mutated, so any link below 0x10000 is the "1" family of heap
+    //  damage (NameMapValidateTree reports it).  Recursing into such a link
+    //  faults the real-node test's `*(srcNode + 0x2D)` read off the unmapped
+    //  low page -- the original maps the null page, this build does not.  The
+    //  validator already skips these links; treat them here as a null child
+    //  and return the destination sentinel.
+    if ((unsigned int)srcNode < 0x10000u)
+        return sent;
+
     if (*(BYTE *)((char *)srcNode + 0x2D) == 0)    // a real node
     {
         BYTE  color = *(BYTE *)((char *)srcNode + 0x2C);

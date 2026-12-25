@@ -3000,3 +3000,162 @@ path rather than in the front end.
   first bail). Bail-with-0 matches the #57/#60 convention until
   `GuiPauseSubBlockCtor` fills the block.
 - **Verification:** retry pass after the rebuild (see the next section).
+
+## Crash #70 -- `GdbRecordSlotFromName` dereferenced the -1 GDB-reader seed (`c0000005` reading [0xFFFFFFFF]) (2026-12-23)
+- **Symptom:** `Access violation c0000005` reading `0xFFFFFFFF` --
+  `mov eax,dword ptr ds:[FFFFFFFFh]` -- at `Fable3!GdbRecordTableFind+0x1`
+  (pass 4, `cdb_session.log`), on the "Permanent Bank Mounter" thread:
+  ```
+  Fable3!GdbRecordTableFind+0x1        <- mov eax,[0xFFFFFFFF]
+  Fable3!GdbRecordIdFromName+0x28
+  Fable3!PauseDebugEntryTableCtor+0xf6
+  Fable3!GuiPauseSubBlockCtor+0x31c
+  Fable3!GuiManagerBundleRebuild+0x196
+  Fable3!InitGuiObject+0x506
+  Fable3!RebuildGuiObject+0x48
+  Fable3!MountPermanentBanks+0x1c2
+  ```
+- **Root cause:** the user's newly implemented `GuiPauseSubBlockCtor` runs its
+  `+0x38` rebuild step, `PauseDebugEntryTableCtor`, whose CJK-font selection
+  calls `GdbRecordSlotFromName(slot, "CharactersPerWord")`. `g_dword_2075E6C`
+  (the GDB reader slot) is `-1`-filled in the original's `.data` and only set at
+  runtime; nothing in this build ever writes it, so it stays the `-1` seed. The
+  gate `if (g_dword_2075E6C != 0)` let `-1` through, and `GdbRecordTableFind`
+  then did `int *reader = *slot` = `*(int **)(-1)` = read `[0xFFFFFFFF]` -> fault.
+  The earlier notes assumed the `-1` seed was "never dereferenced" because the
+  only implemented call site (CGuiEntityMapFill) bailed on the empty-name gate;
+  `PauseDebugEntryTableCtor` is the first non-empty-name call site, so that
+  assumption no longer held.
+- **Fix:** `engine/gamemain_gui.cpp` -- `GdbRecordSlotFromName`'s gate now
+  rejects the `-1` seed: `if (g_dword_2075E6C != 0 && g_dword_2075E6C != (int **)-1)`.
+  The function returns the `{0, 0}` pair, so `RecordSlotValueWord` -> 0 and
+  `RecordChainHashValue(0, …)` -> `SplitChainFindChar(0, …)` returns 0 (the
+  empty-record-chain path), giving `id = 0` -- exactly the "0 in this build --
+  the record chain is empty" outcome `PauseDebugEntryTableCtor`'s own comment
+  documents. The stale "the -1 seed is never dereferenced" comment was corrected.
+- **Verification:** rebuild + cdb pass (see the next section).
+
+## Crash #71 -- `CultureCodePairCmp` read the null culture-code pointer (`c0000005` reading [0]) (2026-12-23)
+- **Symptom:** `Access violation c0000005` reading `0x00000000` --
+  `mov cl,byte ptr [eax]` with `eax = 0` -- at
+  `Fable3!PauseDebugEntryTableCtor+0x10f` (the inlined `CultureCodePairCmp`),
+  same `PauseDebugEntryTableCtor <- GuiPauseSubBlockCtor+0x31a <-
+  GuiManagerBundleRebuild` chain as crash #70, on the Permanent Bank Mounter
+  thread (pass 5, after the #70 guard landed).
+- **Root cause:** with the culture table empty (`g_dword_1DC27F0 == 0`),
+  `CultureCodePtr(CultureEntryPtr(0))` returns 0, and the original's inlined
+  two-byte compare loop reads `s1[0]` off that null pointer. The original's
+  null page reads as 0, so an absent culture code compares as the empty string
+  (not equal to "ja-jp"/"zh-cht", falling through to the "Other" font). This
+  build does not map the null page, so the read faulted. The earlier comment
+  ("the compare reads the null page like the original") assumed the read was
+  safe; it is not here.
+- **Fix:** `engine/gamemain_gui.cpp` -- `CultureCodePairCmp` now treats a null
+  `s1` as the empty string: `if (s1 == 0) return s2[0] != 0;` (s2 is always a
+  non-null literal). This reproduces the original's null-page result, so
+  `PauseDebugEntryTableCtor` falls through to the "Other" branch and stores
+  `id = 0` (the empty-record-chain value), completing the ctor.
+- **Verification:** rebuild + cdb pass (see the next section).
+
+## Crash #72 -- `CGuiUiPanelBindingListAppend` / `CGuiUiPanelTargetPublishPair` read the null vector begin (`c0000005` reading [0x1C]) (2026-12-24)
+- **Symptom:** `Access violation c0000005` reading `0x0000001c` --
+  `mov esi,dword ptr [edx+1Ch]` with `edx = 0` -- at
+  `Fable3!CGuiUiPanelBindingListAppend+0x14`, stack
+  `CGuiUiPanelBindingListAppend <- CGuiUiPanelsRefresh+0x42 <- CGuiActivate+0xeb
+  <- RebuildGuiObject+0x72 <- MountPermanentBanks+0x1c2`, on the Permanent Bank
+  Mounter thread (the run carrying the full c0000374 write-site probe, after the
+  #69/#70/#71 fixes).
+- **Root cause:** the inlined holder read
+  `int holder = *(int *)(*(int *)(vec + 0x2C) + 0x1C);`, where `vec` is the
+  pause-debug-sub `+0x24` vector block. `vec + 0x2C` is that vector's `begin`
+  pointer, and `PauseDebugSubVectorBlockCtor` builds an empty vector with a null
+  `begin`/`end` pair (an element only appears once something pushes into it), so
+  `*(vec + 0x2C)` is 0 and the original's unguarded `*(begin + 0x1C)` reads
+  `[0x1C]` off the null page. This is exactly the "next fault candidate" the
+  crash #69 guard comment in `CGuiUiPanelBindingListAppend` predicted: #69
+  guarded `vec == 0` (the null-sub / failed-LHAlloc path) and left this
+  empty-vector begin read as the next fault.
+- **Fix:** `engine/gamemain_gui.cpp` -- both `CGuiUiPanelBindingListAppend` and
+  `CGuiUiPanelTargetPublishPair` now bail with 0 when the vector begin is null:
+  `int begin = *(int *)(vec + 0x2C); if (begin == 0) return 0;` placed before the
+  `*(begin + 0x1C)` holder read. `CGuiUiPanelsRefresh` discards the return value
+  (`(void)CGuiUiPanelBindingListAppend()`), and `TargetPublishPair`'s second
+  holder read re-reads the same non-null begin, so the single bail covers it.
+  Follows the #57/#60/#69 bail-with-0 convention.
+- **Verification:** rebuild + cdb pass (2026-12-24 01:04) -- `CGuiUiPanelBinding-
+  ListAppend` no longer faults; the game advances past the #69/#70/#71/#72 chain
+  and breaks at the long-standing open crash #68 (`NameMapTreeCopyNode+0x5`, the
+  `L = 1` bad-link family) instead. Per the timing-dependent convention this is
+  "#72 not reproduced", and the #68 / c0000374 name-map corruption is the current
+  blocker.
+
+## Crash #68 update -- `NameMapTreeCopyNode` "1"-link guard (2026-12-24)
+- **Update (guard, not a root-cause fix):** the intermittent `c0000005` at
+  `NameMapTreeCopyNode+0x5` (reading `[1+0x2D]`, the "1" child-link family) is
+  now guarded.  `NameMapTreeCopyNode` returns the destination sentinel for any
+  source child link below `0x10000` -- the same threshold `NameMapValidateTree`
+  already uses to skip the "1" family -- so a corrupt link is treated as a null
+  child instead of faulting on the unmapped low page (the original maps the null
+  page; this build does not).  This also covers a null (`0`) child link.
+- **Still open:** the "1" link is intermittent heap damage -- the device's
+  `+0x44` status-name map is filled once and never mutated -- and the dangling
+  *writer* is still unidentified.  The write-site probe added to the seven
+  `SpeechBankWideResize` / `SpeechBankWideAssign` / `WideStringAppendSlice` /
+  `F3WStringAssign` copies stayed silent on the instrumented run (0 `UAF-WRITER`
+  lines against 1238 `UAF WRITE` clobbers), so the writer is **not** an
+  `F3WString` assign/resize through a stale `F3WString*`.  See the `c0000374` /
+  #68 status above for the free-family evidence.
+- **Verification (2026-12-24):** the guard works -- `NameMapTreeCopyNode` no
+  longer faults on the `1` link (the bad-link node is still reported but the
+  copy skips it); the game advanced past it to `GuiSetDisplayMode` (crash #73)
+  and on to `CGameEngineDestroy` teardown (see the milestone note below).
+
+## Crash #73 -- `GuiSetDisplayMode` reads the null vector begin (`c0000005` reading [0x14]) (2026-12-24)
+- **Symptom:** `Access violation c0000005` reading `0x00000014` --
+  `mov eax,dword ptr [edx+14h]` with `edx = 0` -- at
+  `Fable3!GuiSetDisplayMode+0x141`, stack `GuiSetDisplayMode <-
+  CGuiUiPanelsReset+0xd <- CGuiActivate+0x102 <- RebuildGuiObject+0x72 <-
+  MountPermanentBanks+0x1c2`, Permanent Bank Mounter thread (the pass after the
+  crash #68 guard landed).
+- **Root cause:** the same empty-vector begin-null family as crash #72.
+  `GuiSetDisplayMode`'s force-republish path (`a2 != 0`) runs
+  `CounterCollectionExpandReset(*(int *)(*(int *)(vec + 0x2C) + 0x14))` where
+  `vec` is the pause-debug-sub `+0x24` vector block.  The existing `[CRASH #60
+  guard]` only checks `vec != 0`; it does not check the vector's `begin`
+  (`vec + 0x2C`), which `PauseDebugSubVectorBlockCtor` leaves null while the
+  vector is empty, so `*(begin + 0x14)` reads `[0x14]` off the null page.
+- **Fix:** `engine/gamemain_gui.cpp` -- guard the begin before the reset:
+  `int begin = *(int *)(vec + 0x2C); if (begin != 0)
+  CounterCollectionExpandReset(*(int *)(begin + 0x14));`, skipping the reset
+  when there is no holder yet.  Follows the #60/#72 bail-with-default
+  convention.
+- **Sibling sites left for later passes (minimal-fix discipline):** the same
+  `*(begin + 0xNN)` begin-null pattern remains at gamemain_gui.cpp lines 27620 /
+  27720 / 27744 / 27780 / 31951 / 36804 / 36873 / 36885 / 37469 (the
+  CounterEntryRepublish / CounterRepublishAll / CounterCollectionMode3Probe /
+  sub_D9AA70 / counter-getter readers) -- each a separate reader to guard when a
+  pass reaches it.  (`CGuiUiPanelTargetPublishPair`'s second holder read at 2310
+  is already covered by the crash #72 bail.)
+- **Verification (2026-12-24):** the guard works -- `GuiSetDisplayMode` no
+  longer faults; the game advanced to `CGameEngineDestroy` (teardown), where the
+  long-standing `c0000374` surfaces (see the milestone note below).
+
+## Milestone (2026-12-24) -- the Permanent Bank Mounter chain runs to teardown
+- With the crash #68 (`NameMapTreeCopyNode` "1"-link skip), #72
+  (`CGuiUiPanelBindingListAppend` / `CGuiUiPanelTargetPublishPair`) and #73
+  (`GuiSetDisplayMode`) empty-vector begin-null guards in place, the
+  `MountPermanentBanks -> RebuildGuiObject -> CGuiActivate ->
+  CGuiUiPanelsReset` chain no longer faults, and the game reaches
+  `CGameEngineDestroy -> CGuiRelease -> CGuiTeardown -> CGuiSubObjectTeardown ->
+  GuiPauseSubBlockRelease` on the GameThread -- past `MountPermanentBanks` for
+  the first time.  Each guard is verified by the crash moving to the next site.
+- The long-standing `c0000374` heap corruption now surfaces during that teardown
+  (`GuiNetPacketBlockRelease -> f3_heap_free_page -> HeapValidate`, "Critical
+  error detected c0000374", breaking at `ntdll!RtlIsZeroMemory+0x98`) -- the same
+  moving detection site as every prior pass: the corruption is written earlier by
+  the still-unidentified dangling writer, and the free that notices it lands
+  wherever the next free happens to fall.  The write-site probe on the seven
+  `SpeechBankWide*` / `WideStringAppendSlice` / `F3WStringAssign` copies stayed
+  silent, so the writer is not an `F3WString` assign/resize through a stale
+  `F3WString*`.
+- Remaining open item: the `c0000374` dangling writer.

@@ -3855,8 +3855,27 @@ static unsigned char SpeechBankRecordMountCallback(int entry, int data)
 // grow branch and the original's two-exit epilogue).
 // Same body as the gamemain_filesys.cpp / gamemain_gui.cpp copies of this
 // file-local helper.
-static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
+//  [c0000374 write-site probe] report caps for the dangling-writer hunt: when
+//  a resize/assign lands on a block whose cap field still reads the UAF poison
+//  (0xDDDDDDDD), the F3WString* it was handed dangles at a freed block and this
+//  IS the dangling write -- [ebp+4] (the caller) names the writer.  The wsprintfA
+//  buffer below forces the frame pointer so [ebp+4] is the return address.
+static int g_f3UafResizeReports = 0;
+static int g_f3UafAssignReports = 0;
+
+__declspec(noinline) static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
 {
+    if (s->cap == 0xDDDDDDDDu && g_f3UafResizeReports < 40)
+    {
+        char  m[176];
+        void *caller;
+        ++g_f3UafResizeReports;
+        __asm mov eax, [ebp+4]
+        __asm mov caller, eax
+        wsprintfA(m, "[Fable3] UAF-WRITER Resize: s=%p newLen=%u caller=%p\n",
+                  (void *)s, newLen, caller);
+        OutputDebugStringA(m);
+    }
     unsigned int cap = newLen | 7u;
     if (cap <= 0x7FFFFFFEu)
     {
@@ -3885,9 +3904,22 @@ static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
 // string in ECX, the source/offset/count on the stack).  The self-assign path
 // (dst == src) is never taken here (the destination is always a fresh empty
 // wide string) and is documented as a no-op.
-extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src,
+extern __declspec(noinline) F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src,
                                        unsigned int offset, unsigned int count)
 {
+    //  [c0000374 write-site probe] a stale dst (cap == the UAF poison) means the
+    //  caller handed us a dangling F3WString* -- [ebp+4] names that writer.
+    if (dst->cap == 0xDDDDDDDDu && g_f3UafAssignReports < 40)
+    {
+        char  m[176];
+        void *caller;
+        ++g_f3UafAssignReports;
+        __asm mov eax, [ebp+4]
+        __asm mov caller, eax
+        wsprintfA(m, "[Fable3] UAF-WRITER Assign: dst=%p caller=%p\n",
+                  (void *)dst, caller);
+        OutputDebugStringA(m);
+    }
     if (src->len < offset)
         F3InvalidParam();                       // the original's sub_1519722 (out-of-range offset)
     unsigned int v5 = src->len - offset;

@@ -24,6 +24,8 @@
 #include <windows.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "framework/framework.h"
 #include "engine/engine.h"
@@ -159,7 +161,32 @@ static void ReportHeapState(const char *what)
 
 static void EnablePageHeapIfRequested(void)
 {
-    if (getenv("F3_PAGEHEAP") == NULL)
+    int requested = (getenv("F3_PAGEHEAP") != NULL);
+    //  [rel10] F3_PAGEHEAP does not survive the FableLauncher -> F3Secu ->
+    //  Fable3 launch chain (the original launcher + security binaries rebuild
+    //  the environment block, so the var is gone by the time WinMain runs),
+    //  so also accept a marker file next to the exe -- Debug\Win32\F3_PAGEHEAP.on
+    //  -- to turn the diagnostic on without depending on the environment.
+    if (!requested)
+    {
+        char marker[MAX_PATH];
+        if (GetModuleFileNameA(NULL, marker, MAX_PATH) > 0)
+        {
+            char *slash = strrchr(marker, '\\');
+            if (slash != NULL)
+            {
+                strcpy_s(slash + 1, MAX_PATH - (size_t)(slash + 1 - marker),
+                         "F3_PAGEHEAP.on");
+                FILE *f = fopen(marker, "r");
+                if (f != NULL)
+                {
+                    fclose(f);
+                    requested = 1;
+                }
+            }
+        }
+    }
+    if (!requested)
         return;
 
     HANDLE hHeap = GetProcessHeap();

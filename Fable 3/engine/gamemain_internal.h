@@ -544,6 +544,12 @@ extern void *(*const g_F3StreamCopyFns[9])(void *, const void *, unsigned int);
 
 extern void F3InvalidParam(void);
 
+// The manager's fade-rate recompute (0x18FA8C0 - 0x18FA996, defined in
+// engine/gamemain_manager.cpp): SetFadeRate over the two level scalars at
+// +0x70 / +0x6C under the manager critical section.  CGUIInputCallback-
+// CounterRamp (0xC13FD0) runs it over the input-callback block.
+extern void ApplyManagerFadeRates(void *obj);
+
 // The GDB hash-table get (sub_1_50A3F0, 0x50A400 - 0x50A43C, defined in
 // engine/gamemain_videos.cpp next to GdbHashTableInsert): the linear-probe
 // value resolve over the 8-byte {key, value} entries.  Used by

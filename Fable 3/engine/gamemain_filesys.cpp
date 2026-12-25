@@ -3653,8 +3653,23 @@ void *FileManifestCtor(void *obj)
 // WcharArrayAlloc helper / _memcpy_s / the heap-table free slot, the 1.5x grow
 // branch and the original's two-exit epilogue).  Same body as the
 // gamemain_banks.cpp / gamemain_gui.cpp copies of this file-local helper.
-static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
+//  [c0000374 write-site probe] see gamemain_banks.cpp's copy: a stale F3WString*
+//  (a field still reads the UAF poison) names the dangling writer via [ebp+4].
+static int g_f3UafResizeFs = 0;
+__declspec(noinline) static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
 {
+    if ((s->cap == 0xDDDDDDDDu || s->len == 0xDDDDDDDDu || s->d0 == 0xDDDDDDDDu)
+        && g_f3UafResizeFs < 40)
+    {
+        char  m[176];
+        void *caller;
+        ++g_f3UafResizeFs;
+        __asm mov eax, [ebp+4]
+        __asm mov caller, eax
+        wsprintfA(m, "[Fable3] UAF-WRITER ResizeFs: s=%p newLen=%u caller=%p\n",
+                  (void *)s, newLen, caller);
+        OutputDebugStringA(m);
+    }
     unsigned int cap = newLen | 7u;
     if (cap <= 0x7FFFFFFEu)
     {
@@ -3686,9 +3701,23 @@ static void SpeechBankWideResize(F3WString *s, unsigned int newLen)
 //  0Ch (the destination in ECX, src / offset / count on the stack).
 //  [NOT byte-identical] placement-dependent (the relative E8 calls to the
 //  overflow guards / SpeechBankWideResize / _memcpy_s).
-static F3WString *WideStringAppendSlice(F3WString *dst, const F3WString *src,
+static int g_f3UafAppendFs = 0;
+__declspec(noinline) static F3WString *WideStringAppendSlice(F3WString *dst, const F3WString *src,
                                         unsigned int offset, unsigned int count)
 {
+    //  [c0000374 write-site probe] a stale dst (a field reads the UAF poison).
+    if ((dst->cap == 0xDDDDDDDDu || dst->len == 0xDDDDDDDDu || dst->d0 == 0xDDDDDDDDu)
+        && g_f3UafAppendFs < 40)
+    {
+        char  m[176];
+        void *caller;
+        ++g_f3UafAppendFs;
+        __asm mov eax, [ebp+4]
+        __asm mov caller, eax
+        wsprintfA(m, "[Fable3] UAF-WRITER AppendFs: dst=%p caller=%p\n",
+                  (void *)dst, caller);
+        OutputDebugStringA(m);
+    }
     if (src->len < offset)
         F3InvalidParam();                       // the original's sub_1519722
     unsigned int sliceLen = src->len - offset;

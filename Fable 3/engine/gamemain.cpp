@@ -1326,8 +1326,24 @@ extern void F3WStringClear(F3WString *s)
 
 // sub_435C10 -- assign (src, len) into the string. The original's callers
 // free the previous heap buffer and reset len / cap before calling.
-extern void F3WStringAssign(F3WString *s, const wchar_t *src, unsigned int len)
+//  [c0000374 write-site probe] see gamemain_banks.cpp's SpeechBankWideResize:
+//  a stale F3WString* (a field still reads the UAF poison) names the dangling
+//  writer via [ebp+4].  The wsprintfA buffer forces the frame pointer.
+static int g_f3UafF3WAssign = 0;
+extern __declspec(noinline) void F3WStringAssign(F3WString *s, const wchar_t *src, unsigned int len)
 {
+    if ((s->cap == 0xDDDDDDDDu || s->len == 0xDDDDDDDDu || s->d0 == 0xDDDDDDDDu)
+        && g_f3UafF3WAssign < 40)
+    {
+        char  m[176];
+        void *caller;
+        ++g_f3UafF3WAssign;
+        __asm mov eax, [ebp+4]
+        __asm mov caller, eax
+        wsprintfA(m, "[Fable3] UAF-WRITER F3WAssign: s=%p len=%u caller=%p\n",
+                  (void *)s, len, caller);
+        OutputDebugStringA(m);
+    }
     if (len > 7)
     {
         s->u.ptr = (DWORD)LHAlloc(2 * (len + 1));

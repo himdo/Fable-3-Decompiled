@@ -785,7 +785,9 @@ static int SoundSetChannelLevel(int a1, float a2, int a3)
 //  stack-byte touchups are side-effect free and omitted). [NOT
 //  byte-identical] placement-dependent (relative calls to the audio stubs /
 //  the KERNEL32 IAT) and refs the high-VA critical section stru_20FC8AC.
-static void ApplyManagerFadeRates(void *obj)
+//  Exported (non-static) for CGUIInputCallbackCounterRamp (0xC13FD0), which
+//  runs it over the input-callback block.
+extern void ApplyManagerFadeRates(void *obj)
 {
     EnterCriticalSection(MgrCs());
     double r1 = (1.0 - (double)*(float *)((char *)obj + 0x70)) * -60.0;
