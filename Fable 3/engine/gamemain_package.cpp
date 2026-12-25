@@ -1780,7 +1780,7 @@ static int CVersionTableRefresh(void *obj)
     }
 
     CVersionTableBuildSummary(base);
-    *(unsigned char *)(base + 0x118) = 1;
+    *(unsigned char *)((char *)(base) + 0x118) = 1;
 
     void *first = *(void **)head;
     *(void **)head = head;
@@ -1814,8 +1814,8 @@ void *CVersionTableCtor(void *obj, void *pkgMgr)
     CGameVersionCtor(base + 4);
     CGameVersionCtor(base + 0x60);
     CGameVersionCtor(base + 0xBC);
-    *(unsigned char *)(base + 0x118) = 0;
-    *(unsigned char *)(base + 0x119) = 0;
+    *(unsigned char *)((char *)(base) + 0x118) = 0;
+    *(unsigned char *)((char *)(base) + 0x119) = 0;
     *(DWORD *)(base + 0x11C) = 0;
     CGameVersionReset(base + 4);
     CGameVersionReset(base + 0x60);

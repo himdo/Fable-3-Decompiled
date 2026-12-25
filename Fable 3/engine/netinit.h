@@ -149,8 +149,9 @@ void RegisterNetStateFactoryRegs(void);
 // ctor + atexit teardown -- the "install once" block shared by InitNetworking
 // (0x6A7210) and the multi-player pause-send handler
 // (NetOtherPlayerUIPause, 0x684710).  When the 0x1DBE280 one-time flag is
-// clear, it sets bit 0, constructs the global CNetLiveSystem (the stubbed
-// ctor below) and registers the atexit teardown (CNetLiveSystemAtExit).
+// clear, it sets bit 0, constructs the global CNetLiveSystem (CNetLiveSystemCtor,
+// 0xB76DF0) and registers the atexit teardown (CNetLiveSystemAtExit ->
+// CNetLiveSystemDtor, 0xB76AD0).
 void EnsureCNetLiveSystemInstalled(void);
 
 // 0x1DBDDA8 - the global CNetLiveSystem (spans 0x1DBDDA8..0x1DBE280; the

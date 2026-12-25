@@ -2320,7 +2320,7 @@ static char AudioDelegateFaderGate(int self, unsigned int a2)
         if (found != 0)
         {
             DWORD elem = *(DWORD *)(*(DWORD *)descr + 4 * idx);
-            if (elem != 0 && *(unsigned char *)(elem + 0xF) != 0)
+            if (elem != 0 && *(unsigned char *)((char *)(elem) + 0xF) != 0)
                 return 1;
         }
         AudioFaderOutSlotUpdate(pair);

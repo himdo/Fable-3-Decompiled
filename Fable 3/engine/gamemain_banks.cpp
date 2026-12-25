@@ -8657,14 +8657,14 @@ static void FileSubsysRecordTreeIterNext(int *it)
         F3InvalidParam();
 
     char *node = (char *)it[1];
-    if (*(unsigned char *)(node + 0x49) != 0)         // the sentinel: ++end()
+    if (*(unsigned char *)((char *)(node) + 0x49) != 0)         // the sentinel: ++end()
         F3InvalidParam();
 
     char *right = *(char **)(node + 8);
-    if (*(unsigned char *)(right + 0x49) != 0)        // no right child: climb
+    if (*(unsigned char *)((char *)(right) + 0x49) != 0)        // no right child: climb
     {
         char *anc = *(char **)(node + 4);
-        while (*(unsigned char *)(anc + 0x49) == 0)
+        while (*(unsigned char *)((char *)(anc) + 0x49) == 0)
         {
             if (it[1] != *(int *)(anc + 8))           // not a right child
                 break;
@@ -8677,7 +8677,7 @@ static void FileSubsysRecordTreeIterNext(int *it)
 
     char *cur  = right;                               // the right subtree's
     char *next = *(char **)cur;                       // leftmost node
-    while (*(unsigned char *)(next + 0x49) == 0)
+    while (*(unsigned char *)((char *)(next) + 0x49) == 0)
     {
         cur  = next;
         next = *(char **)cur;
@@ -8704,20 +8704,20 @@ static void FileSubsysRecordTreeIterPrev(int *it)
         F3InvalidParam();
 
     char *node = (char *)it[1];
-    if (*(unsigned char *)(node + 0x49) != 0)         // the sentinel: --end()
+    if (*(unsigned char *)((char *)(node) + 0x49) != 0)         // the sentinel: --end()
     {
         node = *(char **)(node + 8);                  // the rightmost
         it[1] = (int)node;
-        if (*(unsigned char *)(node + 0x49) != 0)
+        if (*(unsigned char *)((char *)(node) + 0x49) != 0)
             F3InvalidParam();
         return;
     }
 
     char *left = *(char **)node;
-    if (*(unsigned char *)(left + 0x49) != 0)         // no left subtree: climb
+    if (*(unsigned char *)((char *)(left) + 0x49) != 0)         // no left subtree: climb
     {
         char *anc = *(char **)(node + 4);
-        if (*(unsigned char *)(anc + 0x49) == 0)
+        if (*(unsigned char *)((char *)(anc) + 0x49) == 0)
         {
             for (;;)
             {
@@ -8725,7 +8725,7 @@ static void FileSubsysRecordTreeIterPrev(int *it)
                     break;
                 it[1] = (int)anc;
                 anc = *(char **)(anc + 4);
-                if (*(unsigned char *)(anc + 0x49) != 0)
+                if (*(unsigned char *)((char *)(anc) + 0x49) != 0)
                     break;
             }
         }
@@ -8737,7 +8737,7 @@ static void FileSubsysRecordTreeIterPrev(int *it)
 
     char *cur = left;                                 // the left subtree's
     char *nxt = *(char **)(cur + 8);                  // rightmost node
-    while (*(unsigned char *)(nxt + 0x49) == 0)
+    while (*(unsigned char *)((char *)(nxt) + 0x49) == 0)
     {
         cur = nxt;
         nxt = *(char **)(cur + 8);
@@ -8919,11 +8919,11 @@ static void *FileSubsysRecordTreeInsertNode(int *tree, int *out, int side,
         if (P == *(char **)G)                         // P == G->left
         {
             char *uncle = *(char **)(G + 8);
-            if (*(unsigned char *)(uncle + 0x48) == 0)   // uncle is red
+            if (*(unsigned char *)((char *)(uncle) + 0x48) == 0)   // uncle is red
             {
-                *(unsigned char *)(P + 0x48)     = 1;
-                *(unsigned char *)(uncle + 0x48) = 1;
-                *(unsigned char *)(G + 0x48)     = 0;
+                *(unsigned char *)((char *)(P) + 0x48)     = 1;
+                *(unsigned char *)((char *)(uncle) + 0x48) = 1;
+                *(unsigned char *)((char *)(G) + 0x48)     = 0;
                 i = G;
                 continue;
             }
@@ -8939,11 +8939,11 @@ static void *FileSubsysRecordTreeInsertNode(int *tree, int *out, int side,
         else                                          // P == G->right
         {
             char *uncle = *(char **)G;
-            if (*(unsigned char *)(uncle + 0x48) == 0)   // uncle is red
+            if (*(unsigned char *)((char *)(uncle) + 0x48) == 0)   // uncle is red
             {
-                *(unsigned char *)(P + 0x48)     = 1;
-                *(unsigned char *)(uncle + 0x48) = 1;
-                *(unsigned char *)(G + 0x48)     = 0;
+                *(unsigned char *)((char *)(P) + 0x48)     = 1;
+                *(unsigned char *)((char *)(uncle) + 0x48) = 1;
+                *(unsigned char *)((char *)(G) + 0x48)     = 0;
                 i = G;
                 continue;
             }
@@ -9275,14 +9275,14 @@ static void FileSubsysHeaderTreeIterNext(int *it)
         F3InvalidParam();
 
     char *node = (char *)it[1];
-    if (*(unsigned char *)(node + 0x19) != 0)         // the sentinel: ++end()
+    if (*(unsigned char *)((char *)(node) + 0x19) != 0)         // the sentinel: ++end()
         F3InvalidParam();
 
     char *right = *(char **)(node + 8);
-    if (*(unsigned char *)(right + 0x19) != 0)        // no right child: climb
+    if (*(unsigned char *)((char *)(right) + 0x19) != 0)        // no right child: climb
     {
         char *anc = *(char **)(node + 4);
-        while (*(unsigned char *)(anc + 0x19) == 0)
+        while (*(unsigned char *)((char *)(anc) + 0x19) == 0)
         {
             if (it[1] != *(int *)(anc + 8))           // not a right child
                 break;
@@ -9295,7 +9295,7 @@ static void FileSubsysHeaderTreeIterNext(int *it)
 
     char *cur  = right;                               // the right subtree's
     char *next = *(char **)cur;                       // leftmost node
-    while (*(unsigned char *)(next + 0x19) == 0)
+    while (*(unsigned char *)((char *)(next) + 0x19) == 0)
     {
         cur  = next;
         next = *(char **)cur;
@@ -9318,20 +9318,20 @@ static void FileSubsysHeaderTreeIterPrev(int *it)
         F3InvalidParam();
 
     char *node = (char *)it[1];
-    if (*(unsigned char *)(node + 0x19) != 0)         // the sentinel: --end()
+    if (*(unsigned char *)((char *)(node) + 0x19) != 0)         // the sentinel: --end()
     {
         node = *(char **)(node + 8);                  // the rightmost
         it[1] = (int)node;
-        if (*(unsigned char *)(node + 0x19) != 0)
+        if (*(unsigned char *)((char *)(node) + 0x19) != 0)
             F3InvalidParam();
         return;
     }
 
     char *left = *(char **)node;
-    if (*(unsigned char *)(left + 0x19) != 0)         // no left subtree: climb
+    if (*(unsigned char *)((char *)(left) + 0x19) != 0)         // no left subtree: climb
     {
         char *anc = *(char **)(node + 4);
-        if (*(unsigned char *)(anc + 0x19) == 0)
+        if (*(unsigned char *)((char *)(anc) + 0x19) == 0)
         {
             for (;;)
             {
@@ -9339,7 +9339,7 @@ static void FileSubsysHeaderTreeIterPrev(int *it)
                     break;
                 it[1] = (int)anc;
                 anc = *(char **)(anc + 4);
-                if (*(unsigned char *)(anc + 0x19) != 0)
+                if (*(unsigned char *)((char *)(anc) + 0x19) != 0)
                     break;
             }
         }
@@ -9351,7 +9351,7 @@ static void FileSubsysHeaderTreeIterPrev(int *it)
 
     char *cur = left;                                 // the left subtree's
     char *nxt = *(char **)(cur + 8);                  // rightmost node
-    while (*(unsigned char *)(nxt + 0x19) == 0)
+    while (*(unsigned char *)((char *)(nxt) + 0x19) == 0)
     {
         cur = nxt;
         nxt = *(char **)(cur + 8);
@@ -9387,17 +9387,17 @@ extern void FileSubsysZoneTreeIterNext(int *it)
         F3InvalidParam();
 
     char *node = (char *)it[1];
-    if (*(unsigned char *)(node + 0x3D) != 0)         // the sentinel: ++end()
+    if (*(unsigned char *)((char *)(node) + 0x3D) != 0)         // the sentinel: ++end()
     {
         F3InvalidParam();
         return;
     }
 
     char *right = *(char **)(node + 8);
-    if (*(unsigned char *)(right + 0x3D) != 0)        // no right child: climb
+    if (*(unsigned char *)((char *)(right) + 0x3D) != 0)        // no right child: climb
     {
         char *anc = *(char **)(node + 4);
-        while (*(unsigned char *)(anc + 0x3D) == 0)
+        while (*(unsigned char *)((char *)(anc) + 0x3D) == 0)
         {
             if (it[1] != *(int *)(anc + 8))           // not a right child
                 break;
@@ -9410,7 +9410,7 @@ extern void FileSubsysZoneTreeIterNext(int *it)
 
     char *cur  = right;                               // the right subtree's
     char *next = *(char **)cur;                       // leftmost node
-    while (*(unsigned char *)(next + 0x3D) == 0)
+    while (*(unsigned char *)((char *)(next) + 0x3D) == 0)
     {
         cur  = next;
         next = *(char **)cur;
@@ -9563,11 +9563,11 @@ static void *FileSubsysHeaderTreeInsertNode(int *tree, int *out, int side,
         if (P == *(char **)G)                         // P == G->left
         {
             char *uncle = *(char **)(G + 8);
-            if (*(unsigned char *)(uncle + 0x18) == 0)   // uncle is red
+            if (*(unsigned char *)((char *)(uncle) + 0x18) == 0)   // uncle is red
             {
-                *(unsigned char *)(P + 0x18)     = 1;
-                *(unsigned char *)(uncle + 0x18) = 1;
-                *(unsigned char *)(G + 0x18)     = 0;
+                *(unsigned char *)((char *)(P) + 0x18)     = 1;
+                *(unsigned char *)((char *)(uncle) + 0x18) = 1;
+                *(unsigned char *)((char *)(G) + 0x18)     = 0;
                 i = G;
                 continue;
             }
@@ -9583,11 +9583,11 @@ static void *FileSubsysHeaderTreeInsertNode(int *tree, int *out, int side,
         else                                          // P == G->right
         {
             char *uncle = *(char **)G;
-            if (*(unsigned char *)(uncle + 0x18) == 0)   // uncle is red
+            if (*(unsigned char *)((char *)(uncle) + 0x18) == 0)   // uncle is red
             {
-                *(unsigned char *)(P + 0x18)     = 1;
-                *(unsigned char *)(uncle + 0x18) = 1;
-                *(unsigned char *)(G + 0x18)     = 0;
+                *(unsigned char *)((char *)(P) + 0x18)     = 1;
+                *(unsigned char *)((char *)(uncle) + 0x18) = 1;
+                *(unsigned char *)((char *)(G) + 0x18)     = 0;
                 i = G;
                 continue;
             }

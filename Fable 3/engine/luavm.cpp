@@ -629,7 +629,7 @@ static int *KoreCreateLuaModule(int *a1)
     (void)KoreRegisterBuiltinTable(v5, (int *)(v4 + 0xE8));   // sub_5DE9D0
     (void)KoreInternStateName(v5, (const char *)a1[8]);       // sub_5EF690
     *(int *)(v4 + 0x94) = a1[17];
-    *(unsigned char *)(v4 + 0x90) = 0;
+    *(unsigned char *)((char *)(v4) + 0x90) = 0;
     return (int *)v5;
 }
 
@@ -678,19 +678,19 @@ static int KoreModuleSetParam(int mod, int cmd, int a3)
     unsigned char *h = *(unsigned char **)mod;     // the 1032-byte host
     switch (cmd)
     {
-    case 0:  *(unsigned char *)(h + 0x90) = 1;  return 0;
-    case 1:  *(unsigned char *)(h + 0x90) = 0;  return 0;
+    case 0:  *(unsigned char *)((char *)(h) + 0x90) = 1;  return 0;
+    case 1:  *(unsigned char *)((char *)(h) + 0x90) = 0;  return 0;
     case 2:
     {
         int inited;
         do
         {
             int (*f)(int) = (int (*)(int))(*(unsigned int *)(h + 0x94));
-            unsigned char *v9 = (unsigned char *)(h + 0x2C);
+            unsigned char *v9 = (unsigned char *)((char *)(h) + 0x2C);
             do
             {
                 f  = (int (*)(int))(*(unsigned int *)(h + 0x94));
-                v9 = (unsigned char *)(h + 0x2C);
+                v9 = (unsigned char *)((char *)(h) + 0x2C);
             } while (f != 0 && f(*(unsigned int *)(h + 0x30)) != 0);
             int *v9p = (int *)v9;
             int v10  = v9p[28];
@@ -6655,7 +6655,7 @@ static int KorePushClosureFrame(int obj, int vmcore, int retPos, int v, int top,
 {
     int *tv = (int *)vmcore;
     int *closure = (int *)(*(int *)v);
-    int upcount = *(unsigned char *)(closure + 0xB);
+    int upcount = *(unsigned char *)((char *)(closure) + 0xB);
     int argcount = *(unsigned char *)(closure + 9);
     int newEnd = top + 8 * argcount + 8;
     int nslots = (top - v) >> 3;
@@ -14456,7 +14456,7 @@ static int KoreSetMetaSlot(int table, int mod, int a3)
     int type = *(int *)(a3 + 4);        // a3[1]: the record's type word
     if (type != 0)
     {
-        int v7 = *(unsigned char *)(mask + 0x2E);
+        int v7 = *(unsigned char *)((char *)(mask) + 0x2E);
         if (v7 != 0 &&
             (type != v7 ||
              (v7 == 12 && *(unsigned short *)(*(int *)(*(int *)a3 + 4) + 16)
@@ -14814,14 +14814,52 @@ static void *KoreValueArraySlot(void *table, int size)
 // ---- the builtin-value ctrl-block chain (sub_67C090 / sub_67B9E0 /
 // sub_67C7F0 / sub_67C7B0 / sub_5E1960) ----
 
-// sub_5E1960 (0x5E1960 - 0x5E196B) -- KoreBuiltinValueMetaSlotWrite: the
-// meta-slot number write (KoreSlotPush + KoreSlotSet + the float store at the
-// cursor + KoreSlotSet) over the caller's buffer.  cdecl, three stack args.
-// Documented [remaining stub] -- the ctrl-block path is unreachable in this
-// build (the fetched tag never reaches 5/12 while the string op's fail path
-// is a stub).
-static int KoreBuiltinValueMetaSlotWrite(int buffer, int constant, int result)
-{ (void)buffer; (void)constant; (void)result; return 0; }
+// sub_5E1960 (0x5E1960 - 0x5E19C4) -- KoreBuiltinValueMetaSlotWrite: write an
+// integer result into the meta slot of a Lua module.  cdecl, three stack args
+// (the module buffer, the slot index, the result).  VM-internal; every call
+// site pushes the index 0xFFFFD8F0 (-10000) plus the object's {buffer, index}
+// pair: the ctrl-block release callback KoreBuiltinValueCtrlBlockRelease
+// (0x67C7C5), the three un-analysed releasing thunks at 0x67BA20 /
+// 0x67C770 (the {buffer, index, slot} reset-then-ReleaseSharedSlot pair) and
+// 0x9F6BD0 (the CLuaFunctionReference destructor), plus sub_5E1F50 /
+// sub_604860 / sub_9F6BF0 / sub_19F5CC0 / sub_19F6100.
+//
+//  A negative result is a no-op (`test ebx, ebx` / `jl`, 0x5E1965).
+//  Otherwise the index is re-based first: for every index in [-9999, 0] --
+//  i.e. `(index + 0x270F) <= 0x270F` unsigned, which covers index 0 ("the
+//  next free slot") and the negative from-the-top indices -- the relative
+//  index becomes `index + ((cursor - base) >> 3) + 1`, an absolute
+//  from-the-bottom slot; the -10000 / -10001 / -10002 / closure-payload
+//  specials and the positive indices pass through untouched (the same re-base
+//  as KoreLookupSlotByIndex, sub_5E18A0, at 0x5E191D).  Then:
+//    1. push the slot's current record onto the value stack
+//       (KoreSlotPush, sub_407970, payload 0);
+//    2. write the result into the slot (KoreSlotSet, sub_407A90);
+//    3. stamp a fresh number cell { float(result), tag 3 } over the cursor and
+//       advance the cursor by 8 (the 0x5E199E `fild` / `fstp` + the tag-3
+//       word + the +8 cursor bump);
+//    4. write the slot again out of that cell (KoreSlotSet, payload 0).
+//  The ctrl-block path this serves is unreachable in the engine test (the
+//  fetched tag never reaches 5/12), but the body is now faithful.
+//  [NOT byte-identical] placement-dependent (the three relative E8 calls into
+//  KoreSlotPush / KoreSlotSet, the prologue's push/pop register shuffling and
+//  the `fild`/`fstp` operand addressing).
+static void KoreBuiltinValueMetaSlotWrite(int buffer, int constant, int result)
+{
+    if (result < 0)
+        return;
+    DWORD *vm = (DWORD *)buffer;
+    int index = constant;
+    if ((unsigned int)(constant + 0x270F) <= 0x270Fu)
+        index = constant + ((int)(vm[7] - vm[8]) >> 3) + 1;
+    (void)KoreSlotPush(buffer, index, 0);              // sub_407970(mod, index, 0)
+    (void)KoreSlotSet(buffer, index, result);          // sub_407A90(mod, index, result)
+    int cursor = (int)vm[7];
+    *(float *)cursor = (float)result;                  // the pushed value cell
+    *(int *)(cursor + 4) = 3;                          // tag 3 -- number
+    vm[7] = (DWORD)(cursor + 8);
+    (void)KoreSlotSet(buffer, index, 0);               // sub_407A90(mod, index, 0)
+}
 
 // sub_67C7B0 (0x67C7B0 - 0x67C7E5) -- KoreBuiltinValueCtrlBlockRelease: the
 // ctrl-block release callback.  Run the meta-slot number write over the
@@ -15900,7 +15938,7 @@ static void WorkerOwnerTrackElement(int owner, int element)
         if (type < 2 || (type > 5 && type != 34))
             return;
     }
-    else if (*(unsigned char *)(element + 0x297) == 0)
+    else if (*(unsigned char *)((char *)(element) + 0x297) == 0)
         return;
     if (*(int *)(element + 8) & 0x40000)
         return;
@@ -16414,15 +16452,17 @@ done:
 //  resolves the key's context and either builds a fresh
 //  NEngine::CResourceInfoMesh (224 bytes, vftable 0x1BE52EC) for the
 //  current context or reuses the context's cached current mesh
-//  (the +0x10 refcounted slot).  The tree-builder side (the 0x449100 /
-//  0x44B6F0 leaf-reset family) is not implemented in this build, so both
-//  globals stay null and the tree walk is dormant here.
+//  (the +0x10 refcounted slot).  The map's red-black internals are ported
+//  (the ResourceContextMap* cluster below), but the tree-builder side (the
+//  0x449100 / 0x44B6F0 leaf-reset family) still is not, so the globals stay
+//  null and the tree walk / the map re-select stay dormant in this build.
 // ============================================================
 
 // 0x20B74F0 -- the resource-context "current node" global: every tree-find
 // result carries it as the pair's +0 word, and the acquire paths assert the
-// selected pair's +0 equals it.  Written only by the (unimplemented) tree
-// builder, so it stays null in this build.
+// selected pair's +0 equals it.  It doubles as the resource-context MAP's
+// +0x00 head / iterator-tag word (see g_dword_20B7508 below).  Written only by
+// the (unimplemented) tree builder, so it stays null in this build.
 static int *g_dword_20B74F0 = 0;
 
 // 0x20B7548 -- the resource-context tree head (the std::map-style sentinel:
@@ -16430,6 +16470,19 @@ static int *g_dword_20B74F0 = 0;
 // node's key at node+0xC).  Written only by the (unimplemented) tree
 // builder, so it stays null in this build.
 static int *g_dword_20B7548 = 0;
+
+// 0x20B7508 -- the resource-context MAP's sentinel node pointer.  The map is
+// the 0x20B74F0 block itself, carrying engine/banktree's 24-byte tree-object
+// layout: +0x00 the head / iterator tag word (g_dword_20B74F0 above), +0x18
+// the sentinel node pointer and +0x1C the node count (g_dword_20B750C below).
+// Written only by the (unimplemented) tree init at 0x44B6F0, so it stays null
+// in this build.
+static int *g_dword_20B7508 = 0;
+
+// 0x20B750C -- the resource-context map's node count (its +0x1C word).
+// Bumped by ResourceContextMapInsertNode; only ever reset by the
+// (unimplemented) 0x44B6F0 tree init, so it stays 0 in this build.
+static unsigned int g_dword_20B750C = 0;
 
 //  ElementDtorLoop  (0x401620 - 0x401652)  -- run a thiscall element
 //  destructor over `count` slots at `stride` bytes apart, starting at `p`
@@ -16561,20 +16614,536 @@ static void RefSlotRelease4(void **slot)
     }
 }
 
-//  ResourceContextMapReselect  (0x44A2C0 - 0x44A442)  -- the context-map
-//  re-selection behind ResourceContextMeshSlot (1 call site): the std::map
-//  find-or-insert over the 0x20B7548 tree (the sub_44B730 insert chain with
-//  its "map/set<T> too long" bound, the sub_44B530 / sub_44C4C0 / sub_44D110
-//  / sub_44ACF0 rebalance helpers); a1 = the 8-byte out buffer, a2 = the
-//  {key, 0} pair in/out, a3/a4 = the incoming pair words; stdcall `retn 10h`,
-//  returning a1.  [remaining stub] the map-insert chain is not implemented in
-//  this build, so the stub returns the (zeroed) out buffer unchanged and the
-//  caller degrades to the null-pair assert path.
-static int **ResourceContextMapReselect(int **outBuf, int **pairInOut,
-                                        int *px, int *py)
+// ============================================================
+//  The resource-context map's red-black tree internals -- the 0x44Axxx /
+//  0x44Bxxx / 0x44Cxxx / 0x44Dxxx cluster behind ResourceContextMapReselect
+//  (below).  Same 24-byte RB node and 24-byte tree-object layout as
+//  engine/banktree's bank tree (node: +0x00 left / +0x04 parent / +0x08 right
+//  / +0x0C key / +0x10 value / +0x14 colour (0 = red) / +0x15 sentinel flag;
+//  map object: +0x00 the head tag, +0x18 the sentinel node, +0x1C the node
+//  count), with one structural difference: the map object is a fixed global
+//  here, so every helper reads g_dword_20B74F0 / g_dword_20B7508 /
+//  g_dword_20B750C instead of taking an obj argument.  The value word (+0x10)
+//  is a refcounted pointer, so the node build AddRefs it.
+// ============================================================
+
+//  The original's "map/set<T> too long" refusal routes through
+//  F3AStringAssign / AStringAssignRange / the dword_4_1DDCF88 report hook /
+//  the vftable slot-+8 dtor / std::_Throw; the count never approaches
+//  0x1FFFFFFE in this build, so a plain throw stands in (the module's
+//  HandleTreeTooLong precedent).
+static __declspec(noreturn) void ResourceContextMapTooLong(void)
 {
-    (void)pairInOut; (void)px; (void)py;
-    return outBuf;
+    throw 1;   // the original throws std::length_error("map/set<T> too long")
+}
+
+//  ResourceContextMapRotateLeft  (sub_1_44A520, 0x44A530 - 0x44A573) -- the
+//  MSVC _Rb_tree single left rotation over the resource-context map.
+//  thiscall (the node in ECX, plain retn): promotes the node's right child,
+//  relinks the sentinel's root word / the parent's child slot and re-parents.
+//  Returns the promoted node.  [NOT byte-identical] placement-dependent (the
+//  high-VA 0x20B7508 sentinel global ref).
+//  IDA renamed sub_1_44A520 -> ResourceContextMapRotateLeft.
+static char *ResourceContextMapRotateLeft(char *x)
+{
+    char *y = *(char **)(x + 8);                       // y = x->right
+    *(char **)(x + 8) = *(char **)y;                   // x->right = y->left
+    if ((*(BYTE *)(*(char *)y + 0x15)) == 0)
+        *(char **)((*(char *)y) + 4) = x;              // y->left->parent = x
+    *(char **)(y + 4) = *(char **)(x + 4);             // y->parent = x->parent
+    if (x == *(char **)(*(char **)g_dword_20B7508 + 4))    // x was the root
+    {
+        *(char **)(*(char **)g_dword_20B7508 + 4) = y;
+        *(char **)y = x;
+        *(char **)(x + 4) = y;
+    }
+    else
+    {
+        char *p = *(char **)(x + 4);
+        if (x == *(char **)p)
+            *(char **)p = y;
+        else
+            *(char **)(p + 8) = y;
+        *(char **)y = x;
+        *(char **)(x + 4) = y;
+    }
+    return y;
+}
+
+//  ResourceContextMapRotateRight  (sub_1_44A5C0, 0x44A5E0 - 0x44A629) -- the
+//  rotate-right twin of ResourceContextMapRotateLeft (y = x->left).
+//  [NOT byte-identical] placement-dependent (the high-VA sentinel global ref).
+//  IDA renamed sub_1_44A5C0 -> ResourceContextMapRotateRight.
+static char *ResourceContextMapRotateRight(char *x)
+{
+    char *y = *(char **)x;                             // y = x->left
+    *(char **)x = *(char **)(y + 8);                   // x->left = y->right
+    if ((*(BYTE *)(*(char **)(y + 8) + 0x15)) == 0)
+        *(char **)((*(char **)(y + 8)) + 4) = x;       // y->right->parent = x
+    *(char **)(y + 4) = *(char **)(x + 4);             // y->parent = x->parent
+    if (x == *(char **)(*(char **)g_dword_20B7508 + 4))    // x was the root
+    {
+        *(char **)(*(char **)g_dword_20B7508 + 4) = y;
+        *(char **)(y + 8) = x;
+        *(char **)(x + 4) = y;
+    }
+    else
+    {
+        char *p = *(char **)(x + 4);
+        if (x == *(char **)(p + 8))
+            *(char **)(p + 8) = y;
+        else
+            *(char **)p = y;
+        *(char **)(y + 8) = x;
+        *(char **)(x + 4) = y;
+    }
+    return y;
+}
+
+//  ResourceContextMapValueCopy  (sub_1_44D870, 0x44D890 - 0x44D8D8) -- the
+//  map node's {key, value} slot copy (3 call sites): dst[0..1] <- src[0..1]
+//  and the value's refcount (+4) bumped when non-null.
+//  __usercall in the original (the dst in EDX, the src on the stack, `retn 4`);
+//  result in EAX (= dst).  [NOT byte-identical] placement-dependent (the
+//  InterlockedIncrement IAT call + the security-cookie prologue).
+//  IDA renamed sub_1_44D870 -> ResourceContextMapValueCopy.
+static void *ResourceContextMapValueCopy(void *dst, void *src)
+{
+    int *d = (int *)dst;
+    int *s = (int *)src;
+    int v;
+
+    d[0] = s[0];
+    v = s[1];
+    d[1] = v;
+    if (v != 0)
+        InterlockedIncrement((volatile LONG *)((char *)v + 4));
+    return dst;
+}
+
+//  ResourceContextMapInsertNode  (sub_1_44B730, 0x44B740 - 0x44B9C9, 649 B) --
+//  the node build + link + red-black insert fix-up over the global map.
+//  __userpurge in the original (the parent / link site in EAX, the out pair,
+//  the side flag and the {key, value} pair on the stack, `retn 0Ch`).
+//  Refuses at count >= 0x1FFFFFFE, LHAlloc's the 24-byte RED node (the
+//  sentinel as both children, the {key, value} pair copied out of `pair` with
+//  the value AddRef'd), bumps the count, and links the node: as the whole tree
+//  when `parent` is the sentinel, otherwise as the parent's left child
+//  (side != 0, refreshing the leftmost) or right child (side == 0, refreshing
+//  the rightmost).  Then the MSVC insert fix-up: while the parent is red, the
+//  inner-nephew rotation pair (the original's "i = parent" trick before each
+//  rotate) or the all-red-uncle recolor + climb, and finally the forced root
+//  black.  Writes {g_dword_20B74F0, node} to the out pair (returned).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+//  the rotations / the value copy and the security-cookie prologue).
+//  IDA renamed sub_1_44B730 -> ResourceContextMapInsertNode.
+static char **ResourceContextMapInsertNode(char *parent, char **out, int side,
+                                           char **pair)
+{
+    char *sentinel = (char *)g_dword_20B7508;
+    char *node;
+
+    if (g_dword_20B750C >= 0x1FFFFFFEu)
+        ResourceContextMapTooLong();                   // does not return
+
+    node = (char *)LHAlloc(24);
+    if (node != 0)
+    {
+        *(char **)node = sentinel;                     // left
+        *(char **)(node + 4) = parent;                 // parent
+        ResourceContextMapValueCopy(node + 0x0C, pair); // the {key, value} pair
+        *(char **)(node + 8) = sentinel;               // right
+        *(BYTE *)(node + 0x14) = 0;                    // red
+        *(BYTE *)(node + 0x15) = 0;                    // not a sentinel
+    }
+    g_dword_20B750C += 1;                              // the count bump
+
+    if (parent == sentinel)
+    {
+        *(char **)(sentinel + 4) = node;               // the new root
+        *(char **)sentinel = node;                     // the new leftmost
+        *(char **)(sentinel + 8) = node;               // the new rightmost
+    }
+    else if (side != 0)
+    {
+        *(char **)parent = node;                       // parent->left = node
+        if (parent == *(char **)sentinel)              // parent was the leftmost
+            *(char **)sentinel = node;
+    }
+    else
+    {
+        *(char **)(parent + 8) = node;                 // parent->right = node
+        if (parent == *(char **)(sentinel + 8))        // parent was the rightmost
+            *(char **)(sentinel + 8) = node;
+    }
+
+    // The MSVC insert fix-up: climb while the parent is red.  `i` tracks the
+    // (possibly re-rotated) child; the original keeps the child pointer in a
+    // register and re-reads the parent through i+4 after each rotation.
+    {
+        char *i = node;
+        for (;;)
+        {
+            char *P = *(char **)(i + 4);               // the parent
+            char *G;
+            char *U;
+            if (*(BYTE *)(P + 0x14) != 0)              // black (or the sentinel)
+                break;
+            G = *(char **)(P + 4);                     // the grandparent
+            if (P == *(char **)G)                      // P is G's left child
+            {
+                U = *(char **)(G + 8);                 // the uncle
+                if (*(BYTE *)(U + 0x14) != 0)          // the uncle is black
+                {
+                    if (i == *(char **)(P + 8))        // the right-left case
+                    {
+                        i = P;
+                        ResourceContextMapRotateLeft(P);
+                    }
+                    {                                  // the parent is re-read
+                        char *P2 = *(char **)(i + 4);
+                        char *G2 = *(char **)(P2 + 4);
+                        *(BYTE *)(P2 + 0x14) = 1;      // black
+                        *(BYTE *)(G2 + 0x14) = 0;      // red
+                        ResourceContextMapRotateRight(G2);
+                    }
+                    continue;
+                }
+            }
+            else                                       // P is G's right child
+            {
+                U = *(char **)G;                       // G->left = the uncle
+                if (*(BYTE *)(U + 0x14) != 0)
+                {
+                    if (i == *(char **)P)              // the left-right case
+                    {
+                        i = P;
+                        ResourceContextMapRotateRight(P);
+                    }
+                    {                                  // the parent is re-read
+                        char *P2 = *(char **)(i + 4);
+                        char *G2 = *(char **)(P2 + 4);
+                        *(BYTE *)(P2 + 0x14) = 1;      // black
+                        *(BYTE *)(G2 + 0x14) = 0;      // red
+                        ResourceContextMapRotateLeft(G2);
+                    }
+                    continue;
+                }
+            }
+            // The all-red-uncle case: recolor and climb to the grandparent.
+            *(BYTE *)(P + 0x14) = 1;
+            *(BYTE *)(U + 0x14) = 1;
+            *(BYTE *)(G + 0x14) = 0;
+            i = G;
+        }
+        *(BYTE *)(*(char **)(*(char **)g_dword_20B7508 + 4) + 0x14) = 1;  // root black
+    }
+
+    *(char **)((char *)out + 4) = node;                // out[1] = the node
+    *(char **)out = (char *)g_dword_20B74F0;           // out[0] = the head tag
+    return out;
+}
+
+//  ResourceContextMapIterPrev  (sub_1_44D100, 0x44D120 - 0x44D197) -- step a
+//  {tag, node} iterator back to its in-order predecessor (in place).
+//  thiscall in the original (the iterator address in ESI, plain retn): the tag
+//  (iter[0]) must be non-zero.  A sentinel node steps to the tree's rightmost;
+//  a node with a real left child steps to the rightmost node of its left
+//  subtree; otherwise the walk climbs the parent chain (+0x04) to the first
+//  ancestor the node is not the left child of (the sentinel when the node was
+//  the leftmost).
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot calls).
+//  IDA renamed sub_1_44D100 -> ResourceContextMapIterPrev.
+static void ResourceContextMapIterPrev(char **iter)
+{
+    char *node;
+
+    if (*(char **)iter == 0)
+        F3InvalidParam();
+    node = iter[1];
+    if (*(BYTE *)(node + 0x15) != 0)                   // the sentinel
+    {
+        node = *(char **)(node + 8);                   // the rightmost
+        iter[1] = node;
+        if (*(BYTE *)(node + 0x15) == 0)
+            return;                                    // a real node
+        F3InvalidParam();                              // the empty map
+        return;
+    }
+    {
+        char *left = *(char **)node;
+        if (*(BYTE *)(left + 0x15) != 0)               // no left child: climb
+        {
+            char *cur = node;
+            char *anc = *(char **)(node + 4);
+            while (*(BYTE *)(anc + 0x15) == 0)
+            {
+                if (cur != *(char **)anc)              // cur is not anc->left
+                    break;
+                cur = anc;
+                anc = *(char **)(anc + 4);
+            }
+            if (*(BYTE *)(cur + 0x15) != 0)
+            {
+                F3InvalidParam();
+                return;                                // no store on this path
+            }
+            iter[1] = anc;
+        }
+        else                                           // the left subtree's rightmost
+        {
+            char *j = *(char **)(left + 8);
+            while (*(BYTE *)(j + 0x15) == 0)
+            {
+                left = j;
+                j = *(char **)(j + 8);
+            }
+            iter[1] = left;
+        }
+    }
+}
+
+//  ResourceContextMapIterNext  (sub_1_44C4B0, 0x44C4D0 - 0x44C531) -- advance
+//  a {tag, node} iterator to its in-order successor (in place); the mirror of
+//  ResourceContextMapIterPrev.  10 call sites across the 0x44xxxx / 0x19C1xxxx
+//  clusters.  The tag (iter[0]) must be non-zero and the node (iter[1]) must
+//  not be the sentinel; a real right child gives the leftmost node of that
+//  right subtree, otherwise the parent chain is climbed.
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot calls).
+//  IDA renamed sub_1_44C4B0 -> ResourceContextMapIterNext.
+static void ResourceContextMapIterNext(char **iter)
+{
+    char *node;
+
+    if (*(char **)iter == 0)
+        F3InvalidParam();
+    node = iter[1];
+    if (*(BYTE *)(node + 0x15) != 0)                   // the sentinel
+    {
+        F3InvalidParam();
+        return;
+    }
+    {
+        char *right = *(char **)(node + 8);
+        if (*(BYTE *)(right + 0x15) == 0)              // a real right child
+        {
+            char *cur = right;
+            while (*(BYTE *)(*(char **)cur + 0x15) == 0)
+                cur = *(char **)cur;
+            iter[1] = cur;
+        }
+        else
+        {
+            char *anc = *(char **)(node + 4);
+            for (;;)
+            {
+                if (*(BYTE *)(anc + 0x15) != 0)
+                    break;                             // the ancestor is the sentinel
+                if (iter[1] != *(char **)(anc + 8))
+                    break;                             // the node is not the right child
+                iter[1] = anc;
+                anc = *(char **)(anc + 4);
+            }
+            iter[1] = anc;
+        }
+    }
+}
+
+//  ResourceContextMapIterEqual  (sub_1_44ABE0, 0x44AD00 - 0x44AD1D) -- compare
+//  two {tag, node} iterators for node equality: the tag (a[0]) must be
+//  non-zero and equal to b's tag; returns a[1] == b[1].  __usercall in the
+//  original (a in EDI, b in ESI, the result in AL).
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot call).
+//  IDA renamed sub_1_44ABE0 -> ResourceContextMapIterEqual.
+static int ResourceContextMapIterEqual(char **a, char **b)
+{
+    if (*(char **)a == 0 || *(char **)a != *(char **)b)
+        F3InvalidParam();
+    return a[1] == b[1];
+}
+
+//  ResourceContextMapLowerBoundInsert  (sub_1_44B520, 0x44B540 - 0x44B60E) --
+//  the lower-bound find-or-insert at the descent's landing node.
+//  __userpurge in the original (the 12-byte out struct in EDI, the {key, value}
+//  pair on the stack, `retn 4`; the result in EAX = the out struct).  The out
+//  struct is {tag +0x00, node +0x04, inserted +0x08}.
+//  Descends from the sentinel's root (left while the key is below the node's),
+//  tracking the last real node and the last direction.  When the key sorts left
+//  of the landing node's key: at the leftmost the node links in as its left
+//  child; otherwise ResourceContextMapIterPrev steps back and, when the
+//  predecessor's key already covers the key, the position is the predecessor
+//  with inserted = 0.  Otherwise (the key sorts right, or the predecessor does
+//  not cover it) the landing node's key test picks the position (inserted = 0)
+//  or links the node under the landing node with the descent's own side.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  insert / prev helpers + the security-cookie prologue).
+//  IDA renamed sub_1_44B520 -> ResourceContextMapLowerBoundInsert.
+static char **ResourceContextMapLowerBoundInsert(char **out, char **pair)
+{
+    char *sentinel = (char *)g_dword_20B7508;
+    char *node = *(char **)(sentinel + 4);             // the root
+    char *last = sentinel;
+    int side = 1;
+    unsigned int key = (unsigned int)((int *)pair)[0];
+
+    if (*(BYTE *)(node + 0x15) == 0)                   // a non-empty map
+    {
+        do
+        {
+            last = node;
+            side = (key < (unsigned int)((int *)node)[3]);
+            node = side ? *(char **)node : *(char **)(node + 8);
+        } while (*(BYTE *)(node + 0x15) == 0);
+    }
+    if (side != 0)
+    {
+        char *leftmost = *(char **)sentinel;
+        char *owner = (char *)g_dword_20B74F0;
+        if (owner == 0)
+            F3InvalidParam();
+        if (last != leftmost)                          // not the leftmost
+        {
+            char *it[2];
+            it[0] = owner;
+            it[1] = last;
+            ResourceContextMapIterPrev(it);             // it[1] = the predecessor
+            if ((unsigned int)((int *)it[1])[3] >= key) // it already covers the key
+            {
+                *(char **)out = owner;
+                *(char **)((char *)out + 4) = it[1];
+                *(BYTE *)((char *)out + 8) = 0;
+                return out;
+            }
+        }
+    }
+    else if ((unsigned int)((int *)last)[3] >= key)
+    {
+        *(char **)out = (char *)g_dword_20B74F0;
+        *(char **)((char *)out + 4) = last;
+        *(BYTE *)((char *)out + 8) = 0;
+        return out;
+    }
+    {
+        char *scratch[2];
+        char **r = ResourceContextMapInsertNode(last, scratch, side, pair);
+        *(char **)out = *(char **)r;
+        *(char **)((char *)out + 4) = *(char **)((char *)r + 4);
+        *(BYTE *)((char *)out + 8) = 1;
+        return out;
+    }
+}
+
+//  ResourceContextMapReselect  (0x44A2C0 - 0x44A442)  -- the context-map
+//  hinted-insert / lower-bound dispatcher behind ResourceContextMeshSlot
+//  (1 call site).  stdcall `retn 10h` (four stack args, returns a1): a1 = the
+//  8-byte out pair, a2 = the {key, value} source pair, a3 = the hint (the map
+//  head tag, re-asserted on the interior-anchor path) and a4 = the anchor node
+//  from the tree walk.  The empty map links the node at the sentinel; at the
+//  leftmost the key either sorts right (the ResourceContextMapLowerBoundInsert
+//  path) or links as the leftmost's left child; at the sentinel the rightmost
+//  either covers the key (the lower-bound path) or takes the node as its right
+//  child; on an interior anchor a key before the anchor's steps the iterator
+//  back through ResourceContextMapIterPrev (the node links as the anchor's left
+//  child, or as the predecessor's right child when the predecessor has no right
+//  subtree, and a covering predecessor falls back to the anchor's own key test),
+//  a key after the anchor's advances it through ResourceContextMapIterNext (the
+//  node links as the anchor's right child, or as the successor's left child when
+//  the anchor has a right subtree) and a key the anchor already covers hands
+//  over to the lower-bound path.  Writes {g_dword_20B74F0, node} to the out
+//  pair.  [NOT byte-identical] placement-dependent (the relative E8 calls into
+//  the cluster + the F3InvalidParam no-op + the security-cookie prologue).
+//  IDA renamed sub_44A2C0 -> ResourceContextMapReselect.
+static int **ResourceContextMapReselect(int **outBuf, int **pair, int *px,
+                                        int *py)
+{
+    char **out = (char **)outBuf;
+    char *anchor = (char *)py;
+    unsigned int key = (unsigned int)((int *)pair)[0];
+
+    if (g_dword_20B750C == 0)                          // the empty map
+    {
+        ResourceContextMapInsertNode((char *)g_dword_20B7508, out, 1,
+                                     (char **)pair);
+        return outBuf;
+    }
+    if (px != 0 && px != (int *)g_dword_20B74F0)
+        F3InvalidParam();                              // the hint must be the head
+    if (anchor == *(char **)(*(char **)g_dword_20B7508))   // the leftmost
+    {
+        if (key >= (unsigned int)((int *)anchor)[3])
+            goto lower_bound;
+        ResourceContextMapInsertNode(anchor, out, 1, (char **)pair);
+        return outBuf;
+    }
+    // The original re-checks the hint and re-reads the sentinel here.
+    if (px != 0 && px != (int *)g_dword_20B74F0)
+        F3InvalidParam();
+    if (anchor == (char *)g_dword_20B7508)             // past the end
+    {
+        char *rightmost = *(char **)((char *)g_dword_20B7508 + 8);
+        if ((unsigned int)((int *)rightmost)[3] >= key)
+            goto lower_bound;
+        ResourceContextMapInsertNode(rightmost, out, 0, (char **)pair);
+        return outBuf;
+    }
+    if (key < (unsigned int)((int *)anchor)[3])
+    {
+        // The key sorts before the anchor: the predecessor decides.
+        char *it[2];
+        char *prev;
+        it[0] = (char *)px;
+        it[1] = anchor;
+        ResourceContextMapIterPrev(it);
+        prev = it[1];
+        if ((unsigned int)((int *)prev)[3] < key)
+        {
+            if (*(BYTE *)(*(char **)(prev + 8) + 0x15) == 0)  // a real right child
+            {
+                ResourceContextMapInsertNode(anchor, out, 1, (char **)pair);
+                return outBuf;
+            }
+            ResourceContextMapInsertNode(prev, out, 0, (char **)pair);
+            return outBuf;
+        }
+        // The predecessor covers the key: fall through to the anchor's own key
+        // test (the original merges the two paths here).
+    }
+    if (key >= (unsigned int)((int *)anchor)[3])
+        goto lower_bound;
+    {
+        // The key sorts after the anchor: the successor decides.
+        char *it[2];
+        char *other[2];
+        char *succ;
+        it[0] = (char *)px;
+        it[1] = anchor;
+        ResourceContextMapIterNext(it);
+        succ = it[1];
+        other[0] = (char *)g_dword_20B74F0;
+        other[1] = (char *)g_dword_20B7508;
+        if (!ResourceContextMapIterEqual(other, it) &&
+            key >= (unsigned int)((int *)succ)[3])
+            goto lower_bound;
+        if (*(BYTE *)(*(char **)(anchor + 8) + 0x15) != 0)  // the sentinel right child
+        {
+            ResourceContextMapInsertNode(anchor, out, 0, (char **)pair);
+            return outBuf;
+        }
+        ResourceContextMapInsertNode(succ, out, 1, (char **)pair);
+        return outBuf;
+    }
+
+lower_bound:
+    {
+        char *lb[3];
+        ResourceContextMapLowerBoundInsert(lb, (char **)pair);
+        outBuf[0] = (int *)lb[0];
+        outBuf[1] = (int *)lb[1];
+        return outBuf;
+    }
 }
 
 //  ResourceContextTreeFind  (0x44A450 - 0x44A489)  -- descend the
@@ -16640,7 +17209,8 @@ static void ResourceContextPairSelect(int *keyPtr, int **outX, int **outY)
 //  +4 slot via RefSlotRelease4), asserts the resulting +0 word (deref + the
 //  +0x18 comparison, F3InvalidParam paths) and returns (pair+4) + 0x10 -- the
 //  context's current-mesh slot.  [NOT byte-identical] placement-dependent
-//  (the E8 calls; the deep reselect is a [remaining stub]).
+//  (the E8 calls; the out pair is pre-zeroed because the original's stack
+//  scratch only matters on the assert paths).
 static void *ResourceContextMeshSlot(int *keyPtr)
 {
     int *px;
@@ -16652,7 +17222,7 @@ static void *ResourceContextMeshSlot(int *keyPtr)
         (unsigned int)*keyPtr < (unsigned int)*(int *)((char *)py + 0xC))
     {
         int *outBuf[2];
-        outBuf[0] = 0;                               // the stub leaves it zeroed
+        outBuf[0] = 0;                               // pre-zeroed (see above)
         outBuf[1] = 0;
         int *pairBuf[2];
         pairBuf[0] = (int *)*keyPtr;                 // the pair becomes {key, 0}
@@ -16759,24 +17329,278 @@ static int **ResourceInfoMeshAcquire(int *keyPtr, int **outSlot)
 // variadic material-FLOAT store.  cdecl, variadic: (char a1, int a2, int a3,
 // ...).  The body: va_start(va, a3); v6[1] = a3; sub_19C1690(&v6) (the
 // shared-slot retain/swap: LHAlloc(224) + the sub_197FE10 allocator chain +
-// the old-slot InterlockedDecrement / vtable-dispatch idiom); v3 = sub_1980490(a1:
-// 0, a2: v6[0], a3: 0) (the slot query over the 4-wide array at a2+184); the
+// the old-slot InterlockedDecrement / vtable-dispatch idiom); v3 = ResourceMeshSlotQuery(a1:
+// 0, a2: v6[0], a3: 0) (the slot query over the 3-wide array at a2+184); the
 // held result (v6[0]) gets the _InterlockedDecrement refcount idiom (on 0,
 // thiscall vtable[1](v6[0])); then if (v3 != 0) return sub_431FF0(a2=a2,
 // a2=va) (the string path: RefSharedSlot + SharedSlotCrc32 + sub_433360 /
 // sub_433300 + the float-into-slot write) else return the result.
 // The body is now wired to the real chain: sub_19C1690 is implemented as
 // ResourceInfoMeshAcquire (above, thiscall with the key pointer in ECX) and
-// the rest of the deep chain (sub_1980490 / sub_431FF0, both [remaining
-// stubs] below) still degrades the result to 0.
+// sub_1980490 is implemented as ResourceMeshSlotQuery (below); the remaining
+// deep-chain tail (sub_431FF0) is still a [remaining stub], so the store
+// still degrades to 0.
 // [NOT byte-identical] placement-dependent (relative E8
 // calls into the VM callee chain) and the variadic tail.
-// sub_1980490  (0x1980490 - 0x198053D)  -- the mesh-slot query over the
-//  4-wide array at mesh+0xB8 (the second call of the material-store chain).
-//  [remaining stub] the deep chain is not implemented in this build, so the
-//  query returns 0 and the caller degrades to the no-string-store path.
-static int sub_1980490(int a1, int a2, int a3)
-{ (void)a1; (void)a2; (void)a3; return 0; }
+//
+// ============================================================
+//  The mesh-slot query cluster behind the VM material-store chain
+//  (KoreMaterialFloatStore -> sub_1980490).  ResourceMeshSlotQuery resolves a
+//  CResourceInfoMesh's +0xB8 3-element slot array and returns the active
+//  sub-object for a (clamped) index, lazily resolving the slot through
+//  ResourceMeshSlotRef and falling back to a first-active scan.  The deep
+//  populate/load helpers (ResourceMeshSlotPopulate / ResourceMeshSlotLoad /
+//  MeshSubTableCopy184 / MeshSubTableCopy220) remain [remaining stubs] -- as
+//  in the rest of the deep chain they are documented no-ops in this build.
+// ============================================================
+
+//  MeshField28Ref  (0x440C40 - 0x440C44)  -- the 2-instruction getter
+//  `return [obj + 0x28]` (17 call sites; a generic field-0x28 accessor).
+//  __usercall in the original (the object in EAX).  In ResourceMeshSlotQuery
+//  its result is discarded (a pure getter).  [NOT byte-identical]
+//  placement-dependent.
+static int MeshField28Ref(int *obj)
+{
+    return *(int *)((char *)obj + 0x28);
+}
+
+//  MeshSubTableCopy184  (0x193BBC0 - 0x193BCAC)  -- the per-entry copy of a
+//  184-byte sub-table element (ResourceMeshActivateFrom's first loop).
+//  __stdcall (2 pointer args; `retn 8`).  [remaining stub] the deep chain is
+//  not implemented in this build, so the copy is a documented no-op.
+static int __stdcall MeshSubTableCopy184(int *dst, int *src)
+{ (void)dst; (void)src; return 0; }
+
+//  MeshSubTableCopy220  (0x193A020 - 0x193A119)  -- the per-entry copy of a
+//  220-byte sub-table element (ResourceMeshActivateFrom's second loop).
+//  __stdcall (2 pointer args; `retn 8`).  [remaining stub] the deep chain is
+//  not implemented in this build, so the copy is a documented no-op.
+static int __stdcall MeshSubTableCopy220(int *dst, int *src)
+{ (void)dst; (void)src; return 0; }
+
+//  ResourceMeshActivateFrom  (0x1981FD0 - 0x1982053)  -- activate `obj` (set
+//  its +0x46 "active" byte) seeding its sub-tables from `other`: for each of
+//  obj[44] 184-byte entries copy the matching `other` entry (found by the
+//  entry's +176 index word) via MeshSubTableCopy184, then the same for obj[48]
+//  220-byte entries (+216 index) via MeshSubTableCopy220.  __userpurge in the
+//  original (obj in ESI, other on the stack).  The result (the last copy's
+//  return) is unused by the caller.
+//  [NOT byte-identical] placement-dependent (the E8 calls).
+static int ResourceMeshActivateFrom(int *obj, int *other)
+{
+    int result = 0;
+    if (other != 0 && *(unsigned char *)((char *)obj + 0x46) == 0)
+    {
+        if (obj != other)
+        {
+            char *base1 = (char *)*(int *)((char *)obj + 96);
+            char *base2 = (char *)*(int *)((char *)other + 96);
+            int count1 = *(int *)((char *)obj + 44);
+            for (int i = 0; i < count1; i++)
+            {
+                int off = i * 184;
+                int index = *(int *)(base1 + off + 176);
+                result = MeshSubTableCopy184((int *)(base1 + off),
+                                             (int *)(base2 + 184 * index));
+            }
+            char *q1 = (char *)*(int *)((char *)obj + 100);
+            char *q2 = (char *)*(int *)((char *)other + 100);
+            int count2 = *(int *)((char *)obj + 48);
+            for (int j = 0; j < count2; j++)
+            {
+                int off = j * 220;
+                int index = *(int *)(q1 + off + 216);
+                result = MeshSubTableCopy220((int *)(q1 + off),
+                                             (int *)(q2 + 220 * index));
+            }
+        }
+        *(unsigned char *)((char *)obj + 0x46) = 1;
+    }
+    return result;
+}
+
+//  ResourceMeshForEachEntry  (0x1A0BBB0 - 0x1A0BC09)  -- iterate the pointer
+//  vector at obj+0x14..obj+0x18 and, for each entry whose pointer's low bit
+//  is clear (untagged), call its vtable[8] (offset 0x20).  The redundant
+//  per-iteration bounds checks are the original's std::vector-style operator[]
+//  guards (F3InvalidParam; never fire).  __usercall in the original (obj in
+//  ESI).  [NOT byte-identical] placement-dependent.
+static void ResourceMeshForEachEntry(int *obj)
+{
+    char *begin = (char *)*(int *)((char *)obj + 20);
+    char *end = (char *)*(int *)((char *)obj + 24);
+    unsigned int count = ((unsigned int)(end - begin)) >> 2;
+    for (unsigned int i = 0; i < count; i++)
+    {
+        int *slotWord = (int *)(begin + i * 4);
+        if ((*(unsigned char *)slotWord & 1) == 0)
+        {
+            int *elem = (int *)*slotWord;
+            void (__thiscall *vt8)(void *) =
+                *(void (__thiscall **)(void *))((*(int *)elem) + 0x20);
+            vt8(elem);
+        }
+    }
+}
+
+//  ResourceMeshSlotPopulate  (0x197FC20 - 0x197FD88)  -- ResourceMeshSlotRef's
+//  lazy populate step (the sub_180AE00 stream re-open over the +0x28 data
+//  source + the sub_197EF30 / sub_44A700 reselect).  __userpurge in the
+//  original (obj in ESI, index on the stack).  [remaining stub] the deep chain
+//  is not implemented in this build, so the populate is a no-op.
+static int ResourceMeshSlotPopulate(int *obj, int index)
+{ (void)obj; (void)index; return 0; }
+
+//  ResourceMeshSlotLoad  (0x197FF90 - 0x19802EB)  -- ResourceMeshSlotRef's
+//  lazy load step (the LHAlloc(164) + sub_1982710 mesh-instance build over the
+//  +0xB8 / +0xC4 sub-arrays, the vtable[3] gates and the trailing
+//  ResourceMeshForEachEntry).  __thiscall in the original (obj in ECX, index +
+//  flag on the stack).  [remaining stub] the deep chain is not implemented in
+//  this build, so the load is a no-op.
+static int ResourceMeshSlotLoad(int *obj, int index, int flag)
+{ (void)obj; (void)index; (void)flag; return 0; }
+
+//  ResourceMeshSlotReady  (0x197EE00 - 0x197EE3A)  -- the readiness probe
+//  behind ResourceMeshSlotRef: true when obj[52] (the +0xD0 cache) or the
+//  per-index obj[index*4+196] entry is non-null and its vtable[3] (offset 0xC)
+//  returns 1.  __userpurge in the original (obj in ESI, index on the stack).
+//  [NOT byte-identical] placement-dependent.
+static int ResourceMeshSlotReady(int *obj, int index)
+{
+    int *p = *(int **)((char *)obj + 0xD0);
+    if (p != 0)
+    {
+        int (__thiscall *vt3)(void *) =
+            *(int (__thiscall **)(void *))((*(int *)p) + 0xC);
+        if (vt3(p) == 1)
+            return 1;
+    }
+    int *q = *(int **)((char *)obj + index * 4 + 196);
+    if (q != 0)
+    {
+        int (__thiscall *vt3)(void *) =
+            *(int (__thiscall **)(void *))((*(int *)q) + 0xC);
+        if (vt3(q) == 1)
+            return 1;
+    }
+    return 0;
+}
+
+//  ResourceMeshSlotRef  (0x1980360 - 0x198048B)  -- the lazy slot resolver
+//  (the core of the mesh-slot query; formerly sub_1980350).  __thiscall
+//  (obj in ECX, index + flag on the stack; `retn 8`): returns the address of
+//  the index-th slot (obj + index*4 + 0xB8).  When that slot is empty and the
+//  object's vtable[8] (offset 0x20) reports no lazy load (== 0):
+//   * index <= 0 or obj[index*4+116] != 0: run the lazy-load chain --
+//     ResourceMeshSlotPopulate when both obj[52] and obj[index*4+196] are
+//     null, ResourceMeshSlotLoad(.., 0) when ResourceMeshSlotReady, and
+//     ResourceMeshSlotLoad(.., 1) when flag == 1 and one of those two is set;
+//   * otherwise (index > 0 and obj[index*4+116] == 0): inherit slot[index-1]
+//     -- recurse, then the shared-ptr assign idiom (_InterlockedDecrement the
+//     old + vtable[1] release on zero, store the inherited pointer,
+//     _InterlockedIncrement its +4).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls, the
+//  stack-cookie frame and the lock-prefixed refcount idiom).
+//  IDA renamed sub_1980350 -> ResourceMeshSlotRef.
+static int **ResourceMeshSlotRef(int *obj, int index, int flag)
+{
+    int **slotPtr = (int **)((char *)obj + index * 4 + 0xB8);
+    int (__thiscall *vf8)(void *, int) =
+        *(int (__thiscall **)(void *, int))((*(int *)obj) + 0x20);
+    if (*slotPtr == 0 && vf8(obj, index) == 0)
+    {
+        if (index <= 0 || *(int *)((char *)obj + index * 4 + 116) != 0)
+        {
+            if (*(int *)((char *)obj + 0xD0) == 0 &&
+                *(int *)((char *)obj + index * 4 + 196) == 0)
+                ResourceMeshSlotPopulate(obj, index);
+            if (ResourceMeshSlotReady(obj, index))
+                ResourceMeshSlotLoad(obj, index, 0);
+            if (flag == 1 &&
+                (*(int *)((char *)obj + 0xD0) != 0 ||
+                 *(int *)((char *)obj + index * 4 + 196) != 0))
+                ResourceMeshSlotLoad(obj, index, 1);
+        }
+        else
+        {
+            int **prev = ResourceMeshSlotRef(obj, index - 1, flag);
+            int *cur = *slotPtr;
+            int *nxt = *prev;
+            if (cur != nxt)
+            {
+                if (cur != 0)
+                {
+                    if (InterlockedDecrement((volatile LONG *)((char *)cur + 4)) == 0)
+                        (*(void (__thiscall **)(void *))((*(int *)cur) + 4))(cur);
+                    *slotPtr = 0;
+                }
+                *slotPtr = nxt;
+                if (nxt != 0)
+                    InterlockedIncrement((volatile LONG *)((char *)nxt + 4));
+            }
+        }
+    }
+    return slotPtr;
+}
+
+//  ResourceMeshSlotQuery  (0x1980490 - 0x198053D)  -- the mesh-slot query over
+//  the CResourceInfoMesh's +0xB8 3-element slot array (the second call of the
+//  material-store chain; formerly sub_1980490).  __userpurge (flag in ECX,
+//  mesh in EDI, index on the stack; returns in EAX): clamp index into
+//  [0, mesh[0x70]-1], resolve the slot via ResourceMeshSlotRef, and return the
+//  active sub-object --
+//   * slot present and active (+0x46 != 0): return it;
+//   * slot present but inactive: resolve slot 0; if slot 0 is active, seed the
+//     slot from it (ResourceMeshActivateFrom) + ResourceMeshForEachEntry, then
+//     return the slot's object; else fall through;
+//   * slot empty (or the fall-through): scan slots[0..2] for the first active
+//     one and return it, else 0.
+//  The three MeshField28Ref calls are the original's sub_1980490 ->
+//  sub_440C30 calls (result discarded -- a pure getter).  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls).
+//  IDA renamed sub_1980490 -> ResourceMeshSlotQuery.
+static int ResourceMeshSlotQuery(int flag, int mesh, int index)
+{
+    int *mp = (int *)mesh;
+    // clamp index into [0, size-1] (the original's sar/and/sub wraparound):
+    //   base = max(index, 0);  clamped = base + min(size-1-base, 0)
+    int size = *(int *)((char *)mp + 0x70);
+    int base = index - (index & (index >> 31));          // max(index, 0)
+    int w = size - 1 - base;
+    int clamped = base + (w & (w >> 31));                // min(base, size-1)
+    int **slot = ResourceMeshSlotRef(mp, clamped, flag);
+    int *obj = *slot;
+    if (obj != 0)
+    {
+        if (*(unsigned char *)((char *)obj + 0x46) != 0)  // active
+        {
+            (void)MeshField28Ref(obj);                     // (result discarded)
+            return (int)obj;
+        }
+        (void)MeshField28Ref(obj);                         // (result discarded)
+        int **slot0 = ResourceMeshSlotRef(mp, 0, flag);
+        int *slot0obj = *slot0;
+        if (slot0obj != 0)
+        {
+            ResourceMeshActivateFrom(obj, slot0obj);
+            ResourceMeshForEachEntry(mp);
+            (void)MeshField28Ref(obj);                     // (result discarded)
+            return (int)obj;
+        }
+        // slot 0 empty -> fall through to the scan
+    }
+    // first-active scan over slots[0..2]
+    for (int i = 0; i < 3; i++)
+    {
+        int *o = *(int **)((char *)mp + 0xB8 + i * 4);
+        if (o != 0 && *(unsigned char *)((char *)o + 0x46) != 0)
+        {
+            (void)MeshField28Ref(o);                       // (result discarded)
+            return (int)o;
+        }
+    }
+    return 0;
+}
 // sub_431FF0  (0x431FF0 - 0x4320C1)  -- the string-path float store tail
 //  (RefSharedSlot + SharedSlotCrc32 + sub_433360 / sub_433300 + the
 //  float-into-slot write).
@@ -16792,7 +17616,7 @@ static int KoreMaterialFloatStore(int a1, int a2, int a3, float a4)
     v6[1] = (int *)a3;                       // the original pre-stores a3 in the slot's +4
     int **r = ResourceInfoMeshAcquire(&a1, v6);   // thiscall: the key pointer in ECX
     int *mesh = r[0];
-    int v3 = sub_1980490(0, (int)mesh, 0);
+    int v3 = ResourceMeshSlotQuery(0, (int)mesh, 0);
     if (mesh != 0)
     {
         if (InterlockedDecrement((volatile LONG *)((char *)mesh + 4)) == 0)
@@ -16841,66 +17665,226 @@ int WorkerCommit(void)
     }
     return (int)result;
 }
-// sub_19D1070 (0x19D1070 - 0x19D1103) -- the a5>0 path's material-FLOAT update
-// (usercall: arg1 in esi, (a2..a5) on the stack): v5 = dword_20B6BB8[a5];
-// v5[14] = v5[12]; the WorkerChannelAlloc ring chain (the fresh opcode-25 slot
-// + the value / refcount stores); the esi / ebx (a2 / a3) dispatches; and the
-// float-into-slot write.  [remaining stub] the emitter body is not implemented
-// -- the ring allocator (WorkerChannelAlloc) and the channel table are, but the
-// sub_19C0350 string-argument helper is not.
-static int sub_19D1070(int a1, int a2, int a3, float a4, int a5)
-{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+//  WorkerChannelPostMaterialFloat  (sub_19D1070, 0x19D1070 - 0x19D1103, 147 B)
+//  -- post the worker command 25 ("material FLOAT parameter update") onto worker
+//  command channel a5 (usercall in the original: slot2 in ESI, the stack args
+//  (scratch, slot3, the float value, channel)).  Only caller: KoreMaterialUpdateFloat's
+//  a5 > 0 path (sub_19E23D0, reached from the EngineTestUpdateMaterialParameterFloat
+//  wrapper 0x70DBD0 and the sub_647B40 per-frame VM update, both with a5 = 1).
+//
+//  int WorkerChannelPostMaterialFloat(int a1, int a2, int a3, float a4, int a5)
+//  -- a1 = the first argument's shared slot (emitted as string argument 1),
+//     a2 = the second slot (the ESI argument; written into the command word),
+//     a3 = the third slot (emitted as string argument 2),
+//     a4 = the float payload, a5 = the channel index.
+//
+//  The float twin of WorkerChannelPostMaterialVec4 (sub_19D0FC0) -- identical
+//  emitter shape, with the opcode-25 word and a single 4-byte float payload slot
+//  instead of the 16-byte VEC4 payload:
+//    - ch[+0x38] (the record cursor) is stamped with the current write cursor;
+//    - the first ring word is the opcode 25;
+//    - ch[+0x3C] (the command-word pointer) is the second ring word;
+//    - the third ring word is `a2` (the slot2 word);
+//    - two length-prefixed string arguments are emitted via
+//      WorkerChannelWriteString (the a1 / a3 slots);
+//    - a 4-byte slot is reserved and the float payload is written into it;
+//    - the command word (+0x3C) is stamped with the final write cursor and
+//      ch[+0x38] is stamped again; the final write cursor is returned.
+//  The channel executor's opcode-25 case then applies the material FLOAT
+//  parameter update (the a5 <= 0 synchronous store path is KoreMaterialFloatStore).
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  WorkerChannelAlloc / WorkerChannelWriteString) and the absolute
+//  dword_20B6BB8 base at 0x20B6BB8; and the channel handle is null-guarded --
+//  this build never creates the channels (g_dword_20B6BB8 is all zero, the
+//  original's BSS poison), so the original's unconditional ch[+0x38] store
+//  would fault here.  The guard makes the post a documented no-op on an
+//  un-created channel (the same degradation WorkerChannelPostMaterialVec4
+//  documents).
+//  IDA: sub_1_19D1060 (0x19D1070) -> WorkerChannelPostMaterialFloat.
+static void *WorkerChannelWriteString(int channel, F3SharedBuffer **slot);   // defined below
+static int WorkerChannelPostMaterialFloat(int a1, int a2, int a3, float a4, int a5)
+{
+    char *ch = (char *)g_dword_20B6BB8[a5];
+    if (ch == 0)
+        return 0;                                    // no channel created in this build
+
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor
+
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 25;                                // the command opcode
+
+    int **commandWord = (int **)(ch + 0x3C);
+    *commandWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+
+    int *arg = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (arg != 0)
+        *arg = a2;                                   // the slot2 command word
+
+    WorkerChannelWriteString((int)ch, (F3SharedBuffer **)a1);   // string argument 1
+    WorkerChannelWriteString((int)ch, (F3SharedBuffer **)a3);   // string argument 2
+
+    float *value = (float *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (value != 0)
+        *value = a4;                                 // the float payload
+
+    int result = *(int *)(ch + 0x30);
+    **commandWord = result;                          // stamp the command word
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor again
+    return result;
+}
 // sub_19E23D0 (0x19E23D0 - 0x19E2427) -- the VM material-parameter-FLOAT update op
 // (a1 = the string hash/scratch, a2 = slot2, a3 = slot3, a4 = the float value,
 // a5 = the update flag; cdecl: int (int, int, int, float, int).  2 callers;
 // VM-internal.  a5 > 0: esi = a2, the stack args (a1, a3, LODWORD(a4), a5) -- the
-// sub_19D1070 material-FLOAT path.  a5 <= 0: WorkerWaitAndFlush() (the wait/flush step),
-// KoreMaterialFloatStore(a1, a2, a3, a4) (the variadic store path), then
-// WorkerCommit() (the commit).  Both the a5>0 path (sub_19D1070) and the a5<=0
-// path (WorkerWaitAndFlush / KoreMaterialFloatStore / WorkerCommit) are [remaining
-// stubs] in this build.
+// WorkerChannelPostMaterialFloat (sub_19D1070) material-FLOAT path.  a5 <= 0:
+// WorkerWaitAndFlush() (the wait/flush step), KoreMaterialFloatStore(a1, a2, a3,
+// a4) (the variadic store path), then WorkerCommit() (the commit).  The a5 <= 0
+// path's deep chain (KoreMaterialFloatStore -> sub_431FF0) stays a [remaining
+// stub] in this build.
 // [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
 // chain) and the x87 fld/fstp sequence for the float argument.
 static int KoreMaterialUpdateFloat(int a1, int a2, int a3, float a4, int a5)
 {
     if (a5 > 0)
-        return sub_19D1070(a1, a2, a3, a4, a5);
+        return WorkerChannelPostMaterialFloat(a2, a1, a3, a4, a5);   // esi = a2; stack: a1, a3, a4, a5
     WorkerWaitAndFlush();
     KoreMaterialFloatStore(a1, a2, a3, a4);
     return WorkerCommit();
 }
-// sub_19D0FC0 (0x19D0FC0 - 0x19D1063) -- the a5>0 path's material-VEC4 update
-// (usercall: esi = a1, (a2..a5) on the stack): v5 = dword_20B6BB8[a5];
-// v5[14] = v5[12]; the WorkerChannelAlloc ring chain (the fresh opcode-26 slot
-// + the value / refcount stores); the esi / ebx (a1 / a3) dispatches; and the
-// 16-byte vector-4 write.  [remaining stub] the emitter body is not implemented
-// -- the ring allocator (WorkerChannelAlloc) and the channel table are, but the
-// sub_19C0350 string-argument helper is not.
-static int sub_19D0FC0(int a1, int a2, int a3, int a4, int a5)
-{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+//  WorkerChannelWriteString  (sub_19C0350, 0x19C0350 - 0x19C03B4, 102 B)  --
+//  the string-argument emitter shared by the sub_19D06xx..sub_19D11xx command
+//  family (userpurge in the original: the channel object in EDI, the shared
+//  slot on the stack; `retn 4`).  7 call sites: the opcode-26 material-VEC4
+//  path (sub_19D0FC0), the opcode-25 material-FLOAT path (sub_19D1070) and
+//  the sub_19D06A0 / sub_19D07B0 / sub_19D09E0 string-argument slots (the
+//  latter are [remaining stubs] here).
+//
+//  void *WorkerChannelWriteString(int channel, F3SharedBuffer **slot)
+//
+//  Emits one length-prefixed string argument onto the channel's ring:
+//    - len = (slot holds a block ? block->length : 0) + 1 (the NUL);
+//    - a 4-byte length word is reserved (the first ring word of the argument)
+//      and stamped with len;
+//    - a 4-aligned character buffer of (len + 3) & ~3 bytes is reserved and
+//      memcpy'd from the block's data -- or the empty string (Str1, 0x1BD44D7)
+//      when the slot holds no block (the original copies 1 byte: just the NUL).
+//  Returns the character-buffer pointer (the _memcpy result).
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  WorkerChannelAlloc / _memcpy), the __security_cookie-free retn-4 userpurge
+//  shape, and the high-VA Str1 (0x1BD44D7) reference.
+//  IDA: sub_1_19C0340 (0x19C0350) -> WorkerChannelWriteString.
+static void *WorkerChannelWriteString(int channel, F3SharedBuffer **slot)
+{
+    F3SharedBuffer *block = *slot;
+    unsigned int len = (block != 0 ? block->length : 0) + 1;   // the NUL byte
+    const char *src = (block != 0) ? block->data : "";         // Str1 (0x1BD44D7)
+
+    int *lenWord = (int *)WorkerChannelAlloc(channel, 4, 4);
+    if (lenWord != 0)
+        *lenWord = (int)len;
+
+    char *dst = (char *)WorkerChannelAlloc(channel, 4, (int)((len + 3) & ~3u));
+    memcpy(dst, src, (size_t)len);
+    return dst;
+}
+
+//  WorkerChannelPostMaterialVec4  (sub_19D0FC0, 0x19D0FC0 - 0x19D1063, 163 B)
+//  -- post the worker command 26 ("material VEC4 parameter update") onto worker
+//  command channel a5 (usercall in the original: slot2 in ESI, the stack args
+//  (scratch, slot3, slot4, channel)).  Only caller: KoreMaterialUpdateVec4's
+//  a5 > 0 path (sub_19E2370, reached from the EngineTestUpdateMaterialParameter
+//  Vec4 wrapper 0x70DC30 with a5 = 1).
+//
+//  int WorkerChannelPostMaterialVec4(int a1, int a2, int a3, int a4, int a5)
+//  -- a1 = the first argument's shared slot (emitted as string argument 1),
+//     a2 = the second slot (the ESI argument; written into the command word),
+//     a3 = the third slot (emitted as string argument 2),
+//     a4 = the 16-byte VEC4 payload block, a5 = the channel index.
+//
+//  Same emitter shape as WorkerChannelPostRelease / WorkerChannelPostStep:
+//    - ch[+0x38] (the record cursor) is stamped with the current write cursor;
+//    - the first ring word is the opcode 26;
+//    - ch[+0x3C] (the command-word pointer) is the second ring word;
+//    - the third ring word is `a2` (the slot2 word);
+//    - two length-prefixed string arguments are emitted via
+//      WorkerChannelWriteString (the a1 / a3 slots);
+//    - a 16-byte slot is reserved and the 4-dword VEC4 payload is copied in;
+//    - the command word (+0x3C) is stamped with the final write cursor and
+//      ch[+0x38] is stamped again; the final write cursor is returned.
+//  The channel executor's opcode-26 case then applies the material VEC4
+//  parameter update (the a5 <= 0 synchronous store path is sub_19D1C00).
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  WorkerChannelAlloc / WorkerChannelWriteString) and the absolute
+//  dword_20B6BB8 base at 0x20B6BB8; and the channel handle is null-guarded --
+//  this build never creates the channels (g_dword_20B6BB8 is all zero, the
+//  original's BSS poison), so the original's unconditional ch[+0x38] store
+//  would fault here.  The guard makes the post a documented no-op on an
+//  un-created channel (the same degradation WorkerChannelPostRelease documents).
+//  IDA: sub_1_19D0FB0 (0x19D0FC0) -> WorkerChannelPostMaterialVec4.
+static int WorkerChannelPostMaterialVec4(int a1, int a2, int a3, int a4, int a5)
+{
+    char *ch = (char *)g_dword_20B6BB8[a5];
+    if (ch == 0)
+        return 0;                                    // no channel created in this build
+
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor
+
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 26;                                // the command opcode
+
+    int **commandWord = (int **)(ch + 0x3C);
+    *commandWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+
+    int *arg = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (arg != 0)
+        *arg = a2;                                   // the slot2 command word
+
+    WorkerChannelWriteString((int)ch, (F3SharedBuffer **)a1);   // string argument 1
+    WorkerChannelWriteString((int)ch, (F3SharedBuffer **)a3);   // string argument 2
+
+    int *vec = (int *)WorkerChannelAlloc((int)ch, 16, 16);
+    if (vec != 0)
+    {
+        const int *src = (const int *)a4;
+        vec[0] = src[0];
+        vec[1] = src[1];
+        vec[2] = src[2];
+        vec[3] = src[3];
+    }
+
+    int result = *(int *)(ch + 0x30);
+    **commandWord = result;                          // stamp the command word
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor again
+    return result;
+}
 // sub_19D1C00 (0x19D1C00 - 0x19D1CA9) -- the a5<=0 path's material-VEC4 store
 // (char a1, int a2, int a3; the implicit ECX arg (a4/slot4) read from a frame
-// slot).  [remaining stub] the deep chain (sub_1980490 /
+// slot).  [remaining stub] the deep chain (ResourceMeshSlotQuery /
 // sub_4320D0) is not implemented in this build (sub_19C1690 ->
-// ResourceInfoMeshAcquire is implemented above).
+// ResourceInfoMeshAcquire and sub_1980490 -> ResourceMeshSlotQuery are
+// implemented above; this VEC4 store path is not yet wired to them).
 static int sub_19D1C00(int a1, int a2, int a3)
 { (void)a1; (void)a2; (void)a3; return 0; }
 // sub_19E2370 (0x19E2370 - 0x19E23C1) -- the VM material-parameter-VEC4 update op
 // (a1 = the string hash/scratch, a2 = slot2, a3 = slot3, a4 = slot4, a5 = the
 // update flag; cdecl: int (int, int, int, int, int).  1 caller; VM-internal.
-// a5 > 0: esi = a2, the stack args (a1, a3, a4, a5) -- the sub_19D0FC0
-// material-VEC4 path.  a5 <= 0: WorkerWaitAndFlush() (the wait/flush step),
-// sub_19D1C00(a1, a2, a3) (the store path), then WorkerCommit() (the commit).
-// [remaining stub] the deep chain (sub_19C0350 / sub_1980490 /
-// byte_1E2E7B8) is not implemented in this build (sub_19C1690 ->
-// ResourceInfoMeshAcquire is implemented above; the ring allocator /
-// WorkerChannelAlloc and the dword_20B6BB8 channel table are).
+// a5 > 0: esi = a2, the stack args (a1, a3, a4, a5) -- the
+// WorkerChannelPostMaterialVec4 (sub_19D0FC0) material-VEC4 path.  a5 <= 0:
+// WorkerWaitAndFlush() (the wait/flush step), sub_19D1C00(a1, a2, a3) (the
+// store path), then WorkerCommit() (the commit).
+// [remaining stub] the a5 <= 0 store path (sub_19D1C00 -> ResourceMeshSlotQuery
+// / byte_1E2E7B8) is not implemented in this build (sub_19C1690 ->
+// ResourceInfoMeshAcquire and sub_1980490 -> ResourceMeshSlotQuery are
+// implemented above; the a5 > 0 path is implemented as
+// WorkerChannelPostMaterialVec4).
 // [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
 // chain).
 static int KoreMaterialUpdateVec4(int a1, int a2, int a3, int a4, int a5)
 {
     if (a5 > 0)
-        return sub_19D0FC0(a2, a1, a3, a4, a5);   // esi = a2; stack: a1, a3, a4, a5
+        return WorkerChannelPostMaterialVec4(a2, a1, a3, a4, a5);   // esi = a2; stack: a1, a3, a4, a5
     WorkerWaitAndFlush();
     sub_19D1C00(a1, a2, a3);
     return WorkerCommit();
@@ -17076,7 +18060,7 @@ static void *F3Vector4Init(void *obj)
     f[22] = g_dword_1BD2A24;     // +0x58
     f[23] = g_dword_1BD6860;     // +0x5C
     f[24] = g_dword_1BF95A0;     // +0x60
-    *(unsigned char *)(p + 0x64) = 0;   // +0x64: the zero byte
+    *(unsigned char *)((char *)(p) + 0x64) = 0;   // +0x64: the zero byte
     *(float *)(p + 0x68) = 0.0f;        // +0x68
     *(int *)(p + 0x6C) = 0;             // +0x6C
     return obj;
@@ -17906,7 +18890,7 @@ static int *HandleWrapperInit(int *obj, int *src)
         int entryObj = src[37];                        // +0x94 entry object
         if (entryObj != 0
             && ((int (__thiscall *)(int))(*(int *)entryObj + 0x50))(entryObj) == 2
-            && *(unsigned char *)(entryObj + 0x18) == 0)
+            && *(unsigned char *)((char *)(entryObj) + 0x18) == 0)
             *(unsigned char *)((char *)obj + 0x14) = 1;
     }
     return obj;
@@ -18045,7 +19029,7 @@ static int *HandleEntryInit(int *obj, int *src)
         int entryObj = *(int *)(src + 0x94);
         if (entryObj != 0
             && ((int (__thiscall *)(int))(*(int *)entryObj + 0x50))(entryObj) == 2
-            && *(unsigned char *)(entryObj + 0x18) == 0)
+            && *(unsigned char *)((char *)(entryObj) + 0x18) == 0)
         {
             int temp[6];                               // 0x18-byte scratch
             HandleWrapperInit(temp, src);
@@ -18478,7 +19462,7 @@ static int ScriptValueConverter(int obj, int value)
         int entryObj = *(int *)(value + 0x94);
         if (entryObj != 0
             && ((int (__thiscall *)(int))(*(int *)entryObj + 0x50))(entryObj) == 2
-            && *(unsigned char *)(entryObj + 0x18) == 0)
+            && *(unsigned char *)((char *)(entryObj) + 0x18) == 0)
         {
             if (*(unsigned char *)((char *)entry + 0x34) == 0)
             {

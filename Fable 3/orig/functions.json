@@ -534,27 +534,9 @@
 "source": "luavm"
 },
 {
-"name": "?sub_1980490@@YAHHHH@Z",
-"rva": 22545552,
-"size": 173,
-"source": "luavm"
-},
-{
 "name": "?sub_431FF0@@YAHHHPAM@Z",
 "rva": 204784,
 "size": 209,
-"source": "luavm"
-},
-{
-"name": "?sub_19D1070@@YAHHHHMH@Z",
-"rva": 22876272,
-"size": 147,
-"source": "luavm"
-},
-{
-"name": "?sub_19D0FC0@@YAHHHHHH@Z",
-"rva": 22876096,
-"size": 163,
 "source": "luavm"
 },
 {

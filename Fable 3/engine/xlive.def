@@ -11,6 +11,8 @@ EXPORTS
     XCancelOverlapped@4 @5254
     XLiveInitializeEx@8 @5297
     XNetStartup@4 @51
+    XSessionDelete@8 @5330
+    XNetQosListen@20 @69
     XOnlineStartup @5310
     XPresenceInitialize@4 @5313
     XLivePreTranslateMessage@4 @5030

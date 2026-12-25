@@ -17,6 +17,15 @@
 #include <windows.h>
 #include <process.h>              // atexit
 #include <string.h>
+#include <stdio.h>                // _vsnprintf_s (NetDebugPrintf)
+#include <stdarg.h>               // va_list (NetDebugPrintf)
+#include <stdexcept>              // std::out_of_range (the map-erase guard throw)
+
+// Cross-module helpers (defined in engine/gamemain_gui.cpp; the local
+// extern-declaration idiom gamemain_banks.cpp uses for F3InvalidParam).
+void F3InvalidParam(void);                    // the __invalid_parameter_noinfo no-op
+void CGuiSelfRefBlockRelease(DWORD *slot);    // the +0x14/+0x18 self-ref container release
+int *NetSaveMapTreeRangeErase(int *map, int *out, int a3, int a4, int a5, int a6);
 
 // ============================================================
 //  Globals referenced by InitNetworking (kept at their original IDs)
@@ -34,11 +43,12 @@ DWORD g_dword_1DC2550 = 0;   // 0x1DC2550
 DWORD g_dword_1DC2554 = 0;   // 0x1DC2554
 
 // 0x1DBDDA8 - the global CNetLiveSystem (spans 0x1DBDDA8..0x1DBE280; the
-// ctor / dtor touch up through +0x4D7). The stubbed ctor / dtor below treat
-// it as a zeroed block with a placeholder vtable and the -1 session handle.
+// ctor / dtor touch up through +0x4D7). CNetLiveSystemCtor / CNetLiveSystemDtor
+// below build / dispose it in place (the vtable store stays a placeholder --
+// the original's CNetLiveSystem::`vftable' at 0x1B1827C is not built here).
 BYTE g_CNetLiveSystem[0x4D8] = { 0 };   // 0x1DBDDA8 (extern in netinit.h)
 
-// Placeholder vtables for the objects the (stubbed) ctors construct.
+// Placeholder vtables for the objects the ctors construct.
 static void *g_CNetLiveSystemVtable[8]       = { 0 };
 static void *g_NToolsCBaseObjectVtable[1]    = { 0 };   // NTools::CBaseObject::`vftable' (0x01BF901C)
 static void *g_NToolsCBaseClassVtable[1]     = { 0 };   // NTools::CBaseClass::`vftable' (0x01AF6E74)
@@ -105,35 +115,991 @@ static void LIONHEAD_StartupNetworking(int enable)
 }
 
 // ============================================================
-//  CNetLiveSystemCtor  (0xB76DF0 - 0xB77072)  -- [remaining stub]
+//  CNetLiveSystem support cluster -- the CNetLiveSystemCtor /
+//  CNetLiveSystemDtor closures (the NetSessionManager.cpp net-session
+//  object at 0x1DBDDA8)
+// ============================================================
+
+// byte_4_1DBD006  (0x1DBD006, .data) -- the NetDebugPrintf output gate
+// (initialized to 0xFF).
+static BYTE g_byte_1DBD006 = 0xFF;   // 0x1DBD006
+
+// dword_4_1CE5638 / dword_4_1CE5634  (0x1CE5638 / 0x1CE5634, .rdata) -- the
+// two timer-block seed constants CNetLiveSystemCtor feeds to the
+// TimerBlockBuild steps (+0x44C / +0x450).
+static DWORD g_dword_1CE5638 = 0xF12B7A16;
+static DWORD g_dword_1CE5634 = 0x234FF628;
+
+//  NetDebugPrintf  (sub_1_181DD70, 0x181DD80 - 0x181DDE0, 96 bytes) --
+//  the gated JDBUG debug printer: when byte_1DBD006 is non-zero, vsnprintf
+//  the format over the 2048-byte stack buffer and OutputDebugStringA it.
+//  cdecl varargs.  The CNetLiveSystemDtor session-delete tail logs through
+//  it ("...NetSessionManager.cpp(95): JDBUG: XSessionDelete(%x)\n").
+//  [NOT byte-identical] placement-dependent (the __security_cookie prologue
+//  + the __vsnprintf_s / OutputDebugStringA IAT slots + the high-VA global).
+static void __cdecl NetDebugPrintf(const char *format, ...)
+{
+    CHAR out[2048];
+    va_list va;
+    va_start(va, format);
+    if (g_byte_1DBD006 != 0)
+    {
+        _vsnprintf_s(out, sizeof(out), 0xFFFFFFFFu, format, va);
+        va_end(va);
+        OutputDebugStringA(out);
+    }
+    else
+        va_end(va);
+}
+
+// ---- the three CNetLiveSystem red-black map clusters ----
 //
-//  The real ctor is 0x282 bytes of CNetLiveSystem field setup: the vtable,
-//  the XSession object at +0x18, the QOS / handle / queue sub-objects at
-//  +0x120 / +0x2A0 / +0x3C0 / +0x3DC / +0x44x..+0x47x, the 0x100-byte
-//  cache at +0x2A0, and two 0x30-byte sub-objects built from the 0x1CE5674 /
-//  0x1CE5678 globals. Out of scope for InitNetworking.
+//  Every cluster shares the same node shape (+0x00 left, +0x04 parent,
+//  +0x08 right, +colorOff the colour byte, +leafOff the leaf flag) and the
+//  same map shape (+0x00 the owner backpointer block, +0x18 the head
+//  sentinel, +0x1C the node count); only the two flag offsets differ:
+//
+//    cluster 59: colour 0x58 / leaf 0x59 -- 96-byte RICH nodes (the +0x30
+//                wide shared slot, the +0x38 child-map owner, the +0x50
+//                child-map head); the object's +0x478 map.  Built by
+//                Map59Init (sub_1_B7B510).
+//    cluster 19: colour 0x18 / leaf 0x19 -- plain nodes; the rich nodes'
+//                +0x38 child maps.
+//    cluster 1D: colour 0x1C / leaf 0x1D -- plain nodes; the object's +0x458
+//                map.  Built by Map1DInit (sub_1_89C230).
+//
+//  Each cluster's five functions (leftmost / rightmost / rotate-left /
+//  rotate-right / iter-next / subtree-free / node-erase / range-erase) are
+//  byte-shape identical across clusters modulo the flag offsets, so they are
+//  implemented once below with the offsets as parameters; the IDA database
+//  keeps the per-cluster names (NetMap*59 / NetMap*19 / NetMap*1D).
+
+#define NETMAP_COLOR59 0x58
+#define NETMAP_LEAF59  0x59
+#define NETMAP_COLOR19 0x18
+#define NETMAP_LEAF19  0x19
+#define NETMAP_COLOR1D 0x1C
+#define NETMAP_LEAF1D  0x1D
+
+// The flag-byte accessor: the cluster functions carry the nodes as int*
+// (the {left, parent, right} words) while the colour / leaf flags are BYTE
+// offsets, so every flag read / write casts through char*.
+#define MT_FLAG(p, off)   (*(unsigned char *)((char *)(p) + (off)))
+
+//  the shared out-of-range throw the node-erase guard reuses -- the original
+//  builds the "invalid map/set<T> iterator" record over the CRT
+//  source-string machinery (F3AStringAssign + the dword_4_1DDCF88 report
+//  hook + the vftable dtor + std::_Throw); the leaf-node erase it guards
+//  never fires in this build, so a plain std::out_of_range throw is
+//  functionally equivalent (the OwnerKeyEraseThrow pattern in
+//  gamemain_gui.cpp).
+static __declspec(noreturn) void NetMapEraseThrow(void)
+{
+    throw std::out_of_range("invalid map/set<T> iterator");
+}
+
+//  NetMapLeftmost  (sub_1_B77790 0xB777A0 / sub_1_B779C0 0xB779D0 /
+//  sub_1_8867E0 0x8867F0) -- cdecl: the leftmost (minimum) node of the
+//  subtree rooted at a1.  [NOT byte-identical] placement-dependent.
+static int *NetMapLeftmost(int *a1, int leafOff)
+{
+    int *result = a1;
+    int *v2 = (int *)*a1;
+    if (MT_FLAG(*a1, leafOff) == 0)
+    {
+        do
+        {
+            result = v2;
+            v2 = (int *)*v2;
+        } while (MT_FLAG(v2, leafOff) == 0);
+    }
+    return result;
+}
+
+//  NetMapRightmost  (sub_1_B77770 0xB77780 / sub_1_B779A0 0xB779B0 /
+//  sub_1_8867C0 0x8867D0) -- cdecl: the rightmost (maximum) node.  [NOT
+//  byte-identical] placement-dependent.
+static int NetMapRightmost(int a1, int leafOff)
+{
+    int result = a1;
+    for (int i = *(int *)(a1 + 8); MT_FLAG(i, leafOff) == 0; i = *(int *)(i + 8))
+        result = i;
+    return result;
+}
+
+//  NetMapRotateLeft  (sub_1_B78A20 0xB78A30 / sub_1_B78AE0 0xB78AF0 /
+//  sub_1_88D5D0 0x88D5E0) -- thiscall + `retn 4` (the map, the node): the
+//  red-black rotate-left.  [NOT byte-identical] placement-dependent.
+static int *NetMapRotateLeft(int *map, int *x, int leafOff)
+{
+    int *y = (int *)x[2];                  // y = x->right
+    x[2] = (int)*y;                        // x->right = y->left
+    if (MT_FLAG(*y, leafOff) == 0)
+        *(int *)(*y + 4) = (int)x;         // y->left->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        *y = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *p = (int *)x[1];
+        if (x == (int *)p[0]) p[0] = (int)y;
+        else p[2] = (int)y;
+        *y = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  NetMapRotateRight  (sub_1_B777D0 0xB777E0 / sub_1_B77A00 0xB77A10 /
+//  sub_1_885ED0 0x885EE0) -- thiscall + `retn 4`: the mirror rotate-right.
+//  [NOT byte-identical] placement-dependent.
+static int *NetMapRotateRight(int *map, int *x, int leafOff)
+{
+    int *y = (int *)*x;                    // y = x->left
+    x[0] = (int)y[2];                      // x->left = y->right
+    if (MT_FLAG(y[2], leafOff) == 0)
+        *(int *)(y[2] + 4) = (int)x;       // y->right->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *p = (int *)x[1];
+        if (x == (int *)p[2]) p[2] = (int)y;
+        else p[0] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  NetMapIterNext  (sub_1_B77C60 0xB77C70 / sub_1_B77CF0 0xB77D00 /
+//  sub_1_88DBE0 0x88DBF0) -- thiscall over the {owner, node} iterator
+//  pair: the in-order successor, pair[1] rewritten in place.  The owner word
+//  must be live and the node internal (the F3InvalidParam no-ops).
+//  [NOT byte-identical] placement-dependent.
+static void NetMapIterNext(int *pair, int leafOff)
+{
+    if (pair[0] == 0)
+        F3InvalidParam();
+    int *node = (int *)pair[1];
+    if (MT_FLAG(node, leafOff) != 0)     // leaf
+    {
+        F3InvalidParam();
+        return;
+    }
+    int *right = (int *)node[2];
+    if (MT_FLAG(right, leafOff) != 0)    // right is a leaf: climb
+    {
+        int *i = (int *)node[1];
+        while (MT_FLAG(i, leafOff) == 0)
+        {
+            if (pair[1] != i[2])
+                break;
+            pair[1] = (int)i;
+            i = (int *)i[1];
+        }
+        pair[1] = (int)i;
+    }
+    else
+    {
+        int *v3 = right;
+        int *j = (int *)*right;
+        while (MT_FLAG(j, leafOff) == 0)
+        {
+            v3 = j;
+            j = (int *)*j;
+        }
+        pair[1] = (int)v3;
+    }
+}
+
+//  NetMapSubtreeFree  (sub_1_B79010 0xB79020 / sub_1_892BB0 0x892BC0) --
+//  stdcall @4 + thiscall (the map in ECX, carried through the recursion but
+//  never read): frees every internal node of the subtree (the right subtree
+//  first, then the node itself, then the left -- the leaf sentinels stay)
+//  through the direct LHFree call.  Clusters 19 / 1D.  [NOT byte-identical]
+//  placement-dependent.
+static void NetMapSubtreeFree(int *node, int leafOff)
+{
+    while (MT_FLAG(node, leafOff) == 0)
+    {
+        NetMapSubtreeFree((int *)node[2], leafOff);   // the right subtree
+        int *next = (int *)*node;                     // the left
+        LHFree((void *)node);
+        node = next;
+    }
+}
+
+static int *NetMapEraseRange(int *map, int *out, int a3, int a4, int a5, int a6,
+                             int colorOff, int leafOff);   // defined below
+
+//  NetMap59NodeTeardown  -- the rich node's member teardown shared by
+//  NetMap59SubtreeFree and the NetMapNodeErase 59 tail: clear the +0x38
+//  child map (the 19-flag cluster) over its whole range, free the child
+//  head / owner blocks, drop the +0x30 wide shared slot.  The node itself is
+//  freed by the callers.
+static void NetMap59NodeTeardown(int *node)
+{
+    int *childMap = (int *)((char *)node + 0x38);
+    int *childHead = (int *)node[0x14];               // +0x50
+    int out[2];
+    NetMapEraseRange(childMap, out, (int)childMap[0], (int)*childHead,
+                     (int)childMap[0], (int)childHead,
+                     NETMAP_COLOR19, NETMAP_LEAF19);
+    LHFree((void *)childHead);                        // the child head
+    childMap[6] = 0;                                  // +0x50
+    childMap[7] = 0;                                  // +0x54
+    LHFree((void *)childMap[0]);                      // the child owner
+    ReleaseSharedSlotWide((F3SharedBuffer **)((char *)node + 0x30));
+}
+
+//  NetMap59SubtreeFree  (sub_1_B7DAF0 0xB7DB00) -- the rich cluster's
+//  free-all: like NetMapSubtreeFree(59) but every internal node also runs
+//  NetMap59NodeTeardown (the child-map clear + the wide-slot drop) before
+//  its LHFree.  stdcall @4 + thiscall (the map in ECX, carried but unused).
+//  [NOT byte-identical] placement-dependent.
+static void NetMap59SubtreeFree(int *node)
+{
+    while (MT_FLAG(node, NETMAP_LEAF59) == 0)
+    {
+        NetMap59SubtreeFree((int *)node[2]);          // the right subtree
+        int *next = (int *)*node;                     // the left
+        NetMap59NodeTeardown(node);
+        LHFree((void *)node);
+        node = next;
+    }
+}
+
+//  NetMapNodeErase  (sub_1_B7DC70 0xB7DC80 / sub_1_B7B980 0xB7B990 /
+//  sub_1_89F790 0x89F7A0) -- thiscall + `retn 0Ch` (the map, the out pair,
+//  the owner word, the node): the red-black node erase.  The node must be
+//  internal (the NetMapEraseThrow guard); the local {owner, node} iterator
+//  is advanced to the successor.  The splice: with a leaf child the other
+//  child takes the node's place (the two-internal-children case splices the
+//  right child); the head's root / leftmost / rightmost links are re-pointed
+//  (the leftmost / rightmost fixups falling back to the parent when the
+//  replacement is a leaf).  Then -- when the erased node is colour 1 -- the
+//  delete-rebalance loop; every exit latches the fix node to colour 1.
+//  The 59-cluster instantiation (colourOff 0x58) additionally runs
+//  NetMap59NodeTeardown before the node free.  Finally the node is freed
+//  through the direct LHFree call, the +0x1C count drops (unsigned guard)
+//  and the out pair becomes {map[+0x00], the successor}.
+//  [NOT byte-identical] placement-dependent.
+static int *NetMapNodeErase(int *map, int *out, int owner, int node_,
+                            int colorOff, int leafOff)
+{
+    int *node = (int *)node_;
+    if (MT_FLAG(node, leafOff) != 0)
+        NetMapEraseThrow();
+
+    //  the local {owner, node} iterator advance -- the successor lands in pair[1]
+    int pair[2];
+    pair[0] = owner;
+    pair[1] = (int)node;
+    NetMapIterNext(pair, leafOff);
+    int succ = pair[1];
+
+    //  the splice: the replacement child + the parent/head re-links.
+    int *left = (int *)*node;
+    int *right = (int *)node[2];
+    int *repl;
+    if (MT_FLAG(left, leafOff) != 0)
+        repl = right;                           // left is a leaf
+    else if (MT_FLAG(right, leafOff) != 0)
+        repl = left;                            // right is a leaf
+    else
+        repl = right;                           // both internal: the right child
+    int *par = (int *)node[1];
+    if (MT_FLAG(repl, leafOff) == 0)
+        repl[1] = (int)par;                     // repl->parent = node->parent
+    int *head = (int *)map[6];
+    if (head[1] == (int)node) head[1] = (int)repl;      // node was the root
+    else if (par[0] == (int)node) par[0] = (int)repl;   // node was a left child
+    else par[2] = (int)repl;                           // node was a right child
+    if (head[0] == (int)node)                      // node was the leftmost
+        head[0] = (MT_FLAG(repl, leafOff) != 0) ? (int)par
+                        : (int)NetMapLeftmost(repl, leafOff);
+    if (head[8] == (int)node)                      // node was the rightmost
+        head[8] = (MT_FLAG(repl, leafOff) != 0) ? (int)par
+                        : (int)NetMapRightmost((int)repl, leafOff);
+
+    //  the delete rebalance (the colour-1 fix loop; fix = repl, par2 climbs).
+    if (MT_FLAG(node, colorOff) == 1)
+    {
+        int *fix = repl;
+        int *par2 = par;
+        for (;;)
+        {
+            if (fix == (int *)((int *)map[6])[1])     // the loop condition
+                break;
+            if (MT_FLAG(fix, colorOff) != 1)
+                break;
+            int *ea = (int *)par2[0];
+            if (fix == ea)
+            {
+                //  A: fix is par2's left child -- ea = the uncle (par2's right).
+                ea = (int *)par2[2];
+                if (MT_FLAG(ea, colorOff) == 0)
+                {
+                    MT_FLAG(ea, colorOff) = 1;
+                    MT_FLAG(par2, colorOff) = 0;
+                    NetMapRotateLeft(map, par2, leafOff);
+                    ea = (int *)par2[2];              // reload
+                }
+                if (MT_FLAG(ea, leafOff) != 0)
+                {
+                    fix = par2; par2 = (int *)par2[1];   // LABEL_56 + the climb
+                    continue;
+                }
+                if (MT_FLAG(ea[0], colorOff) != 1 ||
+                    MT_FLAG(ea[2], colorOff) != 1)
+                {
+                    if (MT_FLAG(ea[2], colorOff) == 1)
+                    {
+                        MT_FLAG(ea[0], colorOff) = 1;
+                        MT_FLAG(ea, colorOff) = 0;
+                        NetMapRotateRight(map, ea, leafOff);
+                        ea = (int *)par2[2];          // reload
+                    }
+                    MT_FLAG(ea, colorOff) = MT_FLAG(par2, colorOff);
+                    MT_FLAG(par2, colorOff) = 1;
+                    MT_FLAG(ea[2], colorOff) = 1;
+                    NetMapRotateLeft(map, par2, leafOff);
+                    break;
+                }
+            }
+            else
+            {
+                //  B: fix is par2's right child -- ea = the sibling.
+                if (MT_FLAG(ea, colorOff) == 0)
+                {
+                    MT_FLAG(ea, colorOff) = 1;
+                    MT_FLAG(par2, colorOff) = 0;
+                    NetMapRotateRight(map, par2, leafOff);
+                    ea = (int *)par2[0];              // reload
+                }
+                if (MT_FLAG(ea, leafOff) != 0)
+                {
+                    fix = par2; par2 = (int *)par2[1];
+                    continue;
+                }
+                if (MT_FLAG(ea[2], colorOff) != 1 ||
+                    MT_FLAG(ea[0], colorOff) != 1)
+                {
+                    if (MT_FLAG(ea[0], colorOff) == 1)
+                    {
+                        MT_FLAG(ea[2], colorOff) = 1;
+                        MT_FLAG(ea, colorOff) = 0;
+                        NetMapRotateLeft(map, ea, leafOff);
+                        ea = (int *)par2[0];          // reload
+                    }
+                    MT_FLAG(ea, colorOff) = MT_FLAG(par2, colorOff);
+                    MT_FLAG(par2, colorOff) = 1;
+                    MT_FLAG(ea[0], colorOff) = 1;
+                    NetMapRotateRight(map, par2, leafOff);
+                    break;
+                }
+            }
+            MT_FLAG(ea, colorOff) = 0;
+            fix = par2; par2 = (int *)par2[1];        // LABEL_56 + the climb
+        }
+        MT_FLAG(fix, colorOff) = 1;
+    }
+
+    //  the 59-cluster member teardown + the node free + the count drop.
+    if (colorOff == NETMAP_COLOR59)
+        NetMap59NodeTeardown(node);
+    LHFree((void *)node);
+    unsigned int cnt = (unsigned int)map[7];
+    if (cnt != 0)
+        map[7] = (int)(cnt - 1);
+    out[1] = succ;
+    out[0] = map[0];
+    return out;
+}
+
+//  NetMapEraseRange  (sub_1_B7E010 0xB7E020 / sub_1_B7C6B0 0xB7C6C0 /
+//  sub_1_8A2DF0 0x8A2E00) -- thiscall + `retn 14h` (the map, the out pair,
+//  the owner word, the first node, the owner word, the end node): the range
+//  erase.  With the first node the head's leftmost link and the end node the
+//  head itself, the whole tree is cleared (the cluster free-all over the
+//  root + the head self-links + the count reset, the out pair
+//  {0 -> owner, *head}); otherwise the {owner, node} iterator is advanced
+//  and each old node erased until the end node is reached; the out pair
+//  becomes {map[+0x00], the final node}.  The two owner-word asserts are the
+//  original's __invalid_parameter_noinfo no-ops.  [NOT byte-identical]
+//  placement-dependent.
+static int *NetMapEraseRange(int *map, int *out, int a3, int a4, int a5, int a6,
+                             int colorOff, int leafOff)
+{
+    int *head = (int *)map[6];
+    int first = *(int *)(*head);                    // the leftmost node
+    int owner = map[0];
+    if (a3 == 0 || a3 != owner)
+        F3InvalidParam();
+    if (a4 == first)
+    {
+        if (a5 == 0 || a5 != owner)
+            F3InvalidParam();
+        if (a6 == (int)head)
+        {
+            if (colorOff == NETMAP_COLOR59)
+                NetMap59SubtreeFree((int *)head[1]);
+            else
+                NetMapSubtreeFree((int *)head[1], leafOff);
+            head[1] = (int)head;
+            map[7] = 0;
+            *head = (int)head;
+            head[2] = (int)head;
+            out[0] = 0;
+            out[1] = *head;
+            out[0] = owner;
+            return out;
+        }
+    }
+    for (;;)                                        // the [a4, a6) node erase
+    {
+        if (a3 == 0 || a3 != a5)
+            F3InvalidParam();
+        int oldNode = a4;
+        if (a4 == a6)
+            break;
+        int pair[2];
+        pair[0] = a3;
+        pair[1] = a4;
+        NetMapIterNext(pair, leafOff);
+        a3 = pair[0];
+        a4 = pair[1];
+        int scratch[2];                             // the original's dead out buffer
+        NetMapNodeErase(map, scratch, a3, oldNode, colorOff, leafOff);
+    }
+    out[0] = owner;
+    out[1] = a4;
+    return out;
+}
+
+//  RefListRelease  (sub_1_B7B720 0xB7B730; the byte-identical twin
+//  sub_1_B7AAE0 0xB7AAF0 -- the CNetLiveSystemDtor runs both on the +0x454
+//  ref block and the +0x3C0 block) -- thiscall (the block in ECX, no stack
+//  args): release the block's +0x14 self-referencing list container.  The
+//  header is rebuilt empty (header[0] = header[1] = header) and the +0x18
+//  count zeroed, but -- unlike CGuiSelfRefBlockRelease -- the header itself
+//  is NOT freed (the callers free block[+0x14] themselves).  Each element
+//  node carries a +0xC ref block: when non-null its count is
+//  InterlockedDecrement'ed and, at zero, dispatched through the block's
+//  {fn @+4, arg @+8} pair (cdecl with the arg also in ECX) and freed; the
+//  node's +0x08 / +0x0C words are then zeroed and the node LHFree'd, walking
+//  the saved +0x00 chain until it comes back round to the header.  The
+//  return is the EAX leftover (never read).  [NOT byte-identical]
+//  placement-dependent.
+static void RefListRelease(void *block)
+{
+    DWORD *dw = (DWORD *)block;
+    DWORD *header = (DWORD *)dw[5];                 // +0x14 container header
+    DWORD *first = (DWORD *)header[0];
+    header[0] = (DWORD)header;                      // rebuild as empty
+    header[1] = (DWORD)header;
+    dw[6] = 0;                                      // +0x18 count = 0
+    if (first != header)
+    {
+        do
+        {
+            DWORD *next = (DWORD *)first[0];
+            DWORD *ref = (DWORD *)first[3];         // +0xC the ref block
+            if (ref != 0 && InterlockedDecrement((volatile LONG *)ref) == 0)
+            {
+                ((void (__cdecl *)(void *))ref[1])((void *)ref[2]);
+                LHFree((void *)ref);
+            }
+            first[2] = 0;
+            first[3] = 0;
+            LHFree((void *)first);
+            first = next;
+        } while (first != (DWORD *)dw[5]);
+    }
+}
+
+//  NetLiveWideArrayRelease  (sub_1_B7B030 0xB7B040) -- thiscall (the array
+//  object in ECX, no stack args): the +0x3DC wide shared-slot array drop.
+//  While the +0xC begin pointer is non-null: release each element's +0x30
+//  slot (ReleaseSharedSlotWide, 0x38-byte stride) over [begin, +0x10 end),
+//  free the block (LHFree) and zero the {begin, end, cap} triple.  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls).
+static void NetLiveWideArrayRelease(void *obj)
+{
+    DWORD *dw = (DWORD *)obj;
+    DWORD *begin = (DWORD *)dw[3];                  // +0xC
+    if (begin != 0)
+    {
+        DWORD *end = (DWORD *)dw[4];                // +0x10
+        while (begin != end)
+        {
+            ReleaseSharedSlotWide((F3SharedBuffer **)(begin + 12));   // +0x30
+            begin += 14;                            // +0x38 = 56 bytes
+        }
+        LHFree((void *)dw[3]);
+    }
+    dw[3] = 0;
+    dw[4] = 0;
+    dw[5] = 0;
+}
+
+//  NetLiveCacheEraseAll  (sub_1_B7D5A0 0xB7D5B0) -- thiscall (the CNetLiveSystem
+//  in ECX, no stack args): the +0x120 cache teardown.  Four
+//  NetSaveMapTreeRangeErase whole-range clears (the shared 0x624730 range
+//  erase over the four CacheBlockBuild slots at +0x220 / +0x240 / +0x260 /
+//  +0x280 -- each {owner block @+0x00, cache node @+0x18}), then each
+//  slot's node + owner block are LHFree'd and the {node, count} pair
+//  zeroed.  Returns the EAX leftover (the CNetLiveSystemDtor carries it).
+//  [NOT byte-identical] placement-dependent.
+static int NetLiveCacheEraseAll(void *obj)
+{
+    int *v1 = (int *)obj + 0x180 / 4;               // the slot past the last one
+    int result = 0;
+    for (int i = 3; i >= 0; --i)
+    {
+        int *cacheNode = (int *)v1[-2];             // [esi-8]  the +0x18 node word
+        int *ownerBlk = (int *)v1[-8];              // [esi-0x20] the +0x00 owner word
+        int firstNode = *cacheNode;
+        v1 -= 8;                                    // the slot base
+        int out[2];
+        NetSaveMapTreeRangeErase(v1, out, (int)ownerBlk, firstNode,
+                                 (int)ownerBlk, (int)cacheNode);
+        LHFree((void *)v1[6]);                      // free the cache node
+        v1[6] = 0;
+        LHFree((void *)v1[0]);                      // free the owner block
+        v1[7] = 0;
+    }
+    return result;
+}
+
+//  SessionBlockInit  (sub_1_C29FD0 0xC29FE0) -- thiscall + `retn 8` (the
+//  XSession block in ECX, two unused stack args): initialize the object's
+//  +0x18 session block -- the field zeroing, the +0xD0 byte flag, the -1
+//  session handle, the +0x90 word 46, the +0xB8 / +0xBC flags, the +0xC
+//  60-byte memset and the +0x88 qword clear.  [NOT byte-identical]
+//  placement-dependent.
+static void SessionBlockInit(char *obj)
+{
+    DWORD *dw = (DWORD *)obj;
+    obj[0xD1] = 0;
+    dw[51] = 0;                                     // +0xCC
+    dw[38] = 0;                                     // +0x98
+    dw[1] = 0;                                      // +0x04
+    dw[2] = 0;                                      // +0x08
+    dw[37] = 0;                                     // +0x94
+    dw[50] = 0;                                     // +0xC8
+    obj[0xD0] = 1;
+    dw[0] = (DWORD)-1;                              // +0x00 the session handle
+    dw[36] = 46;                                    // +0x90
+    dw[46] = 1;                                     // +0xB8
+    dw[47] = 1;                                     // +0xBC
+    memset(obj + 12, 0, 0x3C);                      // +0x0C .. +0x47
+    dw[34] = 0;                                     // +0x88 (the qword clear)
+    dw[35] = 0;
+}
+
+//  CacheBlockBuild  (sub_1_B7D510 0xB7D520) -- thiscall (the CNetLiveSystem
+//  in ECX): build the +0x120 cache -- zero the 0x100-byte block, then four
+//  cache slots (32 bytes each at +0x220 / +0x240 / +0x260 / +0x280): each
+//  gets a 4-byte owner backpointer block (owner[0] = the slot) and a
+//  32-byte cache node (the +0x18 word) self-linked at [0] / [+4] / [+8]
+//  with the +0x18 / +0x19 flag bytes set and the slot +0x1C word cleared.
+//  [NOT byte-identical] placement-dependent.
+static void CacheBlockBuild(char *obj)
+{
+    memset(obj, 0, 0x100);
+    char *v2 = obj + 0x100;
+    for (int i = 3; i >= 0; --i)
+    {
+        void *p = LHAlloc(4);
+        if (p != 0)
+            *(void **)p = (void *)v2;
+        else
+            p = 0;
+        *(void **)v2 = p;
+        char *node = (char *)LHAlloc(32);
+        if (node != 0)
+            *(DWORD *)node = 0;
+        *(DWORD *)(node + 4) = 0;                   // the original's dead (v5 != -4) check
+        *(DWORD *)(node + 8) = 0;                   // the original's dead (v5 != -8) check
+        *(unsigned char *)(node + 24) = 1;
+        *(int *)(v2 + 24) = (int)node;              // the +0x18 node word
+        *(unsigned char *)(node + 25) = 1;
+        *(int *)(node + 4) = (int)node;             // the self-links
+        *(int *)node = (int)node;
+        *(int *)(node + 8) = (int)node;
+        *(int *)(v2 + 28) = 0;                      // the +0x1C count word
+        v2 += 32;
+    }
+}
+
+//  Map1DInit  (sub_1_89C230 0x89C240) -- thiscall + `retn 8` (the map in
+//  ECX, two unused stack args): construct the 1D-flag map -- the +0x00
+//  owner backpointer block (LHAlloc(4), owner[0] = the map) and the +0x18
+//  head sentinel (LHAlloc(28): the [0] / [+4] / [+8] words cleared, the
+//  +0x18 byte 1 / +0x19 byte 1, then self-linked at [0] / [+4] / [+8]) and
+//  the +0x1C count clear.  [NOT byte-identical] placement-dependent.
+static void Map1DInit(char *map)
+{
+    DWORD *dw = (DWORD *)map;
+    void *p = LHAlloc(4);
+    if (p != 0)
+        *(void **)p = (void *)map;
+    else
+        p = 0;
+    dw[0] = (DWORD)p;
+    char *head = (char *)LHAlloc(28);
+    if (head != 0)
+    {
+        *(DWORD *)head = 0;
+        *(DWORD *)(head + 4) = 0;
+        *(DWORD *)(head + 8) = 0;
+    }
+    *(unsigned char *)(head + 25) = 0;
+    *(unsigned char *)(head + 24) = 1;
+    dw[6] = (DWORD)head;
+    *(unsigned char *)(head + 25) = 1;
+    //  DEVIATION (documented): the original 89C230 leaves the head's
+    //  +0x1C / +0x1D words untouched -- they sit past the 28-byte
+    //  LHAlloc(28) block, so the empty-map whole-range clear (892BB0 over
+    //  head[1] = head) reads an out-of-range garbage byte there.  The
+    //  cluster's own leaf flag (+0x1D) is latched to 1 here so the clear
+    //  terminates deterministically on the empty map.
+    *(unsigned char *)(head + 28) = 0;
+    *(unsigned char *)(head + 29) = 1;
+    *(int *)(head + 4) = (int)head;
+    *(int *)head = (int)head;
+    *(int *)(head + 8) = (int)head;
+    dw[7] = 0;
+}
+
+//  Map59Init  (sub_1_B7B510 0xB7B520) -- thiscall + `retn 8`: the 59-flag
+//  map constructor -- the Map1DInit shape with the 96-byte head sentinel
+//  and the +0x58 / +0x59 flag bytes.  [NOT byte-identical] placement-
+//  dependent.
+static void Map59Init(char *map)
+{
+    DWORD *dw = (DWORD *)map;
+    void *p = LHAlloc(4);
+    if (p != 0)
+        *(void **)p = (void *)map;
+    else
+        p = 0;
+    dw[0] = (DWORD)p;
+    char *head = (char *)LHAlloc(96);
+    if (head != 0)
+    {
+        *(DWORD *)head = 0;
+        *(DWORD *)(head + 4) = 0;
+        *(DWORD *)(head + 8) = 0;
+    }
+    *(unsigned char *)(head + 89) = 0;
+    *(unsigned char *)(head + 88) = 1;
+    dw[6] = (DWORD)head;
+    *(unsigned char *)(head + 89) = 1;
+    *(int *)(head + 4) = (int)head;
+    *(int *)head = (int)head;
+    *(int *)(head + 8) = (int)head;
+    dw[7] = 0;
+}
+
+//  TimerBlockBuild  (sub_1_131E1E0 0x131E1F0) -- thiscall + `retn 4` (the
+//  48-byte timer block in ECX, the seed word on the stack): construct the
+//  timer block -- the +0x00 owner backpointer block, the +0x14 12-byte
+//  self-referencing head ({head[0] = head, head[1] = head}), the +0x18 /
+//  +0x1C count words clear, the +0x2C seed store and the three +0x20 /
+//  +0x24 / +0x28 time words from (int)(GetEngineTime() * 1000.0).  Returns
+//  the block.  [NOT byte-identical] placement-dependent.
+static void *TimerBlockBuild(void *block, int seed)
+{
+    DWORD *dw = (DWORD *)block;
+    void *p = LHAlloc(4);
+    if (p != 0)
+        *(void **)p = (void *)block;
+    else
+        p = 0;
+    dw[0] = (DWORD)p;
+    char *v4 = (char *)LHAlloc(12);
+    if (v4 != 0)
+        *(void **)v4 = (void *)v4;
+    *(void **)(v4 + 4) = (void *)v4;                // the original's dead (v4 != -4) check
+    dw[6] = 0;                                      // +0x18
+    dw[7] = 0;                                      // +0x1C
+    dw[5] = (DWORD)v4;                              // +0x14 the self-ref head
+    dw[11] = (DWORD)seed;                           // +0x2C
+    int t = (int)(GetEngineTime() * 1000.0);
+    dw[10] = (DWORD)t;                              // +0x28
+    dw[8] = (DWORD)t;                               // +0x20
+    dw[9] = (DWORD)(t - seed);                      // +0x24
+    return block;
+}
+
+//  TimerCountBump  (sub_1_131E0E0 0x131E0F0) -- thiscall (the timer block
+//  in ECX): the +0x1C counter pre-increment -- returns the old value.  The
+//  CNetLiveSystemCtor publishes it into the object's +0x10 word.  [NOT
+//  byte-identical] placement-dependent.
+static int TimerCountBump(void *block)
+{
+    DWORD *dw = (DWORD *)block;
+    int result = (int)dw[7];                        // +0x1C
+    dw[7] = (DWORD)(result + 1);
+    return result;
+}
+
+// ============================================================
+//  CNetLiveSystemCtor  (0xB76DF0 - 0xB77072)  -- construct the global
+//  CNetLiveSystem (0x1DBDDA8): the vtable, the +0x18 session block
+//  (SessionBlockInit), the +0x120 cache (CacheBlockBuild), the +0x2A0
+//  0x100-byte zeroing, the +0x3C0 / +0x3DC owner blocks with the +0x3D4
+//  self-referencing head, the +0x458 1D-flag map (Map1DInit) and the +0x478
+//  59-flag map (Map59Init), the +0x454 28-byte ref block and the +0x44C /
+//  +0x450 timer blocks (TimerBlockBuild over the 0x1CE5638 / 0x1CE5634
+//  seeds), the +0x10 TimerCountBump publish and the tail zeroing.  The
+//  original returns the object (the callers discard it).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  high-VA vtable global).
 //
 //  void CNetLiveSystemCtor(void *obj)
 // ============================================================
 static void CNetLiveSystemCtor(void *obj)
 {
-    memset(obj, 0, sizeof(g_CNetLiveSystem));
-    *(void **)obj = (void *)g_CNetLiveSystemVtable;
-    ((DWORD *)obj)[0x18 / 4] = (DWORD)-1;   // +0x18 session handle (unstarted)
+    char *o = (char *)obj;
+    DWORD *dw = (DWORD *)obj;
+    *dw = (DWORD)g_CNetLiveSystemVtable;            // +0x00 vtable
+    o[4] = 0; o[5] = 0; o[6] = 0; o[7] = 0;         // the +0x04..+0x0A bytes
+    o[8] = 0; o[9] = 0; o[0xA] = 0;
+    dw[3] = 0;                                      // +0x0C
+    dw[5] = 0;                                      // +0x14
+    SessionBlockInit(o + 0x18);                     // sub_1_C29FD0
+    dw[0x3C] = 0;                                   // +0xF0
+    dw[0x3D] = 0;                                   // +0xF4
+    dw[0x3E] = 0;                                   // +0xF8
+    dw[0x46] = 0;                                   // +0x118
+    CacheBlockBuild(o + 0x120);                     // sub_1_B7D510
+    memset(o + 0x2A0, 0, 0x100);
+    dw[0xE8] = 0;                                   // +0x3A0
+    //  the +0x3C0 block: the owner backpointer + the +0x3D4 self-ref head.
+    {
+        void *p = LHAlloc(4);
+        if (p != 0)
+            *(void **)p = (void *)(o + 0x3C0);
+        else
+            p = 0;
+        *(void **)(o + 0x3C0) = p;
+        char *v4 = (char *)LHAlloc(16);
+        if (v4 != 0)
+            *(void **)v4 = (void *)v4;
+        *(void **)(v4 + 4) = (void *)v4;            // the original's dead check
+        *(void **)(o + 0x3D4) = v4;
+        dw[0xF6] = 0;                               // +0x3D8
+    }
+    //  the +0x3DC block: the owner backpointer + the zeroed tail words.
+    {
+        void *p = LHAlloc(4);
+        if (p != 0)
+            *(void **)p = (void *)(o + 0x3DC);
+        else
+            p = 0;
+        *(void **)(o + 0x3DC) = p;
+        dw[0xFA] = 0;                               // +0x3E8
+        dw[0xFB] = 0;                               // +0x3EC
+        dw[0xFC] = 0;                               // +0x3F0
+    }
+    dw[0x112] = 0;                                  // +0x448
+    dw[0x113] = 0;                                  // +0x44C
+    dw[0x114] = 0;                                  // +0x450
+    dw[0x115] = 0;                                  // +0x454
+    Map1DInit(o + 0x458);                           // sub_1_89C230
+    Map59Init(o + 0x478);                           // sub_1_B7B510
+    o[0x498] = 0; o[0x499] = 0; o[0x49A] = 0;       // the tail bytes
+    o[0x4D7] = 0;
+    dw[0xEE] = 1;                                   // +0x3B8
+    dw[0xEF] = 1;                                   // +0x3BC
+    dw[0xE9] = 0; dw[0xEA] = 0;                     // +0x3A4 (the qword clear)
+    dw[0xEB] = 0; dw[0xEC] = 0;                     // +0x3AC
+    //  the +0x454 28-byte ref block (the old value -- zero here -- is
+    //  released first, exactly like the CNetLiveSystemDtor's +0x454 step).
+    {
+        char *blk = (char *)LHAlloc(28);
+        if (blk != 0)
+        {
+            void *p = LHAlloc(4);
+            if (p != 0)
+                *(void **)p = (void *)blk;
+            else
+                p = 0;
+            *(void **)blk = p;
+            char *v4 = (char *)LHAlloc(16);
+            if (v4 != 0)
+                *(void **)v4 = (void *)v4;
+            *(void **)(v4 + 4) = (void *)v4;        // the original's dead check
+            *(void **)(blk + 0x14) = v4;
+            *(DWORD *)(blk + 0x18) = 0;
+        }
+        else
+            blk = 0;
+        int *old = (int *)dw[0x115];                // +0x454
+        if (old != 0)
+        {
+            RefListRelease((void *)old);
+            LHFree((void *)old[5]);                 // +0x14
+            LHFree((void *)old[0]);                 // +0x00
+            old[5] = 0;
+            LHFree((void *)old);
+        }
+        dw[0x115] = (DWORD)blk;
+        //  the +0x44C / +0x450 timer blocks (the old values -- zero here --
+        //  are released first, like the dtor's steps).
+        int *t1;
+        {
+            void *b = LHAlloc(48);
+            t1 = (b != 0) ? (int *)TimerBlockBuild(b, (int)g_dword_1CE5638) : 0;
+        }
+        int *oldT = (int *)dw[0x113];               // +0x44C
+        if (oldT != 0)
+        {
+            CGuiSelfRefBlockRelease((DWORD *)oldT);
+            LHFree((void *)oldT[0]);
+            LHFree((void *)oldT);
+        }
+        dw[0x113] = (DWORD)t1;
+        int *t2;
+        {
+            void *b = LHAlloc(48);
+            t2 = (b != 0) ? (int *)TimerBlockBuild(b, (int)g_dword_1CE5634) : 0;
+        }
+        oldT = (int *)dw[0x114];                    // +0x450
+        if (oldT != 0)
+        {
+            CGuiSelfRefBlockRelease((DWORD *)oldT);
+            LHFree((void *)oldT[0]);
+            LHFree((void *)oldT);
+        }
+        dw[0x114] = (DWORD)t2;
+        dw[4] = (DWORD)TimerCountBump((void *)t2);  // +0x10
+    }
+    memset(o + 0x49B, 0, 0x3C);
 }
 
+
 // ============================================================
-//  CNetLiveSystemDtor  (0xB76AD0 - 0xB76C35)  -- [remaining stub]
+//  CNetLiveSystemDtor  (0xB76AD0 - 0xB76C35 + the 0xC2A330 - 0xC2A382
+//  tail chunk)  -- dispose the global CNetLiveSystem: the vtable store,
+//  the +0x478 59-flag map whole-range clear (+ the head / owner frees), the
+//  +0x458 1D-flag map clear, the +0x454 ref-block release, the +0x450 /
+//  +0x44C timer-block releases, the +0x3DC wide-array drop, the +0x3C0
+//  ref-list release, the +0x120 cache erase (NetLiveCacheEraseAll), then
+//  the session-delete tail: the QoS listener stop (XNetQosListen over
+//  session+0x0C), the JDBUG log (NetDebugPrintf), XSessionDelete,
+//  CloseHandle and the -1 handle reset.  The tail chunk lives at 0xC2A330
+//  (a tail-jump target shared with nothing else); the session handle word
+//  is the block's +0x18 and the QoS flag its +0x20.  Returns the EAX
+//  leftover (the atexit thunk discards it).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls, the
+//  tail E9 jmp, the high-VA vtable global + the JDBUG string).
 //
-//  The real dtor frees every CNetLiveSystem sub-object, XNetQosListen /
-//  XSessionDeletes the session, and CloseHandles it. Out of scope.
-//
-//  void CNetLiveSystemDtor(void *obj)
+//  int CNetLiveSystemDtor(void *obj)
 // ============================================================
-static void CNetLiveSystemDtor(void *obj)
+static int CNetLiveSystemDtor(void *obj)
 {
-    *(void **)obj = (void *)g_CNetLiveSystemVtable;
-    ((DWORD *)obj)[0x18 / 4] = (DWORD)-1;
+    char *o = (char *)obj;
+    DWORD *dw = (DWORD *)obj;
+    int result = 0;
+    *dw = (DWORD)g_CNetLiveSystemVtable;            // +0x00 vtable
+
+    //  +0x478: the 59-flag map -- the whole-range clear, then the head +
+    //  owner block frees (sub_1_B7E010 over {map[0], *head, map[0], head}).
+    {
+        int *map = (int *)(o + 0x478);
+        int *head = (int *)map[6];
+        int out[2];
+        NetMapEraseRange(map, out, (int)map[0], *(int *)head,
+                         (int)map[0], (int)head, NETMAP_COLOR59, NETMAP_LEAF59);
+        LHFree((void *)head);
+        map[6] = 0;
+        map[7] = 0;
+        LHFree((void *)map[0]);
+    }
+    //  +0x458: the 1D-flag map -- the same shape (sub_1_8A2DF0).
+    {
+        int *map = (int *)(o + 0x458);
+        int *head = (int *)map[6];
+        int out[2];
+        NetMapEraseRange(map, out, (int)map[0], *(int *)head,
+                         (int)map[0], (int)head, NETMAP_COLOR1D, NETMAP_LEAF1D);
+        LHFree((void *)head);
+        map[6] = 0;
+        map[7] = 0;
+        LHFree((void *)map[0]);
+    }
+    //  +0x454: the ref-block release + the +0x14 / +0x00 / block frees.
+    if (dw[0x115] != 0)                             // +0x454
+    {
+        int *blk = (int *)dw[0x115];
+        RefListRelease((void *)blk);
+        LHFree((void *)blk[5]);                     // +0x14
+        LHFree((void *)blk[0]);                     // +0x00
+        blk[5] = 0;
+        LHFree((void *)blk);
+        dw[0x115] = 0;
+    }
+    //  +0x450 / +0x44C: the timer-block releases (the self-ref list + the
+    //  owner block + the block).
+    if (dw[0x114] != 0)                             // +0x450
+    {
+        int *blk = (int *)dw[0x114];
+        CGuiSelfRefBlockRelease((DWORD *)blk);
+        LHFree((void *)blk[0]);
+        LHFree((void *)blk);
+        dw[0x114] = 0;
+    }
+    if (dw[0x113] != 0)                             // +0x44C
+    {
+        int *blk = (int *)dw[0x113];
+        CGuiSelfRefBlockRelease((DWORD *)blk);
+        LHFree((void *)blk[0]);
+        LHFree((void *)blk);
+    }
+    dw[0x113] = 0;
+    //  +0x3DC: the wide-array drop + the owner block free.
+    NetLiveWideArrayRelease(o + 0x3DC);
+    LHFree((void *)dw[0x3DC / 4]);
+    //  +0x3C0: the ref-list release + the +0x3D4 / owner frees.
+    RefListRelease(o + 0x3C0);                      // sub_1_B7AAE0
+    LHFree((void *)dw[0x3D4 / 4]);
+    dw[0x3D4 / 4] = 0;
+    LHFree((void *)dw[0x3C0 / 4]);
+    //  +0x120: the cache erase.
+    result = NetLiveCacheEraseAll(o + 0x120);
+    //  the 0xC2A330 session-delete tail (ecx = the object).
+    {
+        DWORD *sess = dw + 6;                       // +0x18 the session handle
+        if (*sess != (DWORD)-1)
+        {
+            if (sess[2] != 0)                       // +0x20 the QoS flag
+            {
+                XNetQosListen((void *)(sess + 3), 0, 0, 0, 0x10);
+                sess[2] = 0;
+            }
+            NetDebugPrintf("F:\\p4\\Fable3\\PCBranch\\SourceCode\\Game\\NetSessionManager.cpp(%d): JDBUG: XSessionDelete(%x)\n", 95);
+            XSessionDelete((int)*sess, 0);
+            result = (int)CloseHandle((HANDLE)*sess);
+            *sess = (DWORD)-1;
+        }
+    }
+    return result;
 }
 
 //  CNetLiveSystemAtExit  (0x1AC2490 - 0x1AC249A)  -- the atexit thunk:

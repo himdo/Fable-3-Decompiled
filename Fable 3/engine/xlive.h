@@ -124,6 +124,14 @@ int   __stdcall XUserReadGamerpictureByKey(int a1, int a2, int a3,
 DWORD __stdcall XLiveInitializeEx(const void *pConfiguration, DWORD dwVersion);
 // XNetStartup            ordinal 51    stdcall @4
 DWORD __stdcall XNetStartup(const void *pConfig);
+// XSessionDelete         ordinal 5330  stdcall @8
+// Delete the XNet session (CNetLiveSystemDtor's session-delete tail, 0xC2A36D).
+int   __stdcall XSessionDelete(int hSession, int dwFlags);
+// XNetQosListen          ordinal 69    stdcall @20
+// (Re)start the QoS listener over the session block (the CNetLiveSystemDtor
+// tail at 0xC2A34A passes {&session[0x0C], 0, 0, 0, 0x10}).
+int   __stdcall XNetQosListen(void *pSession, int dwFlags, int cAddresses,
+                              int pAddresses, int dwListenType);
 // XOnlineStartup         ordinal 5310  bare `retn`, ZERO args (cdecl)
 DWORD XOnlineStartup(void);
 // XPresenceInitialize    ordinal 5313  stdcall @4
