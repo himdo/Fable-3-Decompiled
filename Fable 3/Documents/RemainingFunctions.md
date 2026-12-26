@@ -1,4 +1,87 @@
+(sub_96B590 has left the list -- it is `Field3VisibilityPublish`
+0x96B5A0 (0x96B5A0 - 0x96B64B, 172 bytes), the field-3 element's
+CMessageOnChangedVisible publish (thiscall + `retn 4`; the field object, the
+packet-suppression flag), now implemented in engine/gamemain_gui.cpp together
+with its a2 == 0 tail `DrawabilityChangedPacketSend` 0x96AD30 (the sub_1_96AD20
+CNetDrawabilityChangedPacket send): the +0xF5 visible byte captured but forced
+to 0 while the +0x138/+0x154 owner tree chain is non-empty, the sub_1_9694C0
+first-publish chain + the +0xA4 0x400 latch (with the ResolveTrackedEntity /
+sub_1_6C3820 tracked-entity registration when the flags word was clear), the
+NECMessages::CMessageOnChangedVisible (0x1B07790) 8-byte stack-message build /
+sub_1_8265F0 dispatch / ResetBaseClassVtable reset (the
+OwnershipTransferredPublish message idiom), the second registration when the
+visible byte is set, and the drawability packet send.  The Field3OwnerKeyErase
+Republish erase-path publish and the sub_1_96CD30 / sub_1_96CDA0 /
+sub_1_96D3A0 / sub_1_976230 / sub_1_96D1E0 / sub_1_96DA40 visibility setters are
+its 8-call-site family.  The sub_1_9694C0 / sub_1_6C3820 / sub_1_8265F0 leaves
+stay documented [remaining stubs].  See the README byte-identity table.)
+
+(sub_E61210 has left the list -- it is 0xE61210 (0xE61210 - 0xE61284,
+116 bytes) `EngineLuaInvokeFnWithArgString`, the GDB upvalue marshallers'
+value-marshalling thunk: the idx-th VM argument's formatted byte string
+(KoreGetArgStringBytes) into a shared slot (SetSharedSlot / ReleaseSharedSlot),
+the resolved target called as fn(out, slot) -- the GdbGetHashFromString shape --
+the returned out word dereferenced as the int result, and the {result, tag 2}
+pair pushed onto the VM value stack (the ctx + 0x1C cursor, advanced by 8);
+returns 1.  Implemented in engine/luavm.cpp; the only real caller is
+EngineLuaHashFnUpvalue (sub_E61A60, idx = 1).
+
+(sub_5E4500 / sub_5E4570 have left the list -- they are 0x5E4500 (0x5E4500 -
+0x5E4563, 99 bytes) `KoreTableGetClosure` and 0x5E4570 (0x5E4570 - 0x5E45D4,
+100 bytes) `KoreTableGetStruct`, the closure / struct fast arms of the gettable
+family: the 7-arg cdecl twins read the object's __index name slot at +0 / +8,
+a null or uninterned name yields the zero nil pair, otherwise the name is
+interned (`KoreLookupInternedString(vmcore, name, 1)`) and `KoreGettableString`
+continues the __index chain with the interned pair. Both are implemented in
+engine/luavm.cpp and wired into the opcode-0x43 miss arms and the
+`KoreBuiltinStringOp` (0x5E4EE0) tag-5 / tag-12 lookup misses -- which now also
+return the full {value, type} pair (every original call site stores the
+original's edx type word into the result cell). The sub_5E45E0
+(`KoreTableGetGeneric`) fail path stays a documented stub here: the per-type
+name cells (host + 8*type + 372) are not seeded in this build, so the
+resolver's panic-message formatter path crashes in pre-existing machinery
+(`KoreConcatValues` reads a clobbered nil cell during the heap grow the message
+allocation drives); see the README byte-identity table.)
+
+
+(sub_19D1AC0 has left the list -- it is 0x19D1AC0 (0x19D1AC0 - 0x19D1BAD, 237
+bytes), the descriptor -> NEngine::CPrimitiveInstance register, now implemented
+in engine/luavm.cpp as PrimitiveInstanceRegister: the descriptor vt[2] (offset
+0x08) CreateInstance dispatch, the index == -1 handle pop off the 0x20B6A24
+per-index handle pool's entry 0 (the same pop WorkerChannelPostPooledSlot
+performs, refilled by KoreHandlePoolRefill), the primitive-instance table grow +
+slot store + the instance's +0x10 handle stamp, the instance vt[5] (offset 0x14)
+bind-to-descriptor dispatch and the vt[13] (offset 0x34) a2-keyed follow-up, and
+the owner group list append over the 0x20B6B68 + 20 * group records when the
+descriptor's +0x04 flag byte carries bit 2.  Its two callees left the list with
+it: sub_1_42D590 (0x42D5A0, the std::vector<DWORD> resize of the 0x20B685C table)
+is PrimitiveTableResize and sub_1_42D1B0 (0x42D1C0, the dword-list push-back over
+a 20-byte record's +8 vector) is DwordListPushBack -- the latter still has 13
+unimplemented call sites (0x73C06D, 0x73CAC0, 0x73CFBB, 0x75288D, 0xD01048,
+0xDD6343, 0xDD643D, 0xDD6571, 0xED38EE, 0x1917811, 0x1917A8F, 0x1917E17,
+0x19D1DE1).  The pool refill sub_1A38600 stays a [remaining stub] here, so the
+pop keeps its -1 sentinel and the table store is guarded on a non-negative index;
+see the README byte-identity table.)
+
+
+
 # Fable 3 — functions still to implement (2026-12-15, post crash #49)
+
+(sub_19D19C0 has left the list -- it is 0x19D19C0 (0x19D19C0 - 0x19D1AB8, 248
+bytes), the opcode-3 worker-command post that takes a record handle off the
+per-index handle pool, now implemented in engine/luavm.cpp as
+WorkerChannelPostPooledSlot: the record buffer's vt[4] (offset 0x10) live
+query, the 0x20B6A24 20-byte-entry pool pop (the (begin, end) pair at
+0x20B6A2C / 0x20B6A30 + 20 * i, refilled by KoreHandlePoolRefill sub_1A38600
+when the entry is empty and popped back by one word), the four
+WorkerChannelAlloc ring words (opcode 3, the command-word pointer, the pooled
+handle and the caller's state word), the emitter's inline vt[3] (offset 0x0C)
+dispatch and the closing command-word / record-cursor stamps.  The pool refill
+sub_1A38600 (0x1A38600 - 0x1A38745, 325 bytes -- the free-list transfer / the
+64 fresh ids from the +0xA4 counter) stays a [remaining stub] here, so the pop
+keeps its -1 sentinel; see the README byte-identity table.)
+
+
 (ResourceContextMapReselect has left the list -- it is sub_44A2C0
 0x44A2C0 (0x44A2C0 - 0x44A442, 386 bytes), the resource-context map's
 red-black hinted-insert / lower-bound dispatcher behind ResourceContextMeshSlot,
@@ -102,7 +185,8 @@ engine/gamemain_gui.cpp together with its two callee helpers
 slot, then resolve" wrapper over `BytesCrc32` + `CarryingEntryResolveCrc`)
 and `Field3OwnerKeyEraseRepublish` 0x96CD80 (the sub_1_96CD70
 `OwnerKeyEraseThunk` + sub_1_96B590 CMessageOnChangedVisible publish front
--- sub_1_96B590 itself stays a [remaining stub]): CRC-resolve the name pair
+-- sub_1_96B590 is `Field3VisibilityPublish` now, see its own entry above):
+CRC-resolve the name pair
 slot against the carrying component, and when the resolved entity is live
 (+0xAC bit 1) with the +0x28 bit-3 word, erase the pending owner key from
 the entity's field-3 (visibility) element's +0x138 owner map and republish,
@@ -1921,9 +2005,9 @@ the README byte-identity table.)
 
 XmlCheckRootSection XmlParseEntryBlock XmlReadBoolImpl sub_17E5370 sub_17E56C0 sub_17E6AD0
 
-## engine\luavm.cpp (21)
+## engine\luavm.cpp (13)
 
-KoreBuiltinStringOp KoreFinishMistInstance KoreLookupInternedString KoreMaterialUpdateVec4 ResourceContextMeshSlot sub_1980490 sub_19C0400 sub_19C0660 sub_19D0FC0 sub_19D1070 sub_19D19C0 sub_19D1AC0 sub_19D1C00 sub_431FF0 sub_197F540 sub_19C0350 sub_5E3290 sub_5E4500 sub_5E4570 sub_5E45E0 sub_E61210
+KoreBuiltinStringOp KoreFinishMistInstance KoreLookupInternedString KoreMaterialUpdateVec4 ResourceContextMeshSlot sub_1980490 sub_19C0400 sub_19C0660 sub_19D0FC0 sub_19D1070 sub_19C0350 sub_5E3290 sub_5E45E0
 
 ## engine\netinit.cpp (2)
 
@@ -1931,7 +2015,7 @@ CNetLiveSystemCtor CNetLiveSystemDtor
 
 ## Flat list (all unique)
 
-OpenDataStreamFile SpeechBankWideResize WideLoadStream StreamReadByteFlag StreamReadWord8 XmlParseEntryBlock AnimsBankMount BankStringForId BankStringImplPhase CGuiActivate CGuiFrameUpdate CGuiShutdown CGuiSlotBlockFree CGuiTeardown CGuiTick CollectionRangeTailWorker ContainerDecodeCodec CounterEntryClear CounterRemoveById CounterRepublishAll EngineServiceInsert EngineServiceInsertInner FrameUpdateTail GuiDeferredFlush GuiInputManagerUpdate GuiIsWidescreen GuiPersistentTargetRefresh HeroIdEnsureTagString InteractionMenuValuePublish KeyedEntrySetString MenuIndexTest ObjectFlagCodec PauseDebugRecv3Worker PauseDebugSubTick PausePairCurrentEntryId PauseTextCacheAcquire PayloadSync PayloadWrite PendingEntityCount RecordArrayAppend RelationshipBarUpdate SaveGameValueAppend SendFullPauseMenuStatusPacket SlotDispatchCodec SlotElementPublish SlotOutBufferWordMutate SpeechBankMountCallback SubNodePayloadSync SubNodePayloadSyncChecked SyncBankStringCollection SyncImplWithBankContainer SyncNameMapCollection SyncStringMemberReplay SyncSubNodeMemberReplay ThumbstickLeftStore ThumbstickRightStore ValuePublish VmCoreField2C VmCoreSwitchEnter WideLoadElementDispatch WideLoadElementDispatch2 WorkerStepDispatch sub_1016720 sub_1019E40 sub_10DE7D0 sub_1327ED0 sub_13A77E0 sub_1912350 WorkerChannelPostStep sub_19D1570 WorkerStepApply AttrChainValueResolve sub_1A00210 sub_463220 NetManagerSendPacket sub_7033E0 sub_720310 NetSaveGamePublish MenuElementOwnerPublish NodeListOwnerPublish sub_8606A0 sub_9F8AB0 sub_B83380 sub_BA0860 sub_C28C00 sub_D2F7F0 sub_D2FF40 NetNameMapHasCharacterInteraction KeyedMapEntryResolver sub_D70040 InteractionMenuBankLoad sub_D72D90 TreeFindOrInsertEntry sub_D82670 sub_D827F0 OwnerElementRelease AttributePublish sub_1016440 sub_101A3D0 sub_101AA70 sub_10AA5A0 sub_1805950 sub_18A64F0 sub_19D0C00 sub_19D1140 sub_19E2430 sub_1A00310 sub_1A174F0 sub_1A1BFD0 sub_1A76C80 sub_1A7ABD0 sub_1A7AC00 sub_1A7AC30 sub_404370 sub_404C40 sub_417D40 Swap4Bytes OwnerListValidate sub_56FB30 sub_574D10 sub_576640 sub_576C60 sub_576E70 sub_5770C0 sub_577430 sub_5775F0 sub_57B710 sub_57CEB0 sub_604D50 sub_61A280 sub_61ABB0 sub_6321F0 sub_659320 sub_664860 sub_6835B0 sub_6937F0 sub_69BE50 sub_6AC5B0 CguiTimerAccumulate CguiTimerElapsed sub_6ACB90 sub_6ACBE0 CGuiPauseStatusRefresh sub_6ADDF0 sub_6ADF50 sub_6AF270 sub_6AFAF0 sub_6AFC90 sub_6B0C60 sub_6B0DC0 sub_6B29B0 sub_6B6190 sub_6B6670 sub_7217B0 sub_721F60 sub_724C40 sub_724FA0 sub_725D80 sub_727170 sub_72A800 sub_72B660 sub_72B820 sub_72BD10 sub_72C5F0 sub_72D290 sub_72D4B0 sub_72D8F0 sub_7D40C0 sub_7D5330 sub_7D7E40 sub_7D8280 sub_7D87F0 sub_849D10 sub_84A4C0 sub_84AD90 sub_851660 sub_8526C0 sub_860370 CApplicationPacketDtor sub_9FAF70 sub_9FD880 sub_B6CAD0 sub_B6D4E0 MiniGameBarRemoveAllButtons sub_B9CC60 sub_B9FB50 sub_BB1420 sub_BB2FC0 sub_BB38D0 sub_BB3BB0 sub_BB3CF0 sub_BBD710 sub_BBDAE0 sub_BD9480 sub_C0F9C0 sub_C13410 sub_C13960 sub_C18060 sub_C27790 sub_CC6F60 sub_D2F740 sub_D2FB10 sub_D2FCC0 sub_D30170 KeyedMapLowerBound KeyedMapInsertNode KeyedMapInsertPositioned KeyedMapEmplace sub_D6FD80 sub_D6FDF0 sub_D73BC0 sub_D7A690 sub_D82A80 CounterCollectionRebuild sub_D9AFA0 sub_D9B560 sub_D9DA50 sub_DA5CB0 sub_DA80D0 sub_DA8370 CPackageDataBuildCollectionEntry CPackageDataParsePackageXml CPackageDataWriteConfig XmlInternElementValue sub_1801350 sub_1801990 sub_76B780 sub_76DB90 sub_76E7B0 sub_76F610 sub_EEBB10 sub_EED450 CBasicRequestManagerDeletingDtor VirtualFileSystemRebuildNodeMap XmlCheckRootSection FloatOptionPairEqual FloatOptionPairPredecessor sub_7766D0 sub_776A90 sub_776DE0 XmlReadBoolImpl sub_17E5370 sub_17E56C0 sub_17E6AD0 KoreBuiltinStringOp KoreFinishMistInstance KoreLookupInternedString KoreMaterialUpdateVec4 ResourceContextMeshSlot sub_1980490 sub_19C0400 sub_19C0660 sub_19D0FC0 sub_19D1070 sub_19D19C0 sub_19D1AC0 sub_19D1C00 sub_431FF0 sub_197F540 sub_19C0350 sub_5E3290 sub_5E4500 sub_5E4570 sub_5E45E0 sub_E61210 CNetLiveSystemCtor CNetLiveSystemDtor sub_AA3640 sub_AAA250 sub_AD3EE0 sub_80EF20 sub_D4A260 sub_D68860 sub_D689E0 sub_BD9C00
+OpenDataStreamFile SpeechBankWideResize WideLoadStream StreamReadByteFlag StreamReadWord8 XmlParseEntryBlock AnimsBankMount BankStringForId BankStringImplPhase CGuiActivate CGuiFrameUpdate CGuiShutdown CGuiSlotBlockFree CGuiTeardown CGuiTick CollectionRangeTailWorker ContainerDecodeCodec CounterEntryClear CounterRemoveById CounterRepublishAll EngineServiceInsert EngineServiceInsertInner FrameUpdateTail GuiDeferredFlush GuiInputManagerUpdate GuiIsWidescreen GuiPersistentTargetRefresh HeroIdEnsureTagString InteractionMenuValuePublish KeyedEntrySetString MenuIndexTest ObjectFlagCodec PauseDebugRecv3Worker PauseDebugSubTick PausePairCurrentEntryId PauseTextCacheAcquire PayloadSync PayloadWrite PendingEntityCount RecordArrayAppend RelationshipBarUpdate SaveGameValueAppend SendFullPauseMenuStatusPacket SlotDispatchCodec SlotElementPublish SlotOutBufferWordMutate SpeechBankMountCallback SubNodePayloadSync SubNodePayloadSyncChecked SyncBankStringCollection SyncImplWithBankContainer SyncNameMapCollection SyncStringMemberReplay SyncSubNodeMemberReplay ThumbstickLeftStore ThumbstickRightStore ValuePublish VmCoreField2C VmCoreSwitchEnter WideLoadElementDispatch WideLoadElementDispatch2 WorkerStepDispatch sub_1016720 sub_1019E40 sub_10DE7D0 sub_1327ED0 sub_13A77E0 sub_1912350 WorkerChannelPostStep sub_19D1570 WorkerStepApply AttrChainValueResolve sub_1A00210 sub_463220 NetManagerSendPacket sub_7033E0 sub_720310 NetSaveGamePublish MenuElementOwnerPublish NodeListOwnerPublish sub_8606A0 sub_9F8AB0 sub_B83380 sub_BA0860 sub_C28C00 sub_D2F7F0 sub_D2FF40 NetNameMapHasCharacterInteraction KeyedMapEntryResolver sub_D70040 InteractionMenuBankLoad sub_D72D90 TreeFindOrInsertEntry sub_D82670 sub_D827F0 OwnerElementRelease AttributePublish sub_1016440 sub_101A3D0 sub_101AA70 sub_10AA5A0 sub_1805950 sub_18A64F0 sub_19D0C00 sub_19D1140 sub_19E2430 sub_1A00310 sub_1A174F0 sub_1A1BFD0 sub_1A76C80 sub_1A7ABD0 sub_1A7AC00 sub_1A7AC30 sub_404370 sub_404C40 sub_417D40 Swap4Bytes OwnerListValidate sub_56FB30 sub_574D10 sub_576640 sub_576C60 sub_576E70 sub_5770C0 sub_577430 sub_5775F0 sub_57B710 sub_57CEB0 sub_604D50 sub_61A280 sub_61ABB0 sub_6321F0 sub_659320 sub_664860 sub_6835B0 sub_6937F0 sub_69BE50 sub_6AC5B0 CguiTimerAccumulate CguiTimerElapsed sub_6ACB90 sub_6ACBE0 CGuiPauseStatusRefresh sub_6ADDF0 sub_6ADF50 sub_6AF270 sub_6AFAF0 sub_6AFC90 sub_6B0C60 sub_6B0DC0 sub_6B29B0 sub_6B6190 sub_6B6670 sub_7217B0 sub_721F60 sub_724C40 sub_724FA0 sub_725D80 sub_727170 sub_72A800 sub_72B660 sub_72B820 sub_72BD10 sub_72C5F0 sub_72D290 sub_72D4B0 sub_72D8F0 sub_7D40C0 sub_7D5330 sub_7D7E40 sub_7D8280 sub_7D87F0 sub_849D10 sub_84A4C0 sub_84AD90 sub_851660 sub_8526C0 sub_860370 CApplicationPacketDtor sub_9FAF70 sub_9FD880 sub_B6CAD0 sub_B6D4E0 MiniGameBarRemoveAllButtons sub_B9CC60 sub_B9FB50 sub_BB1420 sub_BB2FC0 sub_BB38D0 sub_BB3BB0 sub_BB3CF0 sub_BBD710 sub_BBDAE0 sub_BD9480 sub_C0F9C0 sub_C13410 sub_C13960 sub_C18060 sub_C27790 sub_CC6F60 sub_D2F740 sub_D2FB10 sub_D2FCC0 sub_D30170 KeyedMapLowerBound KeyedMapInsertNode KeyedMapInsertPositioned KeyedMapEmplace sub_D6FD80 sub_D6FDF0 sub_D73BC0 sub_D7A690 sub_D82A80 CounterCollectionRebuild sub_D9AFA0 sub_D9B560 sub_D9DA50 sub_DA5CB0 sub_DA80D0 sub_DA8370 CPackageDataBuildCollectionEntry CPackageDataParsePackageXml CPackageDataWriteConfig XmlInternElementValue sub_1801350 sub_1801990 sub_76B780 sub_76DB90 sub_76E7B0 sub_76F610 sub_EEBB10 sub_EED450 CBasicRequestManagerDeletingDtor VirtualFileSystemRebuildNodeMap XmlCheckRootSection FloatOptionPairEqual FloatOptionPairPredecessor sub_7766D0 sub_776A90 sub_776DE0 XmlReadBoolImpl sub_17E5370 sub_17E56C0 sub_17E6AD0 KoreBuiltinStringOp KoreFinishMistInstance KoreLookupInternedString KoreMaterialUpdateVec4 ResourceContextMeshSlot sub_1980490 sub_19C0400 sub_19C0660 sub_19D0FC0 sub_19D1070 sub_19C0350 sub_5E3290 sub_5E45E0 CNetLiveSystemCtor CNetLiveSystemDtor sub_AA3640 sub_AAA250 sub_AD3EE0 sub_80EF20 sub_D4A260 sub_D68860 sub_D689E0 sub_BD9C00
 
 (sub_D4A260 0xD4A260 has left the list -- `ReleaseInteractingEntityLocks`
 0xD4A260 (sub_1_D4A250, 0xD4A260 - 0xD4A4B3, 595 bytes), the
@@ -1946,3 +2030,22 @@ helpers and the `LockCursorGuard` debug-iterator guard shape, all implemented
 in engine/gamemain_gui.cpp together; the `CharacterInteractionStop` /
 `CharacterInteractionTeardown` call sites now pass the +0x98 lock id.  See
 the README byte-identity table.)
+
+(sub_197F540 has left the list -- it is 0x197F550 (0x197F550 - 0x197FB23,
+1491 bytes) `MeshFileHeaderDecode`, the NEngine::CResourceInfoMesh file-header
+decode over an open NFile::CMemoryDataInputStream (the "sub_197F540 decode"
+the ResourceInfoMeshLoadData stub note referred to; the list entry carries the
+project's address-minus-0x10 name convention), now implemented in
+engine/luavm.cpp: the stream vtable-slot-2 (offset 8) tell, the 8-byte file
+tag pull (the inline +0x0C/+0x14/+0x04 window drain or the StreamBufferRead
+refill -- a module-private copy now lives in engine/luavm.cpp too), the
+"DefMeshF" default-file warning / "MeshFile" accept / unknown-header fail
+arms, the +0x18-flag byte-swapped 4-byte version word with the [46, 47] range
+check and the chained "Invalid mesh file version: <v> Should be at least 46
+and at most 47 Mesh: #<key>" message over the RefSharedSlot / CopySharedSlot /
+AppendSharedSlot slot chain, and the success path storing the version at
+mesh+0xB0 and dataOffset + (tellNow - startTell) at mesh+0xB4, the
+ResourceBoundsInit re-init over mesh+0x30, the mesh+0x8E byte zero and the
+mesh+0x70 clamp to at most 3.  Its two callers stay [remaining stubs] here:
+ResourceInfoMeshLoadData (0x197FB30, the ctor-tail stream open) and the
+lazy-load twin sub_1_197FE90 (0x197FEA0); see the README byte-identity table.)

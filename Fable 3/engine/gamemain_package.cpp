@@ -1586,7 +1586,9 @@ static const unsigned int g_CrcTable[256] =
 };
 
 
-static unsigned int SharedSlotCrc32(F3SharedBuffer **slot, unsigned int seed)
+// Exposed (non-static) for the material-parameter store cluster
+// (engine/luavm.cpp, sub_431FF0 / sub_4320D0); declared in gamemain.h.
+unsigned int SharedSlotCrc32(F3SharedBuffer **slot, unsigned int seed)
 {
     const F3SharedBuffer *blk = *slot;
     const char *s = (blk != 0) ? blk->data : "";

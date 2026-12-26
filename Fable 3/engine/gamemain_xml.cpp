@@ -726,6 +726,75 @@ extern void *XmlParseEntrySource(F3XmlParser *parser, void *entry, unsigned int 
 }
 
 
+//  XmlParseFileSource  (0x17E55C0 - 0x17E56B2)  -- open `fileName`, read it into
+//  the parser, and feed it chunk by chunk.  thiscall + `retn 8`: the parser in
+//  ECX, the file name + the chunk size (ElementCount -- the stream's flags,
+//  0x8000) on the stack.  The file-based twin of XmlParseEntrySource: it
+//  interms the file name as the current name, fopen("rb")s the file (a NULL
+//  handle reports "XML data error, unable to open file %s" and bumps the +0x14
+//  error counter), seeks to the end to learn the size (ftell) then back to the
+//  start, allocates the chunk buffer and runs XmlParserInitManager, and -- when
+//  the file is non-empty -- reads it in chunkSize-sized pieces through fread,
+//  each piece handed to XmlParseChunk with the "last chunk" flag, until the
+//  size is exhausted (success) or a read fails (reports "Failed to read from
+//  file. Aborting." and bumps the counter).  Both the empty-file and the
+//  exhausted-read paths close the file, destroy the string manager and free the
+//  chunk buffer; the failed-read path returns early (matching the original's
+//  leak of the buffer / file handle on that branch).
+//  [NOT byte-identical] placement-dependent (relative calls to
+//  XmlSetCurrentName / _fopen / _fseek / _ftell / XmlHeapAlloc /
+//  XmlParserInitManager / _fread / XmlParseChunk / _fclose /
+//  XmlParseManagerDestroy / XmlHeapFree / XmlReportFormat).
+static void XmlParseFileSource(F3XmlParser *parser, const char *fileName, unsigned int chunkSize)
+{
+    XmlSetCurrentName(&parser->name, fileName);              // sub_17E4560
+
+    FILE *file = fopen(fileName, "rb");
+    if (file == 0)
+    {
+        XmlReportFormat("XML data error, unable to open file %s\n", fileName);   // 0x1BC5BB4
+        parser->errors++;
+        return;
+    }
+
+    fseek(file, 0, SEEK_END);
+    unsigned int remaining = (unsigned int)ftell(file);
+    fseek(file, 0, SEEK_SET);
+
+    char *buffer = (char *)XmlHeapAlloc(chunkSize);
+    XmlParserInitManager(parser);                            // sub_17E5560
+
+    if (remaining != 0)
+    {
+        char failed = 0;
+        while (1)
+        {
+            unsigned int chunk = (remaining < chunkSize) ? remaining : chunkSize;
+            if (fread(buffer, 1, chunk, file) != chunk)
+            {
+                failed = 1;
+                break;
+            }
+            remaining -= chunk;
+            XmlParseChunk(parser, buffer, chunk, remaining == 0 ? 1 : 0);
+            if (remaining == 0)
+                break;                                       // success -> teardown
+        }
+
+        if (failed)
+        {
+            XmlReportFormat("Failed to read from file. Aborting.\n");   // 0x1BC5B8C
+            parser->errors++;
+            return;
+        }
+    }
+
+    fclose(file);
+    XmlParseManagerDestroy(parser->manager);                 // sub_17F5EA0
+    XmlHeapFree(buffer);
+}
+
+
 // sub_17DB2E0 (0x17DB2E0 - 0x17DB2E4): the CXMLWriteStream's serialized-tree
 // file block -- `[ecx+0x08]`, the stream's fileBuf slot.  NULL until the
 // serializer has produced a tree (XmlSerializeTree populates it).
@@ -801,6 +870,53 @@ extern char XmlParseEntryBlock(void *block, void *entry, DWORD flags)
 
     CXMLWriteStreamCtor(&stream);                               // sub_17DB800
     XmlParseEntrySource(&parser, entry, flags);                 // sub_17E56C0
+
+    if (parser.errors != 0 || GetXmlWriteStreamBlock(&stream) == 0)
+        result = 0;
+    else
+    {
+        XmlFileBlockAdopt((DWORD *)stream.fileBuf, (DWORD *)block);   // sub_17E6940
+        result = 1;
+    }
+
+    CXMLWriteStreamDtor(&stream);                               // sub_17DB830
+    VecBlockFree28A(parser.records);                            // sub_17E1260
+    return result;
+}
+
+
+//  XmlParseFileBlock  (0x17E6AD0 - 0x17E6B42)  -- parse an XML *file* (the path
+//  handed to OpenXmlFile) into the freshly allocated 8-byte file block through
+//  the LHXML CXMLDocumentParser.  thiscall + `retn 8`: the 8-byte file block in
+//  ECX, the file name + the chunk size (obj->flags, 0x8000) on the stack.
+//  Structurally identical to XmlParseEntryBlock (sub_17E69D0) -- it builds the
+//  same 52-byte F3XmlParser (CXMLParserCtor sub_17E5370, then the vftable is
+//  overridden with 0x1BC5C54 = LHXML::CXMLDocumentParser's) and the 24-byte
+//  CXMLWriteStream (sub_17DB800), but runs the file parse driver XmlParseFileSource
+//  (sub_17E55C0) instead of the entry one -- and then, when the parser recorded
+//  no error (parser->errors == 0) and a serialized tree exists
+//  (GetXmlWriteStreamBlock, `[ecx+8]`), splices that tree into the target block
+//  with XmlFileBlockAdopt (sub_17E6940) and returns 1; otherwise 0.  The write
+//  stream and the parser's record vector block are torn down on the way out
+//  (CXMLWriteStreamDtor sub_17DB830 / VecBlockFree28A sub_17E1260).
+//  [remaining stub] the LHXML parse engine itself is out of scope (see
+//  XmlParseEntryBlock), so GetXmlWriteStreamBlock stays NULL and this reports no
+//  tree (0); the section search consequently finds nothing.
+//  [NOT byte-identical] placement-dependent (relative calls to CXMLParserCtor /
+//  CXMLWriteStreamCtor / XmlParseFileSource / GetXmlWriteStreamBlock /
+//  XmlFileBlockAdopt / CXMLWriteStreamDtor / VecBlockFree28A) + the 0x1BC5C54
+//  vftable global ref.
+extern char XmlParseFileBlock(void *block, const char *fileName, DWORD chunkSize)
+{
+    F3XmlParser parser;      // the 52-byte CXMLDocumentParser (+ its record vector)
+    F3XmlStream stream;      // the 24-byte CXMLWriteStream
+    char result;
+
+    CXMLParserCtor(&parser);                                    // sub_17E5370
+    parser.vftable = (void *)g_CXMLDocumentParserVtable;        // 0x1BC5C54
+
+    CXMLWriteStreamCtor(&stream);                               // sub_17DB800
+    XmlParseFileSource(&parser, fileName, chunkSize);           // sub_17E55C0
 
     if (parser.errors != 0 || GetXmlWriteStreamBlock(&stream) == 0)
         result = 0;
@@ -894,16 +1010,12 @@ extern char OpenXmlFile(F3XmlStream *obj, const char *fileName)
     }
     DWORD *block = (DWORD *)XmlHeapAlloc(8);
     obj->fileBuf = (block != 0) ? InitXmlFileBlock(block) : 0;
-    // sub_17E6AD0: the CXMLDocumentParser parse. [remaining stub] the LHXML
-    // parse engine is out of scope. The original makes the call
-    // sub_17E6AD0(this = obj->fileBuf, FileName, ElementCount = obj->flags
-    // (0x8000)): it opens and reads the file (32 KB chunks), parses the node
-    // tree, and returns 1 on success / 0 on failure -- exactly the original.
-    // Here no file is ever read and the tree is never populated; the parse is
-    // reported to have succeeded only when the file exists (as it does for
-    // the game's well-formed config files), so the section search below finds
-    // nothing (see FindXmlSection below).
-    return (GetFileAttributesA(fileName) != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+    // sub_17E6AD0 (XmlParseFileBlock): open + read the file (obj->flags = 0x8000
+    // = 32 KB chunks) through the CXMLDocumentParser and splice the resulting
+    // tree into obj->fileBuf; returns 1 on success / 0 on failure.  The LHXML
+    // parse engine is out of scope (see XmlParseFileBlock), so the tree is never
+    // populated and the section search below finds nothing (see FindXmlSection).
+    return XmlParseFileBlock(obj->fileBuf, fileName, obj->flags);
 }
 
 

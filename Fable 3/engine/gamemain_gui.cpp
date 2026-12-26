@@ -9971,7 +9971,8 @@ static int SlotLeadingIntParse(F3SharedBuffer **slot)
 //  index, a3 = the output F3NameList): seeds from the sub_751590 (0x7515A0)
 //  name enumeration, parses each entry's number through the F3PathState
 //  number reader (sub_1_18A86E0 behind the sub_1_18A77F0 0x1DC4A1C
-//  "hero"-slot gate) and dedups the numbers through sub_1_42D1B0, then
+//  "hero"-slot gate) and dedups the numbers through DwordListPushBack
+//  (sub_1_42D1B0), then
 //  pushes one <0x1DC4A1C "hero"> + "%d" name slot per unique number into
 //  `names` (the sub_1_455420 grow-or-append / RefSharedSlot push-back pair)
 //  before releasing the enumeration.  [remaining stub]: unimplemented --
@@ -16482,7 +16483,9 @@ struct GuiSpriteRecord
 //  GuiMistSpriteCreate  (sub_19E2610 -> sub_19D19C0) -- finish the mist instance
 //  over the descriptor through the a3 = 1 update path, the second argument being
 //  the caller's KoreEngineStateQuery(core->vt[5](core)) result.  The deep store
-//  chain (sub_19D19C0, luavm.cpp) is a [remaining stub] in this build, so the
+//  chain (sub_19D19C0 = WorkerChannelPostPooledSlot, luavm.cpp) is implemented,
+//  but its 0x20B6A24 record-handle pool refill (sub_1A38600) is still a
+//  [remaining stub] and this build never creates the worker channels, so the
 //  fresh handle stays -1 and a dead entry re-creates its sprite on every pass.
 static int GuiMistSpriteCreate(int recordBuf, int state)
 {
@@ -23581,6 +23584,10 @@ static void *g_CNetSetTargetablePacketVtable[1] = { 0 };
 static void *g_CNetInteractionModeLockedPacketVtable[1] = { 0 };
 static void *g_CNetLevelTransitionsAllowedVtable[1] = { 0 };
 static void *g_CMessageOnNetOwnershipTransferredVtable[1] = { 0 };
+//    CMessageOnChangedVisible                0x1B07790   (the message vftable)
+//    CNetDrawabilityChangedPacket            0x1B076D0
+static void *g_CMessageOnChangedVisibleVtable[1] = { 0 };
+static void *g_CNetDrawabilityChangedPacketVtable[1] = { 0 };
 
 //  0x1D0DD20 -- the sub_CB2D00 setup gate byte (the original's .data init 1;
 //  IDA name byte_4_1D0DCE0).
@@ -23607,11 +23614,13 @@ static void OwnershipKeyNodeRemove(int pm, int key);
 static int OwnerKeyEraseThunk(int map, int key);
 static int FieldKeyResolve(int desc, int key);
 static int EntityInteractionGate(int entity);
+static int EntityInteractionGateCore(int entity);
 static int EntityInteractionAllowed(int obj);
 static int SubObjSlot8OfSlot4(int obj);
 static int TreeChainEmptyFlag(int obj);
 static int ResolveTrackedEntity(int obj);
 static int TrackedSlotRoleMatch(int obj, int a2);
+static int sub_1_8265F0_stub(int obj, int *msg);
 
 //  CNetFinishInteractionActionsPacketCtor  (sub_1_CB0450, 0xCB0460 - 0xCB047A,
 //  26 bytes) -- thiscall: the CNetFinishInteractionActionsPacket constructor.
@@ -24611,20 +24620,131 @@ static int CarryingSlotCrcResolve(int obj, int slot)
     return CarryingEntryResolveCrc(obj, (int)BytesCrc32(0, name, len));
 }
 
-//  sub_1_96B590  (sub_1_96B590, 0x96B5A0 - 0x96B64B, 172 B) -- the field
-//  object's CMessageOnChangedVisible publish (thiscall + `retn 4`): the +0xF5
-//  visible byte (+0x138 tree-chain gated) captured, the +0xA4 0x400
-//  "published" bit latched, the tracked-entity resolve pair
-//  (ResolveTrackedEntity / sub_1_6C3820) over the +4 entity when the flags
-//  were clear, the NECMessages::CMessageOnChangedVisible (0x1B07790)
-//  stack-message build / sub_1_8265F0 dispatch / ResetBaseClassVtable, the
-//  second resolve pair when the visible byte was set, and the a2 == 0
-//  sub_1_96AD20 tail.  [remaining stub] -- its own callee cluster
-//  (sub_1_9694C0 / sub_1_6C3820 / sub_1_1898470 / sub_1_8265F0 /
-//  sub_1_96AD20 / the 0x1B07790 vftable) is unimplemented; modelled as 0.
-static int sub_1_96B590_stub(int obj, int a2)
+//  sub_1_9694C0  (sub_1_9694C0, 0x9694D0 - 0x969557, 136 B) -- the field
+//  element's "+0x400 first-publish" chain step (thiscall): walk the +0x20
+//  intrusive node list (the head sentinel at +0x20, the node next at +0, the
+//  node value at +8) and dispatch each value's vtable[2], with the MSVC
+//  iterator/container asserts (the __invalid_parameter_noinfo pair) around the
+//  +0x0C anchor.  The 10-call-site "run it once, then latch +0xA4 bit 0x400"
+//  front (Field3VisibilityPublish, the CMessageOnChangedAlpha twins
+//  sub_1_969950 / sub_1_969A90, sub_1_96DA40 ...).  [remaining stub] -- its own
+//  vtable[2] target cluster is unimplemented; modelled as a no-op.
+static int sub_1_9694C0_stub(int obj)
 {
-    (void)obj; (void)a2;
+    (void)obj;
+    return 0;
+}
+
+//  sub_1_6C3820  (sub_1_6C3820, 0x6C3830 - 0x6C387F, 81 B) -- the resolved
+//  tracked-entity owner-register step (thiscall + `retn 4`: the resolved
+//  tracked entity in ECX, the field element's +4 entity on the stack): when the
+//  entity is not already in the 0x1DC25B8/0x1DC25C4/0x1DC25C8 owner set
+//  (sub_1_6BDE90), build a 12-byte NTools::CTrackingPointer<CEntity> node over
+//  it on the stack (PauseDebugDNameNodeCtor + the 0x1AEA788 vftable +
+//  PauseDebugSharedNodeRef), insert it into the +0xD4 owner list
+//  (sub_1_6DF450) and finalize the temporary.  [remaining stub] -- its
+//  sub_1_6BDE90 / sub_1_6DF450 pair is unimplemented; modelled as a no-op.
+static int sub_1_6C3820_stub(int obj, int entity)
+{
+    (void)obj; (void)entity;
+    return 0;
+}
+
+//  DrawabilityChangedPacketSend  (sub_1_96AD20, 0x96AD30 - 0x96ADD0,
+//  161 bytes) -- the field element's drawability packet send (thiscall, no
+//  stack args): gated on the entity's interaction gate (EntityInteractionGate
+//  over the +4 entity) OR the entity's +0x4C bit-6 word, it builds the
+//  8-byte CNetDrawabilityChangedPacket on the stack -- the sub_9EDBB0
+//  CApplicationPacket base vftable thunk, then the 0x1B076D0 packet vftable and
+//  the +4 visible byte (seeded to 1) -- re-derives that byte as
+//  "(+0xF5 visible) AND (the +0x138/+0x154 owner tree chain empty)" when
+//  EntityInteractionGateCore opens, sends it through NetManagerSendUniqueID
+//  over the +4 entity and resets the vftable through CApplicationPacketDtor.
+//  The a2 == 0 tail of Field3VisibilityPublish (the owner-erase / VM-driven
+//  visibility setters).  [NOT byte-identical] placement-dependent (the relative
+//  E8 calls, the __security_cookie prologue and the high-VA 0x1B076D0 vftable --
+//  the placeholder array stands in).
+static int DrawabilityChangedPacketSend(int obj)
+{
+    int entity = *(int *)(obj + 4);
+
+    if (EntityInteractionGate(entity) != 0 ||
+        ((*(int *)(entity + 0x4C) >> 6) & 1) != 0)
+    {
+        int packet[2];                   // {CNetDrawabilityChangedPacket vftable@0, visible byte@4}
+        char visible = *(unsigned char *)(obj + 0xF5);
+
+        sub_9EDBB0((void *)packet);                              // the CApplicationPacket base vftable
+        packet[0] = (int)g_CNetDrawabilityChangedPacketVtable;    // 0x1B076D0
+        *(unsigned char *)(packet + 1) = 1;
+
+        if (EntityInteractionGateCore(entity) != 0)
+            visible = (*(unsigned char *)(obj + 0xF5) != 0 &&
+                       TreeChainEmptyFlag(obj + 0x138) != 0) ? 1 : 0;
+
+        *(unsigned char *)(packet + 1) = visible;
+        NetManagerSendUniqueID((int)packet, entity);
+        CApplicationPacketDtor((void *)packet);
+    }
+    return 0;
+}
+
+//  Field3VisibilityPublish  (sub_1_96B590, 0x96B5A0 - 0x96B64B, 172 B) -- the
+//  field-3 element's CMessageOnChangedVisible publish (thiscall + `retn 4`:
+//  the field object in ECX, the packet-suppression flag on the stack).  Capture
+//  the +0xF5 visible byte but force it to 0 while the element's +0x138 owner
+//  tree chain is non-empty (TreeChainEmptyFlag over +0x154); run the
+//  sub_1_9694C0 first-publish chain and latch the +0xA4 0x400 "published" bit
+//  (and, when the +0xA4 flags word was clear, register the tracked entity --
+//  ResolveTrackedEntity over sub_1_6C3820 of the +4 entity); build the
+//  NECMessages::CMessageOnChangedVisible (0x1B07790) 8-byte stack message
+//  ({vftable, the visible byte}) -- the ResetBaseClassVtable base write, the
+//  vftable overwrite, the sub_1_8265F0 dispatch over the +4 entity and the
+//  reset -- and repeat the tracked-entity registration when the visible byte
+//  came out set.  Finally, when a2 == 0, send the CNetDrawabilityChangedPacket
+//  (DrawabilityChangedPacketSend).  The 8-call-site visibility publish front:
+//  Field3OwnerKeyEraseRepublish, the sub_1_96CD30 / sub_1_96CDA0 /
+//  sub_1_96D3A0 / sub_1_976230 visibility setters, sub_1_96D1E0 and
+//  sub_1_96DA40.  [NOT byte-identical] placement-dependent (the relative E8
+//  calls + the high-VA 0x1B07790 vftable); the sub_1_9694C0 /
+//  sub_1_6C3820 / sub_1_8265F0 leaves stay documented [remaining stubs].
+static int Field3VisibilityPublish(int obj, int a2)
+{
+    int visible = *(unsigned char *)(obj + 0xF5);
+    int flags = *(int *)(obj + 0xA4);
+    int msg[2];                          // {CMessageOnChangedVisible vftable@0, visible byte@4}
+    int entity;
+    int resolved;
+
+    if (TreeChainEmptyFlag(obj + 0x138) == 0)
+        visible = 0;
+
+    if ((flags & 0x400) == 0)
+        sub_1_9694C0_stub(obj);
+    *(int *)(obj + 0xA4) = flags | 0x400;
+
+    if (flags == 0)
+    {
+        entity = *(int *)(obj + 4);
+        resolved = ResolveTrackedEntity(obj);
+        sub_1_6C3820_stub(resolved, entity);
+    }
+
+    ResetBaseClassVtable(msg);
+    msg[0] = (int)g_CMessageOnChangedVisibleVtable;      // 0x1B07790
+    *(unsigned char *)(msg + 1) = (unsigned char)visible;
+    sub_1_8265F0_stub(*(int *)(obj + 4), msg);
+    ResetBaseClassVtable(msg);
+
+    if (visible != 0)
+    {
+        entity = *(int *)(obj + 4);
+        resolved = ResolveTrackedEntity(obj);
+        sub_1_6C3820_stub(resolved, entity);
+    }
+
+    if (a2 == 0)
+        DrawabilityChangedPacketSend(obj);
     return 0;
 }
 
@@ -24639,7 +24759,7 @@ static int sub_1_96B590_stub(int obj, int a2)
 static int Field3OwnerKeyEraseRepublish(int obj, int key)
 {
     OwnerKeyEraseThunk(obj + 0x138, key);
-    return sub_1_96B590_stub(obj, 0);
+    return Field3VisibilityPublish(obj, 0);
 }
 
 //  CarryingPairOwnerKeyClear  (sub_CB2610 / sub_1_CB2600, 0xCB2610 -

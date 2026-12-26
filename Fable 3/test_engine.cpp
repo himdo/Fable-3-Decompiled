@@ -14,6 +14,34 @@ static LONG WINAPI _CrashHandler(EXCEPTION_POINTERS *ep)
     printf("!! EXCEPTION 0x%lx at %p (base %p, rva %p)\n",
            (unsigned long)code, (void *)addr, (void *)h,
            (void *)((BYTE *)addr - (BYTE *)h));
+    if (code == 0xc0000005 && ep->ExceptionRecord->NumberParameters >= 2)
+    {
+        CONTEXT *c = ep->ContextRecord;
+        printf("!!   AV type=%lu addr=%p eip=%p esp=%p\n",
+               (unsigned long)ep->ExceptionRecord->ExceptionInformation[0],
+               (void *)ep->ExceptionRecord->ExceptionInformation[1],
+               (void *)c->Eip, (void *)c->Esp);
+        printf("!!   eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx ebp=%08lx\n",
+               (unsigned long)c->Eax, (unsigned long)c->Ebx, (unsigned long)c->Ecx,
+               (unsigned long)c->Edx, (unsigned long)c->Esi, (unsigned long)c->Edi,
+               (unsigned long)c->Ebp);
+    }
+    DWORD *sp = (DWORD *)ep->ContextRecord->Esp;
+    for (int i = 0; i < 32; ++i)
+        printf("!!   stk[%02d] esp+%02x: %08lx\n", i, i * 4, (unsigned long)sp[i]);
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        void *qaddr = (void *)ep->ExceptionRecord->ExceptionInformation[1];
+        if (VirtualQuery(qaddr, &mbi, sizeof(mbi)))
+            printf("!!   VQ %p: base=%p size=%x state=%lx alloc=%lx prot=%lx\n",
+                   qaddr, mbi.BaseAddress, (unsigned)mbi.RegionSize,
+                   (unsigned long)mbi.State, (unsigned long)mbi.AllocationProtect,
+                   (unsigned long)mbi.Protect);
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        printf("!!   SI lpMinimumApplicationAddress=%p lpMaximumApplicationAddress=%p\n",
+               si.lpMinimumApplicationAddress, si.lpMaximumApplicationAddress);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 

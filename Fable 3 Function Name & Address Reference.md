@@ -2408,7 +2408,13 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `KoreMaterialUpdateFloat` | `sub_19E23D0` | `0x19E23D0` (start only) | `Fable 3/engine/luavm.cpp:12009` |
 
-| `KoreFinishMistInstance` | `sub_19E2610` | `0x19E2610 - 0x19E2672` | `Fable 3/engine/luavm.cpp:12594`<br>`sub_19D19C0` (0x19D19C0 - 0x19D1AB8) and `sub_19D1AC0` (0x19D1AC0 - 0x19D1BAD) -> `Fable 3/engine/luavm.cpp:12571` / `Fable 3/engine/luavm.cpp:12581` (both [remaining stubs]) |
+| `KoreFinishMistInstance` | `sub_19E2610` | `0x19E2610 - 0x19E2672` | `Fable 3/engine/luavm.cpp:12594`<br>`WorkerChannelPostPooledSlot` (sub_19D19C0, 0x19D19C0 - 0x19D1AB8) and `PrimitiveInstanceRegister` (sub_19D1AC0, 0x19D1AC0 - 0x19D1BAD) -> `Fable 3/engine/luavm.cpp:18214` / `Fable 3/engine/luavm.cpp:18496` (the pool refill `KoreHandlePoolRefill`, sub_1A38600, stays a [remaining stub]) |
+
+| `PrimitiveInstanceRegister` | `sub_19D1AC0` | `0x19D1AC0 - 0x19D1BAD` | `Fable 3/engine/luavm.cpp:18496` |
+
+| `PrimitiveTableResize` | `sub_1_42D590` | `0x42D5A0 - 0x42D611` | `Fable 3/engine/luavm.cpp:18354` |
+
+| `DwordListPushBack` | `sub_1_42D1B0` | `0x42D1C0 - 0x42D23B` | `Fable 3/engine/luavm.cpp:18412` |
 
 | `KoreKeyRecord` | `sub_19FAF90` | `0x19FAF90` - `0x19FAF94` | `Fable 3/engine/luavm.cpp:10133` |
 

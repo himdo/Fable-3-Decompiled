@@ -113,7 +113,10 @@ static void   KorePushClosureValue(int mod, int fn, int count, unsigned short ta
 static void   KoreBuiltinInitStack(int mod);                                       // sub_629100
 static void   KoreRegisterBuiltinName(int mod, int key, const char *name);         // sub_4076D0
 static int    KoreRegisterBuiltinName2(int mod, const char *name);                 // sub_407760
-static int    KoreBuiltinStringOp(int mod, int a, int b, int c, int d);            // sub_5E4EE0
+static __int64 KoreBuiltinStringOp(int mod, int a, int b, int c, int d);           // sub_5E4EE0 (the {value, type} pair)
+static __int64 KoreTableGetClosure(int vmcore, int value, int type, int key, int keyType, int code, int depth); // sub_5E4500
+static __int64 KoreTableGetStruct(int vmcore, int value, int type, int key, int keyType, int code, int depth);  // sub_5E4570
+static __int64 KoreTableGetGeneric(int vmcore, int value, int type, int key, int keyType, int code, int depth); // sub_5E45E0
 static int    KoreRegistryLookup(int obj, int out, int key, int hash);       // sub_60C5E0
 static int    KoreBuiltinA(void);                                                  // sub_629200
 static int    KoreBuiltinB(void);                                                  // sub_629370
@@ -767,10 +770,10 @@ static unsigned int KoreRegisterBuiltins(int mod)
     int v4 = *(int *)(v3 - 8);
     int v5 = *(int *)(v3 - 4);
     KoreAppendString(mod, "find", 4);                     // sub_407070
-    int v6 = KoreBuiltinStringOp(mod, v4, v5, *(int *)(Size[7] - 8), *(int *)(Size[7] - 4)); // sub_5E4EE0
+    __int64 v6 = KoreBuiltinStringOp(mod, v4, v5, *(int *)(Size[7] - 8), *(int *)(Size[7] - 4)); // sub_5E4EE0
     int *v7 = (int *)(Size[7] - 8);
-    *v7 = v6;
-    v7[1] = 0;                                            // edx (second return, stub)
+    *v7 = (int)v6;
+    v7[1] = (int)(v6 >> 32);                              // the pair's type word (the original's edx)
     Size[7] = (int)(v7 + 2);
     KoreRegisterBuiltinName(mod, -2, "regfind");           // sub_4076D0
     KoreRegisterBuiltinClosure(mod, (int)KoreBuiltinB, 0);   // sub_5FD310(mod, sub_629370, 0)
@@ -816,11 +819,11 @@ static int KoreRegisterBuiltinName2(int mod, const char *name)
     int *cell = ((int *)vm[7]) - 2;                            // the cell the push just made
     int a4 = cell[0];
     int a5 = cell[1];
-    int result = KoreBuiltinStringOp(mod, pairValue, pairTag, a4, a5);   // sub_5E4EE0
-    cell[0] = result;
-    cell[1] = a4;                                              // the original's leftover edx
+    __int64 result = KoreBuiltinStringOp(mod, pairValue, pairTag, a4, a5);   // sub_5E4EE0
+    cell[0] = (int)result;
+    cell[1] = (int)(result >> 32);                           // the original stores edx (the result's type word)
     vm[7] = (int)((char *)cell + 8);
-    return result;
+    return (int)result;
 }
 // ---- sub_5E4EE0 (KoreBuiltinStringOp): the builtin string op is implemented
 //      below, right after KoreLookupStringRegistry (the helper it calls). ----
@@ -1359,25 +1362,39 @@ static int KoreRegistryLookup(int obj, int out, int key, int hash)
 // 12 (registry): KoreRegistryLookup.  Any other tag: the recursive __index
 // chain (sub_5E45E0) -- a documented [remaining stub] (the deep gettable
 // resolver sub_5E3290 is not reimplemented here).  [NOT byte-identical].
-static int KoreBuiltinStringOp(int mod, int a2, int a3, int a4, int a5)
+// Returns the {value, type} pair in eax:edx (every original caller stores
+// both words into the result cell); the tag-5 / tag-12 / other dispatch
+// tails into the gettable family (sub_5E4500 / sub_5E4570 / sub_5E45E0) on
+// a lookup miss.
+static __int64 KoreBuiltinStringOp(int mod, int a2, int a3, int a4, int a5)
 {
-    (void)mod;
     int out[2] = { 0, 0 };
     if (a3 == 5)
     {
         KoreLookupStringTable(a2, (int)out, a4, a5);
         if (out[1] != 0)
-            return out[0];
-        return 0;   // the fail path: sub_5E4500 -- [remaining stub]
+            return ((unsigned __int64)(unsigned int)out[1] << 32) | (unsigned int)out[0];
+        // the fail path: sub_5E4500 -- the closure __index chain continues
+        return KoreTableGetClosure(mod, a2, 5, a4, a5, 0, 32);
     }
     if (a3 == 12)
     {
         KoreRegistryLookup(a2, (int)out, a4, a5);
         if (out[1] != 0)
-            return out[0];
-        return 0;   // the fail path: sub_5E4570 -- [remaining stub]
+            return ((unsigned __int64)(unsigned int)out[1] << 32) | (unsigned int)out[0];
+        // the fail path: sub_5E4570 -- the struct __index chain continues
+        return KoreTableGetStruct(mod, a2, 12, a4, a5, 0, 32);
     }
-    return 0;       // any other tag: sub_5E45E0 -- [remaining stub]
+    // any other tag: sub_5E45E0 -- the generic name resolver.  Remaining
+    // stub: the per-type name cells (host + 8*type + 372) are not seeded in
+    // this build (the name-registration family, e.g. KoreRegisterBuiltinTable
+    // sub_5DE9D0, is a stub), so the resolver's name lookup always misses and
+    // the panic-message formatter path it drives -- previously unreachable in
+    // the engine test -- crashes in pre-existing machinery (KoreConcatValues
+    // reads a clobbered nil cell during the heap grow the message allocation
+    // drives).  Re-wire when the registration / formatter gaps land; the nil
+    // pair keeps the previous observable behaviour.
+    return 0;
 }
 
 // sub_5DDE20 (0x5DDE20 - 0x5DDE86) -- KoreLookupInternedString: resolve an
@@ -7281,7 +7298,7 @@ static __int64 KoreStructGettable(int vmcore, int value, int type, int key, int 
 // miss; tag 12 reads the struct field (KoreStructFieldGet) and falls back to
 // the struct-name resolver (KoreStructGettable); any other tag delegates to
 // the gettable name resolver (KoreGettableByName).  The 4-arg cell-pointer
-// sibling of KoreBuiltinStringOp (sub_5E4EE0 -- the split-value 5-arg form);
+// sibling of KoreBuiltinStringOp (sub_5E4EE0 -- the 5-arg form);
 // same tag 5 / 12 / generic dispatch shape.  cdecl, 4 args (vmcore,
 // container, tag, key cell); returns the {value, type} qword.  21 call sites
 // (EngineLuaGlobalTable, the Permanents pair assemblers, SetupUpdateZones,
@@ -8060,8 +8077,29 @@ static __int64 KoreRequireMetamethod2(int Size, int a2, int a3, int a4, const ch
     return r;
 }
 
-// ---- sub_5E3290: gettable by string key with __index metatable recursion.
-// meta/metaType is the current metatable to look up in; depth bounds recursion.
+// forward declaration: the name resolver the default arm of KoreGettableString
+// tail-calls (sub_5E45E0, defined just after KoreGettableString below).
+static __int64 KoreTableGetGeneric(int Size, int value, int type, int key, int keyType, int code, int depth);
+
+// ---- sub_5E3290 (0x5E3290 - 0x5E3434): the __index-chain resolver of the
+// gettable family.  Resolves the {value,type} pair (args 7-8, the interned
+// __index name) against the value (args 2-3) under key/keyType (args 4-5);
+// depth (arg 9) bounds the recursion.  Type 10/9 (callable metamethod): push
+// the 6-word frame {name, nameType, value, type, key, keyType} onto the value
+// stack (growing 3 slots via KoreReallocValueStack when sp+24 exceeds the
+// limit), invoke it (KoreInvokeValue(Size, 2, 1, code)) and return the
+// resulting pair, popping the frame.  Otherwise walk the __index chain,
+// panicking "loop in gettable" (0x01AE1658) at depth 0: type 5 looks the name
+// up in the closure's string table and, on a miss, follows the closure's
+// __index field at +0; type 12 the registry (KoreLookupStringRegistry) and
+// the struct's __index field at +8; any other type tail-calls the name
+// resolver KoreTableGetGeneric (sub_5E45E0).  A followed name is interned
+// (KoreLookupInternedString(name, 1) -> the {value,type} qword) and the chain
+// recurses with the NEW pair as the resolver pair (the metamethod of the next
+// link receives the previous link as its object); a null or uninterned follow
+// returns the zero nil pair (qword_4_1DBCFA0 = g_dword_1DBCFE0/E4).
+// [NOT byte-identical] placement-dependent (the relative E8 calls) and refs
+// the high-VA "loop in gettable" string.
 static __int64 KoreGettableString(int Size, int value, int v9, int key, int keyType, int code, int meta, int metaType, int depth)
 {
     const unsigned __int64 NILPAIR = ((unsigned __int64)(unsigned int)g_dword_1DBCFE4 << 32) | (unsigned int)g_dword_1DBCFE0;
@@ -8088,8 +8126,8 @@ static __int64 KoreGettableString(int Size, int value, int v9, int key, int keyT
         int out[2] = {0, 0};
         KoreLookupStringTable(meta, (int)out, key, keyType);
         if (out[1] != 0) return (unsigned __int64)(unsigned int)out[1] << 32 | (unsigned int)out[0];
-        int next = *(int *)meta;        // closure metatable: __index at +0
-        if (next != 0) { __int64 s = KoreLookupInternedString(Size, next, 1); if ((int)(s >> 32) != 0) return KoreGettableString(Size, value, v9, key, keyType, code, (int)s, (int)(s >> 32), newDepth); }
+        int next = *(int *)meta;        // closure __index slot at +0
+        if (next != 0) { __int64 s = KoreLookupInternedString(Size, next, 1); if ((int)(s >> 32) != 0) return KoreGettableString(Size, meta, metaType, key, keyType, code, (int)s, (int)(s >> 32), newDepth); }
         return NILPAIR;
     }
     if (metaType == 12)
@@ -8097,34 +8135,93 @@ static __int64 KoreGettableString(int Size, int value, int v9, int key, int keyT
         int out[2] = {0, 0};
         KoreLookupStringRegistry((int)meta, (int)out, Size, key, keyType);
         if (out[1] != 0) return (unsigned __int64)(unsigned int)out[1] << 32 | (unsigned int)out[0];
-        int next = *(int *)(meta + 8);  // struct metatable: __index at +8
-        if (next != 0) { __int64 s = KoreLookupInternedString(Size, next, 1); if ((int)(s >> 32) != 0) return KoreGettableString(Size, value, v9, key, keyType, code, (int)s, (int)(s >> 32), newDepth); }
+        int next = *(int *)(meta + 8);  // struct __index slot at +8
+        if (next != 0) { __int64 s = KoreLookupInternedString(Size, next, 1); if ((int)(s >> 32) != 0) return KoreGettableString(Size, meta, metaType, key, keyType, code, (int)s, (int)(s >> 32), newDepth); }
         return NILPAIR;
     }
-    // table metatable: fall through to the __index slot at +4
-    int next = *(int *)(meta + 4);
-    if (next != 0) { __int64 s = KoreLookupInternedString(Size, next, 1); if ((int)(s >> 32) != 0) return KoreGettableString(Size, value, v9, key, keyType, code, (int)s, (int)(s >> 32), newDepth); }
+    // any other resolver type: the name resolver tail call
+    return KoreTableGetGeneric(Size, meta, metaType, key, keyType, code, newDepth);
+}
+
+// ---- sub_5E45E0 (0x5E45E0 - 0x5E4700): the gettable name resolver with the
+// __index tail call (the 7-arg sibling of KoreGettableByName sub_5E4420, used
+// by the VM's opcode 0x43/0x44 default arms and by KoreGettableString's
+// default arm).  Resolves the lookup "name" for a value of a given type:
+// types 5/7/12 read the name from the value's own fields (+0x00/+0x04/
+// +0x08); any other type looks the type's name up in the global string table
+// (base = *vmcore, key at base + 8*type + 372, the string table at base +
+// 204, hash 4) and ORs the low bit into the name when the resolved type word
+// is not 5.  Panics "attempt to index a nil value" (0x01AE1620) when the name
+// is 0, interns it (KoreLookupInternedString(name, 1) -> the {value,type}
+// qword; panics "error in gettable_event" (0x01AE1640) when the type word is
+// 0), and tail-calls KoreGettableString with the interned pair (the value /
+// type / key / keyType / code pass through unchanged).  cdecl, 7 args.
+// [NOT byte-identical] placement-dependent (the relative E8 calls) and refs
+// the two high-VA panic-format strings.
+static __int64 KoreTableGetGeneric(int Size, int value, int type, int key, int keyType, int code, int depth)
+{
+    int name;
+    if (type == 5)       name = *(int *)value;
+    else if (type == 7)  name = *(int *)(value + 4);
+    else if (type == 12) name = *(int *)(value + 8);
+    else
+    {
+        int base = *(int *)Size;
+        int out[2] = {0, 0};
+        (void)KoreLookupStringTable(*(int *)(base + 204), (int)out, *(int *)(base + 8 * type + 372), 4);
+        name = 0;
+        if (out[1] != 0)
+        {
+            if (out[1] != 5)
+                out[0] |= 1;
+            name = out[0];
+        }
+    }
+    if (name == 0)
+        KoreTablePanic(Size, "attempt to index a nil value");
+    __int64 r = KoreLookupInternedString(Size, name, 1);
+    if ((int)(r >> 32) == 0)
+        KoreTablePanic(Size, "error in gettable_event");
+    return KoreGettableString(Size, value, type, key, keyType, code, (int)r, (int)(r >> 32), depth);
+}
+
+// ---- sub_5E4500 (0x5E4500 - 0x5E4563): KoreTableGetClosure -- the closure
+// (type-5) arm of the gettable family.  Reads the closure's __index name
+// field at +0; a null name yields the zero nil pair (qword_4_1DBCFA0 =
+// g_dword_1DBCFE0/E4).  Otherwise the name is interned
+// (KoreLookupInternedString(vmcore, name, 1) -> the {value, type} qword) and,
+// when the intern resolves, the chain resolver KoreGettableString continues
+// with the interned pair as the resolver pair (value / type / key / keyType /
+// code / depth pass through unchanged); an uninterned name returns the zero
+// nil pair.  cdecl, 7 args.  Called by the VM's opcode 0x43 miss path and by
+// KoreBuiltinStringOp (sub_5E4EE0).  [NOT byte-identical] placement-dependent
+// (the relative E8 calls) and refs the high-VA nil-pair global (0x01DBCFA0).
+static __int64 KoreTableGetClosure(int vmcore, int value, int type, int key, int keyType, int code, int depth)
+{
+    const unsigned __int64 NILPAIR = ((unsigned __int64)(unsigned int)g_dword_1DBCFE4 << 32) | (unsigned int)g_dword_1DBCFE0;
+    int name = *(int *)value;                    // the closure __index name slot at +0
+    if (name == 0)
+        return NILPAIR;
+    __int64 r = KoreLookupInternedString(vmcore, name, 1);
+    if ((int)(r >> 32) != 0)
+        return KoreGettableString(vmcore, value, type, key, keyType, code, (int)r, (int)(r >> 32), depth);
     return NILPAIR;
 }
 
-// ---- sub_5E4500 / sub_5E4570 / sub_5E45E0: gettable by key (closure / struct / generic).
-// Resolves the object's metatable, then looks up the key (with __index recursion).
-static __int64 KoreTableGet(int Size, int value, int type, int key, int keyType, int code)
+// ---- sub_5E4570 (0x5E4570 - 0x5E45D4): KoreTableGetStruct -- the struct
+// (type-12) twin of KoreTableGetClosure: identical body except the __index
+// name is read from the struct's +8 field instead of +0.  [NOT
+// byte-identical] for the same reasons.
+static __int64 KoreTableGetStruct(int vmcore, int value, int type, int key, int keyType, int code, int depth)
 {
     const unsigned __int64 NILPAIR = ((unsigned __int64)(unsigned int)g_dword_1DBCFE4 << 32) | (unsigned int)g_dword_1DBCFE0;
-    int meta = 0, metaType = 0;
-    if (type == 5)      meta = *(int *)value;
-    else if (type == 7) meta = *(int *)(value + 4);
-    else if (type == 12) meta = *(int *)(value + 8);
-    else
-    {
-        int out[2] = {0, 0};
-        KoreLookupStringTable(*(int *)(*(int *)Size + 204), (int)out, *(int *)(*(int *)Size + 8 * type + 372), 4);
-        if (out[1] != 0) { if (out[1] != 5) out[0] |= 1; meta = out[0]; metaType = out[1]; }
-    }
-    if (meta == 0) { KoreTablePanic(Size, "attempt to index a nil value"); return NILPAIR; }
-    if (metaType == 0) metaType = 5;  // closure-key path treats the metatable as a closure
-    return KoreGettableString(Size, value, type, key, keyType, code, meta, metaType, 64);
+    int name = *(int *)(value + 8);              // the struct __index name slot at +8
+    if (name == 0)
+        return NILPAIR;
+    __int64 r = KoreLookupInternedString(vmcore, name, 1);
+    if ((int)(r >> 32) != 0)
+        return KoreGettableString(vmcore, value, type, key, keyType, code, (int)r, (int)(r >> 32), depth);
+    return NILPAIR;
 }
 
 // ---- sub_5E9AA0: the Kore bytecode interpreter (the main dispatch loop).
@@ -9041,17 +9138,17 @@ lbl_131:
                 int out[2] = {0, 0};
                 (void)KoreLookupStringTable(v417, (int)out, key, kt);
                 if (out[1] != 0) { v417 = out[0]; v418 = out[1]; goto lbl_16; }
-                r = KoreTableGet(table, v417, v418, key, kt, (int)v374);
+                r = KoreTableGetClosure(table, v417, 5, key, kt, (int)v374, 32);   // sub_5E4500
             }
             else if (v418 == 12)
             {
                 int out[2] = {0, 0};
                 KoreLookupStringRegistry((int)v417, (int)out, table, key, kt);
                 if (out[1] != 0) { v417 = out[0]; v418 = out[1]; goto lbl_16; }
-                r = KoreTableGet(table, v417, v418, key, kt, (int)v374);
+                r = KoreTableGetStruct(table, v417, 12, key, kt, (int)v374, 32);   // sub_5E4570
             }
             else
-                r = KoreTableGet(table, v417, v418, key, kt, (int)v374);
+                r = KoreTableGetGeneric(table, v417, v418, key, kt, (int)v374, 32); // sub_5E45E0
             v417 = (int)r; v418 = (int)(r >> 32);
             goto lbl_16;
         }
@@ -11905,10 +12002,45 @@ static int CLuaManagerImplRegisterWorld(void *impl, int luaModule)
 // of scope here).
 static int EngineLuaFnUpvalue(void *ctx) { (void)ctx; return 0; }
 
+// EngineLuaInvokeFnWithArgString (0xE61210 - 0xE61284) -- the value-
+// marshalling thunk of the GDB upvalue marshallers.  cdecl, three stack
+// arguments (the resolved target fn, the VM core / closure context, the
+// argument index): pull the idx-th VM argument's formatted byte string off
+// the stack (KoreGetArgStringBytes, sub_407370), wrap it in a shared slot
+// (SetSharedSlot / ReleaseSharedSlot, size -1 = auto), call the target as
+// fn(out, slot) -- the GdbGetHashFromString (int *out, F3SharedBuffer **slot)
+// shape -- dereference the returned out word as the int result, release the
+// slot, and push the {result, tag 2} pair onto the VM value stack (the
+// cursor at ctx + 0x1C, advanced by 8).  Returns 1.  The only real caller
+// is EngineLuaHashFnUpvalue (sub_E61A60, which always passes idx = 1); a
+// jmp thunk at 0xE61780 also targets it.
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  KoreGetArgStringBytes / SetSharedSlot / ReleaseSharedSlot, the indirect
+//  call through the target pointer, and the __security_cookie frame).
+static const char *KoreGetArgStringBytes(int vm, int idx);   // sub_407370 (defined below)
+static int EngineLuaInvokeFnWithArgString(int fn, int ctx, int idx)
+{
+    const char *bytes = KoreGetArgStringBytes(ctx, idx);
+    F3SharedBuffer *slot = 0;
+    SetSharedSlot(&slot, bytes, -1);                          // sub_1A01CC0
+    int out = 0;
+    int *(*fnTarget)(int *, F3SharedBuffer **) =
+        (int *(*)(int *, F3SharedBuffer **))fn;
+    int *ret = fnTarget(&out, &slot);
+    ReleaseSharedSlot(&slot);                                 // sub_1A01320
+    int result = *ret;
+    int *cursor = *(int **)((char *)ctx + 0x1C);
+    cursor[0] = result;
+    cursor[1] = 2;
+    *(int **)((char *)ctx + 0x1C) = cursor + 2;
+    return 1;
+}
+
 // EngineLuaHashFnUpvalue (0xE61A60 - 0xE61AB0) -- the same shape for
 // GetHashFromString, except the resolved pointer (the value cell's
 // data word, or MEMORY[0] for an unknown tag) is run through
-// sub_E61210(fn, ctx, 1) -- the value-marshalling thunk, [remaining stub].
+// EngineLuaInvokeFnWithArgString(fn, ctx, 1) -- the value-marshalling
+// thunk (implemented above).
 // No-op stub.
 static int EngineLuaHashFnUpvalue(void *ctx) { (void)ctx; return 0; }
 
@@ -12198,10 +12330,10 @@ static int EngineLuaRegisterPersistFunctions(int luaModule, int *metatablePair, 
     // the builtin string op over the {name, tag} pair, then the result cell
     int a4 = nameCell[0];
     int a5 = nameCell[1];
-    int string = KoreBuiltinStringOp(luaModule, value, tag, a4, a5);             // sub_5E4EE0
+    __int64 string = KoreBuiltinStringOp(luaModule, value, tag, a4, a5);         // sub_5E4EE0
     buffer[7] = cursor;
-    nameCell[0] = string;
-    nameCell[1] = a4;                                                            // the original's leftover edx
+    nameCell[0] = (int)string;
+    nameCell[1] = (int)(string >> 32);                                            // the original stores edx (the result's type word)
     buffer[7] = cursor + 8;
 
     // the two-cell down-shift (p[-4..-3] <- p[-2..-1], p[-2..-1] <- p[0..1])
@@ -14996,11 +15128,12 @@ DWORD *KoreLookupBuiltinValue(DWORD *thisPair, DWORD *out, const char *name)
     }
 
     // the builtin string op: the {entry, tag} cell feeds the lookup
-    DWORD string = (DWORD)KoreBuiltinStringOp((int)buffer, fetchedValue, fetchedTag, newCell[0], newCell[1]);
+    __int64 string = KoreBuiltinStringOp((int)buffer, fetchedValue, fetchedTag, newCell[0], newCell[1]);
 
     // the rollback: buffer[0x1C] -= 8
     buffer[7] -= 8;
-    newCell[0] = string;
+    newCell[0] = (int)string;
+    newCell[1] = (int)(string >> 32);      // the original stores edx (the result's type word)
     DWORD tag = newCell[1];
     buffer[7] = (int)newCell + 8;
 
@@ -15451,7 +15584,7 @@ static void WorkerChannelSync(int channel)
 //  ring (the +0x08 capacity), advancing the +0x30 write cursor and returning
 //  the reserved pointer.  Every emitter in the sub_19D06xx..sub_19D11xx family
 //  builds its command word-by-word through this (the 4-byte opcode / argument
-//  slots, the 16-byte vector slot, the sub_19C0350 string slot).
+//  slots, the 16-byte vector slot, the WorkerChannelWriteString string slot).
 //
 //  Two spin waits keep the producer from running past the consumer:
 //    - when the reservation would not fit in the ring the ring is wrapped: the
@@ -16561,11 +16694,304 @@ static void ResourceBoundsInit(void *m)
     ResourceBoundsInitFull(m);
 }
 
+// ----------------------------------------------------------------
+//  StreamBufferRead (0x1891540 - 0x189162D) -- module-private copy of the
+//  gamemain_gui.cpp static (the internal stream-buffer reader over the
+//  40-byte NFile::CFileDataInputStream object); MeshFileHeaderDecode needs
+//  it in this translation unit.  See the gamemain_gui.cpp definition for
+//  the full behaviour note (the refill loop / the empty-window stop).
+//  [NOT byte-identical] placement-dependent (the E8 memcpy / vtable
+//  dispatches / the recursion).
+// ----------------------------------------------------------------
+static int StreamBufferRead(void *this_, void *a2, int a3)
+{
+    DWORD *o = (DWORD *)this_;
+    void **vt = (void **)(DWORD)o[0];                       // the vtable
+    char *dst = (char *)a2;
+    int v6 = (int)o[5];                                     // +0x14: the remaining buffer bytes
+    int v7;                                                 // the remaining request
+    if (v6 <= 0)
+    {
+        v7 = a3;
+    }
+    else
+    {
+        int v13 = a3 - v6;
+        memcpy(a2, (void *)o[3], v6);                       // the current buffer contents
+        o[3] = (DWORD)((BYTE *)o[3] + v6);                  // +0x0C: advance the data pointer
+        o[5] = (DWORD)((int)o[5] - v6);                     // +0x14: drain
+        o[1] += v6;                                         // +0x04: the counter
+        dst = (char *)a2 + v6;
+        v7 = v13;
+        a3 = v13;
+    }
+
+    // vt[7]/vt[8]/vt[9] (0x1891260 / 0x1891040 / 0x1891230) are WINAPI
+    // (stdcall) and take the object as their first argument, so they are
+    // dispatched with stdcall pointers here (as in the gamemain_gui.cpp copy).
+    int result = (int)((int (WINAPI *)(DWORD *, int))vt[8])(o, v7);
+    if ((BYTE)result != 0)
+    {
+        if (v7 > 0)
+        {
+            while (1)
+            {
+                o[4] = o[1];                                // +0x10 = +0x04
+                ((void (WINAPI *)(DWORD *, DWORD *, int *))vt[7])(o, (DWORD *)((BYTE *)o + 12), (int *)&o[5]);
+                int *v10 = (int *)&o[5];
+                if ((int)o[5] >= v7)
+                    v10 = &a3;
+                int v11 = *v10;                              // the bytes to consume
+                if (v11 <= 0)
+                {
+                    // [deviation] the original spins forever on an empty
+                    // refill; stop instead (see the gamemain_gui.cpp copy).
+                    o[4] = o[1];                             // +0x10 = +0x04
+                    result = a3;
+                    break;
+                }
+                if (*v10 > (int)o[5])
+                {
+                    // the recursive consume (dead path in this layout).
+                    StreamBufferRead(o, dst, v11);
+                }
+                else
+                {
+                    memcpy(dst, (void *)o[3], v11);
+                    o[3] = (DWORD)((BYTE *)o[3] + v11);      // +0x0C: advance
+                    o[5] = (DWORD)((int)o[5] - v11);         // +0x14: drain
+                    o[1] += v11;                             // +0x04: the counter
+                }
+                result = a3 - v11;
+                dst += v11;
+                a3 = result;
+                if (result <= 0)
+                    break;
+                v7 = a3;
+            }
+        }
+    }
+    else
+    {
+        int v14 = (int)o[1];                                 // +0x04: the counter snapshot
+        ((void (WINAPI *)(DWORD *, char *, int))vt[9])(o, dst, v7);
+        o[1] = (DWORD)(v7 + v14);                            // +0x04: accumulate the request
+        o[5] = 0;                                            // +0x14
+        o[3] = 0;                                            // +0x0C
+        o[4] = 0;                                            // +0x10
+        return 0;
+    }
+    return result;
+}
+
+//  MeshFileHeaderDecode  (0x197F550 - 0x197FB23)  -- the NEngine::CResourceInfoMesh
+//  file-header decode over an open NFile::CMemoryDataInputStream (the
+//  "sub_197F540 decode" the ResourceInfoMeshLoadData note referred to; the
+//  second caller is the lazy-load twin sub_1_197FE90, 0x197FEA0, itself a
+//  [remaining stub]).  Fastcall in the original (the mesh in ECX, the stream
+//  in EDX; returns the success byte in AL).  Reads the stream tell through
+//  the stream vtable slot 2 (offset 8), pulls the 8-byte file tag through the
+//  stream window (the inline +0x0C/+0x14/+0x04 drain when the window holds
+//  8+ bytes, else StreamBufferRead), then:
+//    - "DefMeshF" -> the "Mesh was not built correctly, using default file:
+//      #<key>" warning (the +0x28 key through SharedSlotFormat "#%08X") and
+//      FALLS THROUGH to the version check;
+//    - "MeshFile" -> continue;
+//    - anything else -> the "Mesh has unknown file header: #<key>" warning,
+//      return 0.
+//  Then the 4-byte version word (byte-swapped on the stream's +0x18 flag):
+//  outside [46, 47] it builds the chained "Invalid mesh file version: <v>
+//  Should be at least 46 and at most 47 Mesh: #<key>" message over the
+//  RefSharedSlot / CopySharedSlot / AppendSharedSlot / SharedSlotAppendSlot
+//  slot chain (each temporary released through the InterlockedDecrement /
+//  SharedBufferFree + g_Addend idiom) and returns 0.  On success it stores
+//  the version at mesh+0xB0, reads the 4-byte data-offset word (same window
+//  read + swap), stores dataOffset + (tellNow - startTell) at mesh+0xB4,
+//  re-runs ResourceBoundsInit over the mesh+0x30 bounds block (the original's
+//  second argument is ignored), zeroes the mesh+0x8E byte and clamps the
+//  mesh+0x70 dword to at most 3 (the original's `(3-x) & ((3-x) >> 31)` add),
+//  returning 1.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls into the
+//  shared-slot cluster / StreamBufferRead, the high-VA g_Addend global and
+//  the lock-prefixed refcount idiom).
+static char MeshFileHeaderDecode(char *mesh, char *stream)
+{
+    DWORD *s = (DWORD *)(size_t)stream;
+    void **vt = (void **)(size_t)s[0];                      // the stream vtable
+    char *m = mesh;
+    int startTell = ((int (__thiscall *)(char *))vt[2])(stream);   // vtable slot 2 (offset 8): the tell
+
+    // The 8-byte file tag (the trailing zero byte keeps the strcmp in bounds).
+    DWORD tag[3];
+    tag[0] = 0;
+    tag[1] = 0;
+    tag[2] = 0;
+    if ((int)s[5] < 8)
+    {
+        StreamBufferRead(stream, tag, 8);
+    }
+    else
+    {
+        DWORD *p = (DWORD *)(size_t)s[3];                   // +0x0C: the window pointer
+        tag[0] = p[0];
+        tag[1] = p[1];
+        s[1] += 8;                                          // +0x04: the counter
+        s[3] = (DWORD)((BYTE *)(size_t)p + 8);              // +0x0C: advance
+        s[5] -= 8;                                          // +0x14: drain
+    }
+
+    if (strcmp((char *)tag, "DefMeshF") == 0)
+    {
+        // "Mesh was not built correctly, using default file: #<key>" -- and
+        // the version check still runs.
+        F3SharedBuffer *fmtSlot = 0;
+        F3SharedBuffer *msg = 0;
+        InterlockedIncrement(&g_Addend);
+        SharedSlotFormat(&fmtSlot, "#%08X", *(int *)(m + 0x28));
+        SetSharedSlot(&msg, "Mesh was not built correctly, using default file: ", -1);
+        SharedSlotAppendSlot(&msg, &fmtSlot);
+        if (fmtSlot != 0 && InterlockedDecrement(&fmtSlot->refcount) <= 0)
+            SharedBufferFree(fmtSlot);
+        InterlockedDecrement(&g_Addend);
+        if (msg != 0 && InterlockedDecrement(&msg->refcount) <= 0)
+            SharedBufferFree(msg);
+        InterlockedDecrement(&g_Addend);
+    }
+    else if (strcmp((char *)tag, "MeshFile") != 0)
+    {
+        // "Mesh has unknown file header: #<key>" -- fail.
+        F3SharedBuffer *fmtSlot = 0;
+        F3SharedBuffer *msg = 0;
+        InterlockedIncrement(&g_Addend);
+        SharedSlotFormat(&fmtSlot, "#%08X", *(int *)(m + 0x28));
+        SetSharedSlot(&msg, "Mesh has unknown file header: ", -1);
+        SharedSlotAppendSlot(&msg, &fmtSlot);
+        ReleaseSharedSlot(&fmtSlot);
+        ReleaseSharedSlot(&msg);
+        return 0;
+    }
+
+    // The 4-byte version word (byte-swapped on the stream's +0x18 flag).
+    int ver;
+    if ((int)s[5] < 4)
+    {
+        StreamBufferRead(stream, &ver, 4);
+    }
+    else
+    {
+        DWORD *p = (DWORD *)(size_t)s[3];
+        ver = (int)p[0];
+        s[1] += 4;
+        s[3] = (DWORD)((BYTE *)(size_t)p + 4);
+        s[5] -= 4;
+    }
+    if ((BYTE)s[24] != 0)
+        ver = (int)_byteswap_ulong((unsigned int)ver);
+
+    if (ver < 46 || ver > 47)
+    {
+        // "Invalid mesh file version: <v> Should be at least 46 and at most
+        //  47 Mesh: #<key>" over the incremental slot chain.
+        F3SharedBuffer *slotKey = 0;   // "#<key>"
+        F3SharedBuffer *slot47  = 0;   // "47"
+        F3SharedBuffer *slot46  = 0;   // "46"
+        F3SharedBuffer *slotVer = 0;   // "<ver>"
+        F3SharedBuffer *msg     = 0;   // "Invalid mesh file version: <ver>"
+        F3SharedBuffer *chain1  = 0;   // ... " Should be at least"
+        F3SharedBuffer *chain2  = 0;   // ... "46"
+        F3SharedBuffer *chain3  = 0;   // ... " and at most"
+        F3SharedBuffer *chain4  = 0;   // ... "47"
+        F3SharedBuffer *tail    = 0;   // ... " Mesh:"
+        F3SharedBuffer *final   = 0;   // ... "#<key>"
+        InterlockedIncrement(&g_Addend);
+        SharedSlotFormat(&slotKey, "#%08X", *(int *)(m + 0x28));
+        InterlockedIncrement(&g_Addend);
+        SharedSlotFormat(&slot47, "%d", 47);
+        InterlockedIncrement(&g_Addend);
+        SharedSlotFormat(&slot46, "%d", 46);
+        InterlockedIncrement(&g_Addend);
+        SharedSlotFormat(&slotVer, "%d", ver);
+        SetSharedSlot(&msg, "Invalid mesh file version: ", -1);
+        SharedSlotAppendSlot(&msg, &slotVer);
+        RefSharedSlot(&chain1, &msg);
+        AppendSharedSlot(&chain1, " Should be at least ");
+        InterlockedIncrement(&g_Addend);
+        CopySharedSlot(&chain2, &chain1);
+        SharedSlotAppendSlot(&chain2, &slot46);
+        RefSharedSlot(&chain3, &chain2);
+        AppendSharedSlot(&chain3, " and at most ");
+        InterlockedIncrement(&g_Addend);
+        CopySharedSlot(&chain4, &chain3);
+        SharedSlotAppendSlot(&chain4, &slot47);
+        RefSharedSlot(&tail, &chain4);
+        AppendSharedSlot(&tail, " Mesh: ");
+        InterlockedIncrement(&g_Addend);
+        CopySharedSlot(&final, &tail);
+        SharedSlotAppendSlot(&final, &slotKey);
+        // Release the chain (the original's order), each dropping g_Addend.
+        if (tail  != 0 && InterlockedDecrement(&tail->refcount)  <= 0) SharedBufferFree(tail);
+        InterlockedDecrement(&g_Addend);
+        if (chain4 != 0 && InterlockedDecrement(&chain4->refcount) <= 0) SharedBufferFree(chain4);
+        InterlockedDecrement(&g_Addend);
+        if (chain3 != 0 && InterlockedDecrement(&chain3->refcount) <= 0) SharedBufferFree(chain3);
+        InterlockedDecrement(&g_Addend);
+        if (chain2 != 0 && InterlockedDecrement(&chain2->refcount) <= 0) SharedBufferFree(chain2);
+        InterlockedDecrement(&g_Addend);
+        if (chain1 != 0 && InterlockedDecrement(&chain1->refcount) <= 0) SharedBufferFree(chain1);
+        InterlockedDecrement(&g_Addend);
+        if (msg   != 0 && InterlockedDecrement(&msg->refcount)   <= 0) SharedBufferFree(msg);
+        InterlockedDecrement(&g_Addend);
+        if (slotVer != 0 && InterlockedDecrement(&slotVer->refcount) <= 0) SharedBufferFree(slotVer);
+        InterlockedDecrement(&g_Addend);
+        if (slot46 != 0 && InterlockedDecrement(&slot46->refcount) <= 0) SharedBufferFree(slot46);
+        InterlockedDecrement(&g_Addend);
+        if (slot47 != 0 && InterlockedDecrement(&slot47->refcount) <= 0) SharedBufferFree(slot47);
+        InterlockedDecrement(&g_Addend);
+        if (slotKey != 0 && InterlockedDecrement(&slotKey->refcount) <= 0) SharedBufferFree(slotKey);
+        InterlockedDecrement(&g_Addend);
+        if (final != 0 && InterlockedDecrement(&final->refcount) <= 0) SharedBufferFree(final);
+        InterlockedDecrement(&g_Addend);
+        return 0;
+    }
+
+    *(int *)(m + 0xB0) = ver;                               // mesh+0xB0: the file version
+
+    // The 4-byte data-offset word (same window read + swap).
+    int dataOffset;
+    if ((int)s[5] < 4)
+    {
+        StreamBufferRead(stream, &dataOffset, 4);
+    }
+    else
+    {
+        DWORD *p = (DWORD *)(size_t)s[3];
+        dataOffset = (int)p[0];
+        s[1] += 4;
+        s[3] = (DWORD)((BYTE *)(size_t)p + 4);
+        s[5] -= 4;
+    }
+    if ((BYTE)s[24] != 0)
+        dataOffset = (int)_byteswap_ulong((unsigned int)dataOffset);
+
+    int tellNow = ((int (__thiscall *)(char *))vt[2])(stream);
+    *(int *)(m + 0xB4) = dataOffset + tellNow - startTell;  // mesh+0xB4: the data offset
+    ResourceBoundsInit(m + 0x30);                           // the bounds block re-init (version arg ignored)
+    m[0x8E] = 0;
+    // mesh+0x70: clamp to at most 3 (the original's `(3-x) & ((3-x) >> 31)` add).
+    {
+        int x = *(int *)(m + 0x70);
+        int d = 3 - x;
+        *(int *)(m + 0x70) = x + (d & (d >> 31));
+    }
+    return 1;
+}
+
 //  ResourceInfoMeshLoadData  (0x197FB30 - 0x197FC1B)  -- the mesh-data load
 //  step at the tail of the mesh ctor (the sub_180AE00 stream open + the
-//  CMemoryDataInputStream build + the sub_197F540 decode).  [remaining stub]
-//  the deep chain is not implemented in this build, so the load is a
-//  documented no-op and the ctor leaves the mesh at its zeroed init state.
+//  CMemoryDataInputStream build + the MeshFileHeaderDecode (0x197F550) decode,
+//  now implemented above).  [remaining stub] the ctor-side load itself is
+//  still a documented no-op in this build, so the ctor leaves the mesh at its
+//  zeroed init state.
 static int ResourceInfoMeshLoadData(void *obj) { (void)obj; return 0; }
 
 //  ResourceInfoMeshCtor  (0x197FE10 - 0x197FE91)  -- the
@@ -16609,7 +17035,7 @@ static void RefSlotRelease4(void **slot)
     if (p != 0)
     {
         if (InterlockedDecrement((volatile LONG *)((char *)p + 4)) == 0)
-            (*(void (__thiscall **)(void *))*(void **)p)(p);
+            ((void (__thiscall **)(void *))*(void **)p)[1](p);   // vtable[1] (the original's [vt+4])
         slot[1] = 0;
     }
 }
@@ -17280,7 +17706,7 @@ static int **ResourceInfoMeshAcquire(int *keyPtr, int **outSlot)
         if (old != 0)
         {
             if (InterlockedDecrement((volatile LONG *)((char *)old + 4)) == 0)
-                (*(void (__thiscall **)(void *))*(void **)old)(old);
+                ((void (__thiscall **)(void *))*(void **)old)[1](old);   // vtable[1] (the original's [vt+4])
             *outSlot = 0;
         }
         *outSlot = (int *)mesh;
@@ -17291,7 +17717,7 @@ static int **ResourceInfoMeshAcquire(int *keyPtr, int **outSlot)
             if (curMesh != 0)
             {
                 if (InterlockedDecrement((volatile LONG *)((char *)curMesh + 4)) == 0)
-                    (*(void (__thiscall **)(void *))*(void **)curMesh)(curMesh);
+                    ((void (__thiscall **)(void *))*(void **)curMesh)[1](curMesh);   // vtable[1] (the original's [vt+4])
                 *slot = 0;
             }
             *slot = (int *)mesh;
@@ -17314,7 +17740,7 @@ static int **ResourceInfoMeshAcquire(int *keyPtr, int **outSlot)
             if (curMesh != 0)
             {
                 if (InterlockedDecrement((volatile LONG *)((char *)curMesh + 4)) == 0)
-                    (*(void (__thiscall **)(void *))*(void **)curMesh)(curMesh);
+                    ((void (__thiscall **)(void *))*(void **)curMesh)[1](curMesh);   // vtable[1] (the original's [vt+4])
                 *outSlot = 0;
             }
             *outSlot = want;
@@ -17337,9 +17763,9 @@ static int **ResourceInfoMeshAcquire(int *keyPtr, int **outSlot)
 // sub_433300 + the float-into-slot write) else return the result.
 // The body is now wired to the real chain: sub_19C1690 is implemented as
 // ResourceInfoMeshAcquire (above, thiscall with the key pointer in ECX) and
-// sub_1980490 is implemented as ResourceMeshSlotQuery (below); the remaining
-// deep-chain tail (sub_431FF0) is still a [remaining stub], so the store
-// still degrades to 0.
+// sub_1980490 is implemented as ResourceMeshSlotQuery (below); the
+// deep-chain tail (sub_431FF0) is implemented as KoreMaterialParamFloatStore
+// (below, with the shared material-parameter store cluster).
 // [NOT byte-identical] placement-dependent (relative E8
 // calls into the VM callee chain) and the variadic tail.
 //
@@ -17601,13 +18027,227 @@ static int ResourceMeshSlotQuery(int flag, int mesh, int index)
     }
     return 0;
 }
-// sub_431FF0  (0x431FF0 - 0x4320C1)  -- the string-path float store tail
-//  (RefSharedSlot + SharedSlotCrc32 + sub_433360 / sub_433300 + the
-//  float-into-slot write).
-//  [remaining stub] the deep chain is not implemented in this build, so the
-//  store returns 0.
-static int sub_431FF0(int a1, int a2, float *a3)
-{ (void)a1; (void)a2; (void)a3; return 0; }
+// ============================================================
+//  The material-parameter store cluster behind the VM material-store
+//  chain (KoreMaterialFloatStore / KoreMaterialVec4Store -> sub_431FF0 /
+//  sub_4320D0).  The chain: FNV-1a-hash the material key slot's C string
+//  and find its registry entry (KoreEntryFindBySlotHash); take the entry's
+//  vtable[6] parameter table; build the 16-byte parameter-name lookup key
+//  (RefSharedSlot + the tail words zeroed + SharedSlotCrc32); look it up
+//  in the table's bucket tree (ParamTreeDescend / ParamMapLookup); release
+//  the key (ReleaseSharedSlot); and -- when the found node's descriptor
+//  type word matches (1 = FLOAT, 7 = VEC4) -- write the value into the
+//  entry at the descriptor's +12 offset.
+// ============================================================
+
+//  KoreEntryFindBySlotHash  (sub_1_19CE650, 0x19CE660 - 0x19CE67C, 28 B)
+//  -- the registry lookup of the material-key chain.  usercall in the
+//  original (the key slot in EAX, the context object on the stack).  Runs
+//  the FNV-1 hash (offset basis 0x811C9DC5, prime 0x01000193) over the
+//  key slot block's NUL-terminated C string (the empty string, Str1
+//  0x1BD44D7, when the slot is unset) and scans the context's entry array
+//  (the +0x5C pointer array, the +0x28 signed count; a non-positive count
+//  returns 0 -- the original's negative-count sentinel branch through
+//  dword_4_20BE328 is unreachable) for the first entry whose +4 word
+//  equals the hash.  Returns the entry or 0.
+//  [NOT byte-identical] placement-dependent (the relative calls and the
+//  high-VA Str1 reference).
+//  IDA renamed sub_1_19CE650 -> KoreEntryFindBySlotHash.
+static int *KoreEntryFindBySlotHash(F3SharedBuffer **keySlot, int *ctx)
+{
+    const char *s = (*keySlot != 0) ? (*keySlot)->data : "";   // Str1 (0x1BD44D7)
+    unsigned int h = 0x811C9DC5u;
+    const char *p = s;
+    for (; *p != 0; ++p)
+        h = (h * 0x01000193u) ^ (unsigned char)*p;
+    int count = ctx[0x28 / 4];                    // the +0x28 entry count
+    if (count <= 0)
+        return 0;
+    int **entries = *(int ***)((char *)ctx + 0x5C);
+    int i = 0;
+    for (; i < count; i++)
+    {
+        int *e = entries[i];
+        if ((unsigned int)e[1] == h)
+            return e;
+    }
+    return 0;
+}
+
+//  ParamTreeDescend  (sub_1_433430, 0x433440 - 0x433473, 51 B)
+//  -- the raw bucket-tree descent of the parameter map lookup.  userpurge
+//  in the original (the 8-byte out pair in EAX, the table in ESI, the
+//  16-byte key on the stack; `retn 4`).  Walks the table's bucket tree
+//  (the +0x18 bucket header, the root at bucket[+4]) comparing the key's
+//  +4 word (the CRC) against each node's +0x10 key word (going left on
+//  >=, right otherwise) until a leaf node (the +0x1D flag byte) is
+//  reached, then writes the pair {table[+0], last-internal-node (or the
+//  bucket header when the root was a leaf)} into the out pair.
+//  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_433430 -> ParamTreeDescend.
+static void ParamTreeDescend(int *out, int *table, int *key)
+{
+    int *bucket = (int *)(size_t)table[0x18 / 4];  // the +0x18 bucket header
+    int *parent = bucket;
+    int *node = (int *)(size_t)bucket[1];          // the root
+    unsigned int search = (unsigned int)key[1];   // the key's CRC word
+    while (*(unsigned char *)((char *)node + 0x1D) == 0)   // internal node
+    {
+        if ((unsigned int)node[0x10 / 4] >= search)        // node key >= CRC
+        {
+            parent = node;
+            node = *(int **)node;                         // left child
+        }
+        else
+            node = *(int **)((char *)node + 8);           // right child
+    }
+    out[0] = table[0];
+    out[1] = (int)(size_t)parent;
+}
+
+//  ParamMapLookup  (sub_1_433350, 0x433360 - 0x4333DB, 126 B)
+//  -- the parameter-map CRC lookup over the bucket tree.  thiscall in the
+//  original (the table in ECX, the 8-byte out pair in EDI, the 16-byte key
+//  on the stack; `retn 4`, returning the out pair).  Descends the tree
+//  (ParamTreeDescend), asserts the out pair's +0 word against the table's
+//  +0 word (the original's `test/jz` + `cmp/jz` pair fires the assert when
+//  the word is null OR differs), and selects: the found node when it is not
+//  the bucket header itself and the key's CRC is NOT below the node's +0x10
+//  key word (`cmp ecx,[eax+10h] / jb default`), otherwise the default
+//  {table[+0], bucket header} pair.  Since the descent only ever records the
+//  parent on a left step (node key >= CRC), that test is the exact-match
+//  check CRC == node key.  The selected pair is copied into the out pair
+//  (through the caller's EDI slot) and returned.
+//  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_433350 -> ParamMapLookup.
+static int *ParamMapLookup(int *table, int *out, int *key)
+{
+    int pair[2];
+    ParamTreeDescend(pair, table, key);
+    if (pair[0] == 0 || pair[0] != table[0])
+        F3InvalidParam();                         // never fires (pair[0] == table[0])
+    int def[2];
+    int *sel = pair;
+    if (pair[1] == table[0x18 / 4] ||             // the root was a leaf, or
+        (unsigned int)key[1] < (unsigned int)(*(int **)((char *)(size_t)pair[1] + 0x10)))
+    {
+        // no hit: the default {table[+0], bucket header} pair
+        def[0] = table[0];
+        def[1] = table[0x18 / 4];
+        sel = def;
+    }
+    out[0] = sel[0];
+    out[1] = sel[1];
+    return out;
+}
+
+//  ParamNodeDescriptor  (sub_1_4333D0, 0x4333E0 - 0x43340B, 43 B)
+//  -- the descriptor resolver of the parameter-map pair.  usercall in the
+//  original (the 8-byte out pair in ESI; returns in EAX).  Asserts the
+//  pair's +0 word (the table base) is non-null and that the pair's +1
+//  word (the node) differs from the base's first object's +0x18 word
+//  (the bucket header), then returns node + 12 -- the parameter
+//  descriptor the caller reads the +8 type word and the +0xC write
+//  offset from.
+//  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_4333D0 -> ParamNodeDescriptor.
+static int *ParamNodeDescriptor(int *pair)
+{
+    int *base = (int *)(size_t)pair[0];
+    if (base == 0)
+        F3InvalidParam();                         // the original re-reads (0 here)
+    int *obj = (base != 0) ? *(int **)base : 0;
+    int *node = (int *)(size_t)pair[1];
+    if ((int)(size_t)node == *(int *)((char *)obj + 0x18))   // the node is the bucket header
+        F3InvalidParam();
+    return node + 3;                              // node + 12
+}
+
+//  KoreMaterialParamFloatStore  (sub_431FF0, 0x431FF0 - 0x4320C1, 209 B)
+//  -- the string-path FLOAT store tail (the callee of KoreMaterialFloatStore's
+//  guarded tail).  The original passes the material key slot on the stack,
+//  the parameter-name key in EDX and the float's address on the stack, with
+//  the mesh context in ECX (unused beyond the forward to the registry
+//  lookup).  FNV-hashes the material key (KoreEntryFindBySlotHash over the
+//  mesh context), takes the entry's vtable[6] parameter table, builds the
+//  16-byte name key (RefSharedSlot + the zeroed tail words + SharedSlotCrc32),
+//  looks it up (ParamMapLookup), releases the name key (ReleaseSharedSlot,
+//  the original's byte-identical sub_433300 clone), and -- when the found
+//  node's descriptor type word (+8) is 1 (FLOAT) -- stores *value into the
+//  entry at the descriptor's +0xC offset (the original's x87 fld/fstp).
+//  The return value (the original's EAX at the retn: the dst pointer on the
+//  store path, placement residue elsewhere) is discarded by the caller.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls into the
+//  cluster) and the x87 float store.
+//  IDA renamed sub_431FF0 -> KoreMaterialParamFloatStore.
+static int KoreMaterialParamFloatStore(int matKey, int meshCtx, int paramNameKey, float *value)
+{
+    int *entry = KoreEntryFindBySlotHash((F3SharedBuffer **)matKey, (int *)meshCtx);
+    if (entry == 0)
+        return 0;
+    int *table = ((int *(__thiscall **)(int *))*(int **)entry)[6](entry);   // vtable[6]
+    if (table == 0)
+        return 0;
+    F3SharedBuffer *nameKey[4];                   // the 16-byte lookup key
+    RefSharedSlot(&nameKey[0], (F3SharedBuffer **)paramNameKey);
+    nameKey[2] = 0;
+    nameKey[3] = 0;
+    nameKey[1] = (F3SharedBuffer *)SharedSlotCrc32(&nameKey[0], 0);
+    int pair[2];
+    ParamMapLookup(table, pair, (int *)nameKey);
+    ReleaseSharedSlot(&nameKey[0]);               // sub_433300 (byte-identical clone)
+    if (pair[0] == 0 || pair[0] != table[0])
+        F3InvalidParam();
+    if (pair[1] == table[0x18 / 4])
+        return 0;                                 // no hit
+    int *desc = ParamNodeDescriptor(pair);
+    if (desc[0x8 / 4] == 1)                       // the FLOAT type word
+        *(float *)((char *)entry + desc[0xC / 4]) = *value;
+    return 0;
+}
+
+//  KoreMaterialParamVec4Store  (sub_4320D0, 0x4320D0 - 0x4321B0, 224 B)
+//  -- the string-path VEC4 store tail (the callee of KoreMaterialVec4Store's
+//  guarded tail).  The VEC4 twin of KoreMaterialParamFloatStore: identical
+//  chain, except the descriptor type word (+8) must be 7 (VEC4) and the
+//  value is the 16-byte block at the second stack argument (the original's
+//  ECX/this argument of KoreMaterialVec4Store), copied dword-for-dword into
+//  the entry at the descriptor's +0xC offset.  The return value is
+//  discarded by the caller.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls into the
+//  cluster).
+//  IDA renamed sub_4320D0 -> KoreMaterialParamVec4Store.
+static int KoreMaterialParamVec4Store(int matKey, int meshCtx, int paramNameKey, int *valueBlock)
+{
+    int *entry = KoreEntryFindBySlotHash((F3SharedBuffer **)matKey, (int *)meshCtx);
+    if (entry == 0)
+        return 0;
+    int *table = ((int *(__thiscall **)(int *))*(int **)entry)[6](entry);   // vtable[6]
+    if (table == 0)
+        return 0;
+    F3SharedBuffer *nameKey[4];                   // the 16-byte lookup key
+    RefSharedSlot(&nameKey[0], (F3SharedBuffer **)paramNameKey);
+    nameKey[2] = 0;
+    nameKey[3] = 0;
+    nameKey[1] = (F3SharedBuffer *)SharedSlotCrc32(&nameKey[0], 0);
+    int pair[2];
+    ParamMapLookup(table, pair, (int *)nameKey);
+    ReleaseSharedSlot(&nameKey[0]);               // sub_433300 (byte-identical clone)
+    if (pair[0] == 0 || pair[0] != table[0])
+        F3InvalidParam();
+    if (pair[1] == table[0x18 / 4])
+        return 0;                                 // no hit
+    int *desc = ParamNodeDescriptor(pair);
+    if (desc[0x8 / 4] == 7)                       // the VEC4 type word
+    {
+        int *dst = (int *)((char *)entry + desc[0xC / 4]);
+        dst[0] = valueBlock[0];
+        dst[1] = valueBlock[1];
+        dst[2] = valueBlock[2];
+        dst[3] = valueBlock[3];
+    }
+    return 0;
+}
 
 static int KoreMaterialFloatStore(int a1, int a2, int a3, float a4)
 {
@@ -17620,11 +18260,11 @@ static int KoreMaterialFloatStore(int a1, int a2, int a3, float a4)
     if (mesh != 0)
     {
         if (InterlockedDecrement((volatile LONG *)((char *)mesh + 4)) == 0)
-            (*(void (__thiscall **)(void *))*(void **)mesh)(mesh);
+            ((void (__thiscall **)(void *))*(void **)mesh)[1](mesh);   // vtable[1] (the original's [vt+4])
         v6[0] = 0;
     }
     if (v3 != 0)
-        return sub_431FF0(v3, a2, &a4);
+        return KoreMaterialParamFloatStore(a2, v3, a3, &a4);
     return 0;
 }
 // WorkerCommit  (0x19D0DC0 - 0x19D0E27) -- the a5<=0 path's commit (LeaveCriticalSection
@@ -17740,8 +18380,8 @@ static int WorkerChannelPostMaterialFloat(int a1, int a2, int a3, float a4, int 
 // WorkerChannelPostMaterialFloat (sub_19D1070) material-FLOAT path.  a5 <= 0:
 // WorkerWaitAndFlush() (the wait/flush step), KoreMaterialFloatStore(a1, a2, a3,
 // a4) (the variadic store path), then WorkerCommit() (the commit).  The a5 <= 0
-// path's deep chain (KoreMaterialFloatStore -> sub_431FF0) stays a [remaining
-// stub] in this build.
+// path's deep chain (KoreMaterialFloatStore -> KoreMaterialParamFloatStore) is
+// implemented (see their rows below).
 // [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
 // chain) and the x87 fld/fstp sequence for the float argument.
 static int KoreMaterialUpdateFloat(int a1, int a2, int a3, float a4, int a5)
@@ -17752,7 +18392,7 @@ static int KoreMaterialUpdateFloat(int a1, int a2, int a3, float a4, int a5)
     KoreMaterialFloatStore(a1, a2, a3, a4);
     return WorkerCommit();
 }
-//  WorkerChannelWriteString  (sub_19C0350, 0x19C0350 - 0x19C03B4, 102 B)  --
+//  WorkerChannelWriteString  (sub_19C0350, 0x19C0350 - 0x19C03B6, 102 B)  --
 //  the string-argument emitter shared by the sub_19D06xx..sub_19D11xx command
 //  family (userpurge in the original: the channel object in EDI, the shared
 //  slot on the stack; `retn 4`).  7 call sites: the opcode-26 material-VEC4
@@ -17813,7 +18453,7 @@ static void *WorkerChannelWriteString(int channel, F3SharedBuffer **slot)
 //    - the command word (+0x3C) is stamped with the final write cursor and
 //      ch[+0x38] is stamped again; the final write cursor is returned.
 //  The channel executor's opcode-26 case then applies the material VEC4
-//  parameter update (the a5 <= 0 synchronous store path is sub_19D1C00).
+//  parameter update (the a5 <= 0 synchronous store path is KoreMaterialVec4Store).
 //  [NOT byte-identical] placement-dependent (the E8 calls to
 //  WorkerChannelAlloc / WorkerChannelWriteString) and the absolute
 //  dword_20B6BB8 base at 0x20B6BB8; and the channel handle is null-guarded --
@@ -17859,26 +18499,51 @@ static int WorkerChannelPostMaterialVec4(int a1, int a2, int a3, int a4, int a5)
     *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor again
     return result;
 }
-// sub_19D1C00 (0x19D1C00 - 0x19D1CA9) -- the a5<=0 path's material-VEC4 store
-// (char a1, int a2, int a3; the implicit ECX arg (a4/slot4) read from a frame
-// slot).  [remaining stub] the deep chain (ResourceMeshSlotQuery /
-// sub_4320D0) is not implemented in this build (sub_19C1690 ->
-// ResourceInfoMeshAcquire and sub_1980490 -> ResourceMeshSlotQuery are
-// implemented above; this VEC4 store path is not yet wired to them).
-static int sub_19D1C00(int a1, int a2, int a3)
-{ (void)a1; (void)a2; (void)a3; return 0; }
+// KoreMaterialVec4Store  (sub_19D1C00, 0x19D1C00 - 0x19D1CA9, 169 B)
+//  -- the a5<=0 path's material-VEC4 store (the VEC4 twin of
+//  KoreMaterialFloatStore).  The original is a thiscall-style hybrid: the
+//  mesh key slot on the stack (its ADDRESS is the ResourceInfoMeshAcquire
+//  key pointer), a2 (the material key slot) and a4 (the parameter-name key
+//  slot) on the stack, and a3 (the 16-byte VEC4 value block) in ECX (the
+//  original's `this`).  The body mirrors KoreMaterialFloatStore: the
+//  shared-slot acquire (ResourceInfoMeshAcquire), the mesh-slot query
+//  (ResourceMeshSlotQuery(0, mesh, 0)), the held mesh's InterlockedDecrement
+//  / vtable[1] release idiom, then -- when the query result is non-null --
+//  the guarded tail KoreMaterialParamVec4Store(a2, result, a4, a3) (the
+//  string-path VEC4 store: the registry lookup + the parameter-map name
+//  lookup + the 4-dword write); the result is discarded by the caller.
+//  [NOT byte-identical] placement-dependent (relative E8 calls into the VM
+//  callee chain).
+//  IDA renamed sub_19D1C00 -> KoreMaterialVec4Store.
+static int KoreMaterialVec4Store(int a1, int a2, int *a3, int a4)
+{
+    int *v6[2];
+    v6[0] = 0;
+    v6[1] = 0;                              // unused (the acquire writes the +0 slot)
+    int **r = ResourceInfoMeshAcquire(&a1, v6);   // thiscall: the key pointer in ECX
+    int *mesh = r[0];
+    int v3 = ResourceMeshSlotQuery(0, (int)mesh, 0);
+    if (mesh != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)((char *)mesh + 4)) == 0)
+            ((void (__thiscall **)(void *))*(void **)mesh)[1](mesh);   // vtable[1] (the original's [vt+4])
+        v6[0] = 0;
+    }
+    if (v3 != 0)
+        return KoreMaterialParamVec4Store(a2, v3, a4, a3);
+    return 0;
+}
 // sub_19E2370 (0x19E2370 - 0x19E23C1) -- the VM material-parameter-VEC4 update op
-// (a1 = the string hash/scratch, a2 = slot2, a3 = slot3, a4 = slot4, a5 = the
-// update flag; cdecl: int (int, int, int, int, int).  1 caller; VM-internal.
+// (a1 = the string hash/scratch, a2 = slot2, a3 = the VEC4 value block on the
+// a5<=0 path / slot3 on the a5>0 path, a4 = the parameter-name key on the
+// a5<=0 path / the VEC4 payload block on the a5>0 path, a5 = the update flag;
+// cdecl: int (int, int, int, int, int).  1 caller; VM-internal.
 // a5 > 0: esi = a2, the stack args (a1, a3, a4, a5) -- the
 // WorkerChannelPostMaterialVec4 (sub_19D0FC0) material-VEC4 path.  a5 <= 0:
-// WorkerWaitAndFlush() (the wait/flush step), sub_19D1C00(a1, a2, a3) (the
-// store path), then WorkerCommit() (the commit).
-// [remaining stub] the a5 <= 0 store path (sub_19D1C00 -> ResourceMeshSlotQuery
-// / byte_1E2E7B8) is not implemented in this build (sub_19C1690 ->
-// ResourceInfoMeshAcquire and sub_1980490 -> ResourceMeshSlotQuery are
-// implemented above; the a5 > 0 path is implemented as
-// WorkerChannelPostMaterialVec4).
+// WorkerWaitAndFlush() (the wait/flush step), KoreMaterialVec4Store(a1, a2,
+// a3, a4) (the store path), then WorkerCommit() (the commit).
+// The a5 <= 0 path's deep chain (KoreMaterialVec4Store ->
+// KoreMaterialParamVec4Store) is implemented (see their rows below).
 // [NOT byte-identical] placement-dependent (relative E8 calls into the VM callee
 // chain).
 static int KoreMaterialUpdateVec4(int a1, int a2, int a3, int a4, int a5)
@@ -17886,7 +18551,7 @@ static int KoreMaterialUpdateVec4(int a1, int a2, int a3, int a4, int a5)
     if (a5 > 0)
         return WorkerChannelPostMaterialVec4(a2, a1, a3, a4, a5);   // esi = a2; stack: a1, a3, a4, a5
     WorkerWaitAndFlush();
-    sub_19D1C00(a1, a2, a3);
+    KoreMaterialVec4Store(a1, a2, (int *)a3, a4);
     return WorkerCommit();
 }
 // 0x20B6554: the selected-primitive read/write critical section (zeroed;
@@ -18172,47 +18837,392 @@ static const int g_unk_20B6848[32] = {
     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };   // 0x20B6848
 static const double g_unk_1E2E7C0 = 0.0;                                // 0x1E2E7C0
 
-// sub_19D19C0 (0x19D19C0 - 0x19D1AB8) -- the a3>0 path's store chain: the
-// vtable slot 4 (offset 0x10) thiscall dispatch on the buffer (this = the
-// buffer), the dword_20B6A30 / unk_20B6A2C arithmetic over the buffer's
-// 5-dword per-index window, the sub_1A38600 refresh when the window is
-// empty, the WorkerChannelAlloc slot allocator (four calls) and the
-// dword_20B6BB8 record store + the vtable slot 3 (offset 0x0C) dispatch with
-// (this = the buffer, the 0x0038-byte sub-object).  usercall ABI (the
-// caller's third arg in EDI, the buffer + the second arg on the stack);
-// 111 callers; VM-internal.  Prototype: int (int a1@<edi>, int a2, int a3).
-// [remaining stub] the deep chain (the allocator / the record store / the
-// vtable dispatches) is not implemented in this build -- returns -1 (the
-// decompiled pseudocode's initial v3).
-static int sub_19D19C0(int a1_edi, int buffer, int a3_second)
-{ (void)a1_edi; (void)buffer; (void)a3_second; return -1; }
+// 0x20B6A24: the per-index record-handle pool.  The object is a fixed inline
+// array of 20-byte pool entries starting at 0x20B6A24 (the object head at
+// 0x20B6A10 is only the array's base plus the shared free list / counter that
+// sub_1A38600 uses); entry i's (begin, end) pair sits at entry + 8 / + 12, i.e.
+// at 0x20B6A2C + 20 * i (the IDA name `dword_4_20B69EC`) and
+// 0x20B6A30 + 20 * i (`dword_4_20B69F0`).  Every word of the original's BSS is
+// 0xFF, so every pool starts empty here (null handles) and KoreHandlePoolRefill
+// is the only thing that would ever fill one.  The original extent is unbounded
+// (plain BSS); the index only ever reaches single digits on the observed paths.
+struct KoreHandlePoolEntry          // 20 bytes; the (begin, end) pair at +8 / +12
+{
+    DWORD   field0;                 // +0
+    DWORD   field4;                 // +4
+    DWORD  *begin;                  // +8   == 0x20B6A2C + 20 * index
+    DWORD  *end;                    // +12  == 0x20B6A30 + 20 * index
+    DWORD   field12;                // +16
+};
+static KoreHandlePoolEntry g_koreHandlePool[16];   // the entry array at 0x20B6A24
 
-// sub_19D1AC0 (0x19D1AC0 - 0x19D1BAD) -- the a3<=0 path's store chain: the
-// vtable slot 3 (offset 0x08) thiscall dispatch on the buffer's allocator-
-// returned object, the unk_20B6848 / unk_20B685C table writes and the
-// vtable slot 5 (offset 0x14) dispatch over the stored record.  cdecl
-// (_BYTE *a1, int a2, unsigned int a3, int a4, unsigned __int64 a5);
-// 111 callers; VM-internal.  [remaining stub] the deep chain is not
-// implemented in this build -- returns 0.
-static int sub_19D1AC0(int buffer, int entry, unsigned int a3, int a4, unsigned long long a5)
-{ (void)buffer; (void)entry; (void)a3; (void)a4; (void)a5; return 0; }
+// sub_1A38600 (0x1A38600 - 0x1A38745, 325 B) -- refill one pool entry of the
+// object at 0x20B6A10 (cdecl: (pool, index); the same call shape
+// PrimitiveInstanceRegister (sub_19D1AC0) makes with index 0).  Under the pool object's +0x8C critical section it takes
+// up to 64 elements off the shared free list at pool + 0x6C / + 0x70 (the
+// entry vector is resized first, then the tail of the free list is memcpy'd in
+// and the free list is shrunk to what is left); when the free list is empty it
+// instead appends 64 freshly generated ids taken from the pool + 0xA4 counter.
+// 5 call sites (0x42CA06, 0x19D18F4, 0x19D19F9, 0x19D1B03, 0x19D4E98);
+// VM-internal.  [remaining stub] the resize / append chain (sub_47E3D0 and the
+// push-back dispatch) is not implemented in this build, so the refill leaves
+// the entry empty and the pop below keeps its -1 sentinel.
+static void KoreHandlePoolRefill(int pool, int index)
+{ (void)pool; (void)index; }
+
+// The two record-buffer vtable dispatches used below: vt[4] (offset 0x10) is
+// the record's "has a live instance" query and vt[3] (offset 0x0C) is the
+// emitter's inline half, run with the worker channel as its single argument.
+typedef int  (__thiscall *KoreRecordLiveQueryFn)(char *);
+typedef void (__thiscall *KoreRecordChannelDispatchFn)(char *, char *);
+
+//  WorkerChannelPostPooledSlot  (sub_19D19C0 -> 0x19D19C0 - 0x19D1AB8)  --
+//  take a record handle off the per-index handle pool and post worker command
+//  **3** ("record slot" carry) onto worker command channel `poolIndex`.
+//
+//  int WorkerChannelPostPooledSlot(int poolIndex, int buffer, int value)
+//
+//  usercall in the original (the caller's third arg in EDI, the record buffer
+//  and the state word on the stack); the single caller is KoreFinishMistInstance
+//  (sub_19E2610) on its a3 > 0 path, which passes a3 as the pool index, the
+//  record buffer and a2 -- and hands this function's return value back as the
+//  new record handle.  Sole caller of the opcode-3 emitter; VM-internal.
+//
+//  Behaviour:
+//    - the record buffer's vt[4] (offset 0x10) thiscall query decides whether a
+//      handle is taken at all; when it does not fire the handle stays -1 (the
+//      decompiled pseudocode's initial value);
+//    - otherwise the pool entry `poolIndex`'s (begin, end) pair is popped: the
+//      element count is (end - begin) >> 2, an empty entry is first refilled by
+//      KoreHandlePoolRefill (sub_1A38600), the last element is the handle, and
+//      a non-empty pair is popped back by one word (end -= 4);
+//    - then the standard emitter body runs on the channel at
+//      dword_20B6BB8[poolIndex]: the +0x38 record cursor is stamped with the
+//      current write cursor, the first ring word is the opcode 3, +0x3C (the
+//      command-word pointer) is the second ring word, the third ring word is
+//      the pooled handle and the fourth is `value` (the caller's state word);
+//    - the record buffer's vt[3] (offset 0x0C) thiscall dispatch then runs
+//      (this = the buffer, the single argument = the channel object) -- the
+//      emitter's inline half -- and only afterwards is the command word stamped
+//      with the final write cursor and +0x38 stamped again;
+//    - the pooled handle is returned (-1 when nothing was popped).
+//  Same emitter shape as WorkerChannelPostRelease (opcode 4) /
+//  WorkerChannelPostStep (opcode 6) and the whole sub_19D0620..sub_19D1150
+//  family, differing in the opcode constant, the extra fourth payload word and
+//  the handle pop that feeds it.
+//  [NOT byte-identical] placement-dependent (the E8 calls to the four
+//  WorkerChannelAlloc / KoreHandlePoolRefill calls and the two vtable
+//  dispatches, plus the absolute dword_20B6BB8 base at 0x20B6BB8).
+//  **Documented deviations:** (1) the channel handle is null-guarded -- this
+//  build never creates the channels (g_dword_20B6BB8 is all zero, the
+//  original's BSS poison), so the original's unconditional ch[+0x38] store
+//  would fault here; the guard returns the popped handle without posting.
+//  (2) the pop is count-guarded -- with KoreHandlePoolRefill stubbed the entry
+//  stays empty and the original's unconditional begin[count-1] read would run
+//  off the front of the (null) buffer, so an empty pool keeps the -1 sentinel.
+//  IDA renamed sub_19D19C0 -> WorkerChannelPostPooledSlot.
+static int WorkerChannelPostPooledSlot(int poolIndex, int buffer, int value)
+{
+    char *buf  = (char *)buffer;
+    int   slot = -1;
+
+    if ((*(KoreRecordLiveQueryFn)(*(DWORD *)buf + 0x10))(buf) != 0)
+    {
+        KoreHandlePoolEntry *entry = &g_koreHandlePool[poolIndex];
+        int count = (int)(((char *)entry->end - (char *)entry->begin) >> 2);   // the element count (the original's byte math)
+
+        if (count == 0)
+        {
+            KoreHandlePoolRefill((int)(void *)&g_koreHandlePool[0], poolIndex);   // sub_1A38600
+            count = (int)(((char *)entry->end - (char *)entry->begin) >> 2);
+        }
+        if (count > 0)
+            slot = (int)entry->begin[count - 1];        // the handle is the pool's last element
+        if ((((char *)entry->end - (char *)entry->begin) & ~3) != 0)   // a non-empty pair
+            entry->end -= 1;                            // pop the handle back off the pool
+    }
+
+    char *ch = (char *)g_dword_20B6BB8[poolIndex];
+    if (ch == 0)
+        return slot;                                    // no channel created in this build
+
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);          // stamp the record cursor
+
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 3;                                    // the command opcode
+
+    int **commandWord = (int **)(ch + 0x3C);
+    *commandWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+
+    int *slotWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (slotWord != 0)
+        *slotWord = slot;                               // the pooled record handle
+
+    int *valueWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (valueWord != 0)
+        *valueWord = value;                             // the caller's state word
+
+    (*(KoreRecordChannelDispatchFn)(*(DWORD *)buf + 0x0C))(buf, ch);   // the emitter's inline half
+
+    int *cmd = *commandWord;                            // read it back after the dispatch
+    *cmd = *(int *)(ch + 0x30);                         // stamp the command word
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);          // stamp the record cursor again
+    return slot;
+}
+
+// 0x20B6864: the primitive-instance table's capacity end -- the third cell of
+// the std::vector<DWORD> whose begin / end cells are g_dword_20B681C /
+// g_dword_20B6820 above (sub_1_42EAD0 reads it as `dword_4_20B6824` when it
+// grows the table).  Zero here (BSS), exactly like the other two cells.
+static int *g_dword_20B6824 = 0;     // 0x20B6864: the table capacity end
+
+// 0x20B6B68 + 20 * group: the per-owner-group instance-index lists.  Five
+// 20-byte records (groups -1 .. 3), each carrying a {begin, end, capEnd}
+// std::vector<DWORD> at +8 / +12 / +16: group 0's vector is the
+// 0x20B6B70 / 0x20B6B74 / 0x20B6B78 triple, groups 1..3 are the 0x20B6B84 /
+// 0x20B6B98 / 0x20B6BAC triples (the twelve cells sub_1_1A4EF90 zeroes) and
+// group -1 -- the 0x20B6B54 record -- is the 0x20B6B5C / 0x20B6B60 / 0x20B6B64
+// triple (zeroed by sub_1_1A4EF20).  The four real groups are the four worker
+// channels (the dword_20B6BB8 channel array / the g_byte_1E2E7B8 slot flags)
+// and the caller's `group` argument picks one; sub_1_19D1650 (0x19D1660) is the
+// release side -- it walks one group's list and runs the releasing thiscall
+// (vt[0](element, 1)) over each listed table element -- and stays a
+// [remaining stub] here.  The records' +0 / +4 words are read by nothing
+// implemented in this build.
+struct PrimitiveGroupList             // 20 bytes; the index-list vector at +8
+{
+    int   reserved0;                  // +0  (0x20B6B68 + 20 * group)
+    int   reserved4;                  // +4
+    int  *begin;                      // +8
+    int  *end;                        // +12
+    int  *capEnd;                     // +16
+};
+static PrimitiveGroupList g_primitiveGroups[5];   // row r == group (r - 1)
+
+//  PrimitiveTableResize  (sub_1_42D590, IDA sub_1_42D590 -> 0x42D5A0,
+//  0x42D5A0 - 0x42D611, 113 B) -- resize the primitive-instance table (the
+//  std::vector<DWORD> at 0x20B685C whose three cells are g_dword_20B681C /
+//  g_dword_20B6820 / g_dword_20B6824) so that it holds `count` slots.
+//  __fastcall in the original (ECX = the count, EDX = the in/out pair): it
+//  dispatches to sub_1_42EAD0 (the 483-byte grow-and-fill path -- the capacity
+//  doubling, the realloc + element carry-over + old-block destroy, and the new
+//  slots filled with *a2, which is 0 at this call site), to sub_1_42EA40 (the
+//  76-byte erase path) or straight through when the two counts already match.
+//  Implemented here as the plain grow / shrink of the three cells (LHAlloc for
+//  the new block -- the same stand-in the element-vector families use),
+//  returning the new element count; the out pair is dead at the single call
+//  site (the caller seeds it with 0 and never reads it back).  VM-internal, one
+//  call site (0x19D1B4E -- PrimitiveInstanceRegister).  [NOT byte-identical]
+//  placement-dependent (the LHAlloc / LHFree calls and the three high-VA cells).
+//  IDA renamed sub_1_42D590 -> PrimitiveTableResize.
+static int PrimitiveTableResize(int count, int **out)
+{
+    int current = (g_dword_20B6820 - g_dword_20B681C) >> 2;
+
+    if (count > current)
+    {
+        int capacity = (g_dword_20B681C != 0) ? ((g_dword_20B6824 - g_dword_20B681C) >> 2) : 0;
+        if (capacity < count)
+        {
+            int grown = (capacity != 0) ? capacity * 2 : 4;      // the original doubles the capacity
+            while (grown < count)
+                grown *= 2;
+            int *block = (int *)LHAlloc(4u * (unsigned int)grown);
+            if (block == 0)
+                return current;
+            if (g_dword_20B681C != 0)
+            {
+                for (int i = 0; i < current; ++i)                // carry the live slots over
+                    block[i] = g_dword_20B681C[i];
+                LHFree((void *)g_dword_20B681C);
+            }
+            g_dword_20B681C = block;
+            g_dword_20B6824 = block + grown;
+        }
+        for (int i = current; i < count; ++i)
+            g_dword_20B681C[i] = 0;                              // the default the caller passes
+        g_dword_20B6820 = g_dword_20B681C + count;
+    }
+    else if (count < current)
+    {
+        g_dword_20B6820 = g_dword_20B681C + count;               // sub_1_42EA40's erase path
+    }
+
+    if (out != 0)
+    {
+        out[0] = 0;                                              // the new slots' default value
+        out[1] = (g_dword_20B681C != 0) ? (g_dword_20B681C + count) : 0;   // the first new slot's address
+    }
+    return (g_dword_20B6820 - g_dword_20B681C) >> 2;
+}
+
+//  DwordListPushBack  (sub_1_42D1B0, IDA sub_1_42D1B0 -> 0x42D1C0,
+//  0x42D1C0 - 0x42D23B, 124 B) -- push one 32-bit value onto the
+//  {begin, end, capEnd} dword list embedded at +8 of a record (thiscall +
+//  retn 8: the record in ECX, the value's address on the stack).  The capacity
+//  is (capEnd - begin) >> 2 -- zero for a null begin -- against the
+//  (end - begin) >> 2 element count: at capacity the original runs the
+//  sub_1_42E590 grow path (its {0, ...} out pair is dropped by the caller),
+//  else it stores the value at the end cursor, advances the cursor by one word
+//  and returns the value.  Implemented here as the plain realloc-and-push,
+//  returning the pushed value.  14 IDA call sites (0x73C06D, 0x73CAC0,
+//  0x73CFBB, 0x75288D, 0xD01048, 0xDD6343, 0xDD643D, 0xDD6571, 0xED38EE,
+//  0x1917811, 0x1917A8F, 0x1917E17, 0x19D1B96, 0x19D1DE1) -- only the
+//  PrimitiveInstanceRegister site (0x19D1B96) is implemented in this build, so
+//  the module copy is specialised to that one record shape (the 20-byte group
+//  list).  [NOT byte-identical] placement-dependent (the LHAlloc / LHFree calls
+//  and the record's high-VA cells).
+//  IDA renamed sub_1_42D1B0 -> DwordListPushBack.
+static int DwordListPushBack(PrimitiveGroupList *list, int value)
+{
+    int  *begin    = list->begin;
+    int  *cur      = list->end;
+    int   capacity = (begin != 0) ? ((list->capEnd - begin) >> 2) : 0;
+    int   count    = (cur - begin) >> 2;
+
+    if (count >= capacity)
+    {
+        int grown = (capacity != 0) ? capacity * 2 : 4;
+        while (grown < count + 1)
+            grown *= 2;
+        int *block = (int *)LHAlloc(4u * (unsigned int)grown);
+        if (block == 0)
+            return value;
+        for (int i = 0; i < count; ++i)
+            block[i] = begin[i];
+        if (begin != 0)
+            LHFree((void *)begin);
+        list->begin  = block;
+        list->end    = block + count;
+        list->capEnd = block + grown;
+        cur          = list->end;
+    }
+
+    *cur = value;
+    list->end = cur + 1;
+    return value;
+}
+
+// The three vtable dispatches PrimitiveInstanceRegister drives.
+typedef char *(*PrimitiveCreateInstanceFn)(char *);       // descriptor vt[2], offset 0x08
+typedef void  (*PrimitiveBindDescriptorFn)(char *, char *, double);   // instance vt[5], 0x14
+typedef void  (*PrimitiveKeyedStepFn)(char *, int);       // instance vt[13], 0x34
+
+//  PrimitiveInstanceRegister  (sub_19D1AC0 -> 0x19D1AC0 - 0x19D1BAD, 237 B)
+//  -- build one NEngine::CPrimitiveInstance out of its descriptor and register
+//  it in the primitive-instance table.
+//
+//  int PrimitiveInstanceRegister(char *descriptor, int a2, int index, int group, double time)
+//
+//  cdecl (the caller cleans the 0x18 bytes: four 32-bit arguments plus the
+//  64-bit `time`); 22 call sites, all of them primitive / mist / GUI creation
+//  paths (plus KoreFinishMistInstance's a3 <= 0 store path, which passes the
+//  -1 allocate sentinel, group 0 and the unk_1E2E7C0 double).  VM-internal.
+//
+//  Behaviour:
+//    - descriptor->vt[2](descriptor) (vtable slot 2, offset 0x08) is the
+//      descriptor's CreateInstance step (the NEngineInterface::CEnginePrimitiveXXX
+//      descriptors -- StaticMesh, OceanWater, ... -- each allocate their own
+//      NEngine::CPrimitiveInstanceXXX); when it answers null the incoming index
+//      is returned untouched and nothing else runs;
+//    - index == -1 is the "allocate" sentinel: the handle is popped off the
+//      global handle pool with exactly the entry-0 pop WorkerChannelPostPooledSlot
+//      performs (the (begin, end) pair at 0x20B6A2C / 0x20B6A30 + 20 * i, an
+//      empty entry refilled by KoreHandlePoolRefill, the last element is the
+//      handle and a non-empty pair is popped back by one word);
+//    - the table is grown (PrimitiveTableResize, sub_1_42D590) when the index
+//      is at or past the current count -- an unsigned compare, so it also
+//      "grows" for the -1 sentinel -- the instance pointer is then stored in the
+//      slot and stamped into the instance itself at +0x10 (its own handle);
+//    - instance->vt[5](instance, descriptor, time) (slot 5, offset 0x14) is the
+//      bind-to-descriptor step (the CPrimitiveInstanceStaticMesh body reads the
+//      descriptor's own vt[1] kind, swaps its resource-info reference and moves
+//      its time window onto `time`), and instance->vt[13](instance, a2)
+//      (slot 13, offset 0x34) is the a2-keyed follow-up;
+//    - finally, when the descriptor's +0x04 flag byte carries bit 2, the new
+//      index is appended to owner group `group`'s list (DwordListPushBack
+//      over the 0x20B6B68 + 20 * group record) -- the list sub_1_19D1650 later
+//      walks to release the group's instances;
+//    - the (possibly newly popped) index is returned.
+//  [NOT byte-identical] placement-dependent (the E8 calls to KoreHandlePoolRefill
+//  / PrimitiveTableResize / DwordListPushBack and the three vtable
+//  dispatches, plus the high-VA g_dword_20B681C / g_dword_20B6820 and
+//  g_koreHandlePool cells).
+//  **Documented deviations:** (1) the pool pop is count-guarded, so an empty
+//  pool keeps the -1 sentinel instead of the original's unconditional
+//  begin[count-1] read -- KoreHandlePoolRefill is still a [remaining stub], so
+//  the pool is empty in this build and every registration here keeps -1; and
+//  (2) the table store is guarded on 0 <= index < the new count for the same
+//  reason (the original stores unconditionally and would run off the front of
+//  the table with the -1 sentinel).  The handle stamp, the two dispatches and
+//  the group append still run.
+//  IDA renamed sub_19D1AB0 -> PrimitiveInstanceRegister.
+static int PrimitiveInstanceRegister(char *descriptor, int a2, int index, int group, double time)
+{
+    char *instance = (*(PrimitiveCreateInstanceFn)(*(DWORD *)descriptor + 8))(descriptor);
+    if (instance == 0)
+        return index;                                      // no instance for this descriptor
+
+    if (index == -1)
+    {
+        KoreHandlePoolEntry *entry = &g_koreHandlePool[0];  // pool entry 0 -- the global handle pool
+        int count = (int)(((char *)entry->end - (char *)entry->begin) >> 2);   // the element count (the original's byte math)
+
+        if (count == 0)
+        {
+            KoreHandlePoolRefill((int)(void *)&g_koreHandlePool[0], 0);
+            count = (int)(((char *)entry->end - (char *)entry->begin) >> 2);
+        }
+        if (count > 0)
+            index = (int)entry->begin[count - 1];          // the handle is the pool's last element
+        if ((((char *)entry->end - (char *)entry->begin) & ~3) != 0)   // a non-empty pair
+            entry->end -= 1;                               // pop the handle back off the pool
+    }
+
+    if (index >= 0)
+    {
+        int count = (g_dword_20B6820 - g_dword_20B681C) >> 2;
+        if ((unsigned)index >= (unsigned)count)
+        {
+            int *outPair[2];
+            outPair[0] = 0;                                // the new slots' default (the original's local)
+            count = PrimitiveTableResize(index + 1, outPair);
+        }
+        if (index < count)
+            g_dword_20B681C[index] = (int)instance;        // the primitive-instance table slot
+    }
+    *(int *)(instance + 0x10) = index;                     // the instance's own handle stamp
+
+    (*(PrimitiveBindDescriptorFn)(*(DWORD *)instance + 0x14))(instance, descriptor, time);
+    (*(PrimitiveKeyedStepFn)(*(DWORD *)instance + 0x34))(instance, a2);
+
+    if (((*(BYTE *)(descriptor + 4)) & 4) != 0)
+    {
+        int row = group + 1;
+        if ((unsigned)row < 5u)                            // groups -1 .. 3 are the only records
+            DwordListPushBack(&g_primitiveGroups[row], index);
+    }
+    return index;
+}
 
 // sub_19E2610 (0x19E2610 - 0x19E2672) -- finish the mist-instance VM record
 // over the 156-byte engine buffer (cdecl: (buffer, a2, a3)).  111 callers;
 // VM-internal.  a3 > 0: the update path -- esi = the buffer, eax = the
-// second arg, edi = the third arg (the usercall first arg); sub_19D19C0
-// ("sub_19D19C0(a1@<edi>=a3, buffer, a2)") and its return value.  a3 <= 0:
-// WorkerWaitAndFlush() (the wait/flush step), sub_19D1AC0(buffer, *(table + 4*a2),
-// -1, 0, unk_1E2E7C0) (the store path) and WorkerCommit() (the commit), and
-// the store path's result.  [NOT byte-identical] placement-dependent
-// (E8 calls into the deep chains + the abs globals); the deep chains are
-// [remaining stubs] in this build.
+// second arg, edi = the third arg (the usercall first arg); WorkerChannelPost-
+// PooledSlot ("(a1@<edi>=a3, buffer, a2)", sub_19D19C0) and its return value.
+// a3 <= 0:
+// WorkerWaitAndFlush() (the wait/flush step), PrimitiveInstanceRegister(buffer,
+// *(table + 4*a2), -1, 0, unk_1E2E7C0) (the store path) and WorkerCommit() (the
+// commit), and the store path's result.  [NOT byte-identical] placement-
+// dependent (E8 calls into the deep chains + the abs globals); the deep chains
+// are [remaining stubs] in this build.
 static int KoreFinishMistInstance(void *buffer, int a2, int a3)
 {
     if (a3 > 0)
-        return sub_19D19C0(a3, (int)(void *)buffer, a2);   // a1@<edi> = a3 (the third arg)
+        return WorkerChannelPostPooledSlot(a3, (int)(void *)buffer, a2);   // a1@<edi> = a3 (the third arg)
     WorkerWaitAndFlush();                              // the wait/flush step
-    int v4 = sub_19D1AC0((int)(void *)buffer, g_unk_20B6848[a2], 0xFFFFFFFFu, 0, (unsigned long long)g_unk_1E2E7C0);  // the store path
+    int v4 = PrimitiveInstanceRegister((char *)buffer, g_unk_20B6848[a2], -1, 0, g_unk_1E2E7C0);  // the store path
     WorkerCommit();                              // the commit
     return v4;
 }

@@ -66,6 +66,12 @@ F3SharedBuffer **CopySharedSlot(F3SharedBuffer **thisSlot, F3SharedBuffer **srcS
 // copy src1, append src2; returns the dst slot address).  cdecl.
 F3SharedBuffer **SharedSlotConcat(F3SharedBuffer **dst, F3SharedBuffer **src1, F3SharedBuffer **src2);
 
+// 0x1A15800 - CRC-32 (the reflected 0xEDB88320 table) of a shared slot's
+// C string (data / length); an empty / null slot hashes the empty string
+// (the seed is returned unchanged).  cdecl + retn 8.  Exposed for the
+// material-parameter store cluster (engine/luavm.cpp).
+unsigned int SharedSlotCrc32(F3SharedBuffer **slot, unsigned int seed);
+
 // 0x19FFAB0 - build a fresh ANSI slot from the low byte of each wide code
 // unit of the source wide block and store it in the out slot.
 F3SharedBuffer **AnsiFromWideSlot(F3SharedBuffer **wide, F3SharedBuffer **out);

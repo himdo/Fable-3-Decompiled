@@ -439,6 +439,12 @@ extern void CloseXmlFileBlock(DWORD *block);
 // into the block, 0 otherwise (defined in gamemain_xml.cpp).
 extern char XmlParseEntryBlock(void *block, void *entry, DWORD flags);
 
+// sub_17E6AD0 -- parse an XML *file* (the path handed to OpenXmlFile) into the
+// freshly allocated 8-byte file block through the LHXML CXMLDocumentParser: the
+// file-based twin of XmlParseEntryBlock, returning 1 when the parse produced a
+// tree to splice into the block, 0 otherwise (defined in gamemain_xml.cpp).
+extern char XmlParseFileBlock(void *block, const char *fileName, DWORD chunkSize);
+
 // sub_17E4930 -- reset an XML file block's string buffer: free the interned
 // chunk array (and each chunk pointer in it), then restore the fresh
 // { capacity, 0, -1, 0, 0, 0, 0 } layout (defined in gamemain_xml.cpp).
