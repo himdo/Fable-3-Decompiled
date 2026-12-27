@@ -3392,8 +3392,9 @@ extern int SpeechBankStrCompare(const char *a1, const char *a2)
 // +4 slot address (holding the address of the name char*); when the slot
 // holds an address the test compares the record's name string against the
 // argument, else it compares the argument against the empty string
-// (byte_1BCE523, len 0).
-static char SpeechBankPrefixTest(const char **nameSlotAddr, const char *a2)
+// (byte_1BCE523, len 0).  Non-static: gamemain_gui.cpp externs it for the
+// InteractionObjectStep 0x10907D3 prefix gate.
+char SpeechBankPrefixTest(const char **nameSlotAddr, const char *a2)
 {
     if (*nameSlotAddr != 0)
         return (char)(SpeechBankStrCompare(*(const char **)*nameSlotAddr, a2) != 0);

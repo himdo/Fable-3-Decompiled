@@ -545,7 +545,7 @@
     },
     "0x00403660": {
       "size": 11,
-      "name": "sub_1_403650"
+      "name": "SlotBlockLength"
     },
     "0x00403670": {
       "size": 15,
@@ -1257,7 +1257,7 @@
     },
     "0x00407970": {
       "size": 140,
-      "name": "sub_1_407960"
+      "name": "KoreSlotPush"
     },
     "0x00407a00": {
       "size": 138,
@@ -1265,7 +1265,7 @@
     },
     "0x00407a90": {
       "size": 139,
-      "name": "sub_1_407A80"
+      "name": "KoreSlotSet"
     },
     "0x00407b20": {
       "size": 7,
@@ -1381,7 +1381,7 @@
     },
     "0x00408090": {
       "size": 29,
-      "name": "sub_1_408080"
+      "name": "F3SqrtFloat"
     },
     "0x004080b0": {
       "size": 29,
@@ -3349,7 +3349,7 @@
     },
     "0x00412ac0": {
       "size": 49,
-      "name": "sub_1_412AB0"
+      "name": "VecLane1Double"
     },
     "0x00412b00": {
       "size": 8,
@@ -3357,7 +3357,7 @@
     },
     "0x00412b10": {
       "size": 49,
-      "name": "sub_1_412B00"
+      "name": "VecLane2Double"
     },
     "0x00412b50": {
       "size": 8,
@@ -3373,7 +3373,7 @@
     },
     "0x00412bc0": {
       "size": 45,
-      "name": "sub_1_412BB0"
+      "name": "FloatAsDouble"
     },
     "0x00412c40": {
       "size": 96,
@@ -4413,7 +4413,7 @@
     },
     "0x00417b90": {
       "size": 140,
-      "name": "sub_1_417B80"
+      "name": "OrientationRotateVec"
     },
     "0x00417c20": {
       "size": 46,
@@ -4445,7 +4445,7 @@
     },
     "0x00417e40": {
       "size": 118,
-      "name": "sub_1_417E30"
+      "name": "QuatRotateVec"
     },
     "0x00417f10": {
       "size": 13,
@@ -8941,7 +8941,7 @@
     },
     "0x0042d1c0": {
       "size": 91,
-      "name": "sub_1_42D1B0"
+      "name": "DwordListPushBack"
     },
     "0x0042d220": {
       "size": 6,
@@ -8997,7 +8997,7 @@
     },
     "0x0042d5a0": {
       "size": 113,
-      "name": "sub_1_42D590"
+      "name": "PrimitiveTableResize"
     },
     "0x0042d620": {
       "size": 15,
@@ -10001,11 +10001,11 @@
     },
     "0x00431ff0": {
       "size": 209,
-      "name": "sub_1_431FE0"
+      "name": "KoreMaterialParamFloatStore"
     },
     "0x004320d0": {
       "size": 224,
-      "name": "sub_1_4320C0"
+      "name": "KoreMaterialParamVec4Store"
     },
     "0x00432240": {
       "size": 108,
@@ -10205,7 +10205,7 @@
     },
     "0x00433300": {
       "size": 61,
-      "name": "sub_1_4332F0"
+      "name": "ReleaseSharedSlotB"
     },
     "0x00433350": {
       "size": 11,
@@ -10213,11 +10213,11 @@
     },
     "0x00433360": {
       "size": 126,
-      "name": "sub_1_433350"
+      "name": "ParamMapLookup"
     },
     "0x004333e0": {
       "size": 43,
-      "name": "sub_1_4333D0"
+      "name": "ParamNodeDescriptor"
     },
     "0x00433430": {
       "size": 4,
@@ -10225,7 +10225,7 @@
     },
     "0x00433440": {
       "size": 51,
-      "name": "sub_1_433430"
+      "name": "ParamTreeDescend"
     },
     "0x004334e0": {
       "size": 4,
@@ -12537,7 +12537,7 @@
     },
     "0x00440c40": {
       "size": 97,
-      "name": "sub_1_440C30"
+      "name": "MeshField28Ref"
     },
     "0x00440cb0": {
       "size": 30,
@@ -14753,7 +14753,7 @@
     },
     "0x0044a530": {
       "size": 69,
-      "name": "sub_1_44A520"
+      "name": "ResourceContextMapRotateLeft"
     },
     "0x0044a580": {
       "size": 28,
@@ -14769,7 +14769,7 @@
     },
     "0x0044a5e0": {
       "size": 73,
-      "name": "sub_1_44A5D0"
+      "name": "ResourceContextMapRotateRight"
     },
     "0x0044a630": {
       "size": 73,
@@ -14861,7 +14861,7 @@
     },
     "0x0044ad00": {
       "size": 29,
-      "name": "sub_1_44ACF0"
+      "name": "ResourceContextMapIterEqual"
     },
     "0x0044ad20": {
       "size": 4,
@@ -14977,7 +14977,7 @@
     },
     "0x0044b540": {
       "size": 206,
-      "name": "sub_1_44B530"
+      "name": "ResourceContextMapLowerBoundInsert"
     },
     "0x0044b610": {
       "size": 209,
@@ -14989,7 +14989,7 @@
     },
     "0x0044b740": {
       "size": 649,
-      "name": "sub_1_44B730"
+      "name": "ResourceContextMapInsertNode"
     },
     "0x0044ba30": {
       "size": 1,
@@ -15113,7 +15113,7 @@
     },
     "0x0044c4d0": {
       "size": 97,
-      "name": "sub_1_44C4C0"
+      "name": "ResourceContextMapIterNext"
     },
     "0x0044c540": {
       "size": 68,
@@ -15229,7 +15229,7 @@
     },
     "0x0044d120": {
       "size": 119,
-      "name": "sub_1_44D110"
+      "name": "ResourceContextMapIterPrev"
     },
     "0x0044d1a0": {
       "size": 19,
@@ -15377,7 +15377,7 @@
     },
     "0x0044d890": {
       "size": 74,
-      "name": "sub_1_44D880"
+      "name": "ResourceContextMapValueCopy"
     },
     "0x0044d8e0": {
       "size": 7,
@@ -110537,7 +110537,7 @@
     },
     "0x00651e40": {
       "size": 76,
-      "name": "sub_1_651E30"
+      "name": "F3NodeListWalkFind"
     },
     "0x00651e90": {
       "size": 33,
@@ -118069,7 +118069,7 @@
     },
     "0x0067eb10": {
       "size": 107,
-      "name": "sub_1_67EB00"
+      "name": "ChainPathSlotAssign"
     },
     "0x0067eb80": {
       "size": 1,
@@ -118177,7 +118177,7 @@
     },
     "0x0067f100": {
       "size": 38,
-      "name": "sub_1_67F0F0"
+      "name": "PauseDebugVectorAt6"
     },
     "0x0067f240": {
       "size": 41,
@@ -120153,11 +120153,11 @@
     },
     "0x00685930": {
       "size": 354,
-      "name": "sub_1_685920"
+      "name": "PacketManagerRecordAppend"
     },
     "0x00685aa0": {
       "size": 873,
-      "name": "sub_1_685A90"
+      "name": "PacketManagerRecordAppendByEntity"
     },
     "0x00685e10": {
       "size": 167,
@@ -122757,7 +122757,7 @@
     },
     "0x00697cd0": {
       "size": 55,
-      "name": "sub_1_697CC0"
+      "name": "PacketRecordCopyAssign"
     },
     "0x00697d80": {
       "size": 41,
@@ -123133,11 +123133,11 @@
     },
     "0x00699790": {
       "size": 47,
-      "name": "sub_1_699780"
+      "name": "PacketRecordValueSlot"
     },
     "0x006997c0": {
       "size": 47,
-      "name": "sub_1_6997B0"
+      "name": "PacketRecordValueSlotTwin"
     },
     "0x00699960": {
       "size": 41,
@@ -123773,7 +123773,7 @@
     },
     "0x0069d0e0": {
       "size": 108,
-      "name": "sub_1_69D0D0"
+      "name": "PacketRecordNodeAlloc"
     },
     "0x0069d150": {
       "size": 266,
@@ -123857,7 +123857,7 @@
     },
     "0x0069d970": {
       "size": 274,
-      "name": "sub_1_69D960"
+      "name": "RecordListCountBump"
     },
     "0x0069da90": {
       "size": 137,
@@ -125325,7 +125325,7 @@
     },
     "0x006a86e0": {
       "size": 73,
-      "name": "sub_1_6A86D0"
+      "name": "NetManagerSendPacketUnreliable"
     },
     "0x006a8730": {
       "size": 48,
@@ -126977,7 +126977,7 @@
     },
     "0x006b2010": {
       "size": 38,
-      "name": "sub_1_6B2000"
+      "name": "PauseDebugVectorAt5"
     },
     "0x006b2040": {
       "size": 26,
@@ -141633,7 +141633,7 @@
     },
     "0x0071f5d0": {
       "size": 133,
-      "name": "sub_1_71F5C0"
+      "name": "BankSeedWordProbe"
     },
     "0x0071f660": {
       "size": 128,
@@ -141645,7 +141645,7 @@
     },
     "0x0071f7a0": {
       "size": 203,
-      "name": "sub_1_71F790"
+      "name": "BankSeedWideLookup"
     },
     "0x0071f870": {
       "size": 161,
@@ -143153,7 +143153,7 @@
     },
     "0x00727cb0": {
       "size": 167,
-      "name": "sub_1_727CA0"
+      "name": "BankSeedTreeLower"
     },
     "0x00727dc0": {
       "size": 116,
@@ -143677,15 +143677,15 @@
     },
     "0x0072dde0": {
       "size": 105,
-      "name": "sub_1_72DDD0"
+      "name": "CGameVersionFirstSectionHas"
     },
     "0x0072de50": {
       "size": 105,
-      "name": "sub_1_72DE40"
+      "name": "CGameVersionSecondSectionHas"
     },
     "0x0072dec0": {
       "size": 105,
-      "name": "sub_1_72DEB0"
+      "name": "CGameVersionThirdSectionHas"
     },
     "0x0072df30": {
       "size": 869,
@@ -143693,7 +143693,7 @@
     },
     "0x0072e2a0": {
       "size": 339,
-      "name": "sub_1_72E290"
+      "name": "CGameVersionCovers"
     },
     "0x0072e400": {
       "size": 84,
@@ -146637,7 +146637,7 @@
     },
     "0x00743cd0": {
       "size": 59,
-      "name": "sub_1_743CC0"
+      "name": "PairKeyTreeDescend"
     },
     "0x00743d10": {
       "size": 16,
@@ -146769,7 +146769,7 @@
     },
     "0x007446c0": {
       "size": 157,
-      "name": "sub_1_7446B0"
+      "name": "PairKeyTreeFindPair"
     },
     "0x00744770": {
       "size": 55,
@@ -146785,7 +146785,7 @@
     },
     "0x007449b0": {
       "size": 138,
-      "name": "sub_1_7449A0"
+      "name": "PairKeyTreeFindRecord"
     },
     "0x00744a40": {
       "size": 94,
@@ -149453,7 +149453,7 @@
     },
     "0x0075c810": {
       "size": 94,
-      "name": "sub_1_75C800"
+      "name": "WcharSlotPoolReset"
     },
     "0x0075c8f0": {
       "size": 138,
@@ -149553,7 +149553,7 @@
     },
     "0x0075de60": {
       "size": 464,
-      "name": "sub_1_75DE50"
+      "name": "WcharVectorInsert"
     },
     "0x0075e030": {
       "size": 79,
@@ -149617,7 +149617,7 @@
     },
     "0x0075f220": {
       "size": 113,
-      "name": "sub_1_75F210"
+      "name": "WcharSlotPoolInsert"
     },
     "0x0075f2a0": {
       "size": 14,
@@ -149721,7 +149721,7 @@
     },
     "0x00760070": {
       "size": 99,
-      "name": "sub_1_760060"
+      "name": "WcharSlotPoolPush"
     },
     "0x007600e0": {
       "size": 14,
@@ -149809,7 +149809,7 @@
     },
     "0x00760fc0": {
       "size": 171,
-      "name": "sub_1_760FB0"
+      "name": "CGameVersionCompare"
     },
     "0x00761100": {
       "size": 7,
@@ -162761,7 +162761,7 @@
     },
     "0x007d7ad0": {
       "size": 88,
-      "name": "sub_1_7D7AC0"
+      "name": "RecordChainKeyTruthy"
     },
     "0x007d7b30": {
       "size": 49,
@@ -172269,7 +172269,7 @@
     },
     "0x00826600": {
       "size": 125,
-      "name": "sub_1_8265F0"
+      "name": "EntityMessageDispatch"
     },
     "0x00826680": {
       "size": 201,
@@ -173889,7 +173889,7 @@
     },
     "0x00830fe0": {
       "size": 516,
-      "name": "sub_1_830FD0"
+      "name": "WideTextStripLength"
     },
     "0x008311f0": {
       "size": 141,
@@ -174089,7 +174089,7 @@
     },
     "0x00833010": {
       "size": 274,
-      "name": "PauseDebugListLockProbe"
+      "name": "PauseDebugListCountAdd"
     },
     "0x00833130": {
       "size": 102,
@@ -175817,7 +175817,7 @@
     },
     "0x008497f0": {
       "size": 266,
-      "name": "GuiSubManagerTick_0"
+      "name": "SecondsToMMSSWideFormat"
     },
     "0x00849900": {
       "size": 77,
@@ -179169,7 +179169,7 @@
     },
     "0x0085f340": {
       "size": 45,
-      "name": "sub_1_85F330"
+      "name": "GdbRecordSlotFill"
     },
     "0x0085f370": {
       "size": 76,
@@ -179181,7 +179181,7 @@
     },
     "0x0085f410": {
       "size": 19,
-      "name": "sub_1_85F400"
+      "name": "PairWordCopy"
     },
     "0x0085f430": {
       "size": 76,
@@ -209437,7 +209437,7 @@
     },
     "0x0096ad30": {
       "size": 161,
-      "name": "sub_1_96AD20"
+      "name": "DrawabilityChangedPacketSend"
     },
     "0x0096ade0": {
       "size": 175,
@@ -209461,7 +209461,7 @@
     },
     "0x0096b5a0": {
       "size": 172,
-      "name": "sub_1_96B590"
+      "name": "Field3VisibilityPublish"
     },
     "0x0096b650": {
       "size": 101,
@@ -224213,7 +224213,7 @@
     },
     "0x009edb70": {
       "size": 62,
-      "name": "sub_1_9EDB60"
+      "name": "PacketHeaderSerialize"
     },
     "0x009edbb0": {
       "size": 9,
@@ -224377,7 +224377,7 @@
     },
     "0x009ee5d0": {
       "size": 14,
-      "name": "sub_1_9EE5C0"
+      "name": "VmCoreVtable6Dispatch"
     },
     "0x009ee5e0": {
       "size": 13,
@@ -225709,7 +225709,7 @@
     },
     "0x009fe430": {
       "size": 43,
-      "name": "sub_1_9FE420"
+      "name": "CounterKeyedEntriesRampPercent"
     },
     "0x009fe460": {
       "size": 4,
@@ -226681,7 +226681,7 @@
     },
     "0x00a0a030": {
       "size": 38,
-      "name": "sub_1_A0A020"
+      "name": "PauseDebugVectorAt1"
     },
     "0x00a0a060": {
       "size": 68,
@@ -228573,7 +228573,7 @@
     },
     "0x00a1a310": {
       "size": 34,
-      "name": "sub_1_A1A300"
+      "name": "PacketManagerSendUniqueIDUnreliable"
     },
     "0x00a1a340": {
       "size": 291,
@@ -230669,7 +230669,7 @@
     },
     "0x00a24bd0": {
       "size": 39,
-      "name": "sub_1_A24BC0"
+      "name": "ScriptedTextPacketSerialize"
     },
     "0x00a24c00": {
       "size": 39,
@@ -230677,7 +230677,7 @@
     },
     "0x00a24c30": {
       "size": 39,
-      "name": "sub_1_A24C20"
+      "name": "ScriptedSlideFaderPacketSerialize"
     },
     "0x00a24c60": {
       "size": 39,
@@ -230685,7 +230685,7 @@
     },
     "0x00a24c90": {
       "size": 20,
-      "name": "sub_1_A24C80"
+      "name": "SendRemoveHudTopBoxPacketSerialize"
     },
     "0x00a24cb0": {
       "size": 87,
@@ -276925,7 +276925,7 @@
     },
     "0x00ba8960": {
       "size": 111,
-      "name": "sub_1_BA8950"
+      "name": "PauseEntryCameraMatrixRefresh"
     },
     "0x00ba89d0": {
       "size": 76,
@@ -280857,7 +280857,7 @@
     },
     "0x00bcb020": {
       "size": 452,
-      "name": "sub_1_BCB010"
+      "name": "EntityFieldChainSlotLookup"
     },
     "0x00bcb1f0": {
       "size": 201,
@@ -289557,7 +289557,7 @@
     },
     "0x00c0e130": {
       "size": 90,
-      "name": "sub_1_C0E120"
+      "name": "TextCacheAcquireByTag"
     },
     "0x00c0e1e0": {
       "size": 62,
@@ -289565,7 +289565,7 @@
     },
     "0x00c0e220": {
       "size": 97,
-      "name": "sub_1_C0E210"
+      "name": "CounterCollectionEntryPositionPublish"
     },
     "0x00c0e2b0": {
       "size": 10,
@@ -289845,7 +289845,7 @@
     },
     "0x00c0fd50": {
       "size": 33,
-      "name": "sub_1_C0FD40"
+      "name": "NetEntityUniqueIDPairEqual"
     },
     "0x00c0fdb0": {
       "size": 26,
@@ -290221,7 +290221,7 @@
     },
     "0x00c13b80": {
       "size": 85,
-      "name": "sub_1_C13B70"
+      "name": "NameTableBucketFilledIndex"
     },
     "0x00c13be0": {
       "size": 127,
@@ -290313,7 +290313,7 @@
     },
     "0x00c156d0": {
       "size": 575,
-      "name": "sub_1_C156C0"
+      "name": "CounterEntryStateApply"
     },
     "0x00c15910": {
       "size": 168,
@@ -290785,7 +290785,7 @@
     },
     "0x00c17410": {
       "size": 38,
-      "name": "sub_1_C17400"
+      "name": "PauseDebugVectorAt10"
     },
     "0x00c17440": {
       "size": 7,
@@ -291061,7 +291061,7 @@
     },
     "0x00c19310": {
       "size": 212,
-      "name": "sub_1_C19300"
+      "name": "NameTableCounterSlotFind"
     },
     "0x00c193f0": {
       "size": 62,
@@ -291841,7 +291841,7 @@
     },
     "0x00c1e340": {
       "size": 20,
-      "name": "sub_1_C1E330"
+      "name": "LionHeadBufferZeroInit"
     },
     "0x00c1e390": {
       "size": 157,
@@ -291849,7 +291849,7 @@
     },
     "0x00c1e430": {
       "size": 54,
-      "name": "sub_1_C1E420"
+      "name": "LionHeadBufferFreeTerm"
     },
     "0x00c1e4b0": {
       "size": 95,
@@ -291857,11 +291857,11 @@
     },
     "0x00c1e510": {
       "size": 111,
-      "name": "sub_1_C1E500"
+      "name": "LionHeadBufferAssignBytes"
     },
     "0x00c1e5c0": {
       "size": 55,
-      "name": "sub_1_C1E5B0"
+      "name": "LionHeadBufferAssignCopy"
     },
     "0x00c1e600": {
       "size": 99,
@@ -328429,7 +328429,7 @@
     },
     "0x00d70840": {
       "size": 51,
-      "name": "sub_1_D70830"
+      "name": "OverlayPanelPairAttrPublish"
     },
     "0x00d70880": {
       "size": 92,
@@ -334105,7 +334105,7 @@
     },
     "0x00d9a710": {
       "size": 83,
-      "name": "sub_1_D9A700"
+      "name": "CounterEntryValuePointPair"
     },
     "0x00d9a7a0": {
       "size": 468,
@@ -334129,11 +334129,11 @@
     },
     "0x00d9ab50": {
       "size": 67,
-      "name": "sub_1_D9AB40"
+      "name": "CounterCollectionEntryPointPair"
     },
     "0x00d9aba0": {
       "size": 82,
-      "name": "sub_1_D9AB90"
+      "name": "CounterCollectionEntryRatioPair"
     },
     "0x00d9ac00": {
       "size": 62,
@@ -335577,7 +335577,7 @@
     },
     "0x00da8700": {
       "size": 1,
-      "name": "nullsub_3627"
+      "name": "PauseDebugPacketCallbackBlockFrameNoop"
     },
     "0x00da8740": {
       "size": 9,
@@ -355457,7 +355457,7 @@
     },
     "0x00e61210": {
       "size": 116,
-      "name": "sub_1_E61200"
+      "name": "EngineLuaInvokeFnWithArgString"
     },
     "0x00e612c0": {
       "size": 85,
@@ -397877,7 +397877,7 @@
     },
     "0x01013960": {
       "size": 194,
-      "name": "sub_1_1013950"
+      "name": "CommandKeyTriplePublish"
     },
     "0x01013a30": {
       "size": 45,
@@ -397909,7 +397909,7 @@
     },
     "0x01013eb0": {
       "size": 163,
-      "name": "sub_1_1013EA0"
+      "name": "SimValueRatioPairGet"
     },
     "0x01013f60": {
       "size": 127,
@@ -398045,7 +398045,7 @@
     },
     "0x01014e40": {
       "size": 317,
-      "name": "sub_1_1014E30"
+      "name": "SimValueRatioPairChainAccum"
     },
     "0x01014f80": {
       "size": 241,
@@ -398133,11 +398133,11 @@
     },
     "0x01015a40": {
       "size": 114,
-      "name": "sub_1_1015A30"
+      "name": "UiElementColorSet"
     },
     "0x01015ac0": {
       "size": 87,
-      "name": "sub_1_1015AB0"
+      "name": "SlotKeyOwnerWideAssign"
     },
     "0x01015b20": {
       "size": 87,
@@ -398205,7 +398205,7 @@
     },
     "0x01016b90": {
       "size": 72,
-      "name": "sub_1_1016B80"
+      "name": "SimValueCacheGrab"
     },
     "0x01016be0": {
       "size": 155,
@@ -398509,15 +398509,15 @@
     },
     "0x01019e90": {
       "size": 309,
-      "name": "sub_1_1019E80"
+      "name": "CounterEntrySingleLineMeasure"
     },
     "0x01019fd0": {
       "size": 364,
-      "name": "sub_1_1019FC0"
+      "name": "CounterEntryWrappingMeasure"
     },
     "0x0101a140": {
       "size": 354,
-      "name": "sub_1_101A130"
+      "name": "CounterEntryElementsReposition"
     },
     "0x0101a2b0": {
       "size": 88,
@@ -398525,7 +398525,7 @@
     },
     "0x0101a310": {
       "size": 52,
-      "name": "sub_1_101A300"
+      "name": "CounterKeyedEntriesRepositionSweep"
     },
     "0x0101a350": {
       "size": 53,
@@ -410761,11 +410761,11 @@
     },
     "0x0108ef00": {
       "size": 77,
-      "name": "sub_1_108EEF0"
+      "name": "SlotNameHashOwner"
     },
     "0x0108ef50": {
       "size": 144,
-      "name": "sub_1_108EF40"
+      "name": "NetStartOnActionUseSend"
     },
     "0x0108efe0": {
       "size": 4,
@@ -410877,7 +410877,7 @@
     },
     "0x01090560": {
       "size": 766,
-      "name": "sub_1_1090550"
+      "name": "InteractionObjectStep"
     },
     "0x01090880": {
       "size": 2099,
@@ -412229,7 +412229,7 @@
     },
     "0x0109e050": {
       "size": 225,
-      "name": "sub_1_109E040"
+      "name": "FieldRecordHolderSlot93Word"
     },
     "0x0109e140": {
       "size": 94,
@@ -412437,7 +412437,7 @@
     },
     "0x010a0340": {
       "size": 293,
-      "name": "sub_1_10A0330"
+      "name": "FieldRecordSlotPanelPublish"
     },
     "0x010a0470": {
       "size": 1207,
@@ -413925,7 +413925,7 @@
     },
     "0x010ab8d0": {
       "size": 63,
-      "name": "CounterRepublishAll_0"
+      "name": "CounterFirstEntryAttributeCheck"
     },
     "0x010ab910": {
       "size": 65,
@@ -413993,15 +413993,15 @@
     },
     "0x010acdf0": {
       "size": 183,
-      "name": "sub_1_10ACDE0"
+      "name": "NuiWrapMeasureLine"
     },
     "0x010aceb0": {
       "size": 56,
-      "name": "sub_1_10ACEA0"
+      "name": "NuiTextMeasureBuild"
     },
     "0x010acef0": {
       "size": 56,
-      "name": "sub_1_10ACEE0"
+      "name": "NuiTextWrapBuild"
     },
     "0x010acf30": {
       "size": 619,
@@ -418229,7 +418229,7 @@
     },
     "0x010d5420": {
       "size": 508,
-      "name": "sub_1_10D5410"
+      "name": "ObjectiveListBarEntryPublish"
     },
     "0x010d5620": {
       "size": 21,
@@ -418565,19 +418565,19 @@
     },
     "0x010d73f0": {
       "size": 61,
-      "name": "sub_1_10D73E0"
+      "name": "DeltaTickerSetDirection"
     },
     "0x010d7460": {
       "size": 70,
-      "name": "sub_1_10D7450"
+      "name": "DeltaTickerSetStep"
     },
     "0x010d74f0": {
       "size": 230,
-      "name": "sub_1_10D74E0"
+      "name": "DeltaTickerIndicatorEntryFill"
     },
     "0x010d75e0": {
       "size": 135,
-      "name": "sub_1_10D75D0"
+      "name": "DeltaTickerIndicatorEntryReset"
     },
     "0x010d7670": {
       "size": 197,
@@ -418585,11 +418585,11 @@
     },
     "0x010d77b0": {
       "size": 78,
-      "name": "sub_1_10D77A0"
+      "name": "DeltaTickerIndicatorPoolShow"
     },
     "0x010d7800": {
       "size": 81,
-      "name": "sub_1_10D77F0"
+      "name": "DeltaTickerIndicatorPoolShowAlt"
     },
     "0x010d7860": {
       "size": 91,
@@ -418609,7 +418609,7 @@
     },
     "0x010d7a70": {
       "size": 410,
-      "name": "sub_1_10D7A60"
+      "name": "DeltaTickerCatchUpStep"
     },
     "0x010d7c10": {
       "size": 600,
@@ -418777,7 +418777,7 @@
     },
     "0x010d8e30": {
       "size": 43,
-      "name": "sub_1_10D8E20"
+      "name": "DeltaTickerIndicatorPoolCurPair"
     },
     "0x010d8e60": {
       "size": 43,
@@ -418789,7 +418789,7 @@
     },
     "0x010d8eb0": {
       "size": 131,
-      "name": "sub_1_10D8EA0"
+      "name": "DeltaTickerEntrySplice"
     },
     "0x010d8f70": {
       "size": 61,
@@ -419205,7 +419205,7 @@
     },
     "0x010dc4b0": {
       "size": 1,
-      "name": "nullsub_3629"
+      "name": "PauseDebugIdleWidgetBlockFrameNoop"
     },
     "0x010dc4c0": {
       "size": 1,
@@ -419333,7 +419333,7 @@
     },
     "0x010de130": {
       "size": 27,
-      "name": "sub_1_10DE120"
+      "name": "GuiInputKey9HolderPredicate"
     },
     "0x010de150": {
       "size": 186,
@@ -419425,7 +419425,7 @@
     },
     "0x010df3f0": {
       "size": 42,
-      "name": "sub_1_10DF3E0"
+      "name": "CounterEntryCurrentValue"
     },
     "0x010df420": {
       "size": 99,
@@ -427149,7 +427149,7 @@
     },
     "0x0112d3c0": {
       "size": 112,
-      "name": "sub_1_112D3B0"
+      "name": "Field282RecordChangeNotify"
     },
     "0x0112d470": {
       "size": 300,
@@ -427741,7 +427741,7 @@
     },
     "0x011332f0": {
       "size": 46,
-      "name": "sub_1_11332E0"
+      "name": "InnerSlotEntryCtor"
     },
     "0x01133320": {
       "size": 53,
@@ -431181,7 +431181,7 @@
     },
     "0x01152e70": {
       "size": 60,
-      "name": "sub_1_1152E60"
+      "name": "RecordSlotPathStringFill"
     },
     "0x01152eb0": {
       "size": 60,
@@ -431205,7 +431205,7 @@
     },
     "0x01153030": {
       "size": 32,
-      "name": "sub_1_1153020"
+      "name": "SlotPair120LiveWord"
     },
     "0x01153050": {
       "size": 92,
@@ -431241,7 +431241,7 @@
     },
     "0x01153710": {
       "size": 65,
-      "name": "sub_1_1153700"
+      "name": "RecordLiveOrKind13Gate"
     },
     "0x011537a0": {
       "size": 137,
@@ -431601,7 +431601,7 @@
     },
     "0x0115c640": {
       "size": 69,
-      "name": "sub_1_115C630"
+      "name": "RecordPairMatchCommit"
     },
     "0x0115c6d0": {
       "size": 694,
@@ -468965,11 +468965,11 @@
     },
     "0x012a9350": {
       "size": 101,
-      "name": "sub_1_12A9340"
+      "name": "RecordVersionMatches"
     },
     "0x012a93c0": {
       "size": 285,
-      "name": "sub_1_12A93B0"
+      "name": "RecordVersionMismatchNotice"
     },
     "0x012a9520": {
       "size": 47,
@@ -476529,7 +476529,7 @@
     },
     "0x012ed600": {
       "size": 249,
-      "name": "sub_1_12ED5F0"
+      "name": "Field126HeldEntityField93SlotValue"
     },
     "0x012ed700": {
       "size": 249,
@@ -476537,7 +476537,7 @@
     },
     "0x012ed800": {
       "size": 195,
-      "name": "sub_1_12ED7F0"
+      "name": "Field126HeldEntityField20Resolve"
     },
     "0x012ed8d0": {
       "size": 195,
@@ -476553,7 +476553,7 @@
     },
     "0x012edbf0": {
       "size": 19,
-      "name": "sub_1_12EDBE0"
+      "name": "Field126HeldEntityField20Publish"
     },
     "0x012edc10": {
       "size": 220,
@@ -490841,7 +490841,7 @@
     },
     "0x0137ee90": {
       "size": 481,
-      "name": "sub_1_137EE80"
+      "name": "TrackerOrientationQuad"
     },
     "0x0137f080": {
       "size": 108,
@@ -491941,7 +491941,7 @@
     },
     "0x0138e360": {
       "size": 59,
-      "name": "sub_1_138E350"
+      "name": "OverlayPanelAttrPublish"
     },
     "0x0138e3a0": {
       "size": 24,
@@ -494005,7 +494005,7 @@
     },
     "0x013a8500": {
       "size": 87,
-      "name": "sub_1_13A84F0"
+      "name": "SimValueCacheKeySet"
     },
     "0x013a8560": {
       "size": 359,
@@ -494021,7 +494021,7 @@
     },
     "0x013a8ca0": {
       "size": 13,
-      "name": "sub_1_13A8C90"
+      "name": "SimValueCacheKeyRefresh"
     },
     "0x013a8cb0": {
       "size": 1046,
@@ -620701,7 +620701,7 @@
     },
     "0x017e55c0": {
       "size": 242,
-      "name": "sub_1_17E55B0"
+      "name": "XmlParseFileSource"
     },
     "0x017e56c0": {
       "size": 247,
@@ -620961,7 +620961,7 @@
     },
     "0x017e6ad0": {
       "size": 114,
-      "name": "sub_1_17E6AC0"
+      "name": "XmlParseFileBlock"
     },
     "0x017e6b50": {
       "size": 13,
@@ -627401,7 +627401,7 @@
     },
     "0x0181e270": {
       "size": 4,
-      "name": "?GetDataSizeInBytes@CBinaryStreaming@LIONHEAD@@UBEIXZ"
+      "name": "StreamDataByteCount"
     },
     "0x0181e280": {
       "size": 1,
@@ -642257,7 +642257,7 @@
     },
     "0x018eade0": {
       "size": 946,
-      "name": "sub_1_18EADD0"
+      "name": "NuiTextWrapFill"
     },
     "0x018eb1a0": {
       "size": 37,
@@ -647185,7 +647185,7 @@
     },
     "0x01927e10": {
       "size": 57,
-      "name": "sub_1_1927E00"
+      "name": "ChainWordResolve"
     },
     "0x01927e50": {
       "size": 98,
@@ -647201,7 +647201,7 @@
     },
     "0x01927f50": {
       "size": 56,
-      "name": "sub_1_1927F40"
+      "name": "SplitChainSlotValueResolve"
     },
     "0x01927f90": {
       "size": 36,
@@ -648217,7 +648217,7 @@
     },
     "0x0193a020": {
       "size": 249,
-      "name": "sub_1_193A010"
+      "name": "MeshSubTableCopy220"
     },
     "0x0193a120": {
       "size": 60,
@@ -648269,7 +648269,7 @@
     },
     "0x0193bbc0": {
       "size": 236,
-      "name": "sub_1_193BBB0"
+      "name": "MeshSubTableCopy184"
     },
     "0x0193bce0": {
       "size": 150,
@@ -652033,7 +652033,7 @@
     },
     "0x0197ee00": {
       "size": 59,
-      "name": "sub_1_197EDF0"
+      "name": "ResourceMeshSlotReady"
     },
     "0x0197ee60": {
       "size": 69,
@@ -652077,7 +652077,7 @@
     },
     "0x0197f550": {
       "size": 1491,
-      "name": "ResourceInfoMeshLoadData_0"
+      "name": "MeshFileHeaderDecode"
     },
     "0x0197fb30": {
       "size": 235,
@@ -652085,7 +652085,7 @@
     },
     "0x0197fc20": {
       "size": 356,
-      "name": "sub_1_197FC10"
+      "name": "ResourceMeshSlotPopulate"
     },
     "0x0197fd90": {
       "size": 117,
@@ -652101,7 +652101,7 @@
     },
     "0x0197ff90": {
       "size": 875,
-      "name": "sub_1_197FF80"
+      "name": "ResourceMeshSlotLoad"
     },
     "0x01980300": {
       "size": 94,
@@ -652109,11 +652109,11 @@
     },
     "0x01980360": {
       "size": 299,
-      "name": "sub_1_1980350"
+      "name": "ResourceMeshSlotRef"
     },
     "0x01980490": {
       "size": 173,
-      "name": "sub_1_1980480"
+      "name": "ResourceMeshSlotQuery"
     },
     "0x01980540": {
       "size": 134,
@@ -652257,7 +652257,7 @@
     },
     "0x01981fd0": {
       "size": 131,
-      "name": "sub_1_1981FC0"
+      "name": "ResourceMeshActivateFrom"
     },
     "0x01982060": {
       "size": 275,
@@ -655041,7 +655041,7 @@
     },
     "0x019c0350": {
       "size": 102,
-      "name": "sub_1_19C0340"
+      "name": "WorkerChannelWriteString"
     },
     "0x019c0400": {
       "size": 271,
@@ -655757,7 +655757,7 @@
     },
     "0x019ce660": {
       "size": 96,
-      "name": "sub_1_19CE650"
+      "name": "KoreEntryFindBySlotHash"
     },
     "0x019ce6e0": {
       "size": 4970,
@@ -655865,11 +655865,11 @@
     },
     "0x019d0fc0": {
       "size": 163,
-      "name": "sub_1_19D0FB0"
+      "name": "WorkerChannelPostMaterialVec4"
     },
     "0x019d1070": {
       "size": 147,
-      "name": "sub_1_19D1060"
+      "name": "WorkerChannelPostMaterialFloat"
     },
     "0x019d1110": {
       "size": 47,
@@ -655921,11 +655921,11 @@
     },
     "0x019d19c0": {
       "size": 248,
-      "name": "sub_1_19D19B0"
+      "name": "WorkerChannelPostPooledSlot"
     },
     "0x019d1ac0": {
       "size": 237,
-      "name": "sub_1_19D1AB0"
+      "name": "PrimitiveInstanceRegister"
     },
     "0x019d1bb0": {
       "size": 29,
@@ -655933,7 +655933,7 @@
     },
     "0x019d1c00": {
       "size": 169,
-      "name": "KoreMaterialFloatStore_0"
+      "name": "KoreMaterialVec4Store"
     },
     "0x019d1cb0": {
       "size": 164,
@@ -660677,7 +660677,7 @@
     },
     "0x019ff5c0": {
       "size": 72,
-      "name": "sub_1_19FF5B0"
+      "name": "WideSlotIndexOf"
     },
     "0x019ff610": {
       "size": 72,
@@ -660705,7 +660705,7 @@
     },
     "0x019ff9b0": {
       "size": 40,
-      "name": "sub_1_19FF9A0"
+      "name": "WideSlotRelease"
     },
     "0x019ff9e0": {
       "size": 52,
@@ -660753,7 +660753,7 @@
     },
     "0x01a001a0": {
       "size": 104,
-      "name": "sub_1_1A00190"
+      "name": "WideSlotAppend"
     },
     "0x01a00210": {
       "size": 153,
@@ -660805,7 +660805,7 @@
     },
     "0x01a00810": {
       "size": 461,
-      "name": "sub_1_1A00800"
+      "name": "WideSlotReplaceAll"
     },
     "0x01a00a40": {
       "size": 14,
@@ -660913,7 +660913,7 @@
     },
     "0x01a010b0": {
       "size": 244,
-      "name": "sub_1_1A010A0"
+      "name": "AnsiSlotParseFloat"
     },
     "0x01a011b0": {
       "size": 136,
@@ -661689,7 +661689,7 @@
     },
     "0x01a0bbb0": {
       "size": 89,
-      "name": "sub_1_1A0BBA0"
+      "name": "ResourceMeshForEachEntry"
     },
     "0x01a0bc10": {
       "size": 89,
@@ -662533,7 +662533,7 @@
     },
     "0x01a21070": {
       "size": 529,
-      "name": "sub_1_1A21060"
+      "name": "StateBlockProjectQuery"
     },
     "0x01a21290": {
       "size": 152,
@@ -662541,7 +662541,7 @@
     },
     "0x01a21330": {
       "size": 173,
-      "name": "sub_1_1A21320"
+      "name": "StateBlockRectProbe"
     },
     "0x01a214b0": {
       "size": 186,
@@ -663569,7 +663569,7 @@
     },
     "0x01a38600": {
       "size": 325,
-      "name": "sub_1_1A385F0"
+      "name": "KoreHandlePoolRefill"
     },
     "0x01a38750": {
       "size": 202,

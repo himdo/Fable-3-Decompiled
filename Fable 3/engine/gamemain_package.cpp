@@ -1001,6 +1001,35 @@ static void F3NodeListAppend(void *obj, void *head, int *value)
 }
 
 
+// sub_1_651E30 (0x651E40 - 0x651E8B): the 12-byte node-list walk
+//
+//  void *F3NodeListWalkFind(void **out, void *keyNode, void *start,
+//                           void *terminator, void *sentinel, void **value)
+//
+//  cdecl (the caller cleans 0x18). Steps node[0] from `start` until the node
+//  is `terminator` or the node's payload (+8) equals keyNode[0]; writes
+//  {keyNode, stopNode} to out and returns out. The sentinel and value
+//  arguments are carried but never read (the callers pass the section
+//  sentinel and the search id); the original also runs a keyNode[0][0]
+//  debug check here (sub_1_52436F) that the decoded callers can never trip.
+//  [shared by the CGameVersion section walks, the topology-id and the
+//  string-hash lookups -- 15 call sites]  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls).
+static void *F3NodeListWalkFind(void **out, void *keyNode, void *start,
+                                void *terminator, void *sentinel, void **value)
+{
+    int key = (keyNode != 0) ? *(int *)keyNode : 0;
+    void *node = start;
+    (void)sentinel;
+    (void)value;
+    while (node != terminator && *(int *)((char *)node + 8) != key)
+        node = *(void **)node;
+    out[0] = keyNode;
+    out[1] = node;
+    return out;
+}
+
+
 // sub_72DC40 (0x72DC40 - 0x72DC46): set the CGameVersion flag byte
 static void CGameVersionSetFlag(void *obj, int flag)
 {
@@ -1052,6 +1081,135 @@ static void CGameVersionInsert3(void *obj, int id, int doInsert)
     F3NodeListRemove(sec, &id);
     if (doInsert != 0)
         F3NodeListAppend(sec, *(void **)(sec + 0x14), &id);
+}
+
+
+// sub_1_72DDD0 (0x72DDE0 - 0x72DE49) / sub_1_72DE40 (0x72DE50 - 0x72DEB9) /
+// sub_1_72DEB0 (0x72DEC0 - 0x72DF29): the section-membership walks
+//
+//  char CGameVersionSectionNHas(void *obj, int id)
+//
+//  thiscall + retn 4. Over the section's 12-byte entry list (the sentinel at
+//  section+0x14, the 4-byte back-ref node at section+0), runs the
+//  F3NodeListWalkFind walk (node[0] steps, keyNode = the back-ref node) and
+//  reports whether the walk stopped off the sentinel. The original's
+//  out[0]-vs-keyNode debug re-check is dead (the walk always writes the
+//  keyNode back). Section bases: first +0x08 / second +0x24 / third +0x40
+//  (the CGameVersionInsertN sections).  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the __security_cookie
+//  prologues).
+static char CGameVersionSectionHas(void *obj, char *sec, int id)
+{
+    void *h = *(void **)(sec + 0x14);
+    void *keyNode = *(void **)sec;
+    void *out[2];
+    F3NodeListWalkFind(out, keyNode, *(void **)h, keyNode, h, (void **)&id);
+    return out[1] != h;
+}
+
+static char CGameVersionFirstSectionHas(void *obj, int id)
+{
+    return CGameVersionSectionHas(obj, (char *)obj + 8, id);
+}
+
+static char CGameVersionSecondSectionHas(void *obj, int id)
+{
+    return CGameVersionSectionHas(obj, (char *)obj + 0x24, id);
+}
+
+static char CGameVersionThirdSectionHas(void *obj, int id)
+{
+    return CGameVersionSectionHas(obj, (char *)obj + 0x40, id);
+}
+
+
+// sub_1_72E290 (0x72E2A0 - 0x72E3F3): the mutual section-coverage check
+//
+//  char CGameVersionCovers(void *obj, void *other, int mask)
+//
+//  thiscall + retn 8. For every entry of other's first section (mask bit 1:
+//  the sentinel slot at other+0x1C) that other's third section also lists
+//  (CGameVersionThirdSectionHas), obj must list it in its first section --
+//  otherwise 0. Mask bit 2 repeats the walk over other's second section
+//  (the sentinel slot at other+0x38) against obj's second section. All
+//  entries present -> 1. The walks step the 12-byte node chain via node[0]
+//  and stop at the section sentinel; the per-entry __invalid_parameter
+//  debug checks of the original are omitted.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static char CGameVersionCovers(void *obj, void *other, int mask)
+{
+    if (mask & 1)
+    {
+        void *h = *(void **)((char *)other + 0x1C);
+        void *node = *(void **)h;
+        while (node != h)
+        {
+            int id = *(int *)((char *)node + 8);
+            if (CGameVersionThirdSectionHas(other, id)
+                && !CGameVersionFirstSectionHas(obj, id))
+                return 0;
+            node = *(void **)node;
+        }
+    }
+    if (mask & 2)
+    {
+        void *h = *(void **)((char *)other + 0x38);
+        void *node = *(void **)h;
+        while (node != h)
+        {
+            int id = *(int *)((char *)node + 8);
+            if (CGameVersionThirdSectionHas(other, id)
+                && !CGameVersionSecondSectionHas(obj, id))
+                return 0;
+            node = *(void **)node;
+        }
+    }
+    return 1;
+}
+
+
+// sub_1_760FB0 (0x760FC0 - 0x76106B): the version-compare classifier
+//
+//  int CGameVersionCompare(void *obj, int mode, void *verA, void *verB)
+//
+//  thiscall + retn 0Ch; obj is unused (the CVersionTable -- the family's
+//  callers pass GetGameEngineVersionTable(GetGameEngine())). flagA/flagB
+//  are the two versions' flag bytes (CGameVersionGetFlag).  Mode 0 (the
+//  field-0xF4 record gate's): flagA != flagB -> 1; otherwise both
+//  Covers(verB, verA, 1) and Covers(verA, verB, 1) -> 0, else 2.  Modes
+//  1/2: flagA > flagB -> 1; else the Covers results select 0 / 2 / 3 (mode
+//  1's second Covers uses mask 2).  Mode 3: flagA != flagB -> 1, else 0.
+//  Mode > 3 -> 0.  Non-static: gamemain_gui.cpp's RecordVersionMatches
+//  calls it.  [NOT byte-identical] placement-dependent (the relative E8
+//  calls + the jumptable at 0x76106C).
+int CGameVersionCompare(void *obj, int mode, void *verA, void *verB)
+{
+    int flagA = CGameVersionGetFlag(verA);
+    int flagB = CGameVersionGetFlag(verB);
+    (void)obj;
+    switch (mode)
+    {
+    case 0:
+        if (flagA != flagB)
+            return 1;
+        if (!CGameVersionCovers(verB, verA, 1))
+            return 2;
+        return CGameVersionCovers(verA, verB, 1) ? 0 : 2;
+    case 1:
+        if (flagA > flagB)
+            return 1;
+        if (!CGameVersionCovers(verB, verA, 1))
+            return 2;
+        return CGameVersionCovers(verB, verA, 2) ? 0 : 3;
+    case 2:
+        if (flagA > flagB)
+            return 1;
+        return CGameVersionCovers(verB, verA, 1) ? 0 : 2;
+    case 3:
+        return (flagA != flagB) ? 1 : 0;
+    default:
+        return 0;
+    }
 }
 
 

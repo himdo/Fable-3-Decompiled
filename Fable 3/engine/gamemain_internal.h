@@ -359,6 +359,11 @@ extern const char *GetSlotString(F3SharedBuffer **slot);
 
 extern int SpeechBankStrCompare(const char *a1, const char *a2);
 
+// SpeechBankPrefixTest (0x1A00E00) -- the per-record prefix test
+// (engine/gamemain_banks.cpp): the record's +4 slot name-string compare
+// against a2, or a2 against the empty string when the slot is null.
+extern char SpeechBankPrefixTest(const char **nameSlotAddr, const char *a2);
+
 extern DWORD *FindDetailOptionValue(F3OptionMap *obj, F3SharedBuffer **keySlot);
 
 // FindIntOptionValue (0x777150) -- the int-option map's get-or-insert reader

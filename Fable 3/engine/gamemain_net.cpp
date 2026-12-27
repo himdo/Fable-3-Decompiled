@@ -1058,10 +1058,15 @@ static int NetManagerSlot10(void *obj)
 // [STUB] the packet-send chain (PacketManagerSendPacket sub_686DE0: the
 // CApplicationPacketHeader vftable call, the packet vftable[0] serialize call,
 // the CBinaryStreaming vftable[2] query and the send tail-call sub_685930
-// (a3 = 1)) is unimplemented -- sub_686DE0's own gate + staging are real now, but
-// every dispatch inside it goes through a zeroed placeholder vftable and the two
-// record-append paths (sub_685920 / sub_685A90) are still no-op stubs, so the
-// send has no observable effect.  The packet is a stack local and is
+// (a3 = 1)) is unimplemented -- sub_686DE0's own gate + staging are real now, and
+// the vftable[2] byte-count query is the real StreamDataByteCount body (0x181E270,
+// its dropped result being the only thing it feeds), but the two serialize
+// dispatches still go through zeroed placeholder vftables, so the send has no
+// observable effect.  The two record-append paths (sub_685920 /
+// sub_685A90) are implemented now (PacketManagerRecordAppend /
+// PacketManagerRecordAppendByEntity), but their CBinaryStreaming reads are
+// [STUB-guarded] over the zeroed vftables, so they only touch the record list
+// with empty buffers.  The packet is a stack local and is
 // never read by the caller, so the send has no observable effect here; the
 // function's observable behavior is the gate (byte* +0x3C/+0x3E/+0x94) and
 // the +0x169 byte-clear, both preserved exactly.

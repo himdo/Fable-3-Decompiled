@@ -58,6 +58,14 @@ double GetTickRate(void);
 // CGameVersionCopyFrom version-compare / copy family takes its result.
 void *CVersionTableGetVersion1(void *obj);
 
+// 0x760FC0 - the version-compare classifier (sub_1_760FB0): thiscall +
+// retn 0Ch, obj (the CVersionTable) unused. flagA/flagB are the two
+// versions' flag bytes; mode 0 (the field-0xF4 record gate's) returns 0
+// only when the flags match and the two versions mutually cover each other's
+// first section, 1 when the flags differ, 2 when the coverage fails. See
+// engine/gamemain_package.cpp for the full 4-mode switch.
+int CGameVersionCompare(void *obj, int mode, void *verA, void *verB);
+
 // 0x1A01270 - copy-assign one shared slot onto another with refcounting
 // (this / src are both the addresses of F3SharedBuffer * fields).
 F3SharedBuffer **CopySharedSlot(F3SharedBuffer **thisSlot, F3SharedBuffer **srcSlot);
@@ -394,5 +402,14 @@ typedef struct F3OptionInsertResult
 // args are dead in the original). Defined in gamemain.cpp (formerly
 // static; exposed for CNetSaveGameCtor in gamethread.cpp).
 void InitDetailOptionMap(F3OptionMap *obj, void *a2, void *a3);
+
+// 0x412C40 - 0x412CA0 - the masked float-quad dot product (IDA sub_1_412C30 ->
+// VecDotProductXYZ): a[0..2]*b[0..2] summed (lane 3 is masked out by the
+// 0x1BD16C0 (1,1,1,0) selector), returned as the float in xmm0.  The engine's
+// length-squared leaf (754 call sites in 546 caller functions binary-wide;
+// sub_1_412C90 is its sqrt and sub_1_412D10 its normalize).  Defined in
+// gamemain_gui.cpp next to the
+// other 0x412xxx vector leaves (F3SqrtFloat / FloatAsDouble / VecLane*Double).
+float VecDotProductXYZ(const float *a, const float *b);
 
 #endif  // F3_GAMEMAIN_H

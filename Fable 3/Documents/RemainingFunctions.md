@@ -1,20 +1,71 @@
+(sub_1_9694C0 has left the list -- it is `FieldElementChildNotifyAll`
+0x9694D0 (0x9694D0 - 0x969557, 136 bytes), the field element's per-child hook
+fan-out (thiscall, no stack args), now implemented in engine/gamemain_gui.cpp:
+walk the +0x20 intrusive node list (the +0x20 word is the list's sentinel node;
+the walk starts at sentinel->next and stops on the walk-back to the sentinel,
+node +0 next / +8 the child element) and run every child element's vtable slot 2
+in order, with the MSVC debug-iterator guards (the hoisted +0xC cursor handle
+re-validated against its own slot every step and `LockCursorGuard` re-checking
+the cursor target's +0x14 word against the current node both before and after
+the dispatch -- the hook may unlink the node it stands on, which is why the
+original re-reads the +0xC slot and the +0x20 sentinel each iteration).  It is
+one member of the same-list / different-slot fan-out family (the sub_1_969080
+vt[0x28] query and the sub_1_969390 vt[0x1C] query over the +0x88 scale stay
+[remaining stubs]) and the 10-call-site "run it once, then latch +0xA4 bit
+0x400" front behind Field3VisibilityPublish.  The child elements' own vtable[2]
+targets live in the unimplemented high-VA cluster, so the dispatch stays
+indirect.  [NOT byte-identical] placement-dependent.  Replaces the
+sub_1_9694C0_stub; IDA renamed sub_1_9694C0 -> FieldElementChildNotifyAll.)
+
 (sub_96B590 has left the list -- it is `Field3VisibilityPublish`
 0x96B5A0 (0x96B5A0 - 0x96B64B, 172 bytes), the field-3 element's
 CMessageOnChangedVisible publish (thiscall + `retn 4`; the field object, the
 packet-suppression flag), now implemented in engine/gamemain_gui.cpp together
 with its a2 == 0 tail `DrawabilityChangedPacketSend` 0x96AD30 (the sub_1_96AD20
 CNetDrawabilityChangedPacket send): the +0xF5 visible byte captured but forced
-to 0 while the +0x138/+0x154 owner tree chain is non-empty, the sub_1_9694C0
-first-publish chain + the +0xA4 0x400 latch (with the ResolveTrackedEntity /
-sub_1_6C3820 tracked-entity registration when the flags word was clear), the
+to 0 while the +0x138/+0x154 owner tree chain is non-empty, the
+FieldElementChildNotifyAll first-publish chain + the +0xA4 0x400 latch (with the ResolveTrackedEntity /
+TrackedEntityOwnerRegister tracked-entity registration when the flags word was
+clear), the
 NECMessages::CMessageOnChangedVisible (0x1B07790) 8-byte stack-message build /
-sub_1_8265F0 dispatch / ResetBaseClassVtable reset (the
+EntityMessageDispatch / ResetBaseClassVtable reset (the
 OwnershipTransferredPublish message idiom), the second registration when the
 visible byte is set, and the drawability packet send.  The Field3OwnerKeyErase
 Republish erase-path publish and the sub_1_96CD30 / sub_1_96CDA0 /
 sub_1_96D3A0 / sub_1_976230 / sub_1_96D1E0 / sub_1_96DA40 visibility setters are
-its 8-call-site family.  The sub_1_9694C0 / sub_1_6C3820 / sub_1_8265F0 leaves
-stay documented [remaining stubs].  See the README byte-identity table.)
+its 8-call-site family.  The sub_1_6C74C0 / sub_1_826480 leaves stay documented
+[remaining stubs] -- sub_1_9694C0 has left the list too (it is
+`FieldElementChildNotifyAll` above) and so has sub_1_6C3820 (it is
+`TrackedEntityOwnerRegister` below).  See the README byte-identity table.)
+
+(sub_1_6C3820 has left the list -- it is 0x6C3830 (0x6C3830 - 0x6C387F,
+81 bytes) `TrackedEntityOwnerRegister`, the resolved tracked-entity
+owner-register step (thiscall + `retn 4`; the `ResolveTrackedEntity(field)`
+result in ECX, the field element's +4 entity on the stack), now implemented in
+engine/gamemain_gui.cpp together with its whole 15-function
+NTools::CTrackingPointer<CEntity> owner-vector cluster: `TrackedEntityOwnerVectorHas`
+0x6BDEA0 (the sub_1_6BDE90 0x1DC25B8 / 0x1DC25C4 / 0x1DC25C8 membership probe)
+over `TrackingPointerFind` 0x698C30, and `TrackingPointerVectorPushBack`
+0x6DF460 -- the capacity-vs-count gate, the at-live-end construct-and-advance
+fast path and the `TrackingPointerVectorInsertAtEnd` 0x6DD3B0 grow tail over the
+506-byte `TrackingPointerVectorInsertN` 0x6DBCA0 (the stack temporary copy, the
+`TrackingPointerVectorTooLong` 0x6BA9E0 "myvector<T> too long" thrower, the
+in-capacity tail-duplicate / shift-right / fill trio and the
+max(cap + cap / 2, newSize) `TrackingPointerVectorAlloc` 0x6603A0 reallocate
+chain over `TrackingPointerRangeCopy` 0x6668A0 / `TrackingPointerRangeCopyThunk`
+0x6DA810 / `TrackingPointerFillN` 0x668490 / `TrackingPointerFillRangeEnd`
+0x6D5050 / `TrackingPointerShareFill` 0x6639E0 /
+`TrackingPointerShareFillReverse` 0x663CF0 /
+`TrackingPointerShareFillReverseRange` 0x6699B0 /
+`TrackingPointerRangeRelease` 0x6B9F50 / LHFree), every element-copy step
+re-sharing the source's +4 block word through PauseDebugSharedNodeRef (the
+shared idiom factored into `TrackingPointerSharedWord`, as sub_661B50 already
+does for the two-word build).  The container is the "myvector" of 8-byte
+tracking pointers over a 20-byte header whose {base, live end, allocated end}
+triple sits at +8 / +0xC / +0x10.  Its 29-call-site register front: both
+`Field3VisibilityPublish` registrations, the sub_1_9697F0 .. sub_1_96A280
+field-element publish family and sub_1_AC75A0's four registrations.  See the
+README byte-identity table.)
 
 (sub_E61210 has left the list -- it is 0xE61210 (0xE61210 - 0xE61284,
 116 bytes) `EngineLuaInvokeFnWithArgString`, the GDB upvalue marshallers'
@@ -171,8 +222,7 @@ engine/gamemain_gui.cpp together with its `OwnershipListErase` 0x6D45C0
 the entity is live (+0xAC bit 1), the OwnershipKeyProbe over the +0x18
 map-end / +4 key pair locates the entity's node, OwnershipListErase unlinks
 it, then the stack-message build (the ResetBaseClassVtable base write + the
-0x1B0AE70 vftable overwrite + the sub_1_8265F0 dispatch [remaining stub --
-its sub_1_6C74C0 / sub_1_826480 cluster is unimplemented] + the reset).  The
+0x1B0AE70 vftable overwrite + the EntityMessageDispatch (its sub_1_6C74C0 / sub_1_826480 cluster stays [remaining stubs]) + the reset).  The
 ReleaseOwnershipPacketSend call site now runs the real publish.  See the
 README byte-identity table.)
 
@@ -894,8 +944,11 @@ local-player gate: GetNetManager() -> NetManagerSlot10 (the +0x10 session
 object) -> the session's Id field (+0xB8, read by
 Concurrency::details::SchedulingRing::Id) == 1, returned as a branchless 0/1.
 The pervasive boolean predicate behind the player-slot / display-mode selectors
-(sub_849D10 / GuiSetDisplayMode_0 / sub_1_849DC0 / sub_1_849D00) and the
-GuiDeferredFlush player-slot reset. [NOT byte-identical] placement-dependent
+(sub_849D10 / GuiSetDisplayMode_0 / sub_1_849D00) and the
+GuiDeferredFlush player-slot reset. (sub_1_849DC0 has since left the list too --
+it is implemented now as `GetPlayerSlotElement74` 0x849DD0 (0x849DD0 - 0x849DF7,
+39 B), the byte-for-byte twin of `GetPlayerSlotElement` over the same selector's
++0x74 / +0x78 field pair; see the README byte-identity table.) [NOT byte-identical] placement-dependent
 (the relative E8 calls to GetNetManager / NetManagerSlot10 / SchedulingRing::Id).
 Replaces the sub_6A8A90_stub in `engine\gamemain_gui.cpp`; IDA renamed
 sub_6A8A90 -> NetSessionIsLocalPlayer. See the README byte-identity table.)
@@ -927,7 +980,7 @@ the `sub_1014550` / `SimValueOpacityScaleGet` / `SimValueColorResolve`
 readers, clamps the resolved opacity into (0, 1] and writes it to +0x30
 (publishing the idx-15 particle-collection float), writes the resolved
 colour's lane 0 into +0x34 (publishing idx-9; the g_byte_1D3FF04 force byte
-republishes unconditionally) and -- behind the sub_1A21320 rect-probe gate
+republishes unconditionally) and -- behind the StateBlockRectProbe rect-probe gate
 over the core-state block -- writes the colour triple into +0x20 (publishing
 the idx-6 Vec3); each publish fires only while the entry carries a particle
 collection (+0x38). The tail re-attaches / detaches the collection
@@ -1553,6 +1606,24 @@ byte-identity table.)
 
 ## engine\gamemain_gui.cpp (273)
 
+(`sub_1_11332E0` has left the list -- it is `InnerSlotEntryCtor`
+0x11332F0 (0x11332F0 - 0x113331E, 46 B): the ctor of one 40-byte inner-slot
+entry, the empty-entry template every 40-byte entry array / vector is seeded
+with (the element type `InnerSlotEntryVecRelease` walks and the `sub_1_940D50`
+/ `sub_1_D84320` resize-and-copy steps insert), thiscall + plain `retn`,
+returning the entry.  It latches the `+0x00` entry kind tag to 0 (the sibling
+record-filling ctor 0x1133350 later overwrites it with 2 / 3 / 4), clears the
+`+0x04` / `+0x08` inner-slot words, runs the 8-byte `_ReaderWriterLock` ctor
+over `+0x0C`, clears the `+0x14` / `+0x18` record word pair and the `+0x1C`
+record slot value, stamps `+0x20` = -1 the "unbound" sentinel and clears the
+`+0x24` flag byte.  Eight call sites (0x91EF7F / 0x940D02 / 0xD8323A /
+0xD8342D / 0xD834FD / 0xD84418 / 0x13A6D9E / 0x13A6DA6), the one in this build
+being `PauseDebugCallbackBlockCtor`'s descriptor step, which now runs the real
+ctor.  Replaces the `sub_1_11332E0_stub` in `engine\gamemain_gui.cpp`.  Not
+byte-identical: the relative E8 call to the `_ReaderWriterLock` ctor plus the
+push ebx / esi prologue.  See the README byte-identity table.  IDA renamed
+sub_1_11332E0 -> InnerSlotEntryCtor.)
+
 (`sub_1_D83180` has left the list -- it is `PauseDebugCallbackBlockCtor`
 0xD83190 (0xD83190 - 0xD832B1, 289 B): the ctor of the 0x5C-byte pause-debug
 callback block the pause-debug sub holds at `+0x30` / `+0x34` (the release twin
@@ -1572,9 +1643,8 @@ the 40-byte entry descriptor and the vector index step, then registers the
 the net manager's packet manager as packet 309 through
 `PauseDebugRegisterPacket`.  Replaces the `sub_1_D83180_stub` in
 `engine\gamemain_gui.cpp`.  Not byte-identical: the relative E8 calls plus the
-high-VA vftable / `.rdata` path stores.  Its five callees stay on the list as
-new file-local stubs -- `sub_1_11332E0` 0x11332F0 (the 40-byte entry-descriptor
-ctor, ported field-for-field), `sub_1_D84320` 0xD84330 (the vector index /
+high-VA vftable / `.rdata` path stores.  Its four remaining callees stay on the
+list as new file-local stubs -- `sub_1_D84320` 0xD84330 (the vector index /
 insert step, thiscall + `retn 2Ch` over the by-value descriptor), `sub_1_D83980`
 0xD83990 (the GUI-input handler), `sub_1_D83780` 0xD83790 (the packet-309 recv
 handler) and `sub_1_D83F10` 0xD83F20 (the packet-309 ser handler).  See the
@@ -1659,13 +1729,28 @@ fused `NetEntityUniqueIDFromEntity` 0xC102B0, which `NetManagerSendUniqueID`
 0x6A8640 runs to build the holder before the `sub_A1A2D0` thunk tail; the packet
 build in `MarriageGeneralPacketSend` 0xCBA220 takes the two halves separately
 instead. All are placement-dependent (the high-VA vftable refs and the relative
-E8 calls). Only `PacketManagerSendWithUniqueID` 0x686F20 -- the LIONHEAD
-`CBuffer` / `CBinaryStreaming` / `CWriteStream` staging the send lands in --
-stays a documented [remaining stub], so the send still has no observable effect.
+E8 calls). `PacketManagerSendWithUniqueID` 0x686F20 -- the LIONHEAD
+`CBuffer` / `CBinaryStreaming` / `CWriteStream` staging the send lands in -- is
+real now too: it is the holder-object twin of `PacketManagerSendPacket`
+0x686DE0, and the two bodies differ only in where the staged unique-id pair
+comes from (the caller's `holder->+8` / `+0xC` words, read inline, versus the
+`NetEntityUniqueIDSetPair` call the explicit-id form makes), so the
+implementation forwards to `PacketManagerSendPacket` and keeps one copy of the
+staging. The flag-0 half of the wrapper pair is implemented with it --
+`PacketManagerSendUniqueIDUnreliable` 0xA1A310 (the byte-for-byte twin of
+`PacketManagerSendUniqueIDReliable` 0xA1A2E0 with the flag word cleared, so the
+packet lands in the per-entity record container at mgr+0x140) and
+`NetManagerSendPacketUnreliable` 0x6A86E0 (`NetManagerSendPacket` 0x6A8690's twin
+routed through that flag-0 wrapper; its two call sites, 0x857510 / 0x858600, are
+still unimplemented). `NetManagerSendUniqueID` 0x6A8640 now goes through the real
+reliable wrapper like its sibling instead of feeding the send directly, with the
+holder as the `CNetEntityUniqueID` itself rather than a local 4 bytes off.
 IDA renamed sub_1_C0FCC0 -> NetEntityUniqueIDCtor / sub_1_C0FD00 ->
 NetEntityUniqueIDSetEntity / sub_1_C102A0 -> NetEntityUniqueIDFromEntity /
 sub_1_6A8630 -> NetManagerSendUniqueID / sub_1_77DBE0 -> PtrFieldSetFlag /
-sub_1_CBA210 -> MarriageGeneralPacketSend / sub_1_CBA740 -> ValueIdentityReset.
+sub_1_CBA210 -> MarriageGeneralPacketSend / sub_1_CBA740 -> ValueIdentityReset /
+sub_1_A1A300 -> PacketManagerSendUniqueIDUnreliable / sub_1_6A86D0 ->
+NetManagerSendPacketUnreliable.
 See the README byte-identity table.)
 
 (sub_D2F7F0 0xD2F7F0 has left the list -- the lazy element create-and-cache
