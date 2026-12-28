@@ -6,6 +6,7 @@ EXPORTS
     XUserGetSigninState@4 @5262
     XUserGetSigninInfo@12 @5267
     XShowSigninUI@8 @5260
+    XShowGamerCardUI@12 @5252
     XShowGuideUI@4 @5215
     XShowMessageBoxUI@36 @5266
     XCancelOverlapped@4 @5254

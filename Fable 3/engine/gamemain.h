@@ -70,6 +70,11 @@ int CGameVersionCompare(void *obj, int mode, void *verA, void *verB);
 // (this / src are both the addresses of F3SharedBuffer * fields).
 F3SharedBuffer **CopySharedSlot(F3SharedBuffer **thisSlot, F3SharedBuffer **srcSlot);
 
+// 0x79F180 - the 16-byte inner-slot reinit-then-assign (GuiInnerSlotReinitAssign,
+// sub_1_79F170).  Declared here so luavm.cpp's LuaValueSlotAssign (sub_1_630C80)
+// can reinit-assign a freshly LHAlloc'd slot.
+void GuiInnerSlotReinitAssign(void *obj, const void *src);
+
 // 0x1A02260 - concat two source slots into a fresh dst (zero dst, g_Addend++,
 // copy src1, append src2; returns the dst slot address).  cdecl.
 F3SharedBuffer **SharedSlotConcat(F3SharedBuffer **dst, F3SharedBuffer **src1, F3SharedBuffer **src2);

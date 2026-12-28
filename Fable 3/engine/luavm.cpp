@@ -20624,3 +20624,70 @@ int CharacterInteractionClosure5(int *funcRef, int a2, int a3, int *a4,
     return CharacterInteractionClosureBody(funcRef, a2, a3, a4, a5, a6, 0,
                                            0, 5, -7, 2);
 }
+
+//  LuaValueSlotAssign  (sub_1_630C80, 0x630C90 - 0x630CEB, 91 B) -- cdecl: the
+//  Lua value-array assign helper.  LHAlloc's a 16-byte inner slot, reinit-
+//  assigns it over the source, stores it through KoreValueArraySlot(mod, 4),
+//  runs EngineLuaSelectSerialiseType(19, mod), then rolls the mod+0x1C value-stack
+//  cursor back over KoreValueArraySet when it overflows mod+0x20.  Static -- only
+//  LuaCreateEffectCall calls it.  [NOT byte-identical].
+static int LuaValueSlotAssign(int mod, int src)
+{
+    int *v2 = (int *)LHAlloc(16);
+    int *v3;
+    if (v2 != 0)
+    {
+        GuiInnerSlotReinitAssign(v2, (const void *)src);
+        v3 = v2;
+    }
+    else
+        v3 = 0;
+    *(int *)KoreValueArraySlot((void *)mod, 4) = (int)v3;
+    EngineLuaSelectSerialiseType(19, mod);
+    {
+        int cursor = *(int *)(mod + 28);
+        int lo = cursor - 16;
+        if ((unsigned)lo >= (unsigned)(*(int *)(mod + 32)))
+        {
+            KoreValueArraySet(mod, lo, cursor - 8);
+            *(int *)(mod + 28) -= 8;
+        }
+    }
+    return 0;
+}
+
+//  LuaCreateEffectCall  (sub_1_929220, 0x929230 - 0x929301, 225 B) -- thiscall +
+//  retn 10h (the 12-byte funcRef in ECX, four stack args).  When the funcRef's
+//  object word is live, registers the Slun builtin closure over the object's +4
+//  VM module, fetches the module global pair, pushes the call arguments and
+//  KoreHashTableInsert key 4 / tag -6 (rolling the cursor back on a hit).  The
+//  return is discarded by the caller.  In this build funcRef.obj is always 0
+//  (KoreLookupGlobalFunction no-op), so the body is dead.  IDA renamed
+//  sub_1_929220 -> LuaCreateEffectCall.  [NOT byte-identical].
+int LuaCreateEffectCall(int this_, int a2, int a3, int a4, int a5)
+{
+    int result = *(int *)this_;
+    if (result != 0)
+    {
+        int *v7 = *(int **)(result + 4);
+        int *cursor;
+        KoreRegisterBuiltinClosure((int)v7, (int)LuaSlunClosure, 0);
+        cursor = (int *)v7[7];
+        KoreGlobalGetByIntPair((int)v7, *v7 + 204, *(int *)(*(int *)this_ + 8), cursor);
+        v7[7] = (int)((char *)cursor + 8);
+        LuaPushGlobalValue(v7, a2);
+        LuaPushGlobalValue(v7, a3);
+        LuaValueSlotAssign((int)v7, a4);
+        LuaStackPushConverted((int)v7, a5);
+        result = KoreHashTableInsert((int)v7, 4, 0, -6);
+        if (result != 0)
+        {
+            int v10 = a5;
+            SetSharedSlot((F3SharedBuffer **)&v10, LuaSlunBuffer(), -1);
+            v7[7] -= 8;
+            result = ReleaseSharedSlot((F3SharedBuffer **)&v10);
+        }
+        v7[7] -= 8;
+    }
+    return result;
+}

@@ -1,0 +1,2564 @@
+{
+"sub_1_673C60": [
+"GetTickRate"
+],
+"sub_625D10": [
+"OutBlockInit"
+],
+"sub_576640": [
+"CollectionRangePartition"
+],
+"sub_576E70": [
+"CollectionRangeConsumeTail"
+],
+"sub_1_574D00": [
+"CollectionRangeEntryCopy"
+],
+"sub_576DE0": [
+"CollectionRangePopulate"
+],
+"sub_CB2D00": [
+"CharacterInteractionSetup"
+],
+"sub_1_D68ED0": [
+"OwnershipKeyNodeRemove"
+],
+"sub_1_AAA240": [
+"OwnershipKeyProbe"
+],
+"sub_1_D68850": [
+"OwnershipTransferredPublish"
+],
+"sub_1_D689D0": [
+"OwnershipReleaseListErase"
+],
+"sub_1_96B590": [
+"Field3VisibilityPublish"
+],
+"sub_1_9694C0": [
+"FieldElementChildNotifyAll"
+],
+"sub_1_D7F150": [
+"GuiMenuSelectBlockRelease"
+],
+"sub_1_1019E30": [
+"PairCollectionEraseEntryThunk"
+],
+"sub_1_10AA620": [
+"PairCollectionInsertEntryForOwner"
+],
+"sub_D72EC0": [
+"InteractionMenuUpdate"
+],
+"sub_D72D90": [
+"InteractionMenuUpdate_0"
+],
+"sub_1_7D8270": [
+"ElementVectorAssign"
+],
+"sub_1_7D7E30": [
+"ElementVectorDestroy"
+],
+"sub_1_7D87E0": [
+"ElementVectorPushBack"
+],
+"sub_D727E0": [
+"InteractionMenuPendingUpdate"
+],
+"sub_1_CC4B60": [
+"InteractionMenuValueOwnerWrite"
+],
+"sub_CC6F60": [
+"InteractionMenuValueOwnerWrite2"
+],
+"sub_84A090": [
+"PauseDebugSubUpdate"
+],
+"sub_1_10D73E0": [
+"DeltaTickerSetDirection"
+],
+"sub_1_10D7450": [
+"DeltaTickerSetStep"
+],
+"sub_1_1015A30": [
+"UiElementColorSet"
+],
+"sub_1_10D7C00": [
+"DeltaTickerUpdate"
+],
+"sub_1_10D8EA0": [
+"DeltaTickerEntrySplice"
+],
+"sub_1_10D75D0": [
+"DeltaTickerIndicatorEntryReset"
+],
+"sub_1_10DF3E0": [
+"CounterEntryCurrentValue"
+],
+"sub_1_10D74E0": [
+"DeltaTickerIndicatorEntryFill"
+],
+"sub_1_10D77A0": [
+"DeltaTickerIndicatorPoolShow"
+],
+"sub_1_10D77F0": [
+"DeltaTickerIndicatorPoolShowAlt"
+],
+"sub_1_10D8E20": [
+"DeltaTickerIndicatorPoolCurPair"
+],
+"sub_1_10D7A60": [
+"DeltaTickerCatchUpStep"
+],
+"sub_1_10D7E60": [
+"DeltaTickerCtor"
+],
+"sub_1_84F230": [
+"DeltaTickerRelease"
+],
+"sub_1_84FB30": [
+"PauseDebugEntryTableRelease"
+],
+"sub_1_8315D0": [
+"PauseDebugEntryTableCtor"
+],
+"sub_1_851870": [
+"PauseDebugSubVectorBlockRelease"
+],
+"sub_1_10DC850": [
+"PauseDebugWideSlotBlockCtor"
+],
+"sub_1_10DC470": [
+"PauseDebugIdleWidgetBlockCtor"
+],
+"sub_1_DA4E60": [
+"GuiOwnedEntryListBlockCtor"
+],
+"sub_1_C27C90": [
+"GuiNetPacketBlockCtor"
+],
+"sub_1_D9FDE0": [
+"PauseDebugTrackedListBlockCtor"
+],
+"sub_1_DA8830": [
+"PauseDebugPacketStateFlip"
+],
+"sub_1_D9EC90": [
+"CHUDGuildSealCounterCtor"
+],
+"sub_1_D9F5A0": [
+"HideGuildSealRecv"
+],
+"sub_1_D9F650": [
+"HideGuildSealSer"
+],
+"sub_1_D9F730": [
+"ShowGuildSealSer"
+],
+"sub_10DAB50": [
+"PauseDebugModeRefresh"
+],
+"sub_1_10D5410": [
+"ObjectiveListBarEntryPublish"
+],
+"sub_1_10D5610": [
+"BindingPublishCountdown"
+],
+"sub_1_10D56A0": [
+"NumberedEntryListDtor"
+],
+"sub_1_10D5650": [
+"NumberedEntryListCtor"
+],
+"sub_7D5650": [
+"PauseLabelRefresh"
+],
+"sub_849900": [
+"GuiSubManagerTick"
+],
+"sub_1_D2F7E0": [
+"SlotElementLazyCreate"
+],
+"sub_1_D2F9E0": [
+"ManagerTickB_0"
+],
+"sub_1_407BD0": [
+"HashString100"
+],
+"sub_1_10146C0": [
+"SlotMethodInvoke"
+],
+"sub_1_1016710": [
+"AttrChainElementRelease"
+],
+"sub_1_1016840": [
+"AttrChainElementInvalidate"
+],
+"sub_1346930": [
+"ManagerSubClose"
+],
+"sub_BB17C0": [
+"GuiInputManagerUpdate"
+],
+"sub_BB15D0": [
+"GuiInputManagerFlush"
+],
+"sub_1_6B5A10": [
+"SlotContainerElementDetach"
+],
+"sub_7536B0": [
+"NetSaveGameBusyRelease"
+],
+"sub_1_7487D0": [
+"NetSaveGamePauseArm"
+],
+"sub_1_9EF6B0": [
+"HeroCleanupWalk"
+],
+"sub_1_752E70": [
+"NetSaveGameLocalRepublish"
+],
+"sub_1_7D6E50": [
+"GuiMessageScreenFlush"
+],
+"sub_849E30": [
+"GuiSetDisplayMode"
+],
+"sub_1_112D3B0": [
+"Field282RecordChangeNotify"
+],
+"sub_1_B82860": [
+"MiniGameBarHideStep"
+],
+"sub_1_B827D0": [
+"MiniGameBarRemoveAllButtons"
+],
+"sub_1_B83D40": [
+"MiniGameBarStepIfShown"
+],
+"sub_BBD2F0": [
+"AttachVideoQueryBox"
+],
+"sub_6ACF00": [
+"GuiDeferredFlush"
+],
+"sub_C7BDA0": [
+"EntityFieldQueueFlush"
+],
+"sub_811CA0": [
+"EntityFieldFlagsClear"
+],
+"sub_1_6ACAC0": [
+"CguiTimerAccumulate"
+],
+"sub_6ACB90": [
+"SlotKeyObjectPublish"
+],
+"sub_9EDB40": [
+"CApplicationPacketDtor"
+],
+"sub_6AC9C0": [
+"SendFullPauseMenuStatusPacket"
+],
+"sub_1_6ACC30": [
+"CGuiPauseStatusRefresh"
+],
+"sub_C0F9C0": [
+"CloseCountdownUpdate"
+],
+"sub_1_860360": [
+"FindModeEntry"
+],
+"sub_1_D827E0": [
+"CGuiInputCallbackClose"
+],
+"sub_1_BD93F0": [
+"KeyedEntryDisplayedGate"
+],
+"sub_1_D83560": [
+"CGuiInputCallbackUpdate"
+],
+"sub_1_8AF210": [
+"ExpressionPerforming"
+],
+"sub_71C520": [
+"StartupWorldFrame"
+],
+"sub_1_61ABA0": [
+"EngineComponentPrev"
+],
+"sub_6AE200": [
+"CGuiQueueDeferredRelease"
+],
+"sub_6B6670": [
+"CGuiSubObjectTeardown"
+],
+"sub_BBD6E0": [
+"PauseDebugPairHasEntry"
+],
+"sub_AA1510": [
+"FlagWordGate"
+],
+"sub_BBDAE0": [
+"PausePairDropOrRegister"
+],
+"sub_C13C60": [
+"NameTableLastEntry"
+],
+"sub_BBD4D0": [
+"PausePairCurrentEntryId"
+],
+"sub_1_DA6200": [
+"PauseSubEntryId"
+],
+"sub_DA60B0": [
+"NuiBoxKeySearch"
+],
+"sub_6AF270": [
+"CGuiSlotContainerFlush"
+],
+"sub_1_6B4A10": [
+"SlotBlockEraseRange"
+],
+"sub_1_6B52C0": [
+"SlotContainerEraseRange"
+],
+"sub_1_6B4B40": [
+"GuiKingsScheduleBlockRelease"
+],
+"sub_6AC8F0": [
+"PauseDebugRecv3Worker"
+],
+"sub_576EC0": [
+"CollectionRangeConsume"
+],
+"sub_18ED640": [
+"GlobalVfsRegistration"
+],
+"sub_1483D70": [
+"AudioDelegateInvoke"
+],
+"sub_17FDD60": [
+"CLegacyMemoryFileReleaseInnerStream"
+],
+"sub_1_18A8D60": [
+"MemoryFileDtor"
+],
+"sub_17FD700": [
+"WidePathToAnsiSlot"
+],
+"sub_61B730": [
+"AnimsBankMount"
+],
+"sub_18EC4D0": [
+"SpeechBankMountCallback"
+],
+"sub_42E790": [
+"SpeechBankVectorInsert"
+],
+"sub_D7A690": [
+"GamerpicCacheUpdate"
+],
+"sub_D7A540": [
+"GamerpicCacheCommitEntry"
+],
+"sub_D7B7F0": [
+"TreeFindOrInsertEntry"
+],
+"sub_D7C8B0": [
+"RelationshipBarUpdate"
+],
+"sub_1015FD0": [
+"SimValueBoundsGet"
+],
+"sub_1013B00": [
+"SimValuePointGet"
+],
+"sub_10143B0": [
+"SimValueOpacityWrite"
+],
+"sub_DA8DB0": [
+"CornerBoxUpdate"
+],
+"sub_1_1A7ABC0": [
+"StatComparisonTitleIdInit"
+],
+"sub_1A7AC00": [
+"StatComparisonUpperIdInit"
+],
+"sub_1_1A7AC20": [
+"StatComparisonLowerIdInit"
+],
+"sub_1_10AA180": [
+"CounterCollectionFind"
+],
+"sub_1_101A3C0": [
+"CounterKeyedEntriesFloatSet"
+],
+"sub_1_101AA60": [
+"CounterKeyedEntriesElementApply"
+],
+"sub_1_101A630": [
+"CounterEntryElementsLayout"
+],
+"sub_1_D88940": [
+"CounterAddRecv"
+],
+"sub_1_D88950": [
+"CounterAddSer"
+],
+"sub_1_D88A60": [
+"CounterRemoveSer"
+],
+"sub_1_D87370": [
+"CounterCollectionInvalidate"
+],
+"sub_463220": [
+"MyVectorResizeZero"
+],
+"sub_180D220": [
+"VfsReloadFileEntry"
+],
+"sub_7D40C0": [
+"BankStringForId"
+],
+"sub_1_720300": [
+"BankStringLookupAssign"
+],
+"sub_146EAA0": [
+"BindSoundSlot"
+],
+"nullsub_3626": [
+"GuiRootSlotFrameNoop"
+],
+"nullsub_3628": [
+"GuiSlot28FrameNoop"
+],
+"nullsub_3627": [
+"PauseDebugPacketCallbackBlockFrameNoop"
+],
+"nullsub_3629": [
+"PauseDebugIdleWidgetBlockFrameNoop"
+],
+"sub_E312C0": [
+"SlotEntryPairEquals"
+],
+"sub_1_7033D0": [
+"SlotTableEntryFind"
+],
+"nullsub_3625": [
+"GuiRootSlotTickNoop"
+],
+"sub_1_19D92E0": [
+"GuardedValueGet"
+],
+"sub_1_D9B380": [
+"GuiScreenGrabValuePublish"
+],
+"sub_1_9F8AB0": [
+"EventQueuePost"
+],
+"sub_1_BA83A0": [
+"ElementProgressGate"
+],
+"sub_1_BA88A0": [
+"PublishGateByte4F"
+],
+"sub_1_BA8950": [
+"PauseEntryCameraMatrixRefresh"
+],
+"sub_1_BABB80": [
+"QuadEntryListPublishStep"
+],
+"sub_1_6ACB30": [
+"CguiTimerElapsed"
+],
+"sub_17FDC60": [
+"CLegacyMemoryFileReleaseFileHandle"
+],
+"sub_17FDC80": [
+"CLegacyMemoryFileReadChunk"
+],
+"sub_17FDCD0": [
+"CLegacyMemoryFileWrite"
+],
+"sub_17FDD20": [
+"CLegacyMemoryFileSetCounter"
+],
+"sub_17FDD50": [
+"CLegacyMemoryFileGetLength"
+],
+"sub_17FD6F0": [
+"CLegacyMemoryFileSlot8Stub"
+],
+"sub_17FDD30": [
+"CLegacyMemoryFileAddCounter"
+],
+"sub_17FDD40": [
+"CLegacyMemoryFileGetCounter"
+],
+"sub_17E4D10": [
+"InternXmlString"
+],
+"sub_17E4350": [
+"ResolveXmlString"
+],
+"sub_17DB3E0": [
+"XmlWriteBool"
+],
+"sub_17DB400": [
+"XmlWriteInt2"
+],
+"sub_17DB340": [
+"XmlWriteInt"
+],
+"sub_1_5AAFC0": [
+"NameMapSmallEraseRange"
+],
+"sub_72D7A0": [
+"SubNodeTreeFindOrInsert"
+],
+"BankCacheSlotReinit_0": [
+"RecordArrayInsertOne"
+],
+"sub_1805950": [
+"BankFileSystemOpen"
+],
+"sub_1_1804C30": [
+"BankFileSystemDtor"
+],
+"sub_18C4AE0": [
+"NormalizeSpeechPath"
+],
+"sub_61B920": [
+"SpeechBankRecordMountCallback"
+],
+"sub_145E690": [
+"AudioPackMountRegister"
+],
+"sub_1_149AA00": [
+"CSourceComponentTablesDtor"
+],
+"sub_18FADD0": [
+"SpeechBankRecordReloadAudioBank"
+],
+"sub_18A5410": [
+"RecordCollectionOp"
+],
+"sub_1_5B6660": [
+"RecordTableOp"
+],
+"sub_72B7B0": [
+"InsertBankString"
+],
+"sub_72B660": [
+"BankEntryFindOrInsert"
+],
+"sub_72BF00": [
+"CreateBankStringElement"
+],
+"sub_1891170": [
+"StreamWindowAdvance"
+],
+"sub_1926050": [
+"OpenDataStreamFile"
+],
+"sub_1892420": [
+"FileDataInputStreamCtor"
+],
+"sub_62CD50": [
+"CLuaManagerImplRegisterVector2"
+],
+"sub_629910": [
+"CLuaManagerImplRegisterPlatform"
+],
+"sub_17FDC40": [
+"CLegacyMemoryFileCtorInit"
+],
+"sub_18917A0": [
+"FileDataInputStreamDtor"
+],
+"sub_1922280": [
+"WideLoadStream"
+],
+"sub_19230E0": [
+"ReadMarkerFloat"
+],
+"sub_1893EB0": [
+"BuildWideLoadBlock"
+],
+"sub_1893DA0": [
+"PumpStreamChunksToMemoryOutput"
+],
+"sub_1893710": [
+"MemoryDataOutputStreamWrite"
+],
+"sub_1913F40": [
+"WideLoadElementDispatch"
+],
+"sub_19056A0": [
+"WideLoadElementBuild"
+],
+"WideLoadElementBuild_0": [
+"WideLoadElementBlockInit80"
+],
+"sub_54C000": [
+"OwnerListContainerInit28"
+],
+"sub_54C730": [
+"OwnerListContainerInit20"
+],
+"sub_54AD60": [
+"ElementBlockRefBuild"
+],
+"sub_54BC10": [
+"ElementBlockDestructor"
+],
+"sub_1913690": [
+"WideLoadElementDispatch2"
+],
+"sub_190D070": [
+"WideLoadElementBuild2"
+],
+"sub_19124C0": [
+"WideLoadElementDispatch3"
+],
+"sub_1912350": [
+"WideLoadElementRegisterBuild"
+],
+"sub_190E200": [
+"WideLoadElementTripleConsume"
+],
+"sub_1912E10": [
+"WideLoadElementDispatch4"
+],
+"sub_190F9D0": [
+"WideLoadElementFactory"
+],
+"sub_5493E0": [
+"OwnerListDestroy"
+],
+"sub_548EC0": [
+"OwnerListValidate"
+],
+"sub_18AB850": [
+"Win32FileSystemCtor"
+],
+"sub_18AB910": [
+"CreateFileSystemFromPath"
+],
+"sub_18C4270": [
+"GetWin32DeviceSlot"
+],
+"sub_18A4670": [
+"GetRequestManagerSlot"
+],
+"sub_1_18B1750": [
+"Win32DeviceNameAssign"
+],
+"sub_1_18B15F0": [
+"Win32DeviceHandlerDetach"
+],
+"sub_1_18B1510": [
+"Win32DeviceHandlerStore"
+],
+"sub_1_5A9FD0": [
+"NameMapSmallFindOrInsert"
+],
+"sub_18AACA0": [
+"Win32FileSystemHashResolve"
+],
+"sub_50A540": [
+"GdbFileReaderCtor"
+],
+"sub_1A198D0": [
+"GdbReaderRebuildHash"
+],
+"sub_50AA60": [
+"GdbReaderPublishSelfRefBlock"
+],
+"sub_1926AA0": [
+"GdbFileLookup"
+],
+"sub_50CA60": [
+"GdbStateHashInsert"
+],
+"sub_50C8D0": [
+"GdbStateEntryInsertWorker"
+],
+"sub_1_5AAB50": [
+"NameMapTreeCopy"
+],
+"sub_71FD20": [
+"SyncNameBufferSlot"
+],
+"sub_5AA950": [
+"NameMapInsertHinted"
+],
+"sub_1_18B17D0": [
+"Win32DeviceFillStatusNames"
+],
+"sub_720010": [
+"SyncNameMapCollection"
+],
+"sub_720250": [
+"SyncSubNodeCollection"
+],
+"sub_72C5F0": [
+"SyncBankStringCollection"
+],
+"sub_719CA0": [
+"ReloadTextBookBank"
+],
+"sub_18A65B0": [
+"BuildReloadedObject"
+],
+"sub_72BA90": [
+"SyncNameMapMemberReplay"
+],
+"sub_72D9C0": [
+"SyncSubNodeMemberReplay"
+],
+"sub_72B9A0": [
+"SyncNameBufferSlotMemberReplay"
+],
+"sub_72CE80": [
+"SyncStringMemberReplay"
+],
+"sub_6240F0": [
+"OutBlockDtor"
+],
+"sub_577430": [
+"CollectionRangeTailWorker"
+],
+"sub_573390": [
+"BankCacheRangeRelease"
+],
+"sub_626D20": [
+"UpdateBankCacheEntry"
+],
+"sub_1_626A90": [
+"BankCacheTreeInsertHinted"
+],
+"sub_753010": [
+"NetSaveGamePublish"
+],
+"sub_1_753A70": [
+"NetSaveGamePublishFlags"
+],
+"sub_1_E35090": [
+"PendingQueueDrain"
+],
+"sub_751DB0": [
+"NetSaveGameHostSend"
+],
+"sub_1_7521E0": [
+"NetSaveGameClientSend"
+],
+"sub_74A1E0": [
+"NetSaveGamePublishFiles"
+],
+"sub_1_6B4040": [
+"SlotBlockTailFree"
+],
+"sub_1_664850": [
+"CGuiSelfRefBlockRelease"
+],
+"sub_D63530": [
+"KeyedMapEntryResolver"
+],
+"sub_6AFD50": [
+"InitGuiObject"
+],
+"sub_1_B9C6B0": [
+"GuiEngineCoreRebuild"
+],
+"sub_1_B9C750": [
+"GuiManagerBundleRebuild"
+],
+"sub_1_B9CC50": [
+"GuiBundleRebuild"
+],
+"sub_6B6970": [
+"CGuiRelease"
+],
+"sub_664860": [
+"CGuiSelfRefBlockRelease"
+],
+"sub_1_7E24B0": [
+"KoreStateSubBlockA0"
+],
+"sub_1_D95120": [
+"ComponentStateQuery"
+],
+"sub_1_D94F90": [
+"KoreDefaultQuadCopyA"
+],
+"sub_1_19C0340": [
+"WorkerChannelWriteString"
+],
+"sub_1_19D0FB0": [
+"WorkerChannelPostMaterialVec4"
+],
+"sub_1_19D1060": [
+"WorkerChannelPostMaterialFloat"
+],
+"sub_19D1CB0": [
+"KoreMaterialFloatStore"
+],
+"sub_19D1C00": [
+"KoreMaterialVec4Store"
+],
+"sub_1980490": [
+"ResourceMeshSlotQuery"
+],
+"sub_19D8250": [
+"WorkerWaitAndFlush"
+],
+"sub_19D0DC0": [
+"WorkerCommit"
+],
+"sub_19D0C00": [
+"WorkerChannelPostRelease"
+],
+"sub_19E2430": [
+"CGuiMaybeReleaseStep"
+],
+"sub_19D0CE0": [
+"WorkerChannelPostStep"
+],
+"sub_19D5C50": [
+"WorkerStepApply"
+],
+"sub_1A1BFD0": [
+"WorkerOwnerTrackElement"
+],
+"sub_19C0020": [
+"WorkerChannelAlloc"
+],
+"sub_19BFD20": [
+"WorkerChannelSync"
+],
+"sub_19E1D20": [
+"WorkerChannelSyncWait"
+],
+"sub_19E1AC0": [
+"WorkerChannelFlushedFlag"
+],
+"sub_19D1560": [
+"WorkerSyncWait"
+],
+"sub_401090": [
+"LHFreeCore"
+],
+"sub_401000": [
+"RoundUpToMultiple"
+],
+"sub_4010A0": [
+"SetObjectFields3"
+],
+"sub_4010C0": [
+"InitExceptionObject"
+],
+"sub_4010E0": [
+"SetExceptionVftable"
+],
+"sub_401100": [
+"ThrowException"
+],
+"sub_401140": [
+"ExceptionDeletingDtor"
+],
+"sub_401170": [
+"InitBadAllocObject"
+],
+"sub_4011A0": [
+"BadAllocThrow"
+],
+"sub_4011B0": [
+"BadAllocDeletingDtor"
+],
+"sub_401190": [
+"SetExceptionVftableDup"
+],
+"sub_401300": [
+"InitLogicErrorObject"
+],
+"sub_401400": [
+"InitLengthErrorObject"
+],
+"sub_4014F0": [
+"InitOutOfRangeObject"
+],
+"sub_401340": [
+"ResetLogicErrorRecord"
+],
+"sub_401440": [
+"ResetLengthErrorRecord"
+],
+"sub_401380": [
+"ExceptionWhat"
+],
+"sub_401390": [
+"LogicErrorThrow"
+],
+"sub_401480": [
+"LengthErrorThrow"
+],
+"sub_4013A0": [
+"LogicErrorDeletingDtor"
+],
+"sub_401490": [
+"LengthErrorDeletingDtor"
+],
+"sub_4011F0": [
+"CopyByteAndReturnSrc"
+],
+"sub_401200": [
+"StrLen"
+],
+"sub_401290": [
+"ReturnThis"
+],
+"sub_4012C0": [
+"CopyDwordAndReturnSrc"
+],
+"sub_4012D0": [
+"DwordEqual"
+],
+"sub_4012F0": [
+"DwordIsNonZero"
+],
+"sub_404370": [
+"SharedBufferFree_0"
+],
+"sub_18F0460": [
+"GetInterpolatedFrameTime"
+],
+"sub_5648B0": [
+"F3ModeBufferReset"
+],
+"sub_1473B50": [
+"RingBufferEventProbe"
+],
+"sub_1_14902D0": [
+"AudioEngineChainBuild"
+],
+"sub_1_1464480": [
+"AudioZoneEmitterFind"
+],
+"sub_146DB10": [
+"SetListenerEnvironmentalZone"
+],
+"sub_1478980": [
+"AudioDelegateNodeFullDrain"
+],
+"sub_147DDE0": [
+"ChainTickAdvance"
+],
+"sub_1477F10": [
+"ChainOrderCompare"
+],
+"sub_1478D20": [
+"AudioQueueInsert"
+],
+"sub_146DF00": [
+"VfsRegisterSourceComponent"
+],
+"sub_146DEF0": [
+"VfsRegisterEffectProgramComponent"
+],
+"sub_150B110": [
+"CodecXwmaWorkerCallback"
+],
+"sub_14B2350": [
+"WrapListNodeBuild"
+],
+"sub_1_1812020": [
+"VfsCfgNodeGetAttribute"
+],
+"sub_1_18160F0": [
+"WideFromAStringNormalized"
+],
+"sub_1_1811F80": [
+"VfsCfgNodeGetAttributeInt"
+],
+"sub_1_1819870": [
+"FileSystemReferenceNodeCtor"
+],
+"sub_E60EB0": [
+"CLuaManagerImplRegisterGdb"
+],
+"sub_E61210": [
+"EngineLuaInvokeFnWithArgString"
+],
+"sub_19DD760": [
+"KoreStoreSelectedPrimitiveImpl"
+],
+"sub_4172B0": [
+"KoreCopyDirectionVector"
+],
+"sub_17DC680": [
+"XmlCheckRootSection"
+],
+"sub_18AE050": [
+"ResolvePathCore"
+],
+"sub_18AD050": [
+"NormalizeDotDotPath"
+],
+"sub_1_9EE3D0": [
+"VmCoreField1CWhenSlot6"
+],
+"sub_619A70": [
+"NetHeldCoopFailed"
+],
+"sub_D71DD0": [
+"InteractionMenuClose"
+],
+"sub_913C10": [
+"InteractionModeLockedPacketSend"
+],
+"sub_91D470": [
+"Field27Notify"
+],
+"sub_1_920AA0": [
+"NodeChainRebuild"
+],
+"sub_1_D70030": [
+"SceneLayerOpacityZeroReset"
+],
+"sub_7D67F0": [
+"CGuiPauseStatusGate"
+],
+"sub_1_7D5F90": [
+"EitherPlayerField37Gate"
+],
+"sub_1_4F2410": [
+"SpanVectorResize"
+],
+"sub_1_50ACF0": [
+"F3AStringAppend"
+],
+"0x18EBEB0": [
+"InitGlobalsOnce"
+],
+"sub_18AAB60": [
+"Win32FileSystemGetVolumeInfo"
+],
+"sub_1887790": [
+"F3QueryAdapterState"
+],
+"sub_1887940": [
+"F3QueryAdapterViaD3DKMT"
+],
+"sub_618960": [
+"F3ListProbe"
+],
+"sub_55F1E0": [
+"F3ListBump"
+],
+"sub_14610F0": [
+"StageSetGameMixer"
+],
+"sub_765330": [
+"CPackageDataBuildCollectionEntry"
+],
+"sub_765990": [
+"CPackageDataImportCollections"
+],
+"sub_EECE70": [
+"CPackageDataParseCollectionXml"
+],
+"sub_766740": [
+"CPackageDataWriteConfig"
+],
+"sub_763A80": [
+"F3ListMatchEntry"
+],
+"sub_6850A0": [
+"SendPausedStateSendA"
+],
+"sub_67F8C0": [
+"GameModeSubObjectInit"
+],
+"sub_18A2610": [
+"CompositeRequestCtor"
+],
+"sub_18AB010": [
+"Win32FileSystemGetFileList"
+],
+"sub_4486D0": [
+"VecFillSpan"
+],
+"sub_72D0B0": [
+"SubNodePayloadSyncChecked"
+],
+"sub_1_C13F50": [
+"NameTableCounterGate"
+],
+"sub_1_C16010": [
+"CGUIInputCallbackBlockUpdate"
+],
+"sub_1_C15AB0": [
+"CGUIInputCallbackIdleExpiry"
+],
+"sub_659320": [
+"CGuiMaybeCoreValue"
+],
+"sub_1_D9AFF0": [
+"GuiExpandableBoxCreate"
+],
+"sub_1_D9B550": [
+"GuiPendingModeApply"
+],
+"sub_1_D6FD70": [
+"GuiAudioBlockRelease"
+],
+"sub_1_19FE500": [
+"KoreHeapSizeClassTableRelease"
+],
+"sub_1_19FEA20": [
+"KoreHeapRegionListRelease"
+],
+"sub_6ADDF0": [
+"CGuiContainerWalk"
+],
+"sub_1_D2F730": [
+"GuiSubObjectTick"
+],
+"sub_1_1925580": [
+"ParticleSetupCamera"
+],
+"sub_1_18E8960": [
+"NuiBandObjectCtor"
+],
+"sub_1_7D5320": [
+"GuiLetterboxBarInsert"
+],
+"sub_1_6B6180": [
+"GuiPanelSlotBlockRelease"
+],
+"sub_1_D80E20": [
+"PadWidgetBlockRelease"
+],
+"sub_1_D73BB0": [
+"GuiElementBlockRelease"
+],
+"sub_1_D77EE0": [
+"ElementMapTreeRangeErase"
+],
+"sub_1_138E330": [
+"COverlayButtonsBaseDtor"
+],
+"sub_1_138C7B0": [
+"InteractionMenuPanelBlockRelease"
+],
+"sub_1_138DB20": [
+"InteractionMenuPanelStep"
+],
+"sub_1_84D8C0": [
+"GuiOwnedEntryListRelease"
+],
+"sub_1_84D930": [
+"EntryChainRelease"
+],
+"sub_1_84F340": [
+"SlotEntryVecRelease"
+],
+"sub_1_10DB420": [
+"SlotEntryVecCtor"
+],
+"sub_1_10DC170": [
+"SlotEntryVecReserve"
+],
+"sub_1_10DC2F0": [
+"SlotEntryVecPush"
+],
+"sub_1_10DBA50": [
+"SlotEntryVecCopyRange"
+],
+"sub_1_84E4E0": [
+"SlotEntryVecReleaseRange"
+],
+"sub_1_850270": [
+"GuiInputCallbackBlockRelease"
+],
+"sub_1_8502D0": [
+"GuiNetPacketBlockRelease"
+],
+"sub_1_84E470": [
+"InnerSlotEntryVecRelease"
+],
+"sub_1_84F7E0": [
+"PauseDebugCallbackBlockRelease"
+],
+"sub_1_832D60": [
+"PauseDebugListDrainAll"
+],
+"sub_1_833000": [
+"PauseDebugListCountAdd"
+],
+"sub_1_71D7E0": [
+"WideSlotVecReleaseAlt"
+],
+"sub_1_850EA0": [
+"PauseDebugPanelBlockRelease"
+],
+"sub_1_84AD80": [
+"GuiPauseSubBlockRelease"
+],
+"sub_1_18FB1F0": [
+"GuiCallbackMapRemove"
+],
+"sub_76DEF0": [
+"F3ListTreeEraseNode"
+],
+"sub_76E8A0": [
+"F3ListTreeInsertKeyValue"
+],
+"sub_627A30": [
+"FormatScriptObjectMemoryStats"
+],
+"sub_19C1690": [
+"ResourceInfoMeshAcquire"
+],
+"sub_44A2C0": [
+"ResourceContextMapReselect"
+],
+"sub_401620": [
+"ElementDtorLoop"
+],
+"sub_1_7D5400": [
+"CombatTestbedLabelRefresh"
+],
+"sub_7D5530": [
+"InteractiveCutsceneLabelRefresh"
+],
+"sub_1_849970": [
+"PauseDebugNameLabelRefresh"
+],
+"sub_1_849F50": [
+"PauseDebugSpellMenuLabelRefresh"
+],
+"sub_1_1A00300": [
+"SetSlotWide"
+],
+"sub_1A00210": [
+"SetSlotWideCStr"
+],
+"sub_1_145F0F0": [
+"LoadAudioObjectFromDocument"
+],
+"sub_1_61A830": [
+"FrontendLogError"
+],
+"sub_1_5B61A0": [
+"CBasicStreamRelease"
+],
+"sub_1_18A64E0": [
+"CBasicStreamRead"
+],
+"sub_1_18A6360": [
+"CBasicStreamWrite"
+],
+"sub_18A6160": [
+"CBasicStreamGetPos"
+],
+"sub_4C7220": [
+"StreamReadByteFlag"
+],
+"sub_1_57B6F0": [
+"RecordInit"
+],
+"sub_18E8C40": [
+"EngineServiceInsert"
+],
+"sub_1_57CE60": [
+"RecordArraySort"
+],
+"sub_1_BBE480": [
+"ReleaseViewLookup"
+],
+"sub_455170": [
+"OptionMapTreeInsert"
+],
+"sub_CBA750": [
+"ValueIdentityReset"
+],
+"sub_1_A1A300": [
+"PacketManagerSendUniqueIDUnreliable"
+],
+"sub_851820": [
+"MenuElementOwnerPublish"
+],
+"sub_851850": [
+"MenuElementOwnerLookup"
+],
+"sub_10146F0": [
+"AttributePublish"
+],
+"sub_1_10147A0": [
+"AttributeCheck"
+],
+"sub_1_D701A0": [
+"InteractionMenuBankLoad"
+],
+"sub_1_604C50": [
+"KoreRecordNameString"
+],
+"sub_1_6AC5A0": [
+"FileWriteElementsNoop"
+],
+"sub_1_7499F0": [
+"NetSaveGameLockRelease"
+],
+"sub_1_73C720": [
+"EngineLockWorkerDrainStart"
+],
+"sub_1_7D82E0": [
+"ElementVectorInsertOne"
+],
+"sub_1_7D8000": [
+"ElementVectorInsert"
+],
+"sub_1_7D7BD0": [
+"CopyElements"
+],
+"sub_1_7D7A00": [
+"CopyElementsTo"
+],
+"sub_1_7D7D90": [
+"FillElements"
+],
+"sub_1_7D7650": [
+"AssignElements"
+],
+"sub_1_7D7DD0": [
+"ReleaseElements"
+],
+"sub_1_7D74F0": [
+"AssignElementsEndAligned"
+],
+"sub_1_1015AB0": [
+"SlotKeyOwnerWideAssign"
+],
+"sub_1_10D5CA0": [
+"NumberedEntryListClear"
+],
+"sub_1_1926D10": [
+"SplitRecordBlockFree"
+],
+"sub_1_1926EE0": [
+"SplitRecordBlockBuild"
+],
+"sub_1_55B720": [
+"ManagerListErase"
+],
+"sub_1_67CD10": [
+"PauseDebugSyncMode"
+],
+"sub_1_72F820": [
+"PauseDebugTimeStep"
+],
+"sub_6E7F20": [
+"CoreScriptHandleManager"
+],
+"sub_6E8E90": [
+"ScriptValueConverter"
+],
+"sub_1_732020": [
+"SubObjTypeCWord0"
+],
+"sub_1_732070": [
+"SubObjTypeCWord20"
+],
+"sub_1_748AD0": [
+"NetSaveGameLockApply"
+],
+"sub_1_733F90": [
+"TargetStateSweep"
+],
+"sub_1_751CA0": [
+"SaveGameNameNumberAppend"
+],
+"sub_1_752BE0": [
+"SaveGameNameMaxIndexBuild"
+],
+"sub_1_AA3630": [
+"OwnerKeyHitOrField105PairMatchSwitched"
+],
+"sub_1_85F360": [
+"GdbRecordSlotFromName"
+],
+"sub_1_D83180": [
+"PauseDebugCallbackBlockCtor"
+],
+"sub_1_BD9150": [
+"KeyedEntryTextGate"
+],
+"sub_1_BD96B0": [
+"TutorialQueueRemoveKey"
+],
+"sub_1_C7D090": [
+"PauseEntryShareQueueUpdate"
+],
+"sub_1_D825A0": [
+"CouchPlayerPauseAttrPublish"
+],
+"sub_1_D9D870": [
+"UiKeySlotColourQuad"
+],
+"sub_1_12A9340": [
+"RecordVersionMatches"
+],
+"sub_1_D83780": [
+"SetDPadSuggestionModeRecv"
+],
+"sub_1_D83980": [
+"PauseDebugCallbackKeyCallback"
+],
+"sub_1_D83F10": [
+"SetDPadSuggestionModeSer"
+],
+"sub_1015300": [
+"SimValueResolvePath"
+],
+"sub_D7DC40": [
+"EdgeCueUpdate"
+],
+"sub_729210": [
+"CursorTreeEraseNode"
+],
+"sub_72AD70": [
+"CursorTreeInsertHinted"
+],
+"sub_DA6780": [
+"PauseDebugSubTick"
+],
+"sub_13A65E0": [
+"PadSubTick40Inner"
+],
+"sub_BB3CF0": [
+"GuiMapHintedInsert"
+],
+"sub_91A200": [
+"IsCutsceneInEffect"
+],
+"sub_6835B0": [
+"NetSessionStatus"
+],
+"sub_6A8A90": [
+"NetSessionIsLocalPlayer"
+],
+"sub_1_B81810": [
+"MiniGameBarHolderReset"
+],
+"sub_1_B83370": [
+"MiniGameBarStep"
+],
+"sub_6AD7C0": [
+"PauseDebugPlaySound"
+],
+"sub_1_D82A70": [
+"CGuiInputCallbackCloseStale"
+],
+"sub_1_D82660": [
+"CouchHealthFlashPublish"
+],
+"sub_1_10DF480": [
+"CounterKeyedEntriesRampTo"
+],
+"sub_101A3D0": [
+"CounterKeyedEntriesFloatSet"
+],
+"sub_1_101A340": [
+"CounterKeyedEntriesFlagSet"
+],
+"sub_1_C144B0": [
+"CGuiUiPanelCounterBlockBuild"
+],
+"sub_1_D828C0": [
+"CGuiPlayerPanelGuiValuesPublish"
+],
+"sub_1_D81C30": [
+"CGuiInputCallbackActive"
+],
+"sub_1_849D00": [
+"GetPlayerSlotElement"
+],
+"sub_C28C00": [
+"HudScriptFlush"
+],
+"sub_C28020": [
+"TextElementRepublish"
+],
+"sub_1_10DF6B0": [
+"CounterEntryAttributeClear"
+],
+"sub_1_C271F0": [
+"JudgementConsequenceClear"
+],
+"sub_1_C26E50": [
+"JudgementConsequenceArm"
+],
+"sub_1_849DC0": [
+"GetPlayerSlotElement74"
+],
+"sub_1_732100": [
+"BankNumberGroupSlot"
+],
+"sub_1_C272F0": [
+"JudgementConsequenceRefresh"
+],
+"sub_1_C14170": [
+"NameTableFlushAndIdleTick"
+],
+"sub_1_C7B450": [
+"PublishNodeListDrain"
+],
+"sub_D78F60": [
+"InputCallbackManagerUpdate"
+],
+"sub_D9AFA0": [
+"CGuiMaybeReleaseHandle"
+],
+"sub_17E6660": [
+"XmlSerializeTree"
+],
+"sub_1_404A70": [
+"WcharVectorInit"
+],
+"sub_1_404D90": [
+"WcharVectorSize"
+],
+"sub_6ACBE0": [
+"CGuiReleaseGateDispatch"
+],
+"sub_1_B6D150": [
+"GuiEntitySourceReinsert"
+],
+"sub_1_D86DF0": [
+"CounterEntryReplaceActive"
+],
+"sub_1_D873E0": [
+"CounterEntryUpdate"
+],
+"sub_D49520": [
+"NetNameMapHasCharacterInteraction"
+],
+"sub_1_D4A250": [
+"ReleaseInteractingEntityLocks"
+],
+"sub_1_D7B7E0": [
+"TreeFindOrInsertEntry"
+],
+"sub_1_BA8070": [
+"EntityMapValueSlot"
+],
+"sub_1_6B4610": [
+"GuiMapEraseRange"
+],
+"sub_1_417D30": [
+"AxisVectorsInit"
+],
+"sub_1_7D59D0": [
+"ContextSensitiveSoundPublish"
+],
+"sub_84A390": [
+"CGuiUiPanelsRefresh"
+],
+"sub_1_CB0450": [
+"CNetFinishInteractionActionsPacketCtor"
+],
+"sub_D2FB10": [
+"ManagerTickB"
+],
+"sub_1_1389E40": [
+"SuggestionFlagBlockBuildA"
+],
+"sub_EECA60": [
+"CPackageDataParsePackageXml"
+],
+"sub_1_D87850": [
+"CornerCounterQuadAppend"
+],
+"sub_1_D87B70": [
+"CounterCollectionBindingAppend"
+],
+"sub_1_D87C90": [
+"CounterCollectionRebuild"
+],
+"sub_1_D88060": [
+"CounterCollectionTick"
+],
+"sub_1_D84460": [
+"PauseDebugSubHealthBlockCtor"
+],
+"sub_1_D85010": [
+"PauseDebugSubHealthBlockTick"
+],
+"sub_1_D85070": [
+"PauseDebugSubHealthBlockLightTick"
+],
+"sub_1_D84E40": [
+"PauseDebugSubHealthCacheRefresh"
+],
+"sub_1_D84CD0": [
+"PauseDebugSubHealthBlockInputLatch"
+],
+"sub_1_D845A0": [
+"PauseDebugHealthConstantsPublish"
+],
+"sub_1_BAC220": [
+"PauseDebugPanelBlockCtor"
+],
+"sub_1_BA87C0": [
+"SetDrawWorldIconsFlag"
+],
+"sub_1_C7DFC0": [
+"CEmotionUIBlockCtor"
+],
+"sub_1_D85130": [
+"PauseDebugEntityPairBlockCtor"
+],
+"sub_1_D85180": [
+"PauseDebugEntityPairBlockTick"
+],
+"sub_1_851940": [
+"PauseDebugSubVectorBlockCtor"
+],
+"sub_1_10D9CD0": [
+"PauseDebugSubMapBlockCtor"
+],
+"sub_1_10DAA30": [
+"InputDeviceAttributeBlockCtor"
+],
+"sub_1_101A5E0": [
+"CHUDTextBoxCtor"
+],
+"sub_1_830F60": [
+"HolderTextBoxNodeInsert"
+],
+"sub_1_10AB9F0": [
+"CounterEntryOwnerRepublish"
+],
+"sub_1_10D9AD0": [
+"PauseEntryFadeTickAll"
+],
+"sub_1_10DE7C0": [
+"CounterEntryValueRefresh"
+],
+"sub_1_132FE30": [
+"ContentsRecordsRebind"
+],
+"sub_1_686DD0": [
+"PacketManagerSendPacket"
+],
+"sub_1_75EA80": [
+"NetSaveMapKeyErase"
+],
+"sub_1_84F4A0": [
+"EntryMapTreeRangeErase"
+],
+"sub_1_B71090": [
+"ListFindNodeByKey"
+],
+"sub_1_B70CE0": [
+"ListEraseByKey"
+],
+"sub_1_B714A0": [
+"ListPushFront"
+],
+"sub_1_851290": [
+"NodeListManagerSubObjDispatch"
+],
+"sub_1_10DD080": [
+"PauseDebugSubOwnerBoxCtor"
+],
+"sub_1_D87FA0": [
+"GuiInputCallbackBlockCtor"
+],
+"sub_1_C15900": [
+"CGUIInputCallbackBlockCtor"
+],
+"sub_1_C13CA0": [
+"CGUIInputCallbackKeyHandler"
+],
+"sub_1_DA1A20": [
+"PauseDebugTrackedListBlockRelease"
+],
+"sub_1_DA2C50": [
+"PauseDebugTrackedListBlockUpdate"
+],
+"sub_1_DA85D0": [
+"PauseDebugPacketCallbackBlockCtor"
+],
+"sub_1_C810D0": [
+"TimedEntityWidgetBlockCtor"
+],
+"sub_1_C822A0": [
+"TimedEntityWidgetBlockRelease"
+],
+"sub_1_C83A40": [
+"TimedEntityWidgetBlockUpdate"
+],
+"sub_1_137EE80": [
+"TrackerOrientationQuad"
+],
+"sub_1_10DE0B0": [
+"SharedNodeInputCallbackBlockCtor"
+],
+"sub_1_10DD360": [
+"CHUDGuildSealChestCounterCtor"
+],
+"sub_1_DA9290": [
+"CGuiUiPanelTimerDetachedCtor"
+],
+"sub_1_DAA230": [
+"CGuiUiPanelTimerUpdate"
+],
+"sub_1_BD9BF0": [
+"TutorialStopFieldNotify"
+],
+"sub_1_C14420": [
+"CGUIInputCallbackBlockRelease"
+],
+"sub_1_12A93B0": [
+"RecordVersionMismatchNotice"
+],
+"sub_1_12EDBE0": [
+"Field126HeldEntityField20Publish"
+],
+"sub_1_1019E80": [
+"CounterEntrySingleLineMeasure"
+],
+"sub_1_1019FC0": [
+"CounterEntryWrappingMeasure"
+],
+"sub_1_1A21320": [
+"StateBlockRectProbe"
+],
+"sub_1_101A130": [
+"CounterEntryElementsReposition"
+],
+"sub_1_1090550": [
+"InteractionObjectStep"
+],
+"sub_1_10DE120": [
+"GuiInputKey9HolderPredicate"
+],
+"sub_1_11332E0": [
+"InnerSlotEntryCtor"
+],
+"sub_1_412C30": [
+"VecDotProductXYZ"
+],
+"sub_1_8265F0": [
+"EntityMessageDispatch"
+],
+"sub_1_BAD980": [
+"SharedNodeValueResolve"
+],
+"sub_1_BAF690": [
+"DrawWorldIconsSer"
+],
+"sub_1_C26CE0": [
+"SetCanGiveMoneyFlag"
+],
+"sub_1_C26DA0": [
+"SetCanReceivedItemsGoToGUIFlag"
+],
+"sub_1_C28F60": [
+"UpdateModalBoxOpenStatusRecv"
+],
+"sub_1_C29620": [
+"CanGiveMoneySer"
+],
+"sub_1_BDC070": [
+"MenuPanelKeyedEntryStep"
+],
+"sub_1_C29410": [
+"ShowJudgementConsequenceRecv"
+],
+"sub_1_C29710": [
+"ShowJudgementConsequenceSer"
+],
+"sub_1_C29810": [
+"CanReceivedItemsGoToGUISer"
+],
+"sub_1_C29900": [
+"UpdateModalBoxOpenStatusSer"
+],
+"sub_1_C80210": [
+"EmotionUIIconsSer"
+],
+"sub_1_1A6DD20": [
+"PauseLiteKeySlotInit"
+],
+"sub_1A5DAC0": [
+"VideoQueryBoxKeySlotInit"
+],
+"sub_1_19FAF80": [
+"KoreKeyRecord"
+],
+"sub_1_1346930": [
+"ManagerSubClose"
+],
+"sub_1_BD9480": [
+"KeyedEntryFlag67Get"
+],
+"sub_1_10A9E90": [
+"CounterCollectionTimeTick"
+],
+"sub_1_C0FCC0": [
+"NetEntityUniqueIDCtor"
+],
+"sub_1_655700": [
+"MapValueSlotFor"
+],
+"sub_1_14938B0": [
+"AudioSystemShutdown"
+],
+"sub_72D520": [
+"SubNodeInsertHinted"
+],
+"sub_10D6160": [
+"GuiPersistentTargetSpriteUpdate"
+],
+"sub_71C3F0": [
+"GetStartupComponent"
+],
+"sub_1_1483690": [
+"AudioDelegateFaderGate"
+],
+"sub_1_18F9640": [
+"SoundEventFaderGate"
+],
+"sub_1_1A22430": [
+"CsGuardLeave"
+],
+"sub_56E080": [
+"VfsEntryWriteWideString"
+],
+"sub_1806060": [
+"LookupBnk"
+],
+"sub_1_1806100": [
+"LookupBnkKeyed"
+],
+"sub_749610": [
+"HeroFlagGate"
+],
+"sub_7325E0": [
+"EngineLockDeadline"
+],
+"sub_1_752F30": [
+"SaveGameNameBuild"
+],
+"sub_1_6B7300": [
+"ListEntryFindKey1"
+],
+"sub_1_6BCCF0": [
+"EntityPairPartnerOf"
+],
+"sub_1_825D20": [
+"TrackedPairRefresh"
+],
+"sub_1_67C850": [
+"OsMajorVersionAtLeast6Cached"
+],
+"sub_1_C07AE0": [
+"EnvVarSlotBuild"
+],
+"sub_1_405070": [
+"BitFloorIndex"
+],
+"sub_1_404900": [
+"SharedBufferResizeWide"
+],
+"sub_1_404850": [
+"SharedBufferAppendWide"
+],
+"sub_1_19FFD00": [
+"WideSlotUnshare"
+],
+"sub_1_1A000C0": [
+"WideSlotAssignLiteral"
+],
+"sub_1_1A006B0": [
+"WideSlotCopyLiteralAppend"
+],
+"sub_1_67C940": [
+"SavedGamesDirWideBuild"
+],
+"sub_1_747B10": [
+"XuidSaveDirWideBuild"
+],
+"sub_1_747BE0": [
+"SaveFileWidePathBuild"
+],
+"sub_1_747C60": [
+"SaveKindPathBuild_MainSave"
+],
+"sub_1_BBE730": [
+"SubObjSlot40"
+],
+"sub_1_18B11B0": [
+"PathStateCheck"
+],
+"sub_1_74BA80": [
+"NetSaveGameOptionSweep"
+],
+"sub_1_74AB10": [
+"UserSaveFileWrite"
+],
+"sub_1_17FE460": [
+"LegacyFileOpenSetup"
+],
+"sub_1_17FE8D0": [
+"MemoryFileCommit"
+],
+"sub_1_748BE0": [
+"CContentPackageHandleDtor"
+],
+"sub_1_640AB0": [
+"VectorLowerBoundKeyed"
+],
+"sub_1_86BFC0": [
+"SetPairFields38"
+],
+"sub_1_18F90A0": [
+"HeapManagerBucketLoad"
+],
+"sub_1_18FB620": [
+"HeapManagerBucketAcquireKeyed"
+],
+"sub_1_7368E0": [
+"WideSlotRangeAssign"
+],
+"sub_1_738EB0": [
+"WideSlotWindowClear"
+],
+"sub_1_89AB70": [
+"MapLowerBoundFind"
+],
+"sub_1_737F90": [
+"PairCtrlVecRelease"
+],
+"sub_1_7365F0": [
+"NodeSentinelListRelease"
+],
+"sub_1_738DA0": [
+"SlotVecRelease"
+],
+"sub_1_733570": [
+"EngineLockWorkerJoin"
+],
+"sub_1_72EF70": [
+"GuardedTimeRecordSync"
+],
+"sub_1_733D80": [
+"EngineLockDelayStamp"
+],
+"sub_1_732410": [
+"EngineLockDelayArm"
+],
+"sub_1_733600": [
+"EngineLockRelease"
+],
+"sub_1_732470": [
+"EngineLockDelayArmed"
+],
+"sub_1_7337B0": [
+"EngineLockWorkerJoinGuarded"
+],
+"sub_1_732810": [
+"EngineLockTargetLoadScreenSet"
+],
+"sub_1_9EDB60": [
+"PacketHeaderSerialize"
+],
+"sub_1_AA19E0": [
+"OwnerKeyHitOrField105PairMatch"
+],
+"sub_1_8C5000": [
+"CarryingKindNameSlot1"
+],
+"sub_1_8C5170": [
+"CarryingKindNameSlot2"
+],
+"sub_1_8C3F40": [
+"CarryingSlotCrcResolve"
+],
+"sub_1_6BDE90": [
+"TrackedEntityOwnerVectorHas"
+],
+"sub_1_96CD70": [
+"Field3OwnerKeyEraseRepublish"
+],
+"sub_1_BD6870": [
+"MessageKeyStringForId"
+],
+"sub_1_BBD350": [
+"PairBoxKeySearchGate"
+],
+"sub_1_946F60": [
+"KeyedChainHashQuery"
+],
+"sub_1_80EF10": [
+"SetTargetablePacketSend"
+],
+"sub_1_686F10": [
+"PacketManagerSendWithUniqueID"
+],
+"sub_1_A1A2D0": [
+"PacketManagerSendUniqueIDReliable"
+],
+"sub_1_6A86D0": [
+"NetManagerSendPacketUnreliable"
+],
+"sub_1_10AB8C0": [
+"CounterFirstEntryAttributeCheck"
+],
+"sub_1_1013950": [
+"CommandKeyTriplePublish"
+],
+"sub_1_C0E210": [
+"CounterCollectionEntryPositionPublish"
+],
+"sub_1_1013EA0": [
+"SimValueRatioPairGet"
+],
+"sub_1_1014E30": [
+"SimValueRatioPairChainAccum"
+],
+"sub_1_D9A700": [
+"CounterEntryValuePointPair"
+],
+"sub_1_D9AB40": [
+"CounterCollectionEntryPointPair"
+],
+"sub_1_D9AB90": [
+"CounterCollectionEntryRatioPair"
+],
+"sub_1_830FD0": [
+"WideTextStripLength"
+],
+"sub_1_101A440": [
+"CounterEntrySizeClampPublish"
+],
+"sub_1_BDBF40": [
+"KeyedEntryEventStep"
+],
+"sub_1_D79B80": [
+"AtlasRecordRelease"
+],
+"sub_1_D79BE0": [
+"AtlasRecordAssign"
+],
+"sub_1_19DAEE0": [
+"AtlasUpdateRecordCtor"
+],
+"sub_1_11DA060": [
+"DrunkNeedThresholdReached"
+],
+"sub_1_10DD2D0": [
+"DisplacementQuadRecordInit"
+],
+"sub_1_10DD0A0": [
+"PauseDrunkEffectUpdate"
+],
+"sub_1_46B550": [
+"Vector2LengthSquared"
+],
+"sub_1_912C30": [
+"Field20Get"
+],
+"sub_1_913670": [
+"TickWindowCheck"
+],
+"sub_1_EF7D50": [
+"Field12Get"
+],
+"sub_1_8C4AB0": [
+"DeviceEntryFindByType"
+],
+"sub_1_8C4BC0": [
+"DeviceEntryFindByType1"
+],
+"sub_1_8C46D0": [
+"DeviceEntryFindAny"
+],
+"sub_1_1137C30": [
+"InputDevicePresent"
+],
+"sub_1_1137B60": [
+"EntitySourceSideGate"
+],
+"sub_1_B6CC60": [
+"EntityCoreSource"
+],
+"sub_1_1015C20": [
+"SimValueNumberScaleSet"
+],
+"sub_1_913660": [
+"FieldA4FloatGet"
+],
+"sub_1_10DAFC0": [
+"PauseEntryEntityResolve"
+],
+"sub_1_10DB010": [
+"PauseEntryVisibilityStep"
+],
+"sub_1_10DB4F0": [
+"PauseEntryVisibilityTickAll"
+],
+"sub_1_D9AA60": [
+"CounterCollectionMode3Probe"
+],
+"sub_1_101A2A0": [
+"CounterOwnerMode3Gate"
+],
+"sub_1_7D4040": [
+"PublishRecordInit"
+],
+"sub_1_7D8EC0": [
+"VtableSlot0BoolProbe"
+],
+"sub_1_831270": [
+"PauseEntryIndexAdvance"
+],
+"sub_1_832990": [
+"PauseDebugVectorAt3"
+],
+"sub_1_8329C0": [
+"PauseDebugVectorAt9"
+],
+"sub_1_A0A020": [
+"PauseDebugVectorAt1"
+],
+"sub_1_67F0F0": [
+"PauseDebugVectorAt6"
+],
+"sub_1_C17400": [
+"PauseDebugVectorAt10"
+],
+"sub_1_8329F0": [
+"PauseDebugRecordCopyConstruct"
+],
+"sub_1_832A60": [
+"PauseDebugRecordCopyAssign"
+],
+"sub_1_832CE0": [
+"PauseDebugListLastPayload"
+],
+"sub_1_832EF0": [
+"PauseDebugListPopFrontNode"
+],
+"sub_1_832F90": [
+"PauseDebugListPopFront"
+],
+"sub_1_833120": [
+"PauseDebugListPushNode"
+],
+"sub_1_8331E0": [
+"PauseDebugListPushRecord"
+],
+"sub_1_831B80": [
+"PauseEntrySubtitleBuild"
+],
+"sub_D86CC0": [
+"CounterActiveSweepTagged"
+],
+"sub_1_8319A0": [
+"PauseEntryResetPublish"
+],
+"sub_1_8317D0": [
+"PauseEntryDisplayStart"
+],
+"sub_1_831FB0": [
+"PauseEntrySequenceUpdate"
+],
+"sub_1_C7A550": [
+"RecordListKeyFind"
+],
+"sub_1_C85150": [
+"EntryChainDrain"
+],
+"sub_1_C856B0": [
+"OwnerListDrain"
+],
+"sub_1_C855F0": [
+"SharedPairEntryDrain"
+],
+"sub_1_C85540": [
+"InnerSlotEntryDrain"
+],
+"sub_1_9136B0": [
+"TickWindowByte"
+],
+"sub_1_77E790": [
+"HealthCounterCurrentValue"
+],
+"sub_1_8F47D0": [
+"FieldChainKeySum"
+],
+"sub_1_D848B0": [
+"PauseDebugSubHealthStagePublish"
+],
+"sub_1_912C20": [
+"FieldObjOwner"
+],
+"sub_1_B090D0": [
+"InputLatchHoldQuery"
+],
+"sub_1_D78F70": [
+"InputCallbackListInsertKey"
+],
+"sub_1_BA8BE0": [
+"PauseDebugPanelKeyHandler"
+],
+"sub_1_BADD60": [
+"PauseDebugPanelKeyCallback"
+],
+"sub_1_C80670": [
+"CEmotionUIKeyCallback"
+],
+"sub_1_C7A010": [
+"EmotionUIIconsBroadcast"
+],
+"sub_1_C7C1E0": [
+"EmotionUIIconsApply"
+],
+"sub_1_C80660": [
+"EmotionUIIconsRecv"
+],
+"sub_1_C28F40": [
+"CanReceivedItemsGoToGUIRecv"
+],
+"sub_1_80DC40": [
+"GuiInnerSlotListFind"
+],
+"sub_1_80E2A0": [
+"GuiInnerSlotListPush"
+],
+"sub_1_80B2F0": [
+"GuiInnerSlotRegister"
+],
+"sub_1_79F200": [
+"GuiInnerSlotAssign"
+],
+"sub_1_79F170": [
+"GuiInnerSlotReinitAssign"
+],
+"sub_1_92CEB0": [
+"InnerSlotEntryClone"
+],
+"sub_1_935D50": [
+"InnerSlotEntryFillCount"
+],
+"sub_1_939450": [
+"InnerSlotEntryFillCountCall"
+],
+"sub_1_929E30": [
+"InnerSlotVecAllocate"
+],
+"sub_1_84E2F0": [
+"InnerSlotVecReleaseRange"
+],
+"sub_1_D83820": [
+"InnerSlotEntryAssignCopyStep"
+],
+"sub_1_D83890": [
+"InnerSlotEntryAssignCopyStepBack"
+],
+"sub_1_D83C10": [
+"InnerSlotEntryReinitCopyStep"
+],
+"sub_1_D837A0": [
+"InnerSlotEntryFillStep"
+],
+"sub_1_D83B60": [
+"InnerSlotEntryAssignCopyRange"
+],
+"sub_1_D83A10": [
+"InnerSlotEntryAssignCopyRangeBack"
+],
+"sub_1_D83DB0": [
+"InnerSlotEntryAssignCopyRangeBackCall"
+],
+"sub_1_D84000": [
+"InnerSlotEntryReinitCopyRangeCall"
+],
+"sub_1_D83AB0": [
+"InnerSlotVecElementAt"
+],
+"sub_1_D83E70": [
+"InnerSlotVecEraseTo"
+],
+"sub_1_D84030": [
+"InnerSlotEntryVecInsertFill"
+],
+"sub_1_D84320": [
+"InnerSlotEntryVecResize"
+],
+"sub_1_13A6CE0": [
+"PadSlotIndexForKey"
+],
+"sub_1_13A6E70": [
+"OwnedChildSlotBind"
+],
+"sub_1_79F000": [
+"InnerSlotPairRelease"
+],
+"sub_1_1133660": [
+"InnerSlotPairReset"
+],
+"sub_1_717C90": [
+"CultureEntryPtr"
+],
+"sub_1_85F310": [
+"RecordSlotValueWord"
+],
+"sub_1_63E660": [
+"RecordChainHashValue"
+],
+"sub_1_74DDF0": [
+"ScreenParamsCacheResolve"
+],
+"sub_1_74F4C0": [
+"ScreenParamsCacheFlagGet"
+],
+"sub_1_74F800": [
+"ScreenParamsByte17FlagGet"
+],
+"sub_1_912CB0": [
+"FieldObjectLevelPairGet"
+],
+"sub_1_C15400": [
+"CGUIInputCallbackHolderActive"
+],
+"sub_1_C134C0": [
+"CGUIInputCallbackStateLatch"
+],
+"sub_1_C159B0": [
+"CGUIInputCallbackHolderProbe"
+],
+"sub_1_C13820": [
+"NameTableBucketEntryDecay"
+],
+"sub_1_C13BD0": [
+"NameTableBucketDecayAll"
+],
+"sub_1_101A400": [
+"CounterKeyedEntriesByteSet"
+],
+"sub_1_C15500": [
+"CounterKeyedEntryCreate"
+],
+"sub_1_C126F0": [
+"EventPostType32"
+],
+"sub_1_C13210": [
+"CGUIInputCallbackRampPublish"
+],
+"sub_1_C13FC0": [
+"CGUIInputCallbackCounterRamp"
+],
+"sub_1_71F5C0": [
+"BankSeedWordProbe"
+],
+"sub_1_C156C0": [
+"CounterEntryStateApply"
+],
+"sub_1_BCB010": [
+"EntityFieldChainSlotLookup"
+],
+"sub_1_C19300": [
+"NameTableCounterSlotFind"
+],
+"sub_1_9FE420": [
+"CounterKeyedEntriesRampPercent"
+],
+"sub_1_138E350": [
+"OverlayPanelAttrPublish"
+],
+"sub_1_D70830": [
+"OverlayPanelPairAttrPublish"
+],
+"sub_1_C132F0": [
+"CGUIInputCallbackCounterPublish"
+],
+"sub_1_C185C0": [
+"CGUIInputCallbackKeyCallback"
+],
+"sub_1_C13B70": [
+"NameTableBucketFilledIndex"
+],
+"sub_1_9EE450": [
+"RefBlockWordGet"
+],
+"sub_1_677900": [
+"CoreMenuModeActive"
+],
+"sub_1_6743C0": [
+"VMCoreSlotCMenuCheck"
+],
+"sub_1_673A80": [
+"PairWordNonZero"
+],
+"sub_1_85F470": [
+"WordPairEqual"
+],
+"sub_1_939020": [
+"RefListNodePop"
+],
+"sub_1_916A50": [
+"LevelObjectNodeSweep"
+],
+"sub_1_916EA0": [
+"LevelSlotRecordRebind"
+],
+"sub_1_D70120": [
+"ModeFlagLatch"
+],
+"sub_1_119C7A0": [
+"ModeChangeCounterRepublish"
+],
+"sub_1_1331000": [
+"MenuShowInfoBoxPublish"
+],
+"sub_1_D99CA0": [
+"PairRangeNodeEnd"
+],
+"sub_1_D99FD0": [
+"PairBlockNodeDetach"
+],
+"sub_1_D95AE0": [
+"HandleIdEntryRetire"
+],
+"sub_1_DA38C0": [
+"SharedBlockRefDrop"
+],
+"sub_1_D9FEE0": [
+"PauseDebugTrackedListBlockClose"
+],
+"sub_1_DA3FB0": [
+"OwnerTrackingNodeListDrain"
+],
+"sub_1_DA4040": [
+"OwnerSlotPairNodeDrain"
+],
+"sub_1_D95430": [
+"HandleIdEntryFlagProbe"
+],
+"sub_1_DA3E10": [
+"OwnerTrackingNodePop"
+],
+"sub_1_DA3EE0": [
+"OwnerSlotPairNodePop"
+],
+"sub_1_D9F5D0": [
+"ShowGuildSealRecv"
+],
+"sub_1_BAD600": [
+"SharedQuadEntryMoveOver"
+],
+"sub_1_BADDD0": [
+"SharedQuadEntryVecShiftDown"
+],
+"sub_1_BAEF40": [
+"SharedQuadEntryVecEraseAt"
+],
+"sub_1_1340160": [
+"EntryVmModeByteMatch"
+],
+"sub_1_BA8AD0": [
+"PendingEntryKeepGate"
+],
+"sub_1_BA8B40": [
+"PendingEntryKeepStep"
+],
+"sub_1_BAD750": [
+"RefCallbackPairVecMoveOver"
+],
+"sub_1_BB0840": [
+"RefCallbackPairVecPushBack"
+],
+"sub_1_BAF7E0": [
+"RefCallbackPairVecEraseAt"
+],
+"sub_1_BAF880": [
+"RefCallbackPairVecEraseRange"
+],
+"sub_1_BAACF0": [
+"PendingEntryEraseStep"
+],
+"sub_1_BAADD0": [
+"PanelMapNodeEntryPublishPass"
+],
+"sub_1_912E30": [
+"ScreenParamsByte17OwnerGate"
+],
+"sub_1_1927E00": [
+"ChainWordResolve"
+],
+"sub_1_44A520": [
+"ResourceContextMapRotateLeft"
+],
+"sub_1_44A5C0": [
+"ResourceContextMapRotateRight"
+],
+"sub_1_44D870": [
+"ResourceContextMapValueCopy"
+],
+"sub_1_44B730": [
+"ResourceContextMapInsertNode"
+],
+"sub_1_44D100": [
+"ResourceContextMapIterPrev"
+],
+"sub_1_44C4B0": [
+"ResourceContextMapIterNext"
+],
+"sub_1_44ABE0": [
+"ResourceContextMapIterEqual"
+],
+"sub_1_44B520": [
+"ResourceContextMapLowerBoundInsert"
+],
+"sub_1980350": [
+"ResourceMeshSlotRef"
+],
+"sub_1_19CE650": [
+"KoreEntryFindBySlotHash"
+],
+"sub_1_433430": [
+"ParamTreeDescend"
+],
+"sub_1_433350": [
+"ParamMapLookup"
+],
+"sub_1_4333D0": [
+"ParamNodeDescriptor"
+],
+"sub_431FF0": [
+"KoreMaterialParamFloatStore"
+],
+"sub_4320D0": [
+"KoreMaterialParamVec4Store"
+],
+"sub_19D19C0": [
+"WorkerChannelPostPooledSlot"
+],
+"sub_1_42D590": [
+"PrimitiveTableResize"
+],
+"sub_1_42D1B0": [
+"DwordListPushBack"
+],
+"sub_19D1AB0": [
+"PrimitiveInstanceRegister"
+]
+}

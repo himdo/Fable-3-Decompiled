@@ -231,6 +231,16 @@ typedef struct
 void *KoreLookupGlobalFunction(void *pair, F3LuaFuncRef *out,
                                const char *name, const void *key);
 
+// int LuaCreateEffectCall(int this_, int a2, int a3, int a4, int a5)
+//      (sub_1_929220, 0x929230 - 0x929301, 225 bytes)
+// -- __thiscall + `retn 10h`: the ".Create" Lua call (registers the Slun builtin
+// closure over the funcRef's +4 VM module, pushes the call arguments, then
+// KoreHashTableInsert key 4 / tag -6).  In this build the funcRef.obj is always
+// 0 (KoreLookupGlobalFunction is a no-op stub), so the body never runs.  Declared
+// here so engine/gamemain_gui.cpp's UseEffectCreatePublish (sub_1_918080) can
+// run it.  IDA renamed sub_1_929220 -> LuaCreateEffectCall.
+int LuaCreateEffectCall(int this_, int a2, int a3, int a4, int a5);
+
 // int CharacterInteractionClosure7(int *funcRef, int a2, int a3, int *a4,
 //                                  int a5, int a6, int a7, int a8)
 //      (sub_CB4BE0, 0xCB4BE0 - 0xCB4CFD, 285 bytes)

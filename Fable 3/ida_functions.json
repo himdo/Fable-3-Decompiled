@@ -116317,7 +116317,7 @@
     },
     "0x00673e20": {
       "size": 10,
-      "name": "sub_1_673E10"
+      "name": "CoreLatchByteOf"
     },
     "0x00673e30": {
       "size": 11,
@@ -157485,7 +157485,7 @@
     },
     "0x0079ef90": {
       "size": 42,
-      "name": "sub_1_79EF80"
+      "name": "GuiInnerSlotInitAssign"
     },
     "0x0079efc0": {
       "size": 33,
@@ -175809,7 +175809,7 @@
     },
     "0x008497b0": {
       "size": 46,
-      "name": "sub_1_8497A0"
+      "name": "PauseDebugAttrKind2Gate"
     },
     "0x008497e0": {
       "size": 3,
@@ -179177,7 +179177,7 @@
     },
     "0x0085f3c0": {
       "size": 79,
-      "name": "sub_1_85F3B0"
+      "name": "GdbRecordSlotFromNameType"
     },
     "0x0085f410": {
       "size": 19,
@@ -196721,7 +196721,7 @@
     },
     "0x008f4580": {
       "size": 178,
-      "name": "sub_1_8F4570"
+      "name": "RecordIdElementSlotAssign"
     },
     "0x008f4640": {
       "size": 221,
@@ -196777,7 +196777,7 @@
     },
     "0x008f4f40": {
       "size": 123,
-      "name": "sub_1_8F4F30"
+      "name": "SlotStringRecordResolve"
     },
     "0x008f4fc0": {
       "size": 291,
@@ -300993,7 +300993,7 @@
     },
     "0x00c809d0": {
       "size": 43,
-      "name": "sub_1_C809C0"
+      "name": "Mode1HolderCloseStep"
     },
     "0x00c80a00": {
       "size": 38,
@@ -301493,7 +301493,7 @@
     },
     "0x00c85820": {
       "size": 147,
-      "name": "sub_1_C85810"
+      "name": "SharedPairEntryPopFront"
     },
     "0x00c85910": {
       "size": 61,
@@ -301501,7 +301501,7 @@
     },
     "0x00c859d0": {
       "size": 131,
-      "name": "sub_1_C859C0"
+      "name": "OwnerEntryErase"
     },
     "0x00c85ad0": {
       "size": 26,
@@ -334677,7 +334677,7 @@
     },
     "0x00d9f5b0": {
       "size": 45,
-      "name": "sub_1_D9F5A0"
+      "name": "HideGuildSealRecv"
     },
     "0x00d9f5e0": {
       "size": 60,
@@ -335677,7 +335677,7 @@
     },
     "0x00da9450": {
       "size": 430,
-      "name": "sub_1_DA9440"
+      "name": "TargetNameCounterPhaseStep"
     },
     "0x00da9600": {
       "size": 163,
@@ -357505,7 +357505,7 @@
     },
     "0x00e755d0": {
       "size": 30,
-      "name": "sub_1_E755C0"
+      "name": "AecPhysicsVectorQuery"
     },
     "0x00e755f0": {
       "size": 1,

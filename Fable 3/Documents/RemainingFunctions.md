@@ -1604,7 +1604,61 @@ SlotBlockNodeErase / sub_1_D95640 -> CountedPairEntryErase / sub_1_D98700 -> Cou
 sub_1_D972F0 -> CountedPairShiftDown / sub_1_D980D0 -> CountedPairRangeRelease. See the README
 byte-identity table.)
 
-## engine\gamemain_gui.cpp (273)
+## engine\gamemain_gui.cpp (272)
+
+(`sub_1_D84320` has left the list -- it is `InnerSlotEntryVecResize`
+0xD84330 (0xD84330 - 0xD84405, 213 B): the 40-byte-entry inner-slot
+vector's index step, a `std::vector<T>::resize(index, descriptor)`
+(thiscall + `retn 2Ch` over the by-value descriptor) -- inside the live
+count it truncates via `InnerSlotVecElementAt` (sub_1_D83AB0) +
+`InnerSlotVecEraseTo` (sub_1_D83E70), otherwise it grows through
+`InnerSlotEntryVecInsertFill` (sub_1_D84030: the capacity check, the
+107374182-element `length_error` guard, the in-place shift/fill branches
+and the realloc branch), and either way releases the descriptor's own
++0x04 inner slot.  Its whole MSVC insert / erase machinery left the list
+with it as one dependency-ordered cluster in `engine/gamemain_gui.cpp`:
+`InnerSlotEntryAssignCopyRange` / `InnerSlotEntryAssignCopyStep` /
+`InnerSlotEntryAssignCopyStepBack` / `InnerSlotEntryAssignCopyRangeBack`
+/ `InnerSlotEntryAssignCopyRangeBackCall` / `InnerSlotEntryReinitCopyStep`
+/ `InnerSlotEntryReinitCopyRangeCall` / `InnerSlotEntryFillStep` /
+`InnerSlotEntryFillCount` / `InnerSlotEntryFillCountCall` /
+`InnerSlotVecAllocate` / `InnerSlotVecReleaseRange` /
+`InnerSlotEntryClone` / `GuiInnerSlotAssign` / `GuiInnerSlotReinitAssign`
+/ `GuiInnerSlotRegister` / `GuiInnerSlotListFind` / `GuiInnerSlotListPush`.
+The `PauseDebugCallbackBlockCtor` descriptor step now allocates and fills
+the four entries (the vector owns a live 4-entry array that
+`PauseDebugCallbackBlockRelease`'s `InnerSlotEntryVecRelease` tears down);
+`sub_1_D84400` (0xD84410, the 29-byte InnerSlotEntryCtor + resize wrapper,
+no call sites) stays unported.  Not byte-identical: the relative E8 calls,
+the prologues / security cookies and the bad_alloc / length_error throws
+modelled as plain C++ throws.  See the README byte-identity table.
+
+(`sub_1_D83980` has left the list -- it is `PauseDebugCallbackKeyCallback`
+0xD83990 (0xD83990 - 0xD839AB, 27 B): the GUI-input 12 / 13 callback
+`PauseDebugCallbackBlockCtor` registers on the CGUI's `+0x48` input-callback
+manager over each pause-debug callback block's `+0x40` holder.  The input
+manager invokes it as `cb(keyCell, senderId, owner)`; the thunk moves the owner
+into ECX and tail-calls the block's own key handler
+(`return a3 ? sub_1_D81D50(a1, a2) : 0;`) -- the same this-in-the-third-arg
+shape as the `PauseDebugPanelKeyCallback` / `CEmotionUIKeyCallback` /
+`CGUIInputCallbackKeyCallback` thunks.  Its handler and the owned-child pad
+cluster it drives are implemented with it in `engine/gamemain_gui.cpp`: `PauseDebugCallbackKeyHandler`
+0xD81D60 (0xD81D60 - 0xD81DCF, 111 B; thiscall + `retn 8`; hex-rays cannot
+lower it, so the body is read off the disassembly), `PadSlotIndexForKey`
+0x13A6CF0 (56 B), `OwnedChildPadHoldStep` 0x13A6F40 (137 B),
+`OwnedChildPadReleaseStep` 0x13A6FD0 (82 B), `CGuiInputCallbackStateArmed`
+0xD81540 (19 B), `InnerSlotPairReset` 0x1133670 (26 B) and
+`InnerSlotPairRelease` 0x79F010 (37 B).  `OwnedChildSlotBind` 0x13A6E80 (116 B)
+stays a documented [remaining stub] over the `sub_1_D81B60` / `sub_1_79F200`
+chain.  Replaces the `sub_1_D83980_stub`; the `PauseDebugCallbackBlockCtor`
+GUI-input 12 / 13 registration now runs the real callback.  Not byte-identical:
+the relative `E8` calls throughout.  See the README byte-identity table.  IDA
+renamed sub_1_D83980 -> PauseDebugCallbackKeyCallback / sub_1_D81D50 ->
+PauseDebugCallbackKeyHandler / sub_1_13A6CE0 -> PadSlotIndexForKey /
+sub_1_13A6F30 -> OwnedChildPadHoldStep / sub_1_13A6FC0 ->
+OwnedChildPadReleaseStep / sub_1_D81530 -> CGuiInputCallbackStateArmed /
+sub_1_1133660 -> InnerSlotPairReset / sub_1_79F000 -> InnerSlotPairRelease /
+sub_1_13A6E70 -> OwnedChildSlotBind.)
 
 (`sub_1_11332E0` has left the list -- it is `InnerSlotEntryCtor`
 0x11332F0 (0x11332F0 - 0x113331E, 46 B): the ctor of one 40-byte inner-slot
@@ -1646,8 +1700,20 @@ the net manager's packet manager as packet 309 through
 high-VA vftable / `.rdata` path stores.  Its four remaining callees stay on the
 list as new file-local stubs -- `sub_1_D84320` 0xD84330 (the vector index /
 insert step, thiscall + `retn 2Ch` over the by-value descriptor), `sub_1_D83980`
-0xD83990 (the GUI-input handler), `sub_1_D83780` 0xD83790 (the packet-309 recv
-handler) and `sub_1_D83F10` 0xD83F20 (the packet-309 ser handler).  See the
+0xD83990 (the GUI-input handler -- since implemented, see the
+`PauseDebugCallbackKeyCallback` entry above) and `sub_1_D83F10` 0xD83F20 (the packet-309 ser handler).  `sub_1_D83780`
+0xD83790 (the packet-309 recv handler) has left the list -- it is now
+`SetDPadSuggestionModeRecv`, a [BYTE-IDENTICAL] 14-byte naked-asm body
+(`*a2 = *(a1 + 4); return a1;`) in `engine/gamemain_gui.cpp`, registered by
+`PauseDebugCallbackBlockCtor` as the packet-309 recv handler.  See the README
+byte-identity table.  IDA renamed sub_1_D83780 -> SetDPadSuggestionModeRecv.
+`sub_1_D83F10` 0xD83F20 (the packet-309 ser handler) has left the list too -- it
+is now `SetDPadSuggestionModeSer` (the 8-byte CGUISetDPadSuggestionModePacket
+build over the 0xD814E0 vftable[0] fill thunk + the `0x135` (309)-keyed
+`PauseDebugSer519LowerSearch` / `-UpperSearch` search / walk /
+`CApplicationPacketDtor` tail) in `engine/gamemain_gui.cpp`, registered by
+`PauseDebugCallbackBlockCtor` as the packet-309 ser handler; see the README
+byte-identity table.  IDA renamed sub_1_D83F10 -> SetDPadSuggestionModeSer.  See the
 README byte-identity table.  IDA renamed sub_1_D83180 ->
 PauseDebugCallbackBlockCtor.)
 

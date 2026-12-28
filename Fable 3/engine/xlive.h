@@ -45,6 +45,14 @@ int   __stdcall XUserGetSigninState(int dwUser);
 int   __stdcall XUserGetSigninInfo(int dwUser, int whichSignin, void *pSigninInfo);
 // XShowSigninUI          ordinal 5260  stdcall @8
 int   __stdcall XShowSigninUI(int dwUser, int dwMessage);
+// XShowGamerCardUI       ordinal 5252  stdcall @12
+// The gamer-card UI over the XBL user slot dwUser (0..3) for the 64-bit XUID
+// split into two 32-bit args (low first, then high -- the xlive 64-bit
+// convention).  Every original call site pairs it with a FieldObjOwnerIndex /
+// sub_912C10 owner index and the +0x10 id pair of a CHeroUniqueID record or a
+// field object (see ShowGamerCardUIForOwner, 0x7714F0, which is the guarded
+// wrapper all five call sites go through).
+int   __stdcall XShowGamerCardUI(int dwUser, int xuidLow, int xuidHigh);
 // XShowGuideUI           ordinal 5215  stdcall @4
 int   __stdcall XShowGuideUI(int dwMessage);
 // XShowMessageBoxUI      ordinal 5266  stdcall @36
