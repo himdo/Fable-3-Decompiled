@@ -99,6 +99,21 @@ void *InitSubNodeTree(void *obj);
 // subnode.cpp, made non-static for the BankFileSystemClone leaf family in
 // engine/gamemain_filesys.cpp -- the 28-byte payload record vectors of the
 // CBankFileSystem clone ctor, sub_1804D50).
+// sub_727BF0 (0x727C00 - 0x727CA7) -- the SubNode tree lower-bound iterator
+// (the +0x74 SubNode collection's MSVC _Rb_tree lower_bound).  thiscall +
+// `retn 8` (the tree object in ECX, the 2-dword out iterator and the key
+// pointer on the stack), declared object-first here; returns `out`.
+// Writes the `{head, node}` lower-bound iterator for `*key` into `out`:
+// the sentinel (tree + 0x18) is the initial hint, the descent keeps the
+// deepest node whose +0x0C key word is >= `*key` as the hint (the root is
+// the sentinel's +0x04 parent; left +0x00 / right +0x08; the walk stops on
+// the sentinel flag +0x29), the head tag (tree + 0x00) is null-guarded, and
+// the hint collapses back to the sentinel when it is the sentinel or when
+// `*key` sorts strictly below the hint's key.  Exported so the container-level
+// presence probe BankSubNodeTreeHasEntry (sub_71F650, engine/gamemain_gui.cpp)
+// can run the lookup under the container's +0xB4 critical section.
+int *SubNodeTreeLowerBound(void *tree, int *out, const unsigned int *key);
+
 void *SubNodeVectorCopy(void *dest, void *src);
 int   SubNodeVectorReserve(char *v, unsigned int n);
 

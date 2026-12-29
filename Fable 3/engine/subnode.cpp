@@ -1284,3 +1284,59 @@ void *SubNodeTreeFindOrInsert(void *obj, unsigned int key)
 
     return node + 0x10;                                  // the payload vector block
 }
+
+// ============================================================
+//  SubNodeTreeLowerBound  (sub_727BF0, 0x727C00 - 0x727CA7, 167 B)  --
+//  the SubNode tree lower-bound iterator
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  __invalid_parameter_noinfo + the __security_cookie prologue).
+//
+//  int *SubNodeTreeLowerBound(void *tree, int *out, const unsigned int *key)
+//  -- thiscall + `retn 8` in the original (the tree object in ECX, the
+//  2-dword out iterator and the key pointer on the stack), declared
+//  object-first here; returns `out`.
+//
+//  Writes the `{head, node}` lower-bound iterator for `*key` into `out`.
+//  The descent is the SubNodeInsertKeyValue / SubNodeTreeFindOrInsert hint
+//  descent: the sentinel (tree + 0x18) is the initial hint, the root is the
+//  sentinel's +0x04 parent, every node whose +0x0C key word is >= `*key`
+//  becomes the new hint on the way down through the +0x00 left child, a
+//  smaller key goes right (+0x08), and the walk stops on the sentinel
+//  (flag byte +0x29 set) -- so an empty tree leaves the hint on the
+//  sentinel.  The head tag (tree + 0x00) is null-guarded (F3InvalidParam);
+//  the hint collapses back to the sentinel when it *is* the sentinel or when
+//  `*key` sorts strictly below the hint's key (the original's
+//  `cmp eax, [edi+0Ch] / jb` at 0x727C6A), and the surviving pair
+//  `{head, node}` is written into `out` (word 0 is always the head tag).
+//
+//  Callers: BankSubNodeTreeHasEntry (sub_71F650, engine/gamemain_gui.cpp --
+//  implemented, see its own README row), sub_71F6D0 (0x71F6D0) and
+//  sub_721AD0 (0x721E03), both [remaining stubs].
+// ============================================================
+int *SubNodeTreeLowerBound(void *tree, int *out, const unsigned int *key)
+{
+    char *m    = (char *)tree;
+    char *sent = *(char **)(m + 0x18);
+    char *cur  = *(char **)(sent + 4);                   // the root
+    char *hint = sent;
+
+    while (*(BYTE *)(cur + 0x29) == 0)                   // a real node
+    {
+        if (*(DWORD *)(cur + 0x0C) >= *key)
+        {
+            hint = cur;
+            cur  = *(char **)cur;                        // go left
+        }
+        else
+            cur = *(char **)(cur + 8);                   // go right
+    }
+
+    char *head = *(char **)m;
+    if (head == 0)
+        F3InvalidParam();                                // the null head-tag guard
+
+    out[1] = (hint == sent || *key < *(DWORD *)(hint + 0x0C))
+             ? (int)sent : (int)hint;                    // the missing-entry collapse
+    out[0] = (int)head;
+    return out;
+}

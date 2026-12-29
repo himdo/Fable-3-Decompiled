@@ -15189,6 +15189,221 @@ void KoreReleaseLookupPair(DWORD *pair)
     pair[1] = 0;
 }
 
+// ---- the 0x64Dxxx "function reference" family --------------------------
+// The second callable-reference builder next to KoreLookupGlobalFunction
+// (sub_700140): the same named-global-function lookup, but the slot binding
+// and the object / control-block allocation are folded into one helper
+// (sub_64D700) and the temporary triple is torn down through the
+// sub_64D810 pair release instead of sub_6FF7A0.  Every helper here is
+// VM-internal except KoreLookupFunctionRef itself.
+
+// NScriptingTools::CLuaFunctionReference::`vftable' (0x1B0B1D0 -- slot 0
+// 0x9F6C00 in the original).  High-VA .rdata, so it is a placeholder per the
+// module's vtable convention (the g_CLuaManagerVtable / g_ScriptHandleTableVtable
+// pattern above).
+static void *g_CLuaFunctionReferenceVtable[1] = { 0 };
+
+// sub_9F6B90 (0x9F6B90 - 0x9F6BC3, 51 B) -- CLuaFunctionReferenceCtor: build
+// the 12-byte CLuaFunctionReference over an already-allocated block.
+// thiscall (the block in ECX) + `retn 4` (the VM core / module on the stack):
+// the NTools base-class ctor, the CLuaFunctionReference vftable, +4 = the
+// module the reference belongs to, and +8 = the reference's own value-array
+// slot (KoreLookupSlotByIndex over the module at the -10000 index -- the same
+// slot index every ctrl-block release path pushes).  Fourteen call sites
+// binary-wide (0x64D718 / 0x6F0463 / 0x6F04F3 / 0x6F0583 / 0x6FE488 /
+// 0x6FE518 / 0x6FE5A8 / 0x6FE638 / 0x6FF668 / 0x6FF718 / 0x997A98 /
+// 0xA09E28 / 0xA09ED8 / 0xE216A8).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// CBaseClassNonCopyableCtor / KoreLookupSlotByIndex plus the high-VA vftable).
+static void *CLuaFunctionReferenceCtor(void *obj, int vmcore)
+{
+    CBaseClassNonCopyableCtor(obj);
+    *(void **)obj = g_CLuaFunctionReferenceVtable;
+    *(int *)((char *)obj + 4) = vmcore;
+    *(int *)((char *)obj + 8) = KoreLookupSlotByIndex(vmcore, -10000);
+    return obj;
+}
+
+// sub_64A350 (0x64A350 - 0x64A361, 17 B) -- CLuaFunctionReferenceDeletingDtor:
+// the function-reference control block's release callback -- the vtable-slot-0
+// deleting-destructor dispatch `obj->vtable[0](obj, 1)`, the same idiom as the
+// DisposeWorker (0x615880) / DisposeManager (0x615850) dispatchers.  cdecl, one
+// arg (the callable object).  VM-internal.
+// [NOT byte-identical] placement-dependent (the indirect vt[0] dispatch).
+static int CLuaFunctionReferenceDeletingDtor(void *obj)
+{
+    if (obj == NULL)
+        return 0;
+    return (*(int (__thiscall **)(void *, int))(*(void **)obj))(obj, 1);
+}
+
+// sub_64D810 (0x64D810 - 0x64D854, 68 B) -- LookupPairSlotRelease: the
+// {callable object, control block, name slot} triple destructor (thiscall, the
+// triple in ECX, plain `retn`): ReleaseSharedSlot the +8 slot word, then the
+// InterlockedDecrement / vt-release / LHFree refcount release of the +4 ctrl
+// block, then the zeroing of both words.  Returns the decrement result (the
+// callers ignore it).  Same body as gamemain_gui.cpp's identically-named copy
+// and as sub_6FF7A0 (LuaFuncRefRelease); eighteen call sites binary-wide.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// ReleaseSharedSlot / InterlockedDecrement / LHFree).
+static long LookupPairSlotRelease(int *triple)
+{
+    ReleaseSharedSlot((F3SharedBuffer **)(triple + 2));
+    long result = triple[1];
+    if (result != 0)
+    {
+        result = InterlockedDecrement((volatile LONG *)triple[1]);
+        if (result == 0)
+        {
+            int *b = (int *)triple[1];
+            ((void (*)(int))b[1])(b[2]);
+            LHFree((void *)b);
+        }
+    }
+    triple[0] = 0;
+    triple[1] = 0;
+    return result;
+}
+
+// sub_64D700 (0x64D700 - 0x64D795, 149 B) -- KoreFunctionRefBuild: assemble the
+// callable-reference triple in place.  thiscall (the out triple in ECX) +
+// `retn 8` (the module and the key string on the stack): allocate the 12-byte
+// CLuaFunctionReference over the module (CLuaFunctionReferenceCtor), wrap it in
+// a fresh 12-byte { refcount 1, CLuaFunctionReferenceDeletingDtor, object }
+// control block, and bind the key as the triple's own shared slot
+// (SetSharedSlot, size -1).  Either allocation failing simply leaves that word
+// null -- the triple stays well formed.  Sole caller: KoreLookupFunctionRef
+// (0x64DF7F).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+// CLuaFunctionReferenceCtor / SetSharedSlot).
+static F3LuaFuncRef *KoreFunctionRefBuild(F3LuaFuncRef *ref, int vmcore, const char *key)
+{
+    void *block = LHAlloc(12);
+    ref->obj = (block != NULL) ? CLuaFunctionReferenceCtor(block, vmcore) : NULL;
+    if (ref->obj != NULL)
+    {
+        DWORD *ctrl = (DWORD *)LHAlloc(12);
+        if (ctrl != NULL)
+        {
+            ctrl[0] = 1;                                          // the refcount
+            ctrl[1] = (DWORD)CLuaFunctionReferenceDeletingDtor;   // the release callback
+            ctrl[2] = (DWORD)ref->obj;                            // its context
+            ref->ctrl = (volatile LONG *)ctrl;
+        }
+        else
+            ref->ctrl = 0;
+    }
+    else
+        ref->ctrl = 0;
+    (void)SetSharedSlot(&ref->slot, key, -1);
+    return ref;
+}
+
+// sub_64DEB0 (0x64DEB0 - 0x64DFEE, 318 B) -- KoreLookupFunctionRef: resolve a
+// named global function on a module's {value, ctrl} pair and build the 12-byte
+// callable reference into the caller's out slot.  The 0x64Dxxx sibling of
+// KoreLookupGlobalFunction (sub_700140, luavm.cpp above) -- same lookup, same
+// tag gate -- except the key slot and the object / control-block allocation are
+// done in one helper (KoreFunctionRefBuild, sub_64D700) and the temporary
+// triple is released through sub_64D810 instead of sub_6FF7A0.
+// thiscall (the {value, ctrl} pair in ECX) + `retn 0Ch`; the three stack args
+// are (out, name, key) and the return (the out pointer) is dead at every call
+// site.  Eighteen call sites binary-wide (0x644E76 / 0x6F1485 / 0x6F252B /
+// 0x6F6201 / 0x7AF82F / 0x91AF96 / 0x9AC16C / 0xA13912 / 0xD32F5C / 0xDC77BE /
+// 0xDD3E38 / 0x108F609 / 0x10EC137 / 0x10FBAEE / 0x1153261 / 0x1233AE5 /
+// 0x1296DCA / 0x142FC4D) -- e.g. the "GetAvailableRegions" lookup at 0x644E76,
+// the "GetCombatInfo" lookup over "CombatRegister:GetCombatInfo" at 0x142FC4D
+// and the ".Create" script-call lookups at 0xDD3E38 / 0x108F609 (the
+// engine/gamemain_gui.cpp FieldCreateScriptCall / OnActionUseCreateScriptCall
+// callers).
+//
+//  F3LuaFuncRef *KoreLookupFunctionRef(int *thisPair, F3LuaFuncRef *out,
+//                                      const char *name, const char *key)
+//
+// The original: bail to the failure path when the pair's value word is null;
+// otherwise fetch the {value, tag} pair over the module's +0xCC global cell
+// (KoreGlobalGetByIntPair, sub_5DF650) at the value-stack cursor and push the
+// cursor by 8, intern `name` (KoreAppendString, sub_407070) -- or, with a null
+// name, zero the new cell's TAG word only (its value word is left stale, as in
+// the original) and push by 16 -- then run the builtin string op
+// (KoreBuiltinStringOp, sub_5E4EE0) over the fetched pair plus the new cell,
+// roll the cursor back 8 and re-stamp the {result, tag} cell over it.  The
+// lookup succeeds only when the new cell is at or above the value-stack base
+// (the module's +0x20) and carries tag 9 or 10; on success the callable
+// reference is built (KoreFunctionRefBuild), the cursor is rolled back 8, the
+// object / ctrl words are copied out with the ctrl block's refcount bumped
+// (InterlockedIncrement) and the name slot RefSharedSlot-copied into out+8,
+// and the temporary triple is released (LookupPairSlotRelease).  The failure
+// path (and the null-pair path) rolls the cursor back 16 -- the null-pair path
+// skipping that roll-back, exactly as the original branches -- and zeroes
+// out+0 / out+4 plus InitSharedSlot of out+8.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// KoreGlobalGetByIntPair / KoreAppendString / KoreBuiltinStringOp /
+// KoreFunctionRefBuild / RefSharedSlot / InterlockedIncrement /
+// LookupPairSlotRelease / InitSharedSlot, the __security_cookie prologue and
+// the .rdata "Create"-style strings the callers push).
+// IDA renamed sub_1_64DEA0 -> KoreLookupFunctionRef.
+F3LuaFuncRef *KoreLookupFunctionRef(int *thisPair, F3LuaFuncRef *out,
+                                    const char *name, const char *key)
+{
+    int *table = (int *)thisPair[0];
+    if (table != NULL)
+    {
+        int   buffer = table[0];                     // the module / VM core
+        int  *vm     = (int *)buffer;
+        int   cursor = vm[7];                        // the value-stack cursor
+        int  *cell   = (int *)cursor;                // the fetch lands AT the cursor
+        (void)KoreGlobalGetByIntPair(buffer, vm[0] + 0xCC, table[1], cell);
+        vm[7] = cursor + 8;
+
+        int value = cell[0];                         // the fetched {value, tag} pair
+        int tag   = cell[1];
+
+        if (name != NULL)
+            (void)KoreAppendString(buffer, name, (int)strlen(name));   // sub_407070
+        else
+        {
+            cell[2] = 0;                             // the tag word only (sub_64DF0C)
+            vm[7] = cursor + 16;
+        }
+
+        int  *nameCell = (int *)vm[7];               // cursor + 8 on both lanes
+        __int64 result = KoreBuiltinStringOp(buffer, value, tag,
+                                             nameCell[0], nameCell[1]);   // sub_5E4EE0
+        vm[7] -= 8;
+        int  *newCell = (int *)vm[7];
+        newCell[0] = (int)result;
+        newCell[1] = (int)(result >> 32);            // the original stores edx (the result's type word)
+        vm[7] = (int)newCell + 8;
+
+        if ((unsigned int)newCell >= (unsigned int)vm[8]
+            && (newCell[1] == 9 || newCell[1] == 10))
+        {
+            F3LuaFuncRef temp;
+            temp.obj  = 0;
+            temp.ctrl = 0;
+            temp.slot = 0;
+            (void)KoreFunctionRefBuild(&temp, buffer, key);      // sub_64D700
+            vm[7] -= 8;                        // the caller's roll-back after the callee
+
+            out->obj  = temp.obj;
+            out->ctrl = temp.ctrl;
+            if (temp.ctrl != 0)
+                InterlockedIncrement(temp.ctrl);
+            (void)RefSharedSlot(&out->slot, &temp.slot);
+            (void)LookupPairSlotRelease((int *)&temp);
+            return out;
+        }
+        vm[7] -= 16;                             // the failed-lookup roll-back
+    }
+    // the null-pair lane reaches this tail without the roll-back, as in the
+    // original (0x64DED9 branches straight past the sub_64DFBB cursor fix-up)
+    out->obj  = 0;
+    out->ctrl = 0;
+    (void)InitSharedSlot(&out->slot);
+    return out;
+}
+
 // Forward declarations -- the Save/Load table siblings (sub_67C3E0 / sub_67C490),
 // the {value, ctrl} pair assemblers EngineLuaStoreGlobalName drives.  Both are
 // implemented over the shared body below (the gettable event, KoreGettableEvent,
@@ -20688,6 +20903,52 @@ int LuaCreateEffectCall(int this_, int a2, int a3, int a4, int a5)
             result = ReleaseSharedSlot((F3SharedBuffer **)&v10);
         }
         v7[7] -= 8;
+    }
+    return result;
+}
+
+//  int LuaAddScriptCall(int funcRef, int a2, unsigned char *flagPtr)
+//      (sub_1_6FAB60, 0x6FAB70 - 0x6FAC32, 194 bytes) -- __thiscall (the
+//  F3LuaFuncRef in ECX) + `retn 8`: the "AddScript" record registration -- the
+//  sibling of LuaCreateEffectCall / CharacterInteractionClosure5/7.  When the
+//  funcRef's object word is live, register the Slun builtin closure over the
+//  object's +4 VM module (KoreRegisterBuiltinClosure + sub_628D00), fetch the
+//  module global pair (KoreGlobalGetByIntPair, then LuaPushGlobalValue over the
+//  a2 pair), push the single tagged flag word {*flagPtr, tag 1}, and insert the
+//  two-argument record (KoreHashTableInsert key 2 / tag -4), then roll the
+//  mod+0x1C value-stack cursor back and -- on a non-zero insert -- build +
+//  release the throwaway shared slot (LuaSlunBuffer + SetSharedSlot +
+//  ReleaseSharedSlot).  Six call sites binary-wide (0x6EF4B9 / sub_1_6EFF60 /
+//  sub_1_6F1AC0 / sub_1_9FFAD0 / sub_1_A11A00 / sub_1_D32200); the only
+//  implemented one is GeneralScriptManagerAddScript (sub_1_6F1AC0), whose
+//  funcRef.obj is always 0 in this build (KoreLookupGlobalFunction no-op), so
+//  the body is dead here.  [NOT byte-identical] placement-dependent (the
+//  relative E8 calls + the __security_cookie prologue).  IDA renamed
+//  sub_1_6FAB60 -> LuaAddScriptCall.
+int LuaAddScriptCall(int funcRef, int a2, unsigned char *flagPtr)
+{
+    int result = *(int *)funcRef;
+    if (result != 0)
+    {
+        int module = *(int *)(result + 4);
+        KoreRegisterBuiltinClosure(module, (int)LuaSlunClosure, 0);
+        int *cursor = (int *)*(int *)(module + 28);
+        KoreGlobalGetByIntPair(module, *(int *)module + 204, *(int *)(result + 8), cursor);
+        *(int *)(module + 28) = (int)((char *)cursor + 8);
+        LuaPushGlobalValue((int *)a2, module);
+        cursor = (int *)*(int *)(module + 28);
+        *cursor = (int)(*flagPtr);
+        cursor[1] = 1;
+        *(int *)(module + 28) = (int)((char *)cursor + 8);
+        result = KoreHashTableInsert(module, 2, 0, -4);
+        if (result != 0)
+        {
+            F3SharedBuffer *tmpSlot = 0;
+            SetSharedSlot(&tmpSlot, LuaSlunBuffer(), -1);
+            *(int *)(module + 28) -= 8;
+            result = (int)ReleaseSharedSlot(&tmpSlot);
+        }
+        *(int *)(module + 28) -= 8;
     }
     return result;
 }

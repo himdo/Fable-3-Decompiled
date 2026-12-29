@@ -705,6 +705,44 @@ static int PauseDebugGetStopState(void *obj)
 }
 
 
+//  PauseDebugFmvActive  (sub_1_67D180, 0x67D190 - 0x67D217, 135 B) -- the
+//  pause-debug instance's FMV-active gate (thiscall, no stack args, plain
+//  `retn`).  Reads the +0x30 FMV stop-state word under the +0x34 critical
+//  section and answers TRUE while an FMV is in flight -- state 3 (the stop
+//  request), else a second read of 1 (the play received), else a third read
+//  through the PauseDebugGetStopState getter of 2 (the play sent / pending) --
+//  and FALSE for the idle / finished states 0 / 4 / 5.  The three reads are
+//  three separate guard acquisitions, exactly as the original does (only the
+//  last one goes through the getter).  15 call sites binary-wide, among them
+//  the three sub_1_733150 / EngineLockWorkerRecreate (sub_1_7332B0) /
+//  sub_1_733410 worker re-creation paths -- which skip the whole re-creation
+//  step while an FMV runs -- the 0x678xxx pause cluster and the 0xB9Bxxx /
+//  0xEB38xx pause pair.  Declared in gamemain_internal.h so
+//  EngineLockWorkerRecreate (gamemain_gui.cpp) can run the gate.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  CsGuardAcquire / CsGuardRelease / PauseDebugGetStopState, the
+//  __security_cookie prologue and the short-jump schedule).  The original is
+//  thiscall (obj in ECX), so the obj is passed explicitly.
+char PauseDebugFmvActive(void *obj)
+{
+    F3CsGuard guard;
+
+    CsGuardAcquire(&guard, (CRITICAL_SECTION *)((char *)obj + 52), 0);
+    int first = *(DWORD *)((char *)obj + 48);
+    CsGuardRelease(&guard);
+    if (first == 3)
+        return 1;
+
+    CsGuardAcquire(&guard, (CRITICAL_SECTION *)((char *)obj + 52), 0);
+    int second = *(DWORD *)((char *)obj + 48);
+    CsGuardRelease(&guard);
+    if (second == 1)
+        return 1;
+
+    return PauseDebugGetStopState(obj) == 2 ? 1 : 0;
+}
+
+
 //  PauseDebugStopFmvReceive  (sub_67D310, 0x67D310 - 0x67D3A9) -- the
 //  pause-debug instance's stop-FMV state machine.  [NOT byte-identical]
 //  placement-dependent (the Enter/Leave critical-section IAT slots + the

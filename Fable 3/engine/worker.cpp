@@ -2102,7 +2102,7 @@ static void *PushInputEvent(void *queue, const void *event)
 //  (WM_INPUT) for the active input device.
 //  [NOT byte-identical] placement-dependent (relative calls to the vec
 //  component get / set helpers sub_412AB0 / sub_412B00 / sub_412B50 /
-//  sub_4129F0 / sub_417C50 / sub_417B60, folded into direct float4
+//  sub_4129F0 / sub_417C50 / VecLane2Set, folded into direct float4
 //  accesses, and to PushInputEvent / FlushInputQueue) plus the
 //  GetRawInputData / GetTickCount IAT slots and the dbl_1BF9478 (1000.0)
 //  / dbl_1BF9390 (127.0) data refs.
@@ -2110,7 +2110,8 @@ static void *PushInputEvent(void *queue, const void *event)
 //  Original: UINT __stdcall HandleRawInput(device, HRAWINPUT). device is
 //  the active input device object:
 //    +0x5C float sensitivity
-//    +0x70 float4 state {x, y, z, wheelAccum}
+//    +0x70 float4 state {x, y, wheelAccum, unused}  (lane 2 is the wheel
+//    accumulator -- the wheel-setter VecLane2Set writes lane 2 only)
 //    +0xA8 input event queue (see PushInputEvent)
 //
 //  Reads the 0x28-byte report with GetRawInputData (RID_INPUT, the 0x10-byte
@@ -2119,7 +2120,7 @@ static void *PushInputEvent(void *queue, const void *event)
 //  flags byte has no "no motion" bit, moves the x / y state by
 //  delta * sensitivity / 127 (x87 float arithmetic); when the 0x400 button
 //  bit is set it records a type-6 wheel event (value = wheel delta) and
-//  accumulates the wheel state (state.w += delta); then it records a press
+//  accumulates the wheel state (state[2] += delta); then it records a press
 //  (type 1) / release (type 2) event for each of the ten buttons encoded as
 //  2-bit pairs in report.buttons. Returns the result of the last operation
 //  (GetRawInputData, the tick count, the new y / wheel float, or the queue
@@ -2165,8 +2166,8 @@ static UINT HandleRawInput(void *obj, void *hRawInput)
         event.value = (float)wheelDelta;
         PushInputEvent(queue, &event);
         float wheel = (float)((double)state[2] + (float)wheelDelta);
-        state[3] = wheel;
-        result = (UINT)wheel;      // the wheel-setter (sub_417B60) returns the new value
+        state[2] = wheel;          // the wheel-setter (VecLane2Set) writes lane 2
+        result = (UINT)wheel;      // ... and returns the new value (in st(0))
     }
     for (int shift = 0, button = 1, n = 5; n != 0; shift += 2, ++button, --n)
     {

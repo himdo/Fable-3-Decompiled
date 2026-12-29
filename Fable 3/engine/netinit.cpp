@@ -135,9 +135,11 @@ static DWORD g_dword_1CE5634 = 0x234FF628;
 //  the format over the 2048-byte stack buffer and OutputDebugStringA it.
 //  cdecl varargs.  The CNetLiveSystemDtor session-delete tail logs through
 //  it ("...NetSessionManager.cpp(95): JDBUG: XSessionDelete(%x)\n").
+//  Exported via netinit.h for the CLivePresence message senders in
+//  gamemain_gui.cpp (LivePresenceSendPacket / SendOrbJoinRequestMessage).
 //  [NOT byte-identical] placement-dependent (the __security_cookie prologue
 //  + the __vsnprintf_s / OutputDebugStringA IAT slots + the high-VA global).
-static void __cdecl NetDebugPrintf(const char *format, ...)
+void __cdecl NetDebugPrintf(const char *format, ...)
 {
     CHAR out[2048];
     va_list va;

@@ -22,6 +22,7 @@ EXPORTS
     XLiveOnResetDevice@4 @5007
     XContentCreateEnumerator@16 @5360
     XEnumerate@20 @5256
+    XMarketplaceCreateOfferEnumerator@24 @5372
     XLivePBufferAllocate@8 @5016
     XLivePBufferFree@4 @5017
     XLivePBufferGetByteArray@16 @5294

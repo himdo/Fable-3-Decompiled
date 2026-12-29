@@ -1182,6 +1182,21 @@ extern int VMStateByte(void);
 // marketplace-settings gate stays dormant).  Exported for gamemain_gui.cpp.
 void *GetMarketplaceUserSettings(void *obj);
 
+// int CPackageDataCtor_0(void *obj, int *outA, int *outB)  (sub_766410,
+// 0x766420 - 0x766428) -- the CPackageDataCtor_0 wrapper (gamemain_package.cpp;
+// the `mov ecx,[ecx+2Ch]` tail-forward to the CPackageDataStatePublish
+// 0x766130 state-machine body).  Exported for gamemain_gui.cpp's
+// EngineLockWorkerContextSync (sub_732F80), which drives it over the
+// engine's +0xA8 object with a dead two-word out pair.
+extern int CPackageDataCtor_0(void *obj, int *outA, int *outB);
+
+// char *MyVectorResize(void *buf, unsigned int pos, const BYTE *fillPtr)
+// (sub_4632D0, 0x4632D0 - 0x46334F) -- the myvector resize core
+// (gamemain_gui.cpp; the void * buffer parameter keeps the module-local
+// F3ChunkBuffer typedef private).  Exported for gamemain_package.cpp's
+// CPackageDataOfferRefresh (sub_765FD0).
+extern char *MyVectorResize(void *buf, unsigned int pos, const BYTE *fillPtr);
+
 // VmCoreField1CWhenSlot6 (sub_9EE3E0) / VmCoreField1CWhenNoSlot6
 // (sub_9EE420) -- the VM-state-driven field-reader pair (gamemain_gui.cpp;
 // the switch-guarded reader SwitchedVmCoreSlot1C (sub_9EE270) stays file-
@@ -1263,6 +1278,16 @@ extern int SendPauseGamePacket(void *obj, int a2, int a3);
 //  EngineLockRelease's VM-state notify block feeds it to the PauseDebugSyncMode
 //  (sub_67CD10) pause-debug step.
 extern void *GetPauseDebugInstance(void);
+
+//  char PauseDebugFmvActive(void *obj)  (sub_1_67D180, 0x67D190 - 0x67D217,
+//  135 B) -- the pause-debug instance's FMV-active gate (defined in
+//  gamemain_net.cpp): TRUE while the +0x30 FMV stop-state word is 3 / 1 / 2 (a
+//  stop request, a received play or a sent play -- three separate +0x34
+//  critical-section reads, the last through PauseDebugGetStopState), else FALSE
+//  for the idle / finished states 0 / 4 / 5.  Declared here so
+//  EngineLockWorkerRecreate (gamemain_gui.cpp) can run the gate that skips the
+//  engine-lock worker re-creation step while an FMV runs.
+extern char PauseDebugFmvActive(void *obj);
 
 //  The pause-debug thunk helpers the CGuiFrameUpdate VM-state block runs
 //  (defined in gamemain_net.cpp): the thunk-record writer (sub_61FEC0), the

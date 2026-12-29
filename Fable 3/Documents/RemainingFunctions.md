@@ -33,8 +33,11 @@ OwnershipTransferredPublish message idiom), the second registration when the
 visible byte is set, and the drawability packet send.  The Field3OwnerKeyErase
 Republish erase-path publish and the sub_1_96CD30 / sub_1_96CDA0 /
 sub_1_96D3A0 / sub_1_976230 / sub_1_96D1E0 / sub_1_96DA40 visibility setters are
-its 8-call-site family.  The sub_1_6C74C0 / sub_1_826480 leaves stay documented
-[remaining stubs] -- sub_1_9694C0 has left the list too (it is
+its 8-call-site family.  Both EntityMessageDispatch leaves have left the list --
+sub_1_6C74C0 is `EntityKeyEntryDispatch` and sub_1_826480 is
+`EntityFieldTreeMessageDispatch` (0x826490, with the
+`FieldKeyTypeArrayLowerBound` / `FieldKeyTypeElementSlot` /
+`EntityFieldTreeIterAdvance` leaf cluster) -- and sub_1_9694C0 has left the list too (it is
 `FieldElementChildNotifyAll` above) and so has sub_1_6C3820 (it is
 `TrackedEntityOwnerRegister` below).  See the README byte-identity table.)
 
@@ -222,7 +225,7 @@ engine/gamemain_gui.cpp together with its `OwnershipListErase` 0x6D45C0
 the entity is live (+0xAC bit 1), the OwnershipKeyProbe over the +0x18
 map-end / +4 key pair locates the entity's node, OwnershipListErase unlinks
 it, then the stack-message build (the ResetBaseClassVtable base write + the
-0x1B0AE70 vftable overwrite + the EntityMessageDispatch (its sub_1_6C74C0 / sub_1_826480 cluster stays [remaining stubs]) + the reset).  The
+0x1B0AE70 vftable overwrite + the EntityMessageDispatch (both of its dispatch leaves are implemented now -- sub_1_6C74C0 `EntityKeyEntryDispatch`, sub_1_826480 `EntityFieldTreeMessageDispatch`) + the reset).  The
 ReleaseOwnershipPacketSend call site now runs the real publish.  See the
 README byte-identity table.)
 

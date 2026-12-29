@@ -597,6 +597,117 @@ static void *CPackageDataCtor(void *obj)
 
 
 // ============================================================
+//  CPackageDataOfferRefresh  (sub_765FD0, 0x765FE0 - 0x7660F0, 272 B)  --
+//  the package-data state reset + marketplace offer enumeration
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  CPackageDataStateReset / GetNetManager / CNetManagerGetUserManager /
+//  GetMarketplaceUserSettings / XMarketplaceCreateOfferEnumerator /
+//  XApiErrorReport / MyVectorResize / XEnumerate + the __security_cookie
+//  prologue).  The original's zero-length _memmove_s growth bookkeeping is
+//  the plain word store (the CPackageDataStateReset comment's idiom).
+//
+//  int CPackageDataOfferRefresh(void *obj)
+//
+//  Thiscall (plain retn) over the CPackageData sub-object: CPackageDataStateReset
+//  first, then the marketplace gate -- settings = GetMarketplaceUserSettings(
+//  CNetManagerGetUserManager(GetNetManager())); a negative settings answers
+//  state 3.  Otherwise XMarketplaceCreateOfferEnumerator(settings, 2, -1, 16,
+//  &count, obj + 0x7C) builds the enumerator (a failed hr goes through
+//  XApiErrorReport and answers state 3); on success the +0x6C / +0x70 word
+//  pair is aligned (the +0x70 store when they differ), the +0x64 myvector is
+//  resized to count with the zero fill byte and XEnumerate(handle, +0x6C,
+//  count, 0, obj + 0x80) fills it -- the +0x78 state word lands on 1 for the
+//  0 / 997 (XCONTENTERROR_NOTFOUND) results and 3 otherwise, and the state
+//  word is returned.
+// ============================================================
+static int CPackageDataOfferRefresh(void *obj)
+{
+    char *c = (char *)obj;
+    CPackageDataStateReset(obj);
+    int settings = (int)GetMarketplaceUserSettings(
+                       CNetManagerGetUserManager(GetNetManager()));
+    if (settings < 0)
+    {
+        *(int *)(c + 0x78) = 3;
+        return 3;
+    }
+    DWORD count = 0;
+    int hr = XMarketplaceCreateOfferEnumerator(settings, 2, -1, 16, &count, (int *)(c + 0x7C));
+    if (hr != 0)
+    {
+        XApiErrorReport(hr, 0);
+        *(int *)(c + 0x78) = 3;
+        return 3;
+    }
+    if (*(int *)(c + 0x6C) != *(int *)(c + 0x70))
+        *(int *)(c + 0x70) = *(int *)(c + 0x6C);
+    BYTE fill = 0;
+    MyVectorResize(c + 0x64, count, &fill);
+    hr = (int)XEnumerate((HANDLE)(*(int *)(c + 0x7C)), *(void **)(c + 0x6C),
+                         count, 0, (DWORD)(c + 0x80));
+    int result = (hr == 997 || hr == 0) ? 1 : 3;
+    *(int *)(c + 0x78) = result;
+    return result;
+}
+
+
+// ============================================================
+//  CPackageDataStatePublish  (0x766130 - 0x766183, 83 B)  -- the package-data
+//  state-machine publish step (the CPackageDataCtor_0 tail-jump target; no
+//  IDA function name of its own)
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  CPackageDataOfferRefresh + the push esi / pop esi schedule).
+//
+//  int CPackageDataStatePublish(void *obj, int *outA, int *outB)
+//
+//  Thiscall + `retn 8` over the CPackageData sub-object.  The +0x78 state
+//  word: 0 runs CPackageDataOfferRefresh; 1 with the +0x80 word != 997
+//  promotes to state 2 and copies the +0x84 word into +0x60.  In state 2 the
+//  +0x6C / +0x60 words are published into the two out-pointers; the state
+//  word is returned.
+// ============================================================
+static int CPackageDataStatePublish(void *obj, int *outA, int *outB)
+{
+    char *c = (char *)obj;
+    int state = *(int *)(c + 0x78);
+    if (state == 0)
+    {
+        CPackageDataOfferRefresh(obj);
+    }
+    else if (state == 1 && *(int *)(c + 0x80) != 997)
+    {
+        *(int *)(c + 0x78) = 2;
+        *(int *)(c + 0x60) = *(int *)(c + 0x84);
+    }
+    if (*(int *)(c + 0x78) == 2)
+    {
+        *outA = *(int *)(c + 0x6C);
+        *outB = *(int *)(c + 0x60);
+    }
+    return *(int *)(c + 0x78);
+}
+
+
+// ============================================================
+//  CPackageDataCtor_0  (sub_766410, 0x766420 - 0x766428, 8 B)  -- the
+//  CPackageDataCtor_0 wrapper
+//  [NOT byte-identical] placement-dependent (the `mov ecx,[ecx+2Ch]` + jmp
+//  thunk shape).
+//
+//  int CPackageDataCtor_0(void *obj, int *outA, int *outB)
+//
+//  Thiscall + `retn 8`: extract the CPackageData sub-object (obj + 0x2C) and
+//  tail-forward to CPackageDataStatePublish.  Exported through
+//  engine/gamemain_internal.h -- EngineLockWorkerContextSync
+//  (engine/gamemain_gui.cpp) drives it over the engine's +0xA8 object.
+// ============================================================
+int CPackageDataCtor_0(void *obj, int *outA, int *outB)
+{
+    return CPackageDataStatePublish(*(void **)((char *)obj + 0x2C), outA, outB);
+}
+
+
+// ============================================================
 //  F3ListSizeAdd  (sub_76CE80, 0x76CE80 - 0x76CF90)  -- list size increment
 //  [NOT byte-identical] refs the std::length_error / exception machinery
 //  and the high-VA global dword_1DDCFC8 (0x01DDCFC8) in the overflow path.
@@ -1038,7 +1149,9 @@ static void CGameVersionSetFlag(void *obj, int flag)
 
 
 // sub_72DC30 (0x72DC30 - 0x72DC36): read the CGameVersion flag byte
-static int CGameVersionGetFlag(const void *obj)
+//
+//  Non-static: gamemain_gui.cpp's CVersionTableBuildCoopDiffMessage calls it.
+int CGameVersionGetFlag(const void *obj)
 {
     return *(const char *)((const char *)obj + 4);
 }
@@ -1107,7 +1220,8 @@ static char CGameVersionSectionHas(void *obj, char *sec, int id)
     return out[1] != h;
 }
 
-static char CGameVersionFirstSectionHas(void *obj, int id)
+//  Non-static: gamemain_gui.cpp's CVersionTableBuildCoopDiffMessage calls it.
+char CGameVersionFirstSectionHas(void *obj, int id)
 {
     return CGameVersionSectionHas(obj, (char *)obj + 8, id);
 }
@@ -1136,7 +1250,8 @@ static char CGameVersionThirdSectionHas(void *obj, int id)
 //  and stop at the section sentinel; the per-entry __invalid_parameter
 //  debug checks of the original are omitted.
 //  [NOT byte-identical] placement-dependent (the relative E8 calls).
-static char CGameVersionCovers(void *obj, void *other, int mask)
+//  Non-static: gamemain_gui.cpp's CVersionTableBuildCoopDiffMessage calls it.
+char CGameVersionCovers(void *obj, void *other, int mask)
 {
     if (mask & 1)
     {
@@ -1210,6 +1325,57 @@ int CGameVersionCompare(void *obj, int mode, void *verA, void *verB)
     default:
         return 0;
     }
+}
+
+
+// sub_1_7619D0 (0x7619E0 - 0x761B69, 393 B): the first-section diff collector
+//
+//  int F3VersionSectionDiff(void *a1, void *a2, void *out)
+//
+//  __stdcall + retn 0Ch (the CVersionTable thiscall ECX both callers stage is
+//  never read -- the body only takes the three stack args). Copies a1's first
+//  section (a1+8 -- the sub_1_72DBF0 `this+8` getter) into a temporary
+//  F3EntryArray (F3EntryArrayCtor), then -- for every copied id -- appends it
+//  to out (F3NodeListAppend, the count bump included) when the two versions
+//  disagree on first-section membership with a1 holding it and either side's
+//  third section listing it: (ThirdHas(a2,id) || ThirdHas(a1,id)) &&
+//  FirstHas(a2,id) != FirstHas(a1,id) && !FirstHas(a2,id). The original's
+//  last test re-runs FirstHas(a2,id) instead of reusing the earlier result
+//  (equivalent -- nothing mutates between the two). The per-entry
+//  __invalid_parameter debug checks are dropped (the plain node[0] walk).
+//  Returns the appended count. The temporary array is torn down on exit
+//  (F3EntryArrayDtor + the wrapper LHFree).  Non-static:
+//  gamemain_gui.cpp's CVersionTableBuildCoopDiffMessage calls it twice (the
+//  local-vs-remote pair in both orders).  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the __security_cookie
+//  prologue).  IDA renamed sub_1_7619D0 -> F3VersionSectionDiff.
+static void F3EntryArrayCtor(void *obj, void *srcSection);   // defined below
+
+int F3VersionSectionDiff(void *a1, void *a2, void *out)
+{
+    F3EntryArray *o = (F3EntryArray *)out;
+    int count = 0;
+    F3EntryArray arr;
+
+    F3EntryArrayCtor(&arr, (char *)a1 + 8);
+    void *head = (void *)arr.head;
+    for (void *node = *(void **)head; node != head;
+         node = *(void **)node)
+    {
+        int id = *(int *)((char *)node + 8);
+        char hasA2 = CGameVersionFirstSectionHas(a2, id);
+        char hasA1 = CGameVersionFirstSectionHas(a1, id);
+        if ((CGameVersionThirdSectionHas(a2, id)
+             || CGameVersionThirdSectionHas(a1, id))
+            && hasA2 != hasA1 && !hasA2)
+        {
+            ++count;
+            F3NodeListAppend(o, (void *)o->head, &id);
+        }
+    }
+    F3EntryArrayDtor(&arr);
+    LHFree((void *)arr.node);
+    return count;
 }
 
 
@@ -1762,6 +1928,37 @@ unsigned int SharedSlotCrc32(F3SharedBuffer **slot, unsigned int seed)
 }
 
 
+// sub_1_488470 (0x488480 - 0x4884C0, 64 B): the empty 7-word entry-array ctor
+//
+//  void F3EntryArrayInit(void *obj)
+//
+//  thiscall (plain retn). F3EntryArrayCtor's no-source counterpart: allocates
+//  the 4-byte node (obj+0, back-referencing obj -- 0 on OOM), the 12-byte
+//  self-linked sentinel (obj+0x14) and zeroes the count (obj+0x18). The
+//  original's `lea ecx,[eax+4]; test ecx,ecx; jz` head[1] guard is the
+//  always-true debug pattern the C ctor drops.  Non-static:
+//  gamemain_gui.cpp's CVersionTableBuildCoopDiffMessage seeds its diff array
+//  with it.  [NOT byte-identical] placement-dependent (the relative E8 calls
+//  to LHAlloc).  IDA renamed sub_1_488470 -> F3EntryArrayInit.
+void F3EntryArrayInit(void *obj)
+{
+    F3EntryArray *a = (F3EntryArray *)obj;
+    void *node = LHAlloc(4);
+    if (node != 0)
+        *(void **)node = obj;
+    a->node = (DWORD)node;
+
+    void *head = LHAlloc(12);
+    if (head != 0)
+    {
+        *(void **)head = head;
+        *(void **)((char *)head + 4) = head;
+    }
+    a->head = (DWORD)head;
+    a->count = 0;
+}
+
+
 // sub_59C860 (0x59C860 - 0x59C8EE): the 7-word entry-array ctor
 //
 //  void F3EntryArrayCtor(void *obj, void *srcSection)
@@ -2070,8 +2267,10 @@ extern void *CGameVersionCopyFrom(void *obj, const void *src)
 //  zeroes the head slot. The caller frees the 4-byte wrapper node
 //  (obj+0x00). [NOT byte-identical] placement-dependent (relative call to
 //  F3EntryArrayReset; the sentinel free goes through the heap table at the
-//  original high VA, i.e. LHFree).
-static void F3EntryArrayDtor(void *obj)
+//  original high VA, i.e. LHFree).  Non-static: gamemain_gui.cpp's
+//  CVersionTableBuildCoopDiffMessage + the in-file F3VersionSectionDiff call
+//  it.
+void F3EntryArrayDtor(void *obj)
 {
     F3EntryArray *a = (F3EntryArray *)obj;
     F3EntryArrayReset(obj);
@@ -8167,8 +8366,8 @@ extern int CPackageManagerLoadCollections(void *obj)
 //  high-VA refs). `__declspec(naked)` inline asm so /Ob2 doesn't swap the
 //  out-of-line body for a 5-byte stack-argument thunk. The table's CV1
 //  (+0x04) is the local machine's package version (flag 0x35 after a
-//  refresh); the sub_760FC0 / sub_761CC0 / CGameVersionCopyFrom
-//  version-compare / copy family takes it. Sibling accessors: sub_760FB0
+//  refresh); the CGameVersionCompare / CVersionTableBuildCoopDiffMessage /
+//  CGameVersionCopyFrom version-compare / copy family takes it. Sibling accessors: sub_760FB0
 //  returns CV3 (+0xBC).
 // ============================================================
 __declspec(naked)

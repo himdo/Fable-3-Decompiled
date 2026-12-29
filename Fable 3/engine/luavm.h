@@ -231,6 +231,20 @@ typedef struct
 void *KoreLookupGlobalFunction(void *pair, F3LuaFuncRef *out,
                                const char *name, const void *key);
 
+// F3LuaFuncRef *KoreLookupFunctionRef(int *thisPair, F3LuaFuncRef *out,
+//                                     const char *name, const char *key)
+//      (sub_64DEB0, 0x64DEB0 - 0x64DFEE, 318 bytes)
+// -- the 0x64Dxxx sibling of KoreLookupGlobalFunction: resolve a named global
+// function on a module's {value, ctrl} pair and build the 12-byte callable
+// reference into the caller's out slot (the same F3LuaFuncRef triple, with the
+// key bound as the reference's own shared slot).  __thiscall (the pair in ECX)
+// + `retn 0Ch`; the return (the out pointer) is dead at every call site.
+// Declared here so engine/gamemain_gui.cpp's FieldCreateScriptCall /
+// OnActionUseCreateScriptCall can build the ".Create" script function value.
+// IDA renamed sub_1_64DEA0 -> KoreLookupFunctionRef.
+F3LuaFuncRef *KoreLookupFunctionRef(int *thisPair, F3LuaFuncRef *out,
+                                    const char *name, const char *key);
+
 // int LuaCreateEffectCall(int this_, int a2, int a3, int a4, int a5)
 //      (sub_1_929220, 0x929230 - 0x929301, 225 bytes)
 // -- __thiscall + `retn 10h`: the ".Create" Lua call (registers the Slun builtin
@@ -240,6 +254,20 @@ void *KoreLookupGlobalFunction(void *pair, F3LuaFuncRef *out,
 // here so engine/gamemain_gui.cpp's UseEffectCreatePublish (sub_1_918080) can
 // run it.  IDA renamed sub_1_929220 -> LuaCreateEffectCall.
 int LuaCreateEffectCall(int this_, int a2, int a3, int a4, int a5);
+
+// int LuaAddScriptCall(int funcRef, int a2, unsigned char *flagPtr)
+//      (sub_1_6FAB60, 0x6FAB70 - 0x6FAC32, 194 bytes)
+// -- __thiscall (the F3LuaFuncRef in ECX) + `retn 8`: the "AddScript" record
+// registration -- the sibling of LuaCreateEffectCall / CharacterInteractionClosure5/7.
+// When the funcRef's object word is live, register the Slun builtin closure over
+// the object's +4 VM module, fetch the module global pair (KoreGlobalGetByIntPair +
+// LuaPushGlobalValue over the a2 pair), push the single tagged flag word
+// {*flagPtr, tag 1}, then KoreHashTableInsert key 2 / tag -4 (rolling the cursor
+// back on a hit).  In this build the funcRef.obj is always 0 (KoreLookupGlobalFunction
+// is a no-op stub), so the body never runs.  Declared here so engine/gamemain_gui.cpp's
+// GeneralScriptManagerAddScript (sub_1_6F1AC0) can run it.  IDA renamed
+// sub_1_6FAB60 -> LuaAddScriptCall.
+int LuaAddScriptCall(int funcRef, int a2, unsigned char *flagPtr);
 
 // int CharacterInteractionClosure7(int *funcRef, int a2, int a3, int *a4,
 //                                  int a5, int a6, int a7, int a8)

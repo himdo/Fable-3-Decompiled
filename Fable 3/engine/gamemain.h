@@ -54,8 +54,9 @@ double GetTickRate(void);
 // 0x760FA0 - the version table's first CGameVersion sub-object (CV1, +0x04)
 // getter. The original is thiscall (obj in ECX); byte-identical naked this
 // call, so obj must be staged in ECX at the call site (the declaration's
-// obj parameter is unused). The sub_760FC0 / sub_761CC0 /
-// CGameVersionCopyFrom version-compare / copy family takes its result.
+// obj parameter is unused). The CGameVersionCompare /
+// CVersionTableBuildCoopDiffMessage / CGameVersionCopyFrom
+// version-compare / copy family takes its result.
 void *CVersionTableGetVersion1(void *obj);
 
 // 0x760FC0 - the version-compare classifier (sub_1_760FB0): thiscall +
@@ -65,6 +66,39 @@ void *CVersionTableGetVersion1(void *obj);
 // first section, 1 when the flags differ, 2 when the coverage fails. See
 // engine/gamemain_package.cpp for the full 4-mode switch.
 int CGameVersionCompare(void *obj, int mode, void *verA, void *verB);
+
+// 0x72DC30 - the CGameVersion flag-byte getter (sub_72DC30, the +0x04 byte).
+// Non-static: gamemain_gui.cpp's CVersionTableBuildCoopDiffMessage calls it.
+int CGameVersionGetFlag(const void *obj);
+
+// 0x72E2A0 - the mutual section-coverage check (sub_1_72E290): for every entry
+// of other's first (mask 1) / second (mask 2) section that other's third
+// section also lists, obj must list it in the matching section -- 1 when all
+// entries are present. Non-static: gamemain_gui.cpp's
+// CVersionTableBuildCoopDiffMessage calls it.
+char CGameVersionCovers(void *obj, void *other, int mask);
+
+// 0x72DDE0 - the first-section membership probe (sub_1_72DDD0). Non-static:
+// gamemain_gui.cpp's CVersionTableBuildCoopDiffMessage calls it.
+char CGameVersionFirstSectionHas(void *obj, int id);
+
+// 0x59C860 - the 28-byte entry-array dtor (F3EntryArrayReset + the sentinel
+// free; the caller frees the obj+0 wrapper node through LHFree). Non-static:
+// gamemain_gui.cpp's CVersionTableBuildCoopDiffMessage calls it.
+void F3EntryArrayDtor(void *obj);
+
+// 0x488480 - the empty 7-word entry-array ctor (sub_1_488470): the
+// F3EntryArrayCtor wrapper node + self-linked sentinel + zero count, without
+// the source-section copy. engine/gamemain_package.cpp.
+void F3EntryArrayInit(void *obj);
+
+// 0x7619E0 - the first-section diff collector (sub_1_7619D0, __stdcall +
+// retn 0Ch): copies a1's first section (a1+8) into a temporary entry array
+// and appends to out (the F3EntryArray -- see gamemain_internal.h) every id
+// a1 lists in its first section but a2 does not, when either side's third
+// section lists it; returns the appended count. Non-static: gamemain_gui.cpp's
+// CVersionTableBuildCoopDiffMessage calls it twice.
+int F3VersionSectionDiff(void *a1, void *a2, void *out);
 
 // 0x1A01270 - copy-assign one shared slot onto another with refcounting
 // (this / src are both the addresses of F3SharedBuffer * fields).

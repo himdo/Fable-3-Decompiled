@@ -523,7 +523,7 @@ static DWORD *SoundListNodeAlloc(DWORD sentinel, DWORD oldLast, const DWORD *pay
 //  the getter's own reference, leaving the cache with exactly one) and the
 //  player's +0x10 vec4 (its first three words -- the SSE lane thunks
 //  sub_412AB0 / sub_412B50 / sub_412B00 + sub_417C50 / sub_4129F0 /
-//  sub_417B60, folded per the worker.cpp precedent) is published to the
+//  VecLane2Set, folded per the worker.cpp precedent) is published to the
 //  iface through vftable slot 1.  The cached pair is copied into a local
 //  (the handle AddRef'd -- the original's dead `cmp player+0x28, &local`
 //  branch never fires, heap vs stack addresses) and the iface's vftable

@@ -11341,7 +11341,7 @@
     },
     "0x00439d40": {
       "size": 51,
-      "name": "sub_1_439D30"
+      "name": "ClampWordRange"
     },
     "0x00439d80": {
       "size": 13,
@@ -106937,11 +106937,11 @@
     },
     "0x0063d110": {
       "size": 56,
-      "name": "sub_1_63D100"
+      "name": "ChainHashWordRead"
     },
     "0x0063d150": {
       "size": 53,
-      "name": "sub_1_63D140"
+      "name": "ChainFloatRead"
     },
     "0x0063d190": {
       "size": 60,
@@ -107137,7 +107137,7 @@
     },
     "0x0063e3f0": {
       "size": 56,
-      "name": "sub_1_63E3E0"
+      "name": "ChainEntryResolve"
     },
     "0x0063e430": {
       "size": 43,
@@ -109909,7 +109909,7 @@
     },
     "0x0064e130": {
       "size": 56,
-      "name": "sub_1_64E120"
+      "name": "ChainSlotWordRead"
     },
     "0x0064e170": {
       "size": 98,
@@ -114885,7 +114885,7 @@
     },
     "0x006663c0": {
       "size": 56,
-      "name": "sub_1_6663B0"
+      "name": "ChainFloatBitsRead"
     },
     "0x00666400": {
       "size": 36,
@@ -128293,7 +128293,7 @@
     },
     "0x006bc130": {
       "size": 7,
-      "name": "sub_1_6BC120"
+      "name": "SubObjByte1D4"
     },
     "0x006bc140": {
       "size": 7,
@@ -137497,7 +137497,7 @@
     },
     "0x007002a0": {
       "size": 55,
-      "name": "sub_1_700290"
+      "name": "ChainFlagByteRead"
     },
     "0x007002e0": {
       "size": 98,
@@ -162441,7 +162441,7 @@
     },
     "0x007d4e30": {
       "size": 71,
-      "name": "sub_1_7D4E20"
+      "name": "VmCoreScriptRuleFlagRepublish"
     },
     "0x007d4e80": {
       "size": 52,
@@ -168825,7 +168825,7 @@
     },
     "0x0080a7f0": {
       "size": 1035,
-      "name": "sub_1_80A7E0"
+      "name": "WidgetSettingsPublish"
     },
     "0x0080ac00": {
       "size": 69,
@@ -168997,7 +168997,7 @@
     },
     "0x0080c1e0": {
       "size": 84,
-      "name": "sub_1_80C1D0"
+      "name": "ChainHashWordStore"
     },
     "0x0080c240": {
       "size": 84,
@@ -172337,7 +172337,7 @@
     },
     "0x00827700": {
       "size": 71,
-      "name": "sub_1_8276F0"
+      "name": "NamedComponentRefresh"
     },
     "0x00827750": {
       "size": 2392,
@@ -209201,7 +209201,7 @@
     },
     "0x00968760": {
       "size": 164,
-      "name": "sub_1_968750"
+      "name": "GraphicAppearanceFresnelPacketSend"
     },
     "0x00968810": {
       "size": 119,
@@ -209369,7 +209369,7 @@
     },
     "0x00969ef0": {
       "size": 189,
-      "name": "sub_1_969EE0"
+      "name": "GraphicAppearanceFresnelColourSet"
     },
     "0x00969fb0": {
       "size": 143,
@@ -209961,7 +209961,7 @@
     },
     "0x0096ffc0": {
       "size": 122,
-      "name": "sub_1_96FFB0"
+      "name": "CNetFresnelChangedPacketCtor"
     },
     "0x00970040": {
       "size": 6,
@@ -228457,7 +228457,7 @@
     },
     "0x00a19520": {
       "size": 169,
-      "name": "sub_1_A19510"
+      "name": "ChainWordOrPathResolve"
     },
     "0x00a195d0": {
       "size": 58,
@@ -245921,7 +245921,7 @@
     },
     "0x00aa5b70": {
       "size": 310,
-      "name": "sub_1_AA5B60"
+      "name": "ScriptRuleFlagMaskRepublish"
     },
     "0x00aa5cb0": {
       "size": 310,
@@ -245945,7 +245945,7 @@
     },
     "0x00aa6120": {
       "size": 8,
-      "name": "sub_1_AA6110"
+      "name": "SubObjScriptRuleFlagRepublish"
     },
     "0x00aa6130": {
       "size": 8,
@@ -337853,7 +337853,7 @@
     },
     "0x00db8e00": {
       "size": 142,
-      "name": "sub_1_DB8DF0"
+      "name": "ComponentNameHash"
     },
     "0x00db8e90": {
       "size": 7,
@@ -337869,7 +337869,7 @@
     },
     "0x00db8ec0": {
       "size": 7,
-      "name": "sub_1_DB8EB0"
+      "name": "FieldNodeNotify13"
     },
     "0x00db8ed0": {
       "size": 7,
@@ -476577,7 +476577,7 @@
     },
     "0x012ee270": {
       "size": 293,
-      "name": "sub_1_12EE260"
+      "name": "Field126HeldEntityField4FFlagGate"
     },
     "0x012ee3a0": {
       "size": 239,
@@ -490257,7 +490257,7 @@
     },
     "0x01377460": {
       "size": 250,
-      "name": "sub_1_1377450"
+      "name": "HeldEntityLaneGate"
     },
     "0x01377560": {
       "size": 400,
@@ -647049,7 +647049,7 @@
     },
     "0x01926cf0": {
       "size": 12,
-      "name": "sub_1_1926CE0"
+      "name": "SplitBlockEntryKind"
     },
     "0x01926d00": {
       "size": 4,
@@ -647077,7 +647077,7 @@
     },
     "0x01926dd0": {
       "size": 75,
-      "name": "sub_1_1926DC0"
+      "name": "SplitBlockEntryHashId"
     },
     "0x01926e20": {
       "size": 35,
@@ -647157,7 +647157,7 @@
     },
     "0x01927b00": {
       "size": 93,
-      "name": "sub_1_1927AF0"
+      "name": "ChainSegCharByte"
     },
     "0x01927b60": {
       "size": 45,
@@ -647209,7 +647209,7 @@
     },
     "0x01927fc0": {
       "size": 65,
-      "name": "sub_1_1927FB0"
+      "name": "ChainKeyWordResolve"
     },
     "0x01928010": {
       "size": 36,

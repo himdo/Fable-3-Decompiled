@@ -29,6 +29,15 @@ extern DWORD g_dword_1DC2554;   // 0x1DC2554: its SEH cleanup block
 // returns g_dword_1DC2550 (0 when no net manager is installed).
 void *GetNetManager(void);
 
+// void NetDebugPrintf(const char *format, ...)   (sub_1_181DD70, 0x181DD80 -
+// 0x181DDE0) -- the gated JDBUG debug printer, defined in netinit.cpp:
+// when the byte_1DBD006 gate (0x1DBD006, .data, 0xFF-seeded) is non-zero,
+// vsnprintf the format over a 2048-byte stack buffer and
+// OutputDebugStringA it.  cdecl varargs.  Exported for the CLivePresence
+// message senders in gamemain_gui.cpp (SendPacket / SendOrbJoinRequestMessage
+// and the rest of the sub_1_B8Axxxx cluster log their JDBUG lines through it).
+void NetDebugPrintf(const char *format, ...);
+
 // void *CNetManagerGetUserManager(void *obj)   (0x6A6960, byte-identical)
 // -- the CNetManager's +0x28 getter: returns the 60-byte CNetUserManager
 // (the XLive 4-user sign-in-state object built by CNetManagerStart via

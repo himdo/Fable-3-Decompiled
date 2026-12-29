@@ -76,6 +76,15 @@ DWORD __stdcall XContentCreateEnumerator(DWORD dwFlags, const void *pCreateEnume
 // XEnumerate ordinal 5256 stdcall @20
 DWORD __stdcall XEnumerate(HANDLE hContent, void *pBuffer, DWORD dwBufferSize,
                            DWORD *pdwNumEntries, DWORD dwFlags);
+// XMarketplaceCreateOfferEnumerator ordinal 5372 stdcall @24
+// Build the marketplace offer enumerator for the user settings handle:
+// *pdwCount receives the offer count and *phEnumerator the enumerator
+// handle (CPackageDataOfferRefresh stores it at +0x7C and later feeds it
+// to XEnumerate). Returns 0 / a negative error code.
+DWORD __stdcall XMarketplaceCreateOfferEnumerator(int dwSettings, int a2,
+                                                  int a3, int dwFlags,
+                                                  DWORD *pdwCount,
+                                                  int *phEnumerator);
 
 // ---- xlive.dll content imports driven by CPackageDataBuildCollectionEntry's
 //      collection-entry builder (sub_1_EED660, 0xEED670) ----
