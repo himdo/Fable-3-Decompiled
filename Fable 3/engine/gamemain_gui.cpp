@@ -109,6 +109,9 @@ static F3SharedBuffer *g_dword_1DD3B6C = 0; // 0x1DD3B6C -- the "RI_ROOM" record
 static int   g_dword_1DD3BA8 = (int)0xE21AB7A0u; // 0x1DD3BA8 -- the FNV-1a hash of "MoneyComponent" (the startup FNV loop sub_1_1A73BA0 / 0x1A73BB0 writes it; the original's .data holds -1, but the loop is a pure constant computation so the hash is pre-baked here -- IDA's stale data name reads dword_4_1DD3B68)
 static int   g_dword_1DD3BAC = (int)0x941C7FA7u; // 0x1DD3BAC -- the FNV-1a hash of "Money" (the startup FNV loop sub_1_1A73BD0 / 0x1A73BE0; same pre-bake, IDA's stale data name reads dword_4_1DD3B6C)
 static F3SharedBuffer *g_dword_1DD8B1C = 0; // 0x1DD8B1C -- the "SE_GUI_ITEM_RECEIVED_OPEN" name slot (the startup SetSharedSlot at 0x1A8CA56 assigns it; null convention as above -- IDA's stale data name reads dword_4_1DD8ADC)
+static F3SharedBuffer *g_dword_1DD4A08 = 0; // 0x1DD4A08 -- the "INV_ITEM_MONEY_BAG_DESC" key slot (the startup SetSharedSlot in sub_1_1A7A4F0 assigns it and the atexit entry 0x1AC8F50 releases it; null convention as above -- IDA's stale data name reads dword_4_1DD49C8)
+static F3SharedBuffer *g_dword_1DD4A0C = 0; // 0x1DD4A0C -- the "INV_ITEM_MONEY_BAG" key slot (the startup SetSharedSlot in sub_1_1A7A510 assigns it and the atexit entry 0x1AC8F60 releases it; null convention as above -- IDA's stale data name reads dword_4_1DD49CC)
+static F3SharedBuffer *g_dword_1DD4A10 = 0; // 0x1DD4A10 -- the "INV_ITEM_GOLD_DESC" key slot (the startup SetSharedSlot in sub_1_1A7A530 assigns it and the atexit entry 0x1AC8F70 releases it; null convention as above -- IDA's stale data name reads dword_4_1DD49D0)
 static F3SharedBuffer *g_dword_1DD8C68 = 0; // 0x1DD8C68 -- the "SE_GUI_FX_OBJECT_RECEIVED_SPARKLES" name slot (the startup SetSharedSlot in sub_1_1A8D4A0 assigns it and the CRT atexit entry 0x1ACD380 releases it; null convention as above)
 static float g_f32_1AE4618 = 1.0f;    // 0x1AE4618 -- the CGuiGateCheck float threshold (dword_1AE4618)
 static float g_f32_1AE32A8 = 0.0f;    // 0x1AE32A8 -- the CGuiTick +0x80 float threshold: the .rdata 0.0f slot the original `comiss`es against at 0x6AE051 (the instruction's disp32 is A8 32 AE 01; IDA's stale data name reads dword_3_1AE3278)
@@ -73459,8 +73462,8 @@ static void PauseDebugTrackedListBlockRelease(char *obj)
 //  file with the TimedEntityWidgetBlock family (the forward declarations keep
 //  this cluster's call sites).  The former sub_DA2610_stub state-step leaf
 //  has left the cluster -- it is PauseDebugTrackedListBlockModeStep below
-//  (implemented over the sub_DA14C0 / sub_DA2110 stub leaves and
-//  HandleIdEntryFlagMark).
+//  (implemented over the PauseDebugTrackedListBlockScheduleStep lane and the
+//  MannequinElementBuildStep / HandleIdEntryFlagMark leaves).
 
 //  HandleIdEntryFlagMark  (sub_1_D95590, 0xD955A0 - 0xD955C8, 40 B) --
 //  thiscall + `retn 4`: the CGUI element-array node flag mark -- the
@@ -73469,9 +73472,10 @@ static void PauseDebugTrackedListBlockRelease(char *obj)
 //  the entry whose +0xC word equals the id argument, set that entry's +0x11
 //  flag byte to 1 and return the entry; return the end word when the range is
 //  empty or the entry is absent.  Three original callers: sub_1_DA1B50
-//  (0xDA1E9B, unimplemented), sub_1_DA2110 (0xDA2550, still the
-//  sub_DA2110_stub leaf) and PauseDebugTrackedListBlockModeStep's +0x45
-//  latch lane (0xDA263A).  Replaces the sub_D95590_stub in this file.
+//  (0xDA1E9B, unimplemented), sub_1_DA2110 (0xDA2550 -- now
+//  MannequinElementBuildStep, see its own entry) and
+//  PauseDebugTrackedListBlockModeStep's +0x45 latch lane (0xDA263A).
+//  Replaces the sub_D95590_stub in this file.
 //  [BYTE-IDENTICAL] -- no E8 / E9 / 0F 8x long conditional and no high-VA
 //  refs, so the original's 40 bytes are reproduced instruction-for-instruction
 //  (the original's `mov edi, edi` alignment nop, its wide `add eax, 0C0h`
@@ -73505,10 +73509,635 @@ static __declspec(naked) int HandleIdEntryFlagMark(int obj, int id)
         retn 4                             // (the shared tail of both exits)
     }
 }
-static int sub_DA14C0_stub(int self)                                           // 0xDA14D0, 562 B -- the mode-1 element schedule / publish lane (the +0x38 id VmCoreSlot40 / ListEntryFind_0 resolve, the +0x84 = 2 publish or the +0x3C deadline = CGuiMaybeCoreValue + tick)
+//  ---- the mode-1 lane's helper leaves ----------------------------------
+//  (the small callees PauseDebugTrackedListBlockScheduleStep needs; they are
+//  defined here because the cluster's call sites sit at the end of this file,
+//  and each keeps its IDA address in the comment)
+
+//  EngineStateWord4  (sub_1_7E2470, 0x7E2480 - 0x7E2487, 7 B) -- thiscall, no
+//  stack args, plain `retn`: `*(*(obj + 4) + 4)` -- the +4 sibling of luavm.cpp's
+//  KoreEngineStateQuery (0x7E2470, whose body is `*(*(obj + 4))`; the two are
+//  distinct 7-byte functions).  Called through a __thiscall pointer cast (the
+//  HandleIdEntryFlagMark convention below) so the naked body sees ECX.
+//  [BYTE-IDENTICAL] -- no E8 / E9 / 0F 8x and no global or IAT refs, so the
+//  original's 7 bytes are reproduced instruction-for-instruction.
+static __declspec(naked) int EngineStateWord4(int obj)
+{
+    (void)obj;
+    __asm
+    {
+        mov     eax, [ecx+4]
+        mov     eax, [eax+4]
+        ret
+    }
+}
+
+//  PreloadHandleInit  (sub_1_19DCFE0, 0x19DCFF0 - 0x19DD00D, 29 B) -- thiscall
+//  over the 12-byte NEngineInterface::CEnginePrimitivePreloadHandle block: install
+//  the NTools::CIVCountedPointeeBase vftable with a refcount of 1, then overwrite
+//  the vftable with the handle's own (0x1BE3928) and clear its +8 pointee word.
+//  Returns the block.  Same __thiscall pointer-cast call convention.
+//  [BYTE-IDENTICAL] -- the two vftable addresses are inline imm32 operands, so
+//  there is no E8 / E9 / 0F 8x and no memory ref to place-depend.
+static __declspec(naked) int PreloadHandleInit(int obj)
+{
+    (void)obj;
+    __asm
+    {
+        mov     eax, ecx
+        mov     dword ptr [eax], 1B07D9Ch        // NTools::CIVCountedPointeeBase
+        mov     dword ptr [eax+4], 1             // refcount 1
+        mov     dword ptr [eax], 1BE3928h        // CEnginePrimitivePreloadHandle
+        mov     dword ptr [eax+8], 0
+        retn
+    }
+}
+
+//  OwnerPairFree  (sub_1_65E130, 0x65E140 - 0x65E151, 17 B) -- cdecl, one stack
+//  arg: the disposing-destructor step over an OwnerPairInit wrapper's +8 pointee
+//  -- when the pointee is non-null, run its vtable slot 0 over (pointee, 1).
+//  [NOT byte-identical] placement-dependent (the indirect `call edx` is fine but
+//  the body is written as C++ here, so the prologue differs).
+static void OwnerPairFree(int payload)
+{
+    if (payload != 0)
+        (*(int (__thiscall *)(int, int))*(int **)payload)((int)payload, 1);
+}
+
+//  OwnerPairInit  (sub_1_661C40, 0x661C50 - 0x661C9E, 78 B) -- thiscall +
+//  `retn 4`: take ownership of `payload` in the 8-byte { pointee, wrapper } owner
+//  pair.  The pair's +0 word stores the pointee; a non-null pointee additionally
+//  gets a fresh 12-byte { refcount = 1, OwnerPairFree, pointee } wrapper recorded
+//  at +4 (the word stays 0 when the pointee is null or the allocation fails).
+//  Returns the pair.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to LHAlloc plus
+//  the push esi prologue and the four __thiscall returns).
+static int OwnerPairInit(int *obj, int payload)
+{
+    int *wrapper;
+
+    obj[0] = payload;
+    obj[1] = 0;
+    if (payload != 0)
+    {
+        wrapper = (int *)LHAlloc(12);
+        if (wrapper != 0)
+        {
+            wrapper[0] = 1;                      // the refcount
+            wrapper[1] = 0x65E140;               // OwnerPairFree
+            wrapper[2] = payload;
+            obj[1] = (int)wrapper;
+        }
+    }
+    return (int)obj;
+}
+
+//  OwnerPairRelease  (sub_1_661C90, 0x661CA0 - 0x661CDB, 60 B) -- thiscall, no
+//  stack args: drop one reference on the owner pair's +4 wrapper (a zero result
+//  runs the wrapper's +4 deleter over its +8 pointee and LHFree's the wrapper),
+//  then clear both words.  Returns the InterlockedDecrement result when a wrapper
+//  was live and 0 otherwise -- the original's EAX, which no caller reads.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  __imp_InterlockedDecrement / LHFree + the push esi prologue).
+static int OwnerPairRelease(int *obj)
+{
+    int *wrapper = (int *)obj[1];
+    int result = 0;
+
+    if (wrapper != 0)
+    {
+        result = (int)InterlockedDecrement((volatile long *)wrapper);
+        if (result == 0)
+        {
+            ((void (__cdecl *)(int))wrapper[1])((int)wrapper[2]);
+            LHFree((void *)wrapper);
+        }
+    }
+    obj[0] = 0;
+    obj[1] = 0;
+    return result;
+}
+
+//  PreloadResourceInit  (sub_1_19DD000, 0x19DD010 - 0x19DD082, 114 B) --
+//  thiscall + `retn 20`: the 28-byte NEngineInterface::CEnginePrimitivePreloadResource
+//  ctor over the five stack args (the kind word, the status-word pointer, the
+//  handle-slot pointer, the budget and the flag).  Layout: +0x00 the resource
+//  vftable, +0x04 the 0 word, +0x08 the kind, +0x0C *status, +0x10 *handle (with
+//  a reference taken on the handle's +4 refcount when it is non-null), +0x14 the
+//  budget and +0x18 the flag.  Returns the block.
+//  [NOT byte-identical] placement-dependent (the lock-prefixed xadd, the
+//  __security_cookie prologue and the high-VA vftable immediate).
+static int PreloadResourceInit(int *obj, int kind, int *statusWord,
+                               int *handleSlot, int budget, int flag)
+{
+    int handle = *handleSlot;
+
+    obj[1] = 0;
+    *(int **)obj = (int *)0x1BE3934;             // CEnginePrimitivePreloadResource
+    obj[2] = kind;
+    obj[3] = *statusWord;
+    obj[4] = handle;
+    if (handle != 0)
+        InterlockedIncrement((volatile long *)(handle + 4));
+    obj[5] = budget;
+    obj[6] = flag;
+    return (int)obj;
+}
+
+//  FieldChainWordResolve  (sub_1_8E05F0, 0x8E0600 - 0x8E085B, 603 B) --
+//  thiscall + `retn 8` over a field object (the a2 status out and the a3 record
+//  slot on the stack): the tracked entity's field-18 chain-word / path-word
+//  record resolve -- the ResolveTrackedEntity / TrackedSlotPairMatch / kind-1
+//  field gate, the sub_1_8DF430 flag-1 probe, then the RecordWordPairGet /
+//  sub_1_1927ED0 / ChainWordOrPathResolve word chain over the
+//  dword_1DCA900 / 930 / 940 / 95C / 960 / 964 key globals, writing the resolved
+//  word (or 0 for the miss / dead-slot answer) through a2.
+//  [remaining stub] -- the deep chain (sub_1_8DF430 / sub_1_8DFCC0 /
+//  sub_1_1927ED0 / SlotVectorSpanBegin_0 and the six key globals) is not
+//  implemented in this build, so the stub always answers the miss word (0) and
+//  the mode-1 lane therefore always takes its deadline arm here.
+static int *FieldChainWordResolve(int obj, int *out, int *slot)
+{
+    (void)obj;
+    (void)slot;
+    *out = 0;
+    return out;
+}
+
+//  PauseDebugTrackedListBlockScheduleStep  (sub_1_DA14C0, 0xDA14D0 - 0xDA16FE,
+//  558 B) -- thiscall over the 336-byte tracked-list block, no stack args, plain
+//  `retn`: the mode-1 element schedule / publish lane, the sole non-mode-3 branch
+//  of PauseDebugTrackedListBlockModeStep (its only call site, 0xDA2674, discards
+//  the result).  In the original's own order:
+//    1. resolve the block's +0x38 tracked record id through
+//       VmCoreSlot40(KoreGetVMCore()) / ListEntryFind_0 and gate on the entity's
+//       +0xAC bit-1 liveness byte and its +0x2A bit-2 word gate (the
+//       TrackedBlockKeyedValue16 gate whose +0x2A bit-0 test is widened to bit 2
+//       here -- bit 18 of the +0x28 dword);
+//    2. pick the entity's field-18 (0x12) object through the shared EntityFieldAt
+//       idiom and the block's field-16 object through TrackedBlockKeyedValue16,
+//       bailing out on the null field-16;
+//    3. stage the block's +8-keyed record slot over the field-16 element table
+//       (RecordIdElementSlotAssign), resolve the chain word over it with
+//       FieldChainWordResolve (the field-18 object, the status out and the slot),
+//       then release the slot through GuiInnerSlotRelease (the original's
+//       InnerSlotPairRelease_0);
+//    4. status == 0 -- the deadline arm: the +0x84 mode word becomes 3, the dead
+//       VmCoreSlot1C(KoreGetVMCore()) call runs and the +0x3C deadline is set to
+//       (int)(CGuiMaybeCoreValue() + GetTickRate() * 5.0) -- the fmul operand is
+//       the 5.0f at 0x1D175F0 (IDA's stale flt_4_1D175B0 name), the same tick
+//       factor TrackedListBlockRearm's +0x3C arm uses in scaled form;
+//    5. otherwise -- the publish arm: the +0x84 mode word becomes 2, a fresh
+//       8-byte shared slot is allocated (and zeroed, the original's
+//       alloc-then-null idiom) into the block's +0x80, a new 12-byte
+//       PreloadHandleInit handle is built, the slot's old handle is dropped
+//       through SharedBlockRefDrop and rebound to the new one, then a 28-byte
+//       PreloadResourceInit resource (0, the status word, the slot, 0x400, 1) is
+//       built and owned through OwnerPairInit.  The VM core's vt[5] dispatch (arg
+//       1) plus EngineStateWord4 feed GuiMistSpriteCreate over the owned resource
+//       (the original's KoreFinishMistInstance(resource, state, 1) a3 = 1 path)
+//       and the resulting handle is stored at the shared slot's +4 word; the
+//       owner pair is then released through OwnerPairRelease.
+//  The return value tracks the original's EAX on the three early-out arms
+//  (0 / the entity / 0); the two lane tails leave EAX as the cookie-check
+//  leftover, so both return 0 here (the sole caller discards it).
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  KoreGetVMCore x2 / VmCoreSlot40 / ListEntryFind_0 / EntityFieldAt /
+//  TrackedBlockKeyedValue16 / RecordIdElementSlotAssign / FieldChainWordResolve /
+//  GuiInnerSlotRelease / LHAlloc x3 / SharedBlockRefDrop / PreloadResourceInit /
+//  OwnerPairInit / EngineStateWord4 / GuiMistSpriteCreate / OwnerPairRelease /
+//  VmCoreSlot1C / GetTickRate / CGuiMaybeCoreValue / __security_check_cookie x2,
+//  the three `0F 84` and one `0F 86` long conditionals, the vt[5] indirect
+//  dispatch and the `___security_cookie` / `sub esp, 1Ch` + push esi/ebx/edi
+//  prologue.  Replaces the sub_DA14C0_stub in engine/gamemain_gui.cpp; the
+//  PauseDebugTrackedListBlockModeStep mode-1 lane now runs the real step.
+//  IDA renamed sub_1_DA14C0 -> PauseDebugTrackedListBlockScheduleStep.
+static int TrackedBlockKeyedValue16(int self);                       // forward: defined below
+static int *RecordIdElementSlotAssign(int obj, int *out, int key);   // forward: defined below
+static int PauseDebugTrackedListBlockScheduleStep(int self)
+{
+    int entity = ListEntryFind_0(VmCoreSlot40(KoreGetVMCore()),
+                                 *(int *)(self + 0x38));
+    int field16;
+    int slot[4];                     // the 16-byte GuiInnerSlot record block
+    int status;
+    int *recordSlot;
+
+    if (entity == 0)
+        return 0;
+    if ((*(BYTE *)(entity + 0xAC) & 2) == 0)
+        return entity;
+    if ((*(BYTE *)(entity + 0x2A) & 4) == 0)
+        return entity;
+
+    field16 = TrackedBlockKeyedValue16(self);
+    if (field16 == 0)
+        return 0;
+
+    recordSlot = RecordIdElementSlotAssign(field16, slot, *(int *)(self + 8));
+
+    status = 0;
+    (void)FieldChainWordResolve((int)EntityFieldAt((char *)entity, 18),
+                                &status, recordSlot);
+    GuiInnerSlotRelease((void *)recordSlot);
+
+    if (status == 0)
+    {
+        //  the deadline arm: mode 3 + the +0x3C wait deadline
+        *(int *)(self + 0x84) = 3;
+        (void)VmCoreSlot1C(KoreGetVMCore());          // the original's dead call
+        *(int *)(self + 0x3C) =
+            (int)((double)CGuiMaybeCoreValue() + GetTickRate() * 5.0);
+        return 0;
+    }
+
+    //  the publish arm: mode 2 + a fresh preload handle / resource pair
+    int *sharedSlot;
+    int raw;
+    int handle;
+    int resource;
+    int owner[2];
+    int core;
+    int stateObj;
+
+    *(int *)(self + 0x84) = 2;
+
+    sharedSlot = (int *)LHAlloc(8);
+    if (sharedSlot != 0)
+        *sharedSlot = 0;
+    *(int *)(self + 0x80) = (int)sharedSlot;
+
+    raw = (int)LHAlloc(12);
+    handle = (raw != 0) ? (*(int (__thiscall *)(int))PreloadHandleInit)(raw) : 0;
+
+    SharedBlockRefDrop((int)sharedSlot);              // drops the old handle ref
+    *sharedSlot = handle;
+
+    raw = (int)LHAlloc(28);
+    resource = (raw != 0)
+        ? PreloadResourceInit((int *)raw, 0, &status, sharedSlot, 0x400, 1)
+        : 0;
+
+    OwnerPairInit(owner, resource);
+
+    core = KoreGetVMCore();
+    stateObj = ((int (__thiscall *)(int, int))(*(int *)core + 0x14))(core, 1);
+    *(int *)(*(int *)(self + 0x80) + 4) =            // the original's +0x80 re-read
+        GuiMistSpriteCreate(owner[0],
+                            (*(int (__thiscall *)(int))EngineStateWord4)(stateObj));
+
+    (void)OwnerPairRelease(owner);
+    return 0;
+}
+
+// ---- the MannequinElementBuildStep leaf cluster --------------------------
+//  (the unimplemented callees of the mannequin-element build lane below, each
+//  kept in the original's calling shape with the IDA address and size in the
+//  comment -- the same convention as the PauseDebugTrackedListBlockScheduleStep
+//  helper cluster above.  Several callees have left the cluster: sub_1_826B00
+//  is the implemented EntityFieldKeyNodeSync; sub_1_8285E0 is CEntitySpawnByName
+//  (implemented next to CEntityNetIdSpawn below); sub_1_CE56F0 /
+//  sub_1_661B60 / sub_1_DB8F00 are RecordSlotNameApply /
+//  TrackingPointerAdoptOrClear / VtableSlot18Call, implemented in place of
+//  their stubs below; and the original's InnerSlotPairRelease_0 is the
+//  module's GuiInnerSlotRelease (sub_1_79EFE0, the same 23-byte body).
+//  The original's usercall xmm0 second arg of sub_1_DA2110 is unset at the
+//  call site and dead inside (PauseDebugTrackedListBlockRelease_0 zeroes its
+//  own xmm0 lane before reading it), so the build step takes only the block.)
+
+//  forward declarations for callees defined further from this cluster
+static int *SubObjSlot98Dispatch(int obj, int *out);        // 0x824EF0 -- defined with the InteractionModeMenu panel ctors below
+static int CEntitySpawnByName(int nameSlot, int a2, int a3, int a4, int a5, int a6);  // 0x8285F0 -- defined next to CEntityNetIdSpawn below
+
+//  g_CTrackingPointerCEntityVtable  (0x1AEA788 -- the
+//  NTools::CTrackingPointer<CEntity>::`vftable') -- the vftable the scratch
+//  CTrackingPointer<CEntity> nodes carry over PauseDebugDNameNodeCtor's base
+//  vftable before every rebind (the menu's two embedded members, +0x2C / +0x34,
+//  carry the same one -- see the InteractionModeMenuSwitchPanel cluster below).
+//  High-VA .rdata modelled as a zeroed placeholder (the g_CHUDCornerCounterVtable
+//  pattern).  Defined here (first user) because MSVC 2008 rejects the later
+//  cluster's tentative re-declaration.
+static void *g_CTrackingPointerCEntityVtable = 0;   // 0x1AEA788
+
+//  g_unk_1DD4A1C  (IDA unk_4_1DD49DC) -- the "Mannequin" spawn's key-name slot
+//  (CEntitySpawnByName's a1).  The original's .data holds the -1 / -1 word
+//  pair and nothing in this build writes the shared-slot region, so it is
+//  modelled null per the module convention: GetSlotString yields "" and
+//  CEntitySpawnByName therefore answers the null id in this build.
+static F3SharedBuffer *g_unk_1DD4A1C = 0;   // 0x1DD4A1C
+
+static int sub_1_C49050_stub(int self, int entity)                  // 0xC49060, 614 B -- thiscall + `retn 4`: the field-85 component's tracked-pair refresh / statue-name apply over the tracked entity (TrackedPairRefresh, the field-145 FieldFloatTier >= 2 "HeroStatueFemale" / "HeroStatueMale" RecordSlotNameApply lane, the field-20 ScheduleGroup chain and the sub_1_C48AD0 finish)
+{ (void)self; (void)entity; return 0; }
+static int sub_1_8E4360_stub(int self)                              // 0x8E4370, 241 B -- thiscall: the field-18 vector's 96-byte element drain / move (sub_1_8DEFA0 / sub_1_8E0CC0 / sub_1_8EB5A0 / sub_1_8EE570) with the +0x48 byte gate's sub_1_8E2C40 / sub_1_8E2020 / sub_1_8E3CB0 + SubObjSlot98Dispatch + EventQueuePostNamed_0 47 event post
 { (void)self; return 0; }
-static int sub_DA2110_stub(int self)                                           // 0xDA2120, 1114 B -- the +0x80 mannequin-element build lane (the "Mannequin" / "unskinned_hero" element spawn; usercall -- the original's xmm0 second arg is unset at this call site)
-{ (void)self; return 0; }
+static int sub_1_1327600_stub(int self, int record, int entity)     // 0x1327610, 366 B -- the record's kind lane apply (the player-entity field-160 / FieldFlag49 gate, then sub_1_1325DF0 / sub_1_1324C50 / sub_1_8DFBE0 / sub_1_8E5000 / sub_1_13258E0 over the record slot and the entity)
+{ (void)self; (void)record; (void)entity; return 0; }
+static int sub_1_1327850_stub(int self, int record, int entity)     // 0x1327860, 749 B -- the record's kind-28 lane apply (the sub_1_1327770 element collect, the per-element sub_1_1327600 re-apply with the +0x45 latch and the InnerSlotPairRelease_0 / LHFree drains)
+{ (void)self; (void)record; (void)entity; return 0; }
+static int sub_1_9CC910_stub(int *out, int poseChain)               // 0x9CC920, 200 B -- stdcall: the "Pose" pose-chain resolve (sub_1_9CB610, the SpeechBankPrefixTest "Pose" fallback and the sub_1_C25B00 build)
+{ (void)out; (void)poseChain; return 0; }
+static int sub_1_C49520_stub(int self, int poseSlot, float speed, int a4)  // 0xC49530, 804 B -- thiscall + `retn 0Ch`: the field-85 component's perform / pose animation apply (the sub_1_FF9550 / sub_1_865F10 pair builds, the sub_1_9D08C0 a4 == -1 arm with the "PERFORM" loop, the sub_1_9CF820 handler swap and the GetTickRate * speed timing words)
+{ (void)self; (void)poseSlot; (void)speed; (void)a4; return 0; }
+static int sub_1_CE5420_stub(int self, int id)                      // 0xCE5430, 296 B -- thiscall + `retn 4`: the record-chain / +0x2C word apply (GdbRecordSlotFromName_0, ComponentNameHash_0 / RecordSlotValueWord, the ChainHashEntryResolve / SplitRecordBlockBuild chain walk and the sub_1_CE5120 finish)
+{ (void)self; (void)id; return 0; }
+static int sub_1_D95CA0_stub(int self, int entity, int handler, int outBox)  // 0xD95CB0, 395 B -- thiscall + `retn 0Ch`: the CGUI element-array entry build (the TimedEntityTrackerCtor + the two CTrackingPointer<CEntity> pair + sub_1_137F1E0 / sub_1_10A8AF0 / sub_1_D9A4F0 / the block teardown, returning the new element id)
+{ (void)self; (void)entity; (void)handler; (void)outBox; return 0; }
+
+//  NamedComponentRefresh_0  (sub_1_827600, 0x827610 - 0x8276FA, 250 B) --
+//  thiscall, no stack args: the entity's named-component physics-state
+//  refresh (the +0xAD bit-5 latch, the sub_1_82ED60 / sub_1_82FB80 count steps,
+//  the dword_4_1DCA114 / 118 component table's vt[18] (sub_1_DB8F00) refresh
+//  and the CMessageOnPhysicsStateChanged dispatch).  [remaining stub] -- its
+//  sub_1_82ED60 / sub_1_82FB80 / sub_1_1898470 / EntityMessageDispatch_0
+//  leaves are not implemented in this build.
+static void NamedComponentRefresh_0(int self) { (void)self; }
+
+//  PauseDebugTrackedListBlockRelease_0  (sub_1_DA1700, 0xDA1710 - 0xDA1A2A,
+//  810 B) -- userpurge (the block in ECX, the element id + the entity on the
+//  stack, the dead xmm0): the block's element re-resolve / colour mix
+//  (SubObjSlot98Dispatch + the sub_1_1014F70 pair), the +0x90 node-list drain
+//  and the sub_1_137F390 x4 / sub_1_137EE50 / sub_1_137F070 matrix steps.
+//  [remaining stub] -- the sub_1_137xxx matrix family is not implemented in
+//  this build.
+static int PauseDebugTrackedListBlockRelease_0(int self, int elementId,
+                                               int entity)
+{ (void)self; (void)elementId; (void)entity; return 0; }
+
+//  VtableSlot18Call  (sub_1_DB8F00, 0xDB8F10 - 0xDB8F16, 7 B) -- thiscall, no
+//  stack args: the object's vt[18] (offset 0x48) dispatch --
+//  `mov eax,[ecx] / mov edx,[eax+48h] / jmp edx` tail jump.  The same 7-byte
+//  trampoline body opens sub_1_A28520 / sub_1_1197D60 / sub_1_147DCC0 too
+//  (four .text hits, all function heads), but the emitted body matches this
+//  function's original bytes instruction-for-instruction.
+//  [BYTE-IDENTICAL] -- no E8 / E9 / 0F 8x and no global or IAT refs.
+static __declspec(naked) int VtableSlot18Call(int obj)
+{
+    (void)obj;
+    __asm
+    {
+        mov     eax, [ecx]
+        mov     edx, [eax+48h]
+        jmp     edx
+    }
+}
+
+//  RecordSlotNameApply  (sub_1_CE56F0, 0xCE5700 - 0xCE5745, 70 B) -- thiscall
+//  + `retn 4`: resolve the shared name slot's ANSI string through
+//  GdbRecordSlotFromName and, on a non-zero id, hand (this, id) to
+//  sub_1_CE5420_stub (the record-chain / +0x2C word apply).  Returns the id
+//  (0 on the empty-name miss).  One original caller: MannequinElementBuildStep's
+//  +0x28 bit-20 "unskinned_hero" lane (0xDA233B, the field-20 object as this).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  GetSlotString / GdbRecordSlotFromName / sub_1_CE5420_stub + the
+//  __security_cookie prologue).  Replaces the sub_1_CE56F0 stub.
+//  IDA renamed sub_1_CE56F0 -> RecordSlotNameApply.
+static int RecordSlotNameApply(int self, int nameSlot)
+{
+    int pair[2];
+    const char *name = GetSlotString((F3SharedBuffer **)nameSlot);
+
+    GdbRecordSlotFromName(pair, name);
+    if (pair[0] != 0)
+        return sub_1_CE5420_stub(self, pair[0]);
+    return pair[0];
+}
+
+//  TrackingPointerAdoptOrClear  (sub_1_661B60, 0x661B70 - 0x661BA7, 56 B) --
+//  thiscall + `retn 4`: rebind the CTrackingPointer member at (obj) to the
+//  scratch node's pointee -- when the node's +4 pointee is live (non-null and
+//  its +0 handler word non-null) take a shared ref on the pointee through
+//  PauseDebugSharedNodeRef; otherwise (pointee non-null) release the node's
+//  ref through PauseDebugSharedNodeRelease and re-ref the member to 0.  The
+//  original returns the member.  One original caller: MannequinElementBuildStep's
+//  +0x8C rebind (0xDA24C8).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  PauseDebugSharedNodeRef / PauseDebugSharedNodeRelease + the push esi
+//  prologue).  Replaces the sub_1_661B60 stub.
+//  IDA renamed sub_1_661B60 -> TrackingPointerAdoptOrClear.
+static int TrackingPointerAdoptOrClear(int obj, int node)
+{
+    int pointee = *(int *)(node + 4);
+
+    if (pointee != 0 && *(int *)pointee != 0)
+        (void)PauseDebugSharedNodeRef((DWORD *)obj, (DWORD)pointee);
+    else
+    {
+        if (pointee != 0)
+            (void)PauseDebugSharedNodeRelease((DWORD *)node);
+        (void)PauseDebugSharedNodeRef((DWORD *)obj, 0);
+    }
+    return obj;
+}
+
+//  MannequinElementBuildStep  (sub_1_DA2110, 0xDA2120 - 0xDA257A, 1114 B) --
+//  thiscall over the 336-byte tracked-list block, no stack args, plain
+//  `retn`: the +0x80 mannequin-element build lane -- the "Mannequin" /
+//  "unskinned_hero" element spawn.  The sole call site is
+//  PauseDebugTrackedListBlockModeStep's +0x80-block lane (0xDA2692), which
+//  discards the result (the three early-out arms and the tail leave the
+//  original's EAX as the cookie-check leftover, so all return 0 here).  In
+//  the original's order:
+//    1. resolve the block's +0x38 tracked record id through
+//       VmCoreSlot40(KoreGetVMCore()) / ListEntryFind_0 and gate on the
+//       entity's +0xAC bit-1 liveness byte and its +0x2A bit-0 gate;
+//    2. stage the block's +8-keyed record slot over the entity's field-16
+//       element table (the shared EntityFieldAt(id, 16) idiom +
+//       RecordIdElementSlotAssign), bailing out on the empty slot;
+//    3. spawn the "Mannequin" entity: the "Mannequin" shared slot +
+//       SubObjSlot98Dispatch(entity) scratch pair + CEntitySpawnByName over
+//       the null-modelled 0x1DD4A1C key slot (-1, 1, 0), then the slot's
+//       release; bail out on the null / dead (+0xAC bit 1) spawn;
+//    4. EntityFieldKeyNodeSync(spawn, 0x70 / 0x25 / 0x1C) x3, then the
+//       spawn's +0x30 bit-21 (0x200000) gate bail-out;
+//    5. the spawn's field-85 (0x55) object through sub_1_C49050_stub over the
+//       tracked entity (the statue / model-name apply), then -- under the
+//       spawn's +0x28 bit-20 gate -- the field-20 object through
+//       RecordSlotNameApply("unskinned_hero");
+//    6. the CGui +0x30 word is latched (ebx), then -- under the spawn's +0x28
+//       bit-18 gate -- the field-18 object through sub_1_8E4360_stub; the
+//       record's +0x18 kind word dispatches the record slot through
+//       sub_1_1327850_stub (kind 28) or sub_1_1327600_stub;
+//    7. under the spawn's +0x28 bit-23 gate: the block's +0x134 pose chain
+//       through sub_1_9CC910_stub, then -- on a resolved pose and a live
+//       field-85 -- sub_1_C49520_stub(field85, poseSlot, 0.0, -1) and
+//       VtableSlot18Call(field85);
+//    8. NamedComponentRefresh_0(spawn) x5, then the scratch
+//       CTrackingPointer<CEntity> node (PauseDebugDNameNodeCtor + the
+//       0x1AEA788 vftable + PauseDebugSharedNodeRef(spawn)) is adopted into
+//       the block's +0x8C member through TrackingPointerAdoptOrClear and
+//       finalized;
+//    9. the block's +0x98 chain head feeds elementId (the +0x94 node's
+//       PauseDebugSharedNodeRelease on the null-handler arm) into
+//       PauseDebugTrackedListBlockRelease_0(block, elementId, entity), then
+//       the +0x90 pointee feeds sub_1_D95CA0_stub(*(CGui + 8), pointee,
+//       **(CGui + 0x1C), block + 0xA0) -- the CGUI element-array entry build;
+//   10. HandleIdEntryFlagMark(*(CGui + 8), newId) marks the new element, the
+//       block's +0x45 latch sets and +0x88 takes the new id, and the record
+//       slot releases through GuiInnerSlotRelease (the original's
+//       InnerSlotPairRelease_0).
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  KoreGetVMCore / VmCoreSlot40 / ListEntryFind_0 / EntityFieldAt x5 /
+//  RecordIdElementSlotAssign / SetSharedSlot x2 / SubObjSlot98Dispatch /
+//  CEntitySpawnByName / ReleaseSharedSlot / EntityFieldKeyNodeSync x3 /
+//  sub_1_C49050_stub / RecordSlotNameApply / GetCGuiThisObject x3 /
+//  sub_1_8E4360_stub / sub_1_1327850_stub / sub_1_1327600_stub /
+//  sub_1_9CC910_stub / sub_1_C49520_stub / VtableSlot18Call /
+//  NamedComponentRefresh_0 x5 / PauseDebugDNameNodeCtor /
+//  PauseDebugSharedNodeRef x2 / TrackingPointerAdoptOrClear /
+//  PauseDebugSharedNodeFinalize / PauseDebugSharedNodeRelease x2 /
+//  PauseDebugTrackedListBlockRelease_0 / sub_1_D95CA0_stub /
+//  HandleIdEntryFlagMark / GuiInnerSlotRelease / __security_check_cookie,
+//  the high-VA 0x1B09E58 "Mannequin" / 0x1B2C1A8 "unskinned_hero" name
+//  immediates and the 0x1DD4A1C / 0x1AEA788 globals, the `and esp, 0F0h`
+//  frame and the push ebx/esi/edi prologue.
+//  Replaces the sub_DA2110_stub in engine/gamemain_gui.cpp; the
+//  PauseDebugTrackedListBlockModeStep +0x80-block lane now runs the real
+//  build step.
+//  IDA renamed sub_1_DA2110 -> MannequinElementBuildStep.
+static int MannequinElementBuildStep(int self)
+{
+    int entity = ListEntryFind_0(VmCoreSlot40(KoreGetVMCore()),
+                                 *(int *)(self + 0x38));
+
+    if (entity == 0)
+        return 0;
+    if ((*(BYTE *)(entity + 0xAC) & 2) == 0)
+        return 0;
+    if ((*(BYTE *)(entity + 0x2A) & 1) == 0)
+        return 0;
+
+    int slot[4];                     // the 16-byte GuiInnerSlot record block
+    int *recordSlot = RecordIdElementSlotAssign(
+        (int)EntityFieldAt((char *)entity, 16), slot, *(int *)(self + 8));
+    (void)recordSlot;
+    if (slot[0] == 0)
+    {
+        GuiInnerSlotRelease(slot);
+        return 0;
+    }
+
+    //  the "Mannequin" spawn over the null-modelled 0x1DD4A1C key slot
+    F3SharedBuffer *mannequinSlot = 0;
+    int subPair[4];
+    int spawned;
+
+    (void)SetSharedSlot(&mannequinSlot, "Mannequin", -1);
+    (void)SubObjSlot98Dispatch(entity, subPair);
+    spawned = CEntitySpawnByName((int)&g_unk_1DD4A1C, (int)&mannequinSlot,
+                                 (int)subPair, -1, 1, 0);
+    (void)ReleaseSharedSlot(&mannequinSlot);
+
+    if (spawned == 0)
+    {
+        GuiInnerSlotRelease(slot);
+        return 0;
+    }
+    if ((*(BYTE *)(spawned + 0xAC) & 2) == 0)
+    {
+        GuiInnerSlotRelease(slot);
+        return 0;
+    }
+
+    EntityFieldKeyNodeSync(spawned, 0x70);
+    EntityFieldKeyNodeSync(spawned, 0x25);
+    EntityFieldKeyNodeSync(spawned, 0x1C);
+
+    if ((*(int *)(spawned + 0x30) & 0x200000) == 0)
+    {
+        GuiInnerSlotRelease(slot);
+        return 0;
+    }
+
+    int field85 = (int)EntityFieldAt((char *)spawned, 0x55);
+    (void)sub_1_C49050_stub(field85, entity);
+
+    if ((*(int *)(spawned + 0x28) & 0x100000) != 0)
+    {
+        int field20 = (int)EntityFieldAt((char *)spawned, 20);
+        F3SharedBuffer *heroSlot = 0;
+
+        (void)SetSharedSlot(&heroSlot, "unskinned_hero", -1);
+        (void)RecordSlotNameApply(field20, (int)&heroSlot);
+        (void)ReleaseSharedSlot(&heroSlot);
+    }
+
+    int cguiSub30 = *(int *)(GetCGuiThisObject() + 0x30);
+
+    if ((*(int *)(spawned + 0x28) & 0x40000) != 0)
+        (void)sub_1_8E4360_stub((int)EntityFieldAt((char *)spawned, 18));
+
+    if (*(int *)(*(int *)slot + 0x18) == 28)
+        (void)sub_1_1327850_stub(cguiSub30, (int)slot, spawned);
+    else
+        (void)sub_1_1327600_stub(cguiSub30, (int)slot, spawned);
+
+    if ((*(int *)(spawned + 0x28) & 0x800000) != 0)
+    {
+        int field23 = (int)EntityFieldAt((char *)spawned, 23);
+        int poseChain = *(int *)(self + 0x134);
+
+        if (poseChain != 0 && *(int *)(poseChain + 4) != 0)
+        {
+            int poseSlot = 0;
+
+            (void)sub_1_9CC910_stub(&poseSlot, poseChain);
+            if ((unsigned int)poseSlot > 0 && field85 != 0)
+            {
+                (void)sub_1_C49520_stub(field85, poseSlot, 0.0f, -1);
+                (void)VtableSlot18Call(field85);
+            }
+        }
+    }
+
+    int i;
+    for (i = 0; i < 5; ++i)
+        NamedComponentRefresh_0(spawned);
+
+    DWORD node[3];                   // the scratch CTrackingPointer<CEntity> node
+    PauseDebugDNameNodeCtor(node);
+    node[0] = (DWORD)g_CTrackingPointerCEntityVtable;
+    (void)PauseDebugSharedNodeRef(node, (DWORD)spawned);
+    (void)TrackingPointerAdoptOrClear(self + 0x8C, (int)node);
+    (void)PauseDebugSharedNodeFinalize(node);
+
+    int elementId;
+    int *chain = *(int **)(self + 0x98);
+    if (chain != 0 && *chain != 0)
+        elementId = *chain;
+    else
+    {
+        if (chain != 0)
+            (void)PauseDebugSharedNodeRelease((DWORD *)(self + 0x94));
+        elementId = 0;
+    }
+
+    (void)PauseDebugTrackedListBlockRelease_0(self, elementId, entity);
+
+    int gui = (int)GetCGuiThisObject();
+    int handler = **(int **)(gui + 0x1C);
+    int pointee = *(int *)(self + 0x90);
+    int adopt;
+
+    if (pointee != 0 && *(int *)pointee != 0)
+        adopt = *(int *)pointee;
+    else
+    {
+        if (pointee != 0)
+            (void)PauseDebugSharedNodeRelease((DWORD *)(self + 0x8C));
+        adopt = 0;
+    }
+
+    int newId = sub_1_D95CA0_stub(*(int *)(GetCGuiThisObject() + 8), adopt,
+                                  handler, self + 0xA0);
+
+    (*(int (__thiscall *)(int, int))HandleIdEntryFlagMark)(
+        *(int *)(GetCGuiThisObject() + 8), newId);
+    *(BYTE *)(self + 0x45) = 1;
+    *(int *)(self + 0x88) = newId;
+
+    GuiInnerSlotRelease(slot);
+    return 0;
+}
 
 //  PauseDebugTrackedListBlockModeStep  (sub_1_DA2610, 0xDA2620 - 0xDA26DC,
 //  188 B) -- thiscall, no stack args, void: the 336-byte tracked-list block's
@@ -73522,13 +74151,15 @@ static int sub_DA2110_stub(int self)                                           /
 //       HandleIdEntryFlagProbe array sibling) and clear the latch;
 //    2. mode 3: the dead KoreGetVMCore / VmCoreSlot1C call pair, then the
 //       CGuiMaybeCoreValue() >= +0x3C deadline gate (the +0x3C word
-//       sub_DA14C0_stub's mode-1 lane schedules) -- on the deadline the tail
-//       jmp into PauseDebugTrackedListBlockClose;
-//    3. mode 1: the tail jmp into sub_DA14C0_stub (the +0x38 id entity
-//       resolve / publish lane that sets the +0x84 = 2 or the +0x3C deadline);
+//       PauseDebugTrackedListBlockScheduleStep's deadline arm schedules) -- on
+//       the deadline the tail jmp into PauseDebugTrackedListBlockClose;
+//    3. mode 1: the tail jmp into PauseDebugTrackedListBlockScheduleStep
+//       (the +0x38 id entity resolve / publish lane that sets the +0x84 = 2 or
+//       the +0x3C deadline);
 //    4. any other mode with the +0x80 block live and its inner record's +0x8
-//       word set: sub_DA2110_stub (the "Mannequin" / "unskinned_hero" element
-//       build), the CGuiMaybeReleaseStep(block[+4], 1) handle release, then
+//       word set: MannequinElementBuildStep (the "Mannequin" / "unskinned_hero"
+//       element build), the CGuiMaybeReleaseStep(block[+4], 1) handle release,
+//       then
 //       the SharedBlockRefDrop + LHFree of the +0x80 block (the original
 //       re-reads +0x80 across the calls and null-checks it again before the
 //       drop) and the +0x80 / +0x84 word clears.  The record gate's
@@ -73558,7 +74189,7 @@ static void PauseDebugTrackedListBlockModeStep(char *obj)
     }
     else if (mode == 1)
     {
-        sub_DA14C0_stub((int)obj);
+        PauseDebugTrackedListBlockScheduleStep((int)obj);
     }
     else
     {
@@ -73566,7 +74197,7 @@ static void PauseDebugTrackedListBlockModeStep(char *obj)
 
         if (block != 0 && *(int *)(*(int *)block + 8) != 0)
         {
-            sub_DA2110_stub((int)obj);
+            MannequinElementBuildStep((int)obj);
             CGuiMaybeReleaseStep(*(int *)(*(int *)(obj + 0x80) + 4), 1);
             block = *(int *)(obj + 0x80);        // the original's re-read
             if (block != 0)
@@ -73592,15 +74223,280 @@ static int InventoryItemEntryApply(int self, int a2, int a3, int count,
 //  sub_1_C807F0 has left it too -- it is
 //  MultiSourceSerialisableTextFieldsCopy, implemented in place of its stub.
 //  sub_1_D9F860 has left it as well -- it is RecordKindInItemBand, the
-//  byte-identical band test implemented in place of its stub below.
-static int sub_DA44E0_stub(int a1, int a2, int a3)                    // 0xDA44F0, 102 B -- the owner-slot-pair list push (the 56-byte node alloc over the a2 +0x04 link word, the sub_1_DA3820 record move, the sub_1_DA4350 tick and the +0x04 head relink; stdcall over three stack args)
-{ (void)a1; (void)a2; (void)a3; return 0; }
-static int sub_DA1FD0_stub(int self, int a2, int count)               // 0xDA1FE0, 152 B -- the "ObjectInventoryGoldBag" lane (the GdbRecordSlotFromName resolve, sub_1_D9F8D0 + the VmCoreSlot40 / ListEntryFind_0 / sub_1_D9FD00 re-init, sub_1_DA1B50 and the PauseDebugPlaySoundOwn tail)
-{ (void)self; (void)a2; (void)count; return 0; }
-static int sub_D9FD00_stub(int self, int a2, int a3)                  // 0xD9FD10, 210 B -- the block reset / re-arm (the +0x04 VM-core vt[6] mode byte, the +0x00 / +0x02 / +0x44 flag writes, the +0x8C / +0x94 node refs and the +0x38 / +0x3C deadline pair over CGuiMaybeCoreValue + GetTickRate)
-{ (void)self; (void)a2; (void)a3; return 0; }
-static int sub_DA08A0_stub(int self)                                  // 0xDA08B0, 228 B -- the block's +0x38 id field-object resolve (the VmCoreSlot40 / ListEntryFind entry, the +0xAC bit-1 / +0x2A bit-0 gates and the key-16 entry pick over the +0xA8 cache / +0x58 array / +0x50 FieldArray8LowerBound idiom -- the same shape as the update's entity lane)
-{ (void)self; return 0; }
+//  byte-identical band test implemented in place of its stub below.  And
+//  sub_1_D9FD00 has left it too -- it is TrackedListBlockRearm, the block
+//  reset / re-arm implemented in place of its stub below (together with its
+//  sole callee sub_1_D9FC00 -> TrackedListBlockMenuRetarget).  And
+//  sub_1_D9F8D0 has left it too -- it is TrackedListBlockMoneyBagFill, the
+//  money-bag display fill implemented in place of the 0xDA1FD0 lane below.
+//  sub_1_DA44E0 has left it too -- it is OwnerSlotPairNodePush, the 56-byte
+//  owner-slot-pair node push implemented below next to its 40-byte twin
+//  OwnerTrackingNodePush (forward-declared here, called from the live lane).
+//  Only sub_1_DA1B50 is still a leaf: the block's 944-byte record publish
+//  (WidgetSettingsPublish / sub_1_1320F80 / sub_1_D95CA0 / sub_1_8F5BD0 /
+//  sub_1_DA1380 / PauseDebugTrackedListBlockRelease_0 and the rest), far
+//  outside this lane's scope.
+static int OwnerSlotPairNodePush(int ownerList, int head, int record); // 0xDA44F0, 102 B -- the +0x64 owner-slot-pair list node push (implemented below, next to OwnerTrackingNodePush)
+static int sub_1_DA1B50_stub(int self, int recordPair)                // 0xDA1B60, 944 B -- the tracked-list block's record publish step (the +0x38 field-object resolve over the VmCoreSlot40 / ListEntryFind / FieldArray8LowerBoundTwin idiom, the WidgetSettingsPublish 0xDA1CBC mannequin-row settings publish, RecordIdElementSlotAssign / RecordKindInMenuBand / HandleIdEntryFlagMark / sub_1_D95CA0 / sub_1_1320F80 / sub_1_DA1380 / sub_1_8F5BD0 / sub_1_C847A0 / PauseDebugTrackedListBlockRelease_0 / TrackedListBlockMoneyBagFill and the TrackedListBlockInvalidItemFill dead-record early-out at 0xDA1EF8; thiscall + `retn 4`)
+{ (void)self; (void)recordPair; return 0; }
+static int TrackedListBlockRearm(int self, int a2, int a3);            // 0xD9FD10, 210 B -- the block reset / re-arm (implemented below)
+static int sub_1_C196C0_stub(int self, F3SharedBuffer **key, int flag); // 0xC196D0, 191 B -- the text-holder re-key (re-declared here; defined further down with the received-item text cluster)
+
+//  TrackedListBlockMoneyBagFill  (sub_1_D9F8D0, 0xD9F8E0 - 0xD9F9A7,
+//  198 B) -- thiscall + `retn 4` over the 336-byte tracked-list block
+//  (ECX = the block, the count on the stack): the block's money-bag item
+//  display fill -- the count-carrying twin of TrackedListBlockInvalidItemFill
+//  (sub_1_D9F9F0) and the same body shape as sub_1_DA1F00 (0xDA1F10), which
+//  is the identical lane over the "INV_ITEM_DISCOUNT" / "INV_ITEM_DISCOUNT_DESC"
+//  key pair (0x1DD4A18 / 0x1DD4A14) instead of the money-bag pair.  Three
+//  call sites: sub_1_D9FBD0 (0xD9FBE0, still a [remaining stub]), the
+//  GoldBagCountEntryApply lane below (0xDA200E) and InventoryItemEntryApply's
+//  in-place fill (0xDA2873, in OwnerTrackingEntryFill's 0xDA26E0 body).
+//  In the original's own order:
+//    1. sub_1_C196C0_stub(block + 0x10, "INV_ITEM_MONEY_BAG", 0) re-keys the
+//       +0x10 CMultiSourceSerialisableText holder as a kind-0 bank message
+//       seeded by the g_dword_1DD4A0C key slot;
+//    2. BankMessageWideResolve over the g_dword_1DD4A08
+//       ("INV_ITEM_MONEY_BAG_DESC") key slot is assigned into the +0x30 wide
+//       name slot through AssignSharedSlotWide, then the scratch slot is
+//       rebuilt as the "%1" needle and the count is formatted into a second
+//       scratch slot (InitSharedSlotWide + FormatSharedSlotWide "%d") and
+//       substituted for every "%1" occurrence through WideSlotReplaceAll --
+//       both scratch slots are then released;
+//    3. the +0x28 word takes MessageKeySeedHash's digest of the
+//       "INV_ITEM_MONEY_BAG_DESC" slot, +0x2C takes the count and the +0x24
+//       word takes MessageKeySeedHash's digest of the "INV_ITEM_GOLD_DESC"
+//       slot (g_dword_1DD4A10), and the +0x35 suggestion latch clears.
+//  Two original quirks are kept: the two MessageKeySeedHash (sub_1_71F870)
+//  calls take the *same* stack word that the wide scratch slot just used as
+//  their out block (`mov ecx,[eax]` reads the slot's own first word back), and
+//  MessageKeySeedHash is a [remaining stub] in this build, so +0x24 / +0x28
+//  both read the released slot's null word.
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  sub_1_C196C0_stub / BankMessageWideResolve / AssignSharedSlotWide /
+//  ReleaseSharedSlotWide x3 / SetSlotWide / InitSharedSlotWide /
+//  FormatSharedSlotWide / WideSlotReplaceAll / MessageKeySeedHash x2, the
+//  high-VA 0x1DD4A08 / 0x1DD4A0C / 0x1DD4A10 key-slot addresses and the
+//  0x1AF0CFC "%1" / 0x1BF7F18 "%d" literals, plus the
+//  ebx / esi / edi register saves.
+//  IDA renamed sub_1_D9F8D0 -> TrackedListBlockMoneyBagFill.
+static int TrackedListBlockMoneyBagFill(int self, int count)
+{
+    char *obj = (char *)self;
+    F3SharedBuffer *wide = 0;      // -0x08: the wide name scratch (later the hash out word)
+    F3SharedBuffer *countSlot = 0; // -0x04: the "%d" count scratch slot
+    int *digest = (int *)&wide;    // the original's +0x24 / +0x28 hash out word
+
+    (void)sub_1_C196C0_stub((int)(obj + 0x10), &g_dword_1DD4A0C, 0);
+
+    (void)AssignSharedSlotWide((F3SharedBuffer **)(obj + 0x30),
+                               BankMessageWideResolve(&wide, &g_dword_1DD4A08));
+    (void)ReleaseSharedSlotWide(&wide);
+
+    (void)SetSlotWide(&wide, L"%1", -1);
+    (void)InitSharedSlotWide(&countSlot);
+    (void)FormatSharedSlotWide(&countSlot, L"%d", count);
+    (void)WideSlotReplaceAll((F3SharedBuffer **)(obj + 0x30), &wide,
+                             &countSlot);
+    (void)ReleaseSharedSlotWide(&countSlot);
+    (void)ReleaseSharedSlotWide(&wide);
+
+    MessageKeySeedHash(digest, &g_dword_1DD4A08);
+    *(int *)(obj + 0x28) = *digest;
+    *(int *)(obj + 0x2C) = count;
+    MessageKeySeedHash(digest, &g_dword_1DD4A10);
+    *(int *)(obj + 0x24) = *digest;
+    obj[0x35] = 0;
+    return *digest;
+}
+
+//  GoldBagCountEntryApply  (sub_1_DA1FD0, 0xDA1FE0 - 0xDA2078, 152 B) --
+//  thiscall + `retn 8` over the 336-byte tracked-list block (ECX = the block,
+//  the entity / owner key and the count on the stack): the block's
+//  "ObjectInventoryGoldBag" count lane -- the record-already-resolves arm of an
+//  item-count change, as opposed to InventoryItemEntryApply's new-record fill.
+//  Two call sites: InventoryItemEntryApply's not-live in-place fill (0xDA29DB,
+//  reached on `count > 0 && a3 == 0`, which passes the block itself as the key)
+//  and sub_1_7D5D80's field-37 owner lane (0x7D5E7C, which passes
+//  FieldObjOwnerIndex's result).  In the original's own order:
+//    1. GdbRecordSlotFromName(pair, "ObjectInventoryGoldBag") (the type-6
+//       wildcard resolve); a zero record id returns straight out with the
+//       resolve's own return value -- the lane is dead for any block whose
+//       gold-bag record is not in the GDB;
+//    2. TrackedListBlockMoneyBagFill(block, count) rebuilds the item display
+//       triple with the new count;
+//    3. ListEntryFind_0(VmCoreSlot40(KoreGetVMCore()), key) resolves the key's
+//       list entry and TrackedListBlockRearm re-arms the block over it (the
+//       same re-arm InventoryItemEntryApply's not-live lane runs);
+//    4. sub_1_DA1B50_stub(block, pair) runs the block's record publish over the
+//       resolved {id, chain} pair ([remaining stub] -- see the leaf cluster);
+//    5. the tail plays the "SE_GUI_ITEM_RECEIVED_OPEN" sound through
+//       PauseDebugPlaySoundOwn over the CGUI's own +0xCC name slot and the
+//       null-modelled g_dword_1DD8B1C slot, then releases the 8-byte out
+//       buffer's dispatch handle through its vftable[1] -- the same tail
+//       GoldBagRecordPublish (sub_1_C833B0) finishes with.
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  GdbRecordSlotFromName / TrackedListBlockMoneyBagFill / KoreGetVMCore /
+//  VmCoreSlot40 / ListEntryFind_0 / TrackedListBlockRearm /
+//  sub_1_DA1B50_stub / GetCGuiThisObject / PauseDebugPlaySoundOwn, the indirect
+//  vftable[1] dispatch, the high-VA 0x1B23DF4 name literal and the 0x1DD8B1C
+//  slot address, plus the `sub esp, 14h` / `push esi` / `push edi` frame and
+//  the `__security_cookie` prologue.
+//  Replaces the sub_DA1FD0_stub in engine/gamemain_gui.cpp; the
+//  InventoryItemEntryApply not-live gold-bag lane now runs the real step.
+//  IDA renamed sub_1_DA1FD0 -> GoldBagCountEntryApply.
+static int GoldBagCountEntryApply(int self, int key, int count)
+{
+    int pair[2];           // the GdbRecordSlotFromName {id, chain}
+    int soundPair[2];      // the PauseDebugPlaySoundOwn {record, handle} out
+    int result;
+
+    result = (int)GdbRecordSlotFromName(pair, "ObjectInventoryGoldBag");
+    if (pair[0] == 0)
+        return result;
+
+    (void)TrackedListBlockMoneyBagFill((int)self, count);
+    result = ListEntryFind_0(VmCoreSlot40(KoreGetVMCore()), key);
+    (void)TrackedListBlockRearm((int)self, key, result);
+    (void)sub_1_DA1B50_stub((int)self, (int)pair);
+
+    //  the gold-bag sound over the CGui's own +0xCC name slot.
+    result = PauseDebugPlaySoundOwn((void *)GetCGuiThisObject(), soundPair,
+                                    &g_dword_1DD8B1C);
+    if (soundPair[1] != 0)
+        result = (*(int (__thiscall *)(int))(*(int *)soundPair[1] + 4))(soundPair[1]);
+    return result;
+}
+//  TrackedListBlockMenuRetarget  (sub_1_D9FC00, 0xD9FC10 - 0xD9FC66,
+//  86 B) -- thiscall, no stack args: the interaction-menu retarget step of
+//  the TrackedListBlockRearm re-arm (its sole call site, 0xD9FD54).  Reads
+//  the CGUI +0x44 interaction-menu holder (dereferenced unconditionally --
+//  the original assumes it is non-null); when the holder is live (its +0x04
+//  byte set and its +0x00 word non-zero) it closes the menu through
+//  InteractionMenuClose(holder, 0) unless the holder already sits on the
+//  mode-3 panel (its +0x14 kind word == 3), and on the dead-holder arm it
+//  resolves the block's fresh +0x38 record word through the
+//  VmCoreSlot40 / ListEntryFind_0 entity lookup and switches the holder to
+//  the mode-3 panel over it (InteractionModeMenuSwitchPanel(holder, 3,
+//  entity, 0, 0, 0) -- the original stages the three zero stack args before
+//  the resolve and ListEntryFind_0's `retn 4` eats the key push, leaving
+//  the zeros for the switch-panel call).
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  GetCGuiThisObject / InteractionMenuClose / KoreGetVMCore / VmCoreSlot40 /
+//  ListEntryFind_0 / InteractionModeMenuSwitchPanel and the push esi / edi
+//  register saves.
+static void InteractionModeMenuSwitchPanel(int menu, int mode, int entity,
+                                           int owner, int modeArg, int idWord); // forward: defined below
+static void TrackedListBlockMenuRetarget(int self)
+{
+    int menu = (int)*(DWORD *)(GetCGuiThisObject() + 0x44);
+
+    if (*(unsigned char *)(menu + 4) != 0 && *(int *)menu != 0)
+    {
+        if (*(int *)(menu + 0x14) != 3)
+            (void)InteractionMenuClose((DWORD)menu, 0);
+    }
+    else
+    {
+        int entity = ListEntryFind_0(VmCoreSlot40(KoreGetVMCore()),
+                                     *(int *)(self + 0x38));
+
+        InteractionModeMenuSwitchPanel(menu, 3, entity, 0, 0, 0);
+    }
+}
+
+//  TrackedListBlockRearm  (sub_1_D9FD00, 0xD9FD10 - 0xD9FDE2, 210 B) --
+//  thiscall + `retn 8`: the 336-byte tracked-list block's reset / re-arm
+//  step, run ahead of an in-place entry fill while the block's +0x44 live
+//  flag is clear.  Three call sites: InventoryItemEntryApply's not-live lane
+//  (0xDA29FD -- the drained record's word plus the uid resolve's handler),
+//  OwnerTrackingEntryApply's not-live lane (0xDA2C37) and the
+//  GoldBagCountEntryApply lane (0xDA202F).  In the
+//  original's own order: the +0x04 mode byte from the VM core's vt[6]
+//  (offset 0x18) thiscall dispatch; PauseDebugSharedNodeRef over the +0x8C
+//  tracking node with a dead handler (0); the +0x38 record word = a2; the
+//  +0x00 kind byte = 1 and the +0x44 live byte = 1; PauseDebugSharedNodeRef
+//  over the +0x94 tracking node with a3; the TrackedListBlockMenuRetarget
+//  menu step; the +0x84 / +0x80 words and the +0x02 byte cleared; then the
+//  two dead VmCoreSlot1C(KoreGetVMCore()) calls the original keeps around
+//  each deadline arm, and the deadline pair -- +0x3C = CGuiMaybeCoreValue()
+//  + GetTickRate() * 1.0 and +0x40 = CGuiMaybeCoreValue() + GetTickRate() *
+//  (1.0f * 0.5f), each truncating the sum through `cvttsd2si` -- returning
+//  the second CGuiMaybeCoreValue().
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  KoreGetVMCore / PauseDebugSharedNodeRef x2 / TrackedListBlockMenuRetarget /
+//  VmCoreSlot1C x2 / GetTickRate x2 / CGuiMaybeCoreValue x2, the indirect
+//  vt[6] dispatch and the `sub esp, 8` / `push esi` prologue.
+static int TrackedListBlockRearm(int self, int a2, int a3)
+{
+    char *obj = (char *)self;
+    int vmCore = KoreGetVMCore();
+
+    obj[0x04] = (char)(*(int (__thiscall **)(int))(*(DWORD *)vmCore + 0x18))(vmCore);
+    (void)PauseDebugSharedNodeRef((DWORD *)(self + 0x8C), 0);
+    *(int *)(self + 0x38) = a2;
+    obj[0x00] = 1;
+    obj[0x44] = 1;
+    (void)PauseDebugSharedNodeRef((DWORD *)(self + 0x94), (DWORD)a3);
+    TrackedListBlockMenuRetarget(self);
+    *(int *)(self + 0x84) = 0;
+    *(int *)(self + 0x80) = 0;
+    obj[0x02] = 0;
+    (void)VmCoreSlot1C(KoreGetVMCore());
+    {
+        int now = CGuiMaybeCoreValue();
+        *(int *)(self + 0x3C) = (int)((double)now + GetTickRate() * 1.0);
+    }
+    (void)VmCoreSlot1C(KoreGetVMCore());
+    {
+        int now = CGuiMaybeCoreValue();
+        *(int *)(self + 0x40) = (int)((double)now + GetTickRate() * 0.5);
+        return now;
+    }
+}
+//  TrackedBlockKeyedValue16  (sub_1_DA08A0, 0xDA08B0 - 0xDA0996, 228 B) --
+//  thiscall over the tracked-list block (no stack args, plain `retn`): the
+//  block's +0x38 tracked record id -> the tracked entity's key-16 (0x10) field
+//  object, or 0 when the id resolves to nothing.  Five call sites
+//  (0xDA0A15 / 0xDA13F9 / 0xDA1576 / 0xDA1B14 / 0xDA2A1D) and all five test the
+//  result for non-null and then feed it to RecordIdElementSlotAssign as the
+//  element table (the sub_1_DA0990 "ItemSetInfo" set-name step, the
+//  sub_1_DA1380 icon / price fill, the sub_1_DA14C0 mode-1 element schedule,
+//  the sub_1_DA1AE0 element assign and InventoryItemEntryApply's in-place
+//  fill).
+//  The chain, in the original's order: KoreGetVMCore -> VmCoreSlot40 (the VM
+//  core's +0x0C sub-object's +0x40 entity list) -> ListEntryFind over that list
+//  for the block's +0x38 id -> ListEntryGetRelease over the found entry's +0x10
+//  shared node (the original calls the body-identical twin sub_1_BBE920 at
+//  0xBBe930; the module's ListEntryGetRelease (sub_BBE910) is the same body) ->
+//  the entity's +0xAC bit-1 liveness gate and its +0x2A bit-0 gate -> and then
+//  the shared EntityFieldAt(entity, 16) read (the +0xA8 descriptor-byte fast
+//  path over the +0x58 vector / the +0x50 FieldArray8LowerBound slow path with
+//  the +0x5C end fallback and the `*key > 16` clamp).  The same gate-and-pick
+//  shape the update's entity lane, HudSuggestionRefresh's field-16 pick and
+//  EntityKeyedValue16 (the stdcall sibling that takes the entity id on the
+//  stack) run inline elsewhere in this module.
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  KoreGetVMCore / VmCoreSlot40 / ListEntryFind / ListEntryGetRelease /
+//  FieldArray8LowerBound (plus the four `__security_check_cookie` epilogues),
+//  the four `0F 84` long conditionals and the `___security_cookie` prologue.
+//  Replaces the sub_DA08A0_stub in engine/gamemain_gui.cpp; the
+//  InventoryItemEntryApply in-place fill call site now runs the real resolve.
+//  IDA renamed sub_1_DA08A0 -> TrackedBlockKeyedValue16.
+static int TrackedBlockKeyedValue16(int self)
+{
+    int entry = (int)ListEntryFind(VmCoreSlot40(KoreGetVMCore()),
+                                   *(int *)(self + 0x38));
+    int release;
+
+    if (entry == 0)
+        return 0;
+    release = ListEntryGetRelease(entry);
+    if (release == 0 || (*(BYTE *)(release + 0xAC) & 2) == 0
+        || (*(BYTE *)(release + 0x2A) & 1) == 0)
+        return 0;
+    return (int)EntityFieldAt((char *)release, 16);
+}
 //  RecordKindInItemBand  (sub_1_D9F860, 0xD9F870 - 0xD9F8C4, 84 B) -- cdecl
 //  bool, one stack arg (the 16-byte GuiInnerSlot block) + a plain `retn`: the
 //  null-safe record-kind band test.  It reads the slot's +0 record -- the field
@@ -73615,7 +74511,7 @@ static int sub_DA08A0_stub(int self)                                  // 0xDA08B
 //  Both call sites latch the byte into the 336-byte tracked-list block's +0x34
 //  kind-band flag: InventoryItemEntryApply's in-place fill (0xDA2A44, right
 //  before the sub_DA2570 sound step over the same inner slot) and the
-//  sub_DA26D0_stub not-live in-place entry fill (0xDA26FF -- that one re-clears
+//  OwnerTrackingEntryFill not-live in-place entry fill (0xDA26FF -- that one re-clears
 //  the byte at 0xDA27F6 on its FieldFlag49 / category-1 lane).  No implemented
 //  reader of the +0x34 byte exists yet.
 //  The original compiles it as the null guard plus a thirteen-way
@@ -73672,8 +74568,138 @@ static __declspec(naked) int RecordKindInItemBand(int slot)
         retn
     }
 }
-static int sub_DA2570_stub(int self, int slot)                        // 0xDA2580, 154 B -- the picked record's sound step (sub_1_DA1B50 over slot+4, the sub_1_809780 / sub_1_B32140 chain, RecordSoundSlotPublish (sub_1_80A760) + PauseDebugPlaySoundOwn, the +0x35 latch clear and the slot release); TrackedListBlockInvalidItemFill on an empty slot
-{ (void)self; (void)slot; return 0; }
+//  FieldArray8VirtualKindFind  (sub_1_809780, 0x809790 - 0x8097F5, 101 B) --
+//  thiscall, plain `retn` (the owning object in ECX, the kind key on the
+//  stack): the object's +0x2C / +0x30 8-byte-stride element array scan.  The
+//  count is (end - begin) >> 3 and a zero count answers 0 without a single
+//  dispatch; otherwise the array is walked from index 0 and the first slot
+//  whose object answers its vtable slot 1 with `key` is returned (the slot's
+//  own word 0 -- one pointer per 8-byte slot), 0 on a full miss.  The
+//  original's MSVC range-check lane (`index >= count` before the load) runs
+//  `__invalid_parameter_noinfo` and then carries on, kept here as this
+//  module's F3InvalidParam no-op.  55 call sites binary-wide (the GUI sound /
+//  record family at 0x8097xx / 0xB32xxx, the 0x8DF0xx / 0x8E2xxx /
+//  0xC20xxx publishers and `RecordIdElementSlotAssign_0`'s key-2
+//  colour-component probe); the only implemented one is
+//  TrackedListBlockPickedRecordApply's key-1 probe below.
+//  [NOT byte-identical] placement-dependent -- the relative E8 call to
+//  F3InvalidParam and the indirect vt[1] dispatch.
+static int FieldArray8VirtualKindFind(int self, int key)
+{
+    int begin = *(int *)(self + 0x2C);
+    int end = *(int *)(self + 0x30);
+    unsigned count = (unsigned)((end - begin) >> 3);
+    unsigned index = 0;
+
+    if (count == 0)
+        return 0;
+
+    for (;;)                                       // the original's do/while
+    {
+        int element;
+
+        if (index >= count)
+            F3InvalidParam();                      // the range-check lane
+        element = *(int *)(begin + 8 * (int)index);
+        if ((*(int (__thiscall *)(int))(*(int *)element + 4))(element) == key)
+            return element;
+        ++index;
+        if (index >= count)
+            return 0;
+    }
+}
+//  Field8Address  (sub_1_B32140, 0xB32150 - 0xB32154, 4 B) -- thiscall, plain
+//  `retn`: the 4-byte `lea eax, [ecx+8]; retn` field-address accessor of the
+//  tiny-accessor family 0xB32140 / sub_1_B32170 (`this + 8`), 0xB321B0
+//  (`this + 16`), sub_1_B32190 (`*(this + 0xC)`), sub_1_B321D0
+//  (`*(this + 0x14)`) and sub_1_B32180 (`*(this + 8) = *a2`).  Eight call
+//  sites: the others read the words behind the returned pointer (the +0x10 /
+//  +0x14 pair) or feed it to sub_1_80E940, while
+//  TrackedListBlockPickedRecordApply's is a dead call -- the result is
+//  dropped.  Same shape as FieldObjKindWord (sub_1_C0B400).
+//  [NOT byte-identical] placement-dependent (the port is the original's single
+//  lea spelled as a free function over the thiscall object).
+static char *Field8Address(char *obj)
+{
+    return obj + 8;
+}
+
+static int TrackedListBlockInvalidItemFill(int self);                 // 0xD9FA00, 230 B -- the invalid-item placeholder fill (defined below with the InventoryItemEntryApply lane)
+static F3SharedBuffer **RecordSoundSlotPublish(int self, F3SharedBuffer **out);  // 0x80A770, 121 B -- the GUI sound slot publish (defined below with the sound-publisher cluster)
+
+//  TrackedListBlockPickedRecordApply  (sub_1_DA2570, 0xDA2580 - 0xDA261A,
+//  154 B) -- thiscall + `retn 4` (the 336-byte tracked-list block in ECX, the
+//  picked record's 16-byte GuiInnerSlot block on the stack, the callee cleans):
+//  the block's "this record was picked" publish step.  Two call sites, both
+//  inventory-item entry fills that run it immediately after latching the
+//  RecordKindInItemBand kind-band byte into the block's +0x34 flag --
+//  InventoryItemEntryApply's in-place fill (0xDA2A4F) and the
+//  OwnerTrackingEntryFill (sub_1_DA26D0) not-live entry fill (0xDA2846).
+//  In the original's order:
+//    1. a dead record (the slot's +0 word clear) tails straight into
+//       TrackedListBlockInvalidItemFill(block) and returns its result -- the
+//       block's invalid-item placeholder fill (the 0xDA260D early-out);
+//    2. sub_1_DA1B50_stub(block, record + 4) runs the block's 944-byte record
+//       publish over the record's {id, chain} pair ([remaining stub] -- see the
+//       InventoryItemEntryApply leaf cluster);
+//    3. the record's +0x2C / +0x30 element array is probed for a key-1 entry
+//       (FieldArray8VirtualKindFind) and the hit's Field8Address computed --
+//       the original's conditional `push 1` skips the probe entirely on an
+//       empty span, and Field8Address's result is dropped, so the whole lane
+//       is behaviourally dead;
+//    4. RecordSoundSlotPublish(record, &soundSlot) publishes the record's
+//       sound-name slot and PauseDebugPlaySoundOwn plays it over the CGui's own
+//       +0xCC name slot into the {record, handle} out pair, whose dispatch
+//       handle is then released through its vtable[1];
+//    5. the tail zeroes the out pair, clears the block's +0x35 suggestion latch
+//       and returns ReleaseSharedSlot's live-slot count over the published
+//       slot -- the same tail GoldBagCountEntryApply finishes with.
+//  The original re-reads the slot's +0 record across step 2 (0xDA259A); the
+//  publish may move it, so the re-read is kept.
+//  [NOT byte-identical] placement-dependent -- the relative E8 calls to
+//  sub_1_DA1B50_stub / FieldArray8VirtualKindFind / Field8Address /
+//  RecordSoundSlotPublish / GetCGuiThisObject / PauseDebugPlaySoundOwn /
+//  ReleaseSharedSlot / TrackedListBlockInvalidItemFill, the indirect vt[1]
+//  dispatch, the `sub esp, 0Ch` frame and the `push esi` / `push edi` saves.
+//  Replaces the sub_DA2570_stub in engine/gamemain_gui.cpp; the
+//  InventoryItemEntryApply in-place fill call site now runs the real step.
+//  IDA renamed sub_1_DA2570 -> TrackedListBlockPickedRecordApply (the IDB
+//  carried the stale collision name PauseDebugTrackedListBlockModeStep_0,
+//  taken by the unrelated 0xDA2620 mode step).
+static int TrackedListBlockPickedRecordApply(int self, int slot)
+{
+    int record = *(int *)slot;
+    F3SharedBuffer *soundSlot;
+    int pair[2];              // the PauseDebugPlaySoundOwn {record, handle} out
+    int result;
+
+    if (record == 0)
+        return TrackedListBlockInvalidItemFill(self);
+
+    (void)sub_1_DA1B50_stub(self, record + 4);
+
+    record = *(int *)slot;    // the original re-reads the slot across the publish
+
+    //  the dead key-1 element probe / dropped Field8Address lane.
+    if ((*(int *)(record + 0x30) - *(int *)(record + 0x2C) & 0xFFFFFFF8) != 0)
+    {
+        int element = FieldArray8VirtualKindFind(record, 1);
+
+        if (element != 0)
+            (void)Field8Address((char *)element);
+    }
+
+    (void)RecordSoundSlotPublish(record, &soundSlot);
+    result = PauseDebugPlaySoundOwn((void *)GetCGuiThisObject(), pair, &soundSlot);
+    if (pair[1] != 0)
+        result = (*(int (__thiscall *)(int))(*(int *)pair[1] + 4))(pair[1]);
+    pair[1] = 0;
+    pair[0] = 0;
+
+    result = (int)ReleaseSharedSlot(&soundSlot);
+    *(unsigned char *)(self + 0x35) = 0;   // the +0x35 suggestion latch clear
+    return result;
+}
 //  MultiSourceSerialisableTextFieldsCopy  (sub_1_C807F0, 0xC80800 - 0xC80833,
 //  51 B) -- the CMultiSourceSerialisableText field copy (thiscall + retn 4 in
 //  the original: ECX = the destination record, src on the stack).  The source
@@ -73709,7 +74735,7 @@ static int sub_1_C196C0_stub(int self, F3SharedBuffer **key, int flag);   // 0xC
 //  text / art of a record that resolved to nothing.  Three call sites, all of
 //  them the "the record is dead" arm of an entry publish --
 //  sub_1_DA1B50's dead-record early-out (0xDA1EF8),
-//  PauseDebugTrackedListBlockModeStep_0 / `sub_DA2570_stub`'s empty inner
+//  TrackedListBlockPickedRecordApply's empty inner
 //  record early-out (0xDA260D) and InventoryItemEntryApply's dead-id lane
 //  (0xDA2B11, the only one implemented in this build).  Its near-twin
 //  sub_1_D9FAE0 (0xD9FAF0, 230 B) is the same body over the
@@ -74415,19 +75441,20 @@ static int *OwnerSlotPairNodePop(int hdr, int *out, int box, int node)
 //       handler -- the pair node's own handler released through
 //       PauseDebugSharedNodeRelease when it is dead -- and the node finalize),
 //       fill the node's +8..+0x18 words with a2 / a3 / count and a6 / a7, then
-//       hand the record to sub_1_DA44E0_stub over *(block + 0x64) and
-//       *(* (block + 0x64) + 0x14); the tail releases the two copied shared
+//       hand the record to OwnerSlotPairNodePush over the block's +0x64
+//       slot-pair list descriptor (the thiscall ECX) and its +0x78 head word;
+//       the tail releases the two copied shared
 //       slots and finalizes the node, returning the last release's result;
 //    2. the block is not live -- the in-place fill: a count > 0 with a3 clear
-//       tails into the "ObjectInventoryGoldBag" lane (sub_1_DA1FD0_stub) and
-//       returns; otherwise sub_1_D9FD00_stub re-arms the block (the +0x04 VM
+//       tails into the "ObjectInventoryGoldBag" lane (GoldBagCountEntryApply)
+//       and returns; otherwise TrackedListBlockRearm re-arms the block (the +0x04 VM
 //       mode byte, the +0x00 / +0x02 / +0x44 flags and the +0x38 / +0x3C
 //       deadline pair) and the +0x02 byte is forced to 1.  Then
 //       GdbRecordSlotFill over a3 gives the {id, chain} pair: on a live id the
-//       block's +0x38 field-object resolve (sub_1_DA08A0_stub) feeds
+//       block's +0x38 field-object resolve (TrackedBlockKeyedValue16) feeds
 //       RecordIdElementSlotAssign, a non-empty inner record latches the
 //       RecordKindInItemBand kind-band byte into +0x34 and runs the sound step
-//       (sub_1_DA2570_stub) before GuiInnerSlotRelease tears the inner slot
+//       (TrackedListBlockPickedRecordApply) before GuiInnerSlotRelease tears the inner slot
 //       down; sub_1_C807F0_stub copies the source record's four words / shared
 //       slots into the block's +0x10 text holder, +0x24 takes a6, and the
 //       +0x30 wide name is rebuilt -- the a7-seeded
@@ -74465,7 +75492,6 @@ static int InventoryItemEntryApply(int self, int a2, int a3, int count,
         int text[5];         // the 20-byte CMultiSourceSerialisableText record
         int node[7];         // the 28-byte CTrackingPointer<CEntity> node
         int pair[2];         // the node's {vftable, shared-object} pair
-        int box;
 
         MultiSourceSerialisableTextCtor(text);
         PauseDebugDNameNodeCtor((DWORD *)node);
@@ -74503,8 +75529,10 @@ static int InventoryItemEntryApply(int self, int a2, int a3, int count,
         node[5] = a6;
         node[6] = a7;
 
-        box = *(int *)(obj + 0x64);
-        (void)sub_DA44E0_stub(box, *(int *)(box + 0x14), (int)text);
+        //  the +0x64 descriptor is the block's own embedded slot-pair list
+        //  head (its +0x14 word -- the block's +0x78 -- is the sentinel).
+        (void)OwnerSlotPairNodePush((int)(obj + 0x64), *(int *)(obj + 0x78),
+                                    (int)text);
 
         (void)PauseDebugSharedNodeFinalize((DWORD *)node);
         (void)ReleaseSharedSlot((F3SharedBuffer **)(text + 4));
@@ -74513,9 +75541,9 @@ static int InventoryItemEntryApply(int self, int a2, int a3, int count,
 
     //  2. the in-place fill: the gold-bag lane returns straight out.
     if (count > 0 && a3 == 0)
-        return sub_DA1FD0_stub((int)obj, a2, count);
+        return GoldBagCountEntryApply((int)obj, a2, count);
 
-    sub_D9FD00_stub((int)obj, a2, handler);
+    TrackedListBlockRearm((int)obj, a2, handler);
     obj[0x02] = 1;
     {
         int pair[2];                     // the GdbRecordSlotFill {id, chain}
@@ -74523,7 +75551,7 @@ static int InventoryItemEntryApply(int self, int a2, int a3, int count,
         GdbRecordSlotFill(pair, a3);
         if (pair[0] != 0)
         {
-            int field = sub_DA08A0_stub((int)obj);
+            int field = TrackedBlockKeyedValue16((int)obj);
 
             if (field != 0)
             {
@@ -74533,7 +75561,7 @@ static int InventoryItemEntryApply(int self, int a2, int a3, int count,
                 if (inner[0] != 0)
                 {
                     obj[0x34] = (char)RecordKindInItemBand((int)inner);
-                    (void)sub_DA2570_stub((int)obj, (int)inner);
+                    (void)TrackedListBlockPickedRecordApply((int)obj, (int)inner);
                 }
                 GuiInnerSlotRelease(inner);
             }
@@ -74576,15 +75604,315 @@ static int InventoryItemEntryApply(int self, int a2, int a3, int count,
     return HudSuggestionRefresh((int)obj);
 }
 
-//  The OwnerTrackingEntryApply leaf cluster -- the two [remaining stub] leaves
-//  of the 0xDA2B40 entry step (each an unimplemented callee of the original,
+//  The OwnerTrackingEntryApply leaf cluster -- the entry step's owner-list
+//  push leaf, now implemented (OwnerTrackingNodePush below) over its own two
+//  [remaining stub] leaves (each an unimplemented callee of the original,
 //  kept in the original's calling shape with the IDA address and size in the
 //  comment -- the same convention as the two clusters above).
-static int sub_DA4470_stub(int owner, int head, int record)   // 0xDA4480, 102 B -- the 24-byte-record owner-list push (the 40-byte node alloc over the head's +0x04 link word, the node's +0x00 back word, the sub_1_DA37B0 record move into the node's +0x08, the thiscall sub_1_DA4230(1) tick over the owner and the +0x04 head relink; stdcall + `retn 0Ch` over three stack args -- the 56-byte sub_DA44E0_stub sibling)
-{ (void)owner; (void)head; (void)record; return 0; }
-static int sub_DA26D0_stub(int self, int record)              // 0xDA26E0, 444 B -- the not-live in-place entry fill (the RecordKindInItemBand kind-band latch into the +0x34 byte, the "InventoryItemComponent" / "Category" field lane over the VmCoreSlot40 / ListEntryFind_0 / VectorLowerBoundKeyed idiom, the +0x28 FNV-1a hash word, the "MoneyComponent" lane and the sub_1_DA2570 sound step, then the HudSuggestionRefresh tail; thiscall + `retn 4`)
-{ (void)self; (void)record; return 0; }
+static int *sub_1_DA37B0_stub(int recSlot, int record)   // 0xDA37C0, 105 B -- [remaining stub] the 24-byte record move into the node's +0x08 payload (the +0x00 word copy, the RecordWordPairGet_0 pair copy over +0x04, the +0x14 word copy, then the PauseDebugDNameNodeCtor + the 0x1AEA788 CTrackingPointer<CEntity> vftable over +0x18 and the PauseDebugSharedNodeRef / PauseDebugSharedNodeRelease resolve over the source's +0x1C node word); thiscall + `retn 4`
+{ (void)recSlot; (void)record; return 0; }
+static int sub_1_DA4230_stub(int ownerList, int delta)   // 0xDA4240, 274 B -- [remaining stub] the owner-list count bump: the 0x7FFFFFF bound check over the +0x18 count word (the "list<T> too long" std::length_error throw path) then `count += delta`; thiscall + `retn 4`
+{ (void)ownerList; (void)delta; return 0; }
+
+//  OwnerTrackingNodePush  (sub_1_DA4470, 0xDA4480 - 0xDA44E6, 102 B) --
+//  thiscall + `retn 0Ch` (the { head +0x14, count +0x18 } owner-list descriptor
+//  in ECX -- its +0 word rides the stack as the dead a1 -- the sentinel and the
+//  24-byte record on the stack): push one 40-byte owner-tracking node onto the
+//  owner list.  Read the sentinel's +0x04 front word (the old front node),
+//  LHAlloc(40) the node, set the node's +0x00 back word to the sentinel and its
+//  +0x04 front word to the old front, run the sub_1_DA37B0_stub record move
+//  over the node's +0x08 payload, tick the descriptor's +0x18 count through
+//  sub_1_DA4230_stub(ownerList, 1), relink the sentinel's +0x04 front word and
+//  the old front's +0x00 back word to the new node, and return the old front
+//  node (the EAX all call sites discard).  The three per-field LHAlloc null
+//  guards (`!= 0` / `!= -4` / `!= -8`) fold into the single guard here (as in
+//  RecordQueueNodeAlloc); the count tick and the relink run unconditionally as
+//  in the original.  Three call sites, all discarding the result:
+//  OwnerTrackingEntryApply's live-lane +0x5C publish (0xDA2C06), sub_1_DA0EB0's
+//  +0x48-list publish (0xDA1223) and the 0xDA4560 vtable thunk (which derives
+//  the sentinel itself over *(desc + 0x14)).
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  LHAlloc / sub_1_DA37B0_stub / sub_1_DA4230_stub and the `sub esp, 8` /
+//  push ebx/ebp/esi/edi prologue.
+//  Replaces the sub_DA4470_stub in engine/gamemain_gui.cpp; the
+//  OwnerTrackingEntryApply live-lane call site now runs the real push.
+//  IDA renamed sub_1_DA4470 -> OwnerTrackingNodePush.
+static int OwnerTrackingNodePush(int ownerList, int head, int record)
+{
+    int oldFront = *(int *)(head + 4);       // the sentinel's +0x04 front word
+    int *node = (int *)LHAlloc(40);          // the 40-byte owner-tracking node
+
+    if (node != 0)
+    {
+        node[0] = head;                      // the node's +0x00 back word = the sentinel
+        node[1] = oldFront;                  // the node's +0x04 front word = the old front
+        (void)sub_1_DA37B0_stub((int)(node + 2), record);   // the record move over +0x08
+    }
+    (void)sub_1_DA4230_stub(ownerList, 1);   // the descriptor's +0x18 count tick
+    *(int *)(head + 4) = (int)node;          // the sentinel's +0x04 front = the new node
+    *(int *)node[1] = (int)node;             // the old front's +0x00 back = the new node
+    return node[1];                          // the old front node (the original's EAX)
+}
+
+//  OwnerSlotPairRecordAssign  (sub_1_DA3820, 0xDA3830 - 0xDA38BF, 143 B) --
+//  thiscall + `retn 4` (the 48-byte destination block in ECX, the source block
+//  on the stack): the owner-slot-pair record copy -- the twin of
+//  SerialisableTextBlockAssign (sub_1_C84D40) widened with the entity-ref node.
+//  In the original's order:
+//    1. the 0x1B206D8 CMultiSourceSerialisableText vftable over +0x00, then the
+//       source's +0x04 / +0x08 words and its +0x0C / +0x10 shared slots through
+//       RefSharedSlot;
+//    2. the +0x14 CTrackingPointer<CEntity> node: PauseDebugDNameNodeCtor plus
+//       the 0x1AEA788 vftable store, then the handler resolve -- the source
+//       node's +0x18 ref block is kept when it is live, and the (dead) source
+//       node itself is released through PauseDebugSharedNodeRelease otherwise --
+//       and the resolved handler is taken by the new node through
+//       PauseDebugSharedNodeRef;
+//    3. the source's +0x1C .. +0x2C word tail.
+//  Four call sites: the two 0xDA3B1D / 0xDA3D0D vtable thunks, sub_1_DA4090
+//  (0xDA40D1) and OwnerSlotPairNodePush's node fill (0xDA4536).
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  RefSharedSlot x2 / PauseDebugDNameNodeCtor / PauseDebugSharedNodeRef /
+//  PauseDebugSharedNodeRelease, the high-VA 0x1B206D8 and 0x1AEA788 vftable
+//  immediates and the ebx / ebp / esi / edi register saves.
+//  IDA renamed sub_1_DA3820 -> OwnerSlotPairRecordAssign.
+static void *OwnerSlotPairRecordAssign(void *dst, const void *src)
+{
+    char *d = (char *)dst;
+    const char *s = (const char *)src;
+    int handler;
+
+    *(int *)(d + 0x00) = (int)g_CMultiSourceSerialisableTextVtable;
+    *(int *)(d + 0x04) = *(const int *)(s + 0x04);
+    *(int *)(d + 0x08) = *(const int *)(s + 0x08);
+    RefSharedSlot((F3SharedBuffer **)(d + 0x0C), (F3SharedBuffer **)(s + 0x0C));
+    RefSharedSlot((F3SharedBuffer **)(d + 0x10), (F3SharedBuffer **)(s + 0x10));
+
+    PauseDebugDNameNodeCtor((DWORD *)(d + 0x14));
+    *(int *)(d + 0x14) = (int)g_NToolsCTrackingPointerCEntityVtable;
+
+    //  the source node's handler: keep it, or release the dead source node.
+    {
+        int shared = *(const int *)(s + 0x18);
+
+        handler = 0;
+        if (shared != 0)
+        {
+            if (*(int *)shared != 0)
+                handler = *(int *)shared;
+            else
+                (void)PauseDebugSharedNodeRelease((DWORD *)(s + 0x14));
+        }
+        (void)PauseDebugSharedNodeRef((DWORD *)(d + 0x14), (DWORD)handler);
+    }
+
+    *(int *)(d + 0x1C) = *(const int *)(s + 0x1C);
+    *(int *)(d + 0x20) = *(const int *)(s + 0x20);
+    *(int *)(d + 0x24) = *(const int *)(s + 0x24);
+    *(int *)(d + 0x28) = *(const int *)(s + 0x28);
+    *(int *)(d + 0x2C) = *(const int *)(s + 0x2C);
+    return dst;
+}
+
+//  OwnerSlotPairListCountAdd  (sub_1_DA4350, 0xDA4360 - 0xDA4472, 274 B) --
+//  thiscall + `retn 4` (the list in ECX, the delta on the stack): the
+//  owner-slot-pair list's element-count step -- the byte-equivalent twin of
+//  RecordListCountBump (sub_1_69D960) over this list family's own 0x5555555
+//  max_size cap: when 0x5555555 - list->+0x18 < delta the original builds a
+//  std::length_error("list<T> too long") record over the "unknown" message and
+//  std::_Throw's it; otherwise list->+0x18 += delta.  Sole call site:
+//  OwnerSlotPairNodePush's count tick (0xDA4541).
+//  [NOT byte-identical] placement-dependent (the relative `E8` calls to the
+//  length_error throw path plus the `push esi` frame).
+//  IDA renamed sub_1_DA4350 -> OwnerSlotPairListCountAdd.
+static void OwnerSlotPairListCountAdd(int list, unsigned count)
+{
+    unsigned *field = (unsigned *)(list + 0x18);
+
+    if (0x5555555u - *field < count)
+        throw std::length_error("list<T> too long");
+    *field += count;
+}
+
+//  OwnerSlotPairNodePush  (sub_1_DA44E0, 0xDA44F0 - 0xDA4556, 102 B) --
+//  thiscall + `retn 0Ch` (the { head +0x14, count +0x18 } owner-slot-pair list
+//  descriptor in ECX -- its +0 word rides the stack as the dead a1 -- the
+//  sentinel and the 48-byte record on the stack): the 56-byte-node twin of
+//  OwnerTrackingNodePush, pushing one owner-slot-pair node onto the 336-byte
+//  tracked-list block's +0x64 list.  In the original's order: read the
+//  sentinel's +0x04 front word (the old front node), LHAlloc(56) the node, set
+//  the node's +0x00 back word to the sentinel and its +0x04 front word to the
+//  old front, run the OwnerSlotPairRecordAssign record copy over the node's
+//  +0x08 payload, tick the descriptor's +0x18 count through
+//  OwnerSlotPairListCountAdd(ownerList, 1), relink the sentinel's +0x04 front
+//  word and the old front's +0x00 back word to the new node, and return the old
+//  front node (the EAX every call site discards).  The three per-field LHAlloc
+//  null guards (`!= 0` / `!= -4` / `!= -8`) fold into the single guard here (as
+//  in RecordQueueNodeAlloc / OwnerTrackingNodePush); the count tick and the
+//  relink run unconditionally as in the original.
+//  Three call sites, all discarding the result: InventoryItemEntryApply's live
+//  lane +0x64 publish (0xDA298E, the descriptor being the block's own embedded
+//  +0x64 head), sub_1_DA0EB0's +0x64-list publish (0xDA132A) and the 0xDA4580
+//  vtable thunk (which derives the sentinel itself over *(desc + 0x14)).
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  LHAlloc / OwnerSlotPairRecordAssign / OwnerSlotPairListCountAdd and the
+//  `sub esp, 8` / `push ebx/ebp/esi/edi` prologue.
+//  Replaces the sub_DA44E0_stub in engine/gamemain_gui.cpp; the
+//  InventoryItemEntryApply live-lane call site now runs the real push.
+//  IDA renamed sub_1_DA44E0 -> OwnerSlotPairNodePush.
+static int OwnerSlotPairNodePush(int ownerList, int head, int record)
+{
+    int oldFront = *(int *)(head + 4);       // the sentinel's +0x04 front word
+    int *node = (int *)LHAlloc(56);          // the 56-byte owner-slot-pair node
+
+    if (node != 0)
+    {
+        node[0] = head;                      // the node's +0x00 back word = the sentinel
+        node[1] = oldFront;                  // the node's +0x04 front word = the old front
+        (void)OwnerSlotPairRecordAssign((void *)(node + 2),         // the record copy over +0x08
+                                        (const void *)record);
+    }
+    (void)OwnerSlotPairListCountAdd(ownerList, 1);  // the descriptor's +0x18 count tick
+    *(int *)(head + 4) = (int)node;          // the sentinel's +0x04 front = the new node
+    *(int *)node[1] = (int)node;             // the old front's +0x00 back = the new node
+    return node[1];                          // the old front node (the original's EAX)
+}
+static int TypeNameResolve(int chain, const char *name);      // sub_1_63F330, 0x63F340 -- the chain type-name resolve (defined further down this file)
+static char ChainHashWordStore(int chain, int key, int *out); // sub_1_80C1D0, 0x80C1E0 -- the ChainHashWordRead write twin (defined further down)
+static int *FieldArray8LowerBoundTwin(int *arr, int *out, int key); // sub_1_640AC0, 0x640AC0 -- the 8-byte array lower bound (defined further down)
 static int *RecordWordPairGet(int obj, int *out);             // 0x79F1E0, 48 B -- the record's {+0x04 word, +0x08 word} pair copy (defined further down this file)
+
+//  OwnerTrackingEntryFill  (sub_1_DA26D0, 0xDA26E0 - 0xDA289C, 444 B) --
+//  thiscall + `retn 4`: the 336-byte tracked-list block's in-place entry
+//  fill -- the not-live twin lane of OwnerTrackingEntryApply's +0x44 publish,
+//  whose sole caller is OwnerTrackingEntryApply's not-live lane (0xDA2C3F, the
+//  block right after TrackedListBlockRearm re-arms it).  It fills the block's
+//  display words from the pending record's GuiInnerSlot block and then runs
+//  the shared HudSuggestionRefresh tail:
+//    1. the +0x34 kind-band latch: RecordKindInItemBand(record) answers whether
+//       the record's +0x18 kind word is one of the thirteen item kinds and the
+//       byte is stored first -- before the dead-record test, so a dead record
+//       still latches (the 0xDA26FF store); a dead record (the slot's +0 word
+//       clear) then returns 0 straight out of the epilogue, skipping the whole
+//       fill and the HUD-suggestion tail (the 0xDA2709 `jz`);
+//    2. the "Category" field lane (the +0x38 field-object resolve): the record's
+//       inner +0x04 pair is resolved through
+//       RecordSlotValueWord / TypeNameResolve as an "InventoryItemComponent"
+//       chain, the "Category" name is FNV-1a hashed inline and
+//       ChainHashWordStore writes the found word into a stack scratch, and
+//       ListEntryFind_0 over VmCoreSlot40(KoreGetVMCore()) with the block's
+//       +0x38 field object finds the entry.  On an entry whose +0xAC flag bit 1
+//       and +0x3C flag bit 0 are both set, the entry's +0x50 {key, object} array
+//       is probed for the key 0xA0 (160) -- the +0xA8 cached index lane first
+//       (the `8 * cached[+0xA0] + 4` element read over the +0x58 span), else the
+//       FieldArray8LowerBoundTwin lower bound with the +0x5C end fallback --
+//       and when the hit object's +0x49 flag is set while the resolved
+//       Category word is 1, the +0x34 kind band clears (0xDA27F6);
+//    3. the +0x28 word takes FNV1aHashString's digest of "Source";
+//    4. the record pair is re-read through RecordSlotValueWord and probed with
+//       ShareRecordChainHit for the "MoneyComponent" chain hash: on a hit the
+//       pair is resolved again, and a live "MoneyComponent" type runs
+//       TrackedListBlockMoneyBagFill over the "Money" chain value followed by
+//       the sub_1_DA1B50_stub record publish (0xDA287B); on a miss the
+//       TrackedListBlockPickedRecordApply (sub_1_DA2570) sound step runs over
+//       the record slot (0xDA2846);
+//    5. the shared tail: HudSuggestionRefresh (sub_1_DA0B30) and its result.
+//  The original's two inline FNV-1a name hashes ("Category" at 0xDA2738,
+//  "MoneyComponent" at 0xDA2814) are the FnvHashString recurrence, and its
+//  two stack-slot self-moves (`mov edx,[esp+1Ch]` / `mov [esp+1Ch],edx` at
+//  0xDA27D7) are no-ops, so both are modelled directly.
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  RecordKindInItemBand / RecordSlotValueWord x3 / TypeNameResolve x2 /
+//  ChainHashWordStore / KoreGetVMCore / VmCoreSlot40 / ListEntryFind_0 /
+//  FieldArray8LowerBoundTwin / FieldFlag49 / FNV1aHashString /
+//  ShareRecordChainHit / RecordChainHashValue /
+//  TrackedListBlockMoneyBagFill / sub_1_DA1B50_stub /
+//  TrackedListBlockPickedRecordApply / HudSuggestionRefresh, the two `0F 84`
+//  long conditionals and the `__security_cookie` prologue.
+//  Replaces the sub_DA26D0_stub in engine/gamemain_gui.cpp; the
+//  OwnerTrackingEntryApply not-live lane now runs the real fill.
+//  IDA renamed sub_1_DA26D0 -> OwnerTrackingEntryFill (over the stale
+//  collision name InventoryItemEntryApply_0).
+static int OwnerTrackingEntryFill(int self, int record)
+{
+    char *obj = (char *)self;
+    int inner;                  // the record's inner +0x00 block (ebx in the original)
+    int chain;
+    int category = 0;           // the -0x10 "Category" ChainHashWordStore out word
+
+    obj[0x34] = (char)RecordKindInItemBand(record);
+    inner = *(int *)record;
+    if (inner == 0)
+        return 0;
+
+    //  2. the "InventoryItemComponent" / "Category" field lane.
+    chain = TypeNameResolve(RecordSlotValueWord(inner + 4), "InventoryItemComponent");
+    if (chain != 0)
+    {
+        int entry;
+
+        (void)ChainHashWordStore(chain, (int)FnvHashString("Category"), &category);
+
+        entry = ListEntryFind_0(VmCoreSlot40(KoreGetVMCore()), *(int *)(obj + 0x38));
+        if (entry != 0
+            && (*(unsigned char *)(entry + 0xAC) & 2) != 0
+            && (*(unsigned char *)(entry + 0x3C) & 1) != 0)
+        {
+            int cached = *(int *)(entry + 0xA8);
+            int *object;
+
+            if (cached != 0)
+            {
+                object = *(int **)((char *)(*(int *)(entry + 0x58))
+                                   + 8 * (unsigned char)*(unsigned char *)(cached + 0xA0)
+                                   + 4);
+            }
+            else
+            {
+                int lb[2];          // the FieldArray8LowerBoundTwin out pair
+                int *node;
+                int *end;
+
+                (void)FieldArray8LowerBoundTwin((int *)(entry + 0x50), lb, 0xA0);
+                node = (int *)lb[1];
+                end = *(int **)(entry + 0x5C);
+                if (node == end || *node > 0xA0)
+                    node = end;
+                object = *(int **)((char *)node + 4);
+            }
+            if (FieldFlag49((int)object) != 0 && category == 1)
+                obj[0x34] = 0;
+        }
+    }
+
+    //  3. the +0x28 "Source" digest word.
+    {
+        int hash = 0;
+
+        (void)FNV1aHashString((DWORD *)&hash, "Source");
+        *(int *)(obj + 0x28) = hash;
+    }
+
+    //  4. the "MoneyComponent" lane, else the picked-record sound step.
+    chain = RecordSlotValueWord(inner + 4);
+    if (ShareRecordChainHit(chain, (int)FnvHashString("MoneyComponent")) != 0)
+    {
+        chain = RecordSlotValueWord(inner + 4);
+        if (TypeNameResolve(chain, "MoneyComponent") != 0)
+        {
+            (void)TrackedListBlockMoneyBagFill((int)obj,
+                                               RecordChainHashValue((int *)chain, "Money"));
+            (void)sub_1_DA1B50_stub((int)obj, inner + 4);
+        }
+    }
+    else
+    {
+        (void)TrackedListBlockPickedRecordApply((int)obj, record);
+    }
+
+    //  5. the shared HUD-suggestion tail.
+    return HudSuggestionRefresh((int)obj);
+}
 
 //  OwnerTrackingEntryApply  (sub_1_DA2B30, 0xDA2B40 - 0xDA2C58, 280 B) --
 //  thiscall + `retn 0Ch`: the 336-byte tracked-list block's +0x48
@@ -74601,8 +75929,9 @@ static int *RecordWordPairGet(int obj, int *out);             // 0x79F1E0, 48 B 
 //       the 8-byte _ReaderWriterLock ctor over its +0x08 before
 //       GuiInnerSlotAssign fills all four words from a3) and the
 //       RecordWordPairGet(a3) pair's first word at +0x14 -- and hand it to
-//       sub_1_DA4470_stub over *(self + 0x48) (the list owner / tick this) and
-//       *(self + 0x5C) (the list head whose +0x04 link word the push reads).
+//       OwnerTrackingNodePush over self + 0x48 (the list descriptor / tick
+//       this) and *(self + 0x5C) (the sentinel whose +0x04 link word the push
+//       reads).
 //       The event's entity ref is a pair of 8-byte CTrackingPointer<CEntity>
 //       nodes built around it: the a4 node (the DNameNode base ctor, the
 //       0x1AEA788 vftable store, then PauseDebugSharedNodeRef over a4 -- its
@@ -74611,21 +75940,24 @@ static int *RecordWordPairGet(int obj, int *out);             // 0x79F1E0, 48 B 
 //       event node (the same two ctors, then PauseDebugSharedNodeRef over the
 //       a4 node's resolved handler); the a4 node is finalized once the event
 //       node holds the ref and the event node is finalized after the push.
-//    2. the block is not live -- sub_1_D9FD00_stub re-arms the block (the +0x04
+//    2. the block is not live -- TrackedListBlockRearm re-arms the block (the +0x04
 //       VM-core vt[6] mode byte, the +0x00 / +0x02 / +0x44 flags, the +0x8C /
 //       +0x94 node refs and the +0x38 / +0x3C deadline pair) and
-//       sub_DA26D0_stub(self, a3) fills the entry in place; its result is the
-//       return value.
+//       OwnerTrackingEntryFill(self, a3) fills the entry in place; its result
+//       is the return value.
 //  Every caller discards the live lane's result (the original propagates
 //  whatever GuiInnerSlotRelease leaves in EAX -- the modelled 0 here).
-//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to the
-//  two [remaining stub] leaves / sub_1_D9FD00_stub / CGuiReaderWriterLockCtor /
+//  [NOT byte-identical] placement-dependent -- the relative `E8` calls to
+//  OwnerTrackingNodePush / OwnerTrackingEntryFill / TrackedListBlockRearm /
+//  CGuiReaderWriterLockCtor /
 //  PauseDebugDNameNodeCtor x2 / PauseDebugSharedNodeRef x2 /
 //  PauseDebugSharedNodeRelease / PauseDebugSharedNodeFinalize x2 /
 //  GuiInnerSlotAssign / RecordWordPairGet / GuiInnerSlotRelease, the high-VA
 //  0x1AEA788 vftable immediate and the `__security_cookie` prologue.
 //  Replaces the sub_DA2B30_stub in engine/gamemain_gui.cpp (the stub-block
-//  entry becomes a forward declaration plus a two-leaf stub cluster); the
+//  entry becomes a forward declaration plus a two-leaf stub cluster; the push
+//  leaf is since implemented as OwnerTrackingNodePush over the
+//  sub_1_DA37B0_stub / sub_1_DA4230_stub remaining stubs); the
 //  PauseDebugTrackedListBlockUpdate +0x60 drain call sites now run the real
 //  publish / fill.
 //  IDA renamed sub_1_DA2B30 -> OwnerTrackingEntryApply.
@@ -74674,12 +76006,11 @@ static int OwnerTrackingEntryApply(int self, int a2, int a3, int a4)
 
         {
             int pair[2];           // the RecordWordPairGet out pair
-            int owner = *(int *)(obj + 0x48);
             int head = *(int *)(obj + 0x5C);
 
             RecordWordPairGet(a3, pair);
             event[5] = pair[0];
-            (void)sub_DA4470_stub(owner, head, (int)event);
+            (void)OwnerTrackingNodePush((int)(obj + 0x48), head, (int)event);
         }
 
         (void)PauseDebugSharedNodeFinalize((DWORD *)eventNode);
@@ -74688,8 +76019,8 @@ static int OwnerTrackingEntryApply(int self, int a2, int a3, int a4)
     }
 
     //  2. the not-live lane: the block re-arm + the in-place entry fill.
-    sub_D9FD00_stub((int)obj, a2, a4);
-    return sub_DA26D0_stub((int)obj, a3);
+    TrackedListBlockRearm((int)obj, a2, a4);
+    return OwnerTrackingEntryFill((int)obj, a3);
 }
 
 //  PauseDebugTrackedListBlockUpdate  (sub_1_DA2C50, 0xDA2C60 - 0xDA2F23,
@@ -94494,6 +95825,8 @@ static int sub_1_8281E0_stub(int self, int *pair, int nameSlot, int laneSlot,
 //  TimedEntityWidgetBlockPublish call site now runs the real build.  IDA
 //  renamed sub_1_828550 -> CEntityNetIdSpawn / sub_1_77DB90 -> PairWordHighSet
 //  / sub_1_77DBA0 -> PairWordLowSet / sub_1_6BC070 -> NetEntityIdNext.
+//  (Its name-resolving sibling sub_1_8285E0 -> CEntitySpawnByName is
+//  implemented just below.)
 static int CEntityNetIdSpawn(int self, int nameSlot, int laneSlot, int pairId,
                              int flag, int a6)
 {
@@ -94512,6 +95845,44 @@ static int CEntityNetIdSpawn(int self, int nameSlot, int laneSlot, int pairId,
         PairWordLowSet(pair, NetEntityIdNext());
     }
     return sub_1_8281E0_stub(self, pair, nameSlot, laneSlot, flag, a6);
+}
+
+//  CEntitySpawnByName  (sub_1_8285E0, 0x8285F0 - 0x8286BB, 203 B) -- cdecl,
+//  six stack args: CEntityNetIdSpawn's name-resolving sibling.  Resolve the
+//  a1 name slot's ANSI string through GdbRecordIdFromName (type 0) over the
+//  g_dword_2075E6C GDB reader slot -- the original stages the dead
+//  KoreGetVMCore / VmCoreField2C_0 pair first, the latter's result being the
+//  reader slot VmCoreField2C_0 just re-reads -- and return 0 on the null id;
+//  otherwise spawn through CEntityNetIdSpawn(id, a2, a3, 0, a5, a6) on the
+//  a4 == -1 auto-id path, or build the 8-byte pair with the
+//  CGuiReaderWriterLockCtor + PairWordLowSet(a4) ctor and hand it plus
+//  (id, a2, a3, a5, a6) to sub_1_8281E0_stub.  Roughly 170 call sites
+//  binary-wide (the CreateEntityAt / CreateEntityAtPosition family,
+//  TrackingPointerEntityResolve, sub_1_908A40's spawn cluster and the rest);
+//  the only one ported here is MannequinElementBuildStep's "Mannequin" lane
+//  (0xDA2211, over the null-modelled 0x1DD4A1C key slot).  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls to
+//  GdbRecordIdFromName / CEntityNetIdSpawn / PairWordLowSet /
+//  sub_1_8281E0_stub -- CGuiReaderWriterLockCtor is inlined -- plus the
+//  __security_cookie prologue).  Replaces the sub_1_8285E0 stub.
+//  IDA renamed sub_1_8285E0 -> CEntitySpawnByName.
+static int CEntitySpawnByName(int nameSlot, int a2, int a3, int a4,
+                              int a5, int a6)
+{
+    int id = GdbRecordIdFromName(g_dword_2075E6C,
+                                 GetSlotString((F3SharedBuffer **)nameSlot), 0);
+
+    if (id == 0)
+        return 0;
+    if (a4 == -1)
+        return CEntityNetIdSpawn(id, a2, a3, 0, a5, a6);
+    {
+        int pair[2];
+
+        CGuiReaderWriterLockCtor(pair);
+        PairWordLowSet(pair, a4);
+        return sub_1_8281E0_stub(id, pair, a2, a3, a5, a6);
+    }
 }
 //  GraphicAppearanceScalePacketSend  (sub_1_968200, 0x968210 - 0x968296,
 //  135 B) -- the graphic-appearance field element's scale-change packet send
@@ -96210,7 +97581,7 @@ static int RecordSoundChainEntryLookup(int self)
 //  miss the shared empty slot &g_dword_20B6074 is RefSharedSlot-copied in.
 //  Returns the out slot (the original's retn value is a2).  Its two callers
 //  are TimedEntityWidgetBlockPublish's 0xC831B0 packet-tail sound step and
-//  sub_1_DA2570's picked-record sound step, both feeding
+//  TrackedListBlockPickedRecordApply's (sub_1_DA2570) picked-record sound step, both feeding
 //  PauseDebugPlaySoundOwn.  Replaces the sub_1_80A760_stub.
 //  [NOT byte-identical] placement-dependent -- the relative E8 calls to
 //  RecordSoundChainEntryLookup / SplitChainSlotValueResolve / SetSharedSlot /
@@ -101410,13 +102781,11 @@ static F3SharedBuffer *g_unk_1DD4CB8   = 0;   // 0x1DD4CB8 (IDA unk_4_1DD4C78) -
 //  ---------------------------------------------------------------------------
 //  The CInteractionModeMenu (the CGui +0x44 object) mode-switch cluster.
 //
-//  g_CTrackingPointerCEntityVtable  (0x1AEA788 -- the
-//  NTools::CTrackingPointer<CEntity>::`vftable') -- the vftable the menu's two
-//  embedded CTrackingPointer<CEntity> members (+0x2C / +0x34) carry; the mode
-//  switch re-installs it over PauseDebugDNameNodeCtor's base vftable on the
-//  scratch node before every rebind.  High-VA .rdata modelled as a zeroed
-//  placeholder (the g_CHUDCornerCounterVtable pattern).
-static void *g_CTrackingPointerCEntityVtable = 0;   // 0x1AEA788
+//  g_CTrackingPointerCEntityVtable (0x1AEA788 -- the
+//  NTools::CTrackingPointer<CEntity>::`vftable') is defined up in the
+//  MannequinElementBuildStep leaf cluster (its first user); the mode switch
+//  re-installs it over PauseDebugDNameNodeCtor's base vftable on the scratch
+//  node before every rebind.
 
 //  EntityIdPairFormatSlot  (sub_1_77DDD0, 0x77DDE0 - 0x77DE13, 53 B) -- the
 //  entity id pair formatter (thiscall + `retn 4`: the 8-byte {lo,hi} id in ECX,
