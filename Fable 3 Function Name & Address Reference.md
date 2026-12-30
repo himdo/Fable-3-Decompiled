@@ -1404,6 +1404,18 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `HasMode` | `sub_1_860690` | `0x8606A0 – 0x8606DD` | `Fable 3/engine/gamemain_gui.cpp:4370` |
 
+| `FindModeEntryChecked` | `sub_1_860290` | `0x8602A0 – 0x860370` | `Fable 3/engine/gamemain_gui.cpp:97249` |
+
+| `FindModeEntrySecondList` | `sub_1_860430` | `0x860440 – 0x860563` | `Fable 3/engine/gamemain_gui.cpp:97290` |
+
+| `ModePairDiffer` | `sub_1_8641C0` | `0x8641D0 – 0x8641F9` | `Fable 3/engine/gamemain_gui.cpp:97324` |
+
+| `ModeEntryModeSlot` | `sub_1_865CC0` | `0x865CD0 – 0x865CFF` | `Fable 3/engine/gamemain_gui.cpp:97337` |
+
+| `ModeFieldInteractionGate` | `sub_1_C30AD0` | `0xC30AE0 – 0xC30AE8` | `Fable 3/engine/gamemain_gui.cpp:97348` |
+
+| `ModeManagerRemoveMode` | `sub_1_863500` | `0x863510 – 0x86385B` | `Fable 3/engine/gamemain_gui.cpp:97426` |
+
 | `TopologyObjectSlotD0` | `sub_9BE4A0` | `0x9BE4A0 – 0x9BE4AA` | `Fable 3/engine/luavm.cpp:10486` |
 
 | `CLuaManagerImplRegisterDebugNav` | `sub_9C02F0` | `0x9C02F0 – 0x9C0385` | `Fable 3/engine/luavm.cpp:9880` |

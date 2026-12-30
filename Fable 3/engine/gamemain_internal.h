@@ -359,6 +359,11 @@ extern const char *GetSlotString(F3SharedBuffer **slot);
 
 extern int SpeechBankStrCompare(const char *a1, const char *a2);
 
+// SpeechBankRecordMountReloadDispatch (0x42D3D0; engine/gamemain_banks.cpp) --
+// the reload path's vector-insert dispatch.  extern (was file-static) so the
+// engine/gamemain_gui.cpp FieldRecordSlotSeedCommit entry loop can call it too.
+extern DWORD SpeechBankRecordMountReloadDispatch(DWORD *obj, DWORD *a2);
+
 // SpeechBankPrefixTest (0x1A00E00) -- the per-record prefix test
 // (engine/gamemain_banks.cpp): the record's +4 slot name-string compare
 // against a2, or a2 against the empty string when the slot is null.

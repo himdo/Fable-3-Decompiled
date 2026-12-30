@@ -7811,7 +7811,9 @@ static void SpeechBankVectorInsert(DWORD *obj, DWORD *out, int a3, DWORD *Source
 // no-op.  [NOT byte-identical] placement-dependent (the E8 calls to the vector
 // grow / insert helpers + the placement-dependent runtime dispatch).
 // IDA: sub_42D3D0 -> SpeechBankRecordMountReloadDispatch (already named).
-static DWORD SpeechBankRecordMountReloadDispatch(DWORD *obj, DWORD *a2)
+// extern (declared in gamemain_internal.h) so the engine/gamemain_gui.cpp
+// FieldRecordSlotSeedCommit entry loop can call it too.
+DWORD SpeechBankRecordMountReloadDispatch(DWORD *obj, DWORD *a2)
 {
     int v2 = (int)obj[2];                    // the record's [5] slot (the array start)
     int v3 = 0;
