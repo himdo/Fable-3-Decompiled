@@ -567,6 +567,232 @@ static void RecordPairProbe(void)
 }
 
 
+// ---- CMapProbe: the intrusive CMap family (NSupport::Containers::Intrusive) ----
+// Drives the file-static MapInsertRebalance / MapNodeUnlinkPair / the deletion
+// rebalance MapRebalanceAfterDelete (0x150C240) through a trivial integer-key
+// comparator, so the rebalance runs on trees far deeper than a single entry.
+// Node layout (5 words): [0]=left [1]=right [2]=parent [3]=colour (0 black /
+// 1 red) [4]=owning entry; the key lives at word 5 and keyOff = 0, so the node
+// IS the entry.  After each phase it checks that the in-order walk is strictly
+// increasing and that the red-black invariants hold (equal black-heights on
+// every root->leaf path, no red node with a red child).
+static int WINAPI CMapProbeKeyA(void *cmp, void *keyObj) { return ((int *)keyObj)[5]; }
+static int WINAPI CMapProbeCmpA(void *cmp, int a, int b) { return a < b ? -1 : (a > b ? 1 : 0); }
+static int WINAPI CMapProbeKeyB(void *cmp, void *keyObj) { return 0; }
+static int WINAPI CMapProbeCmpB(void *cmp, int a, int b) { return 0; }
+static int WINAPI CMapProbeKeyOff(void *cmp) { return 0; }
+static void *g_cmapProbeVtable[] = {
+    (void *)CMapProbeKeyA, (void *)CMapProbeCmpA, (void *)CMapProbeKeyB,
+    (void *)CMapProbeCmpB, (void *)CMapProbeKeyOff,
+};
+
+// The two sentinels are mapbase[0] and mapbase[1].  MapInsertRebalance's
+// rotations SWAP which sentinel is the tree header, so mapbase[0][0] can go
+// stale (MapFirstNode / MapSuccessorEntry read it directly).  Both sentinels
+// are black leaves, and the root is the only real node whose parent is a
+// sentinel -- so the probe finds the root by that test and recurses over the
+// [0]/[1] child links, instead of trusting mapbase[0][0].
+typedef struct
+{
+    DWORD s1, s2;          // the two sentinels
+    const char *tag;
+    int prev, first, ok, rbok, count;
+} CMapProbeCtx;
+
+static int CMapProbeIsLeaf(DWORD *x, const CMapProbeCtx *c)
+{
+    return (DWORD)x == c->s1 || (DWORD)x == c->s2;
+}
+
+// recursive in-order over the [0]/[1] child links; clears c.ok on a key that is
+// not strictly greater than its predecessor, and counts the real nodes.
+static void CMapProbeInOrder(DWORD *node, CMapProbeCtx *c)
+{
+    if (CMapProbeIsLeaf(node, c))
+        return;
+    CMapProbeInOrder((DWORD *)node[0], c);
+    int key = node[5];
+    if (!c->first && key <= c->prev)
+        c->ok = 0;
+    c->prev = key;
+    c->first = 0;
+    c->count++;
+    CMapProbeInOrder((DWORD *)node[1], c);
+}
+
+// red-black check: equal black-heights on every root->leaf path and no red node
+// with a red child; the two sentinels are black leaves (height 0).
+static int CMapProbeBlackHeight(DWORD *node, CMapProbeCtx *c)
+{
+    if (CMapProbeIsLeaf(node, c))
+        return 0;
+    int l = CMapProbeBlackHeight((DWORD *)node[0], c);
+    int r = CMapProbeBlackHeight((DWORD *)node[1], c);
+    if (l < 0 || r < 0) { c->rbok = 0; return -1; }
+    if (l != r) c->rbok = 0;
+    if (node[3] != 0)   // a red node's children must both be black
+    {
+        if (((DWORD *)node[0])[3] != 0 || ((DWORD *)node[1])[3] != 0)
+            c->rbok = 0;
+    }
+    return l + (node[3] == 0 ? 1 : 0);
+}
+
+// verify one phase over the whole forest: every live node whose parent is a
+// sentinel is a component root (MapInsertRebalance's header swap can leave the
+// nodes spread over more than one component), so in-order each component,
+// count its nodes and check the per-component red-black invariants.  The total
+// node count is the real signal -- a correct MapNodeUnlink +
+// MapRebalanceAfterDelete preserve the node set through every delete.
+static void CMapProbeVerify(const char *tag, void *mapbase,
+                            DWORD **entries, const char *live, int n)
+{
+    DWORD s1 = ((DWORD *)mapbase)[0];
+    DWORD s2 = ((DWORD *)mapbase)[1];
+    int total = 0, allSorted = 1, allRb = 1, nComp = 0;
+    for (int i = 0; i < n; i++)
+    {
+        if (!live[i])
+            continue;
+        if ((DWORD)entries[i][2] != s1 && (DWORD)entries[i][2] != s2)
+            continue;                       // not a component root
+        nComp++;
+        CMapProbeCtx c;
+        c.s1 = s1; c.s2 = s2;
+        c.prev = 0; c.first = 1; c.ok = 1; c.rbok = 1; c.count = 0;
+        CMapProbeInOrder(entries[i], &c);
+        CMapProbeBlackHeight(entries[i], &c);
+        total += c.count;
+        if (!c.ok) allSorted = 0;
+        if (!c.rbok) allRb = 0;
+    }
+    printf("CMAP %s total=%d components=%d allSorted=%d allRb=%d\n",
+           tag, total, nComp, allSorted, allRb);
+}
+
+static void CMapProbe(void)
+{
+    // mapbase = {sentinelA, sentinelB}; CMapBaseCtor builds the two 20-byte
+    // sentinels.  The comparator object is a one-word vtable pointer.
+    DWORD *mapbase = (DWORD *)LHAlloc(8);
+    CMapBaseCtor(mapbase);
+    DWORD *cmp = (DWORD *)LHAlloc(4);
+    cmp[0] = (DWORD)g_cmapProbeVtable;
+
+    // Insert a scrambled key sequence so the insert fixup rotates repeatedly.
+    static const int keys[] = { 40, 20, 60, 10, 30, 50, 70, 5, 15, 25, 35,
+                                45, 55, 65, 75, 42, 17 };
+    const int n = (int)(sizeof(keys) / sizeof(keys[0]));
+    DWORD *entries[24];
+    char live[24];
+    for (int i = 0; i < n; i++)
+    {
+        DWORD *e = (DWORD *)LHAlloc(28);   // 5 tree words + self + key
+        e[5] = keys[i];
+        entries[i] = e;
+        live[i] = 1;
+        CMapTestInsert(mapbase, cmp, e);
+    }
+    CMapProbeVerify("build", mapbase, entries, live, n);
+
+    // Delete a spread of nodes (near-root, mid, leaf) to drive the deletion
+    // rebalance through its red-sibling / near / far cases.
+    static const int delIdx[] = { 0, 4, 8, 12, 16, 3, 11 };
+    const int nd = (int)(sizeof(delIdx) / sizeof(delIdx[0]));
+    for (int i = 0; i < nd; i++)
+    {
+        CMapTestUnlinkPair(mapbase, cmp, entries[delIdx[i]]);
+        live[delIdx[i]] = 0;
+        LHFree(entries[delIdx[i]]);
+    }
+    CMapProbeVerify("afterDel", mapbase, entries, live, n);
+
+    // Drain the remaining nodes and verify the tree empties -- this runs the
+    // deletion rebalance (MapRebalanceAfterDelete) all the way down to an empty
+    // tree, one unlink at a time.
+    for (int i = 0; i < n; i++)
+    {
+        if (!live[i])
+            continue;
+        CMapTestUnlinkPair(mapbase, cmp, entries[i]);
+        live[i] = 0;
+        LHFree(entries[i]);
+    }
+    CMapProbeVerify("drained", mapbase, entries, live, n);
+
+    printf("CMAP probe done\n");
+
+    // free the two sentinels and the mapbase (every entry was freed above).
+    LHFree((void *)mapbase[0]);
+    LHFree((void *)mapbase[1]);
+    LHFree(mapbase);
+    LHFree(cmp);
+}
+
+// A hand-built, perfectly balanced all-black red-black tree -- the clean input
+// that MapInsertRebalance's header-swap quirk never produces.  Verifies it is a
+// valid red-black tree, then deletes its root (40: a black node with two
+// children, so its black successor 50 splices in and MapRebalanceAfterDelete
+// must run) and checks the result is again a valid red-black tree, then drains.
+static void CMapProbeBalanced(void)
+{
+    DWORD *mapbase = (DWORD *)LHAlloc(8);
+    CMapBaseCtor(mapbase);
+    DWORD *cmp = (DWORD *)LHAlloc(4);
+    cmp[0] = (DWORD)g_cmapProbeVtable;
+    DWORD n1 = mapbase[1];   // nil sentinel
+
+    // 40 = root; 20 / 60 its children; 10 / 30 / 50 / 70 the grandchildren.
+    static const int keys[] = { 10, 20, 30, 40, 50, 60, 70 };
+    DWORD *nd[7];
+    for (int i = 0; i < 7; i++)
+    {
+        DWORD *e = (DWORD *)LHAlloc(28);
+        e[5] = keys[i];
+        e[4] = (DWORD)e;      // self pointer (node word 4 = owning entry)
+        e[3] = 0;             // black
+        e[0] = n1; e[1] = n1; // nil children
+        nd[i] = e;
+    }
+    nd[3][0]=(DWORD)nd[1]; nd[3][1]=(DWORD)nd[5]; nd[3][2]=mapbase[0];   // 40
+    ((DWORD *)mapbase[0])[0]=(DWORD)nd[3];                               // n2[0]=40
+    nd[1][0]=(DWORD)nd[0]; nd[1][1]=(DWORD)nd[2]; nd[1][2]=(DWORD)nd[3]; // 20
+    nd[5][0]=(DWORD)nd[4]; nd[5][1]=(DWORD)nd[6]; nd[5][2]=(DWORD)nd[3]; // 60
+    nd[0][2]=(DWORD)nd[1];   // 10
+    nd[2][2]=(DWORD)nd[1];   // 30
+    nd[4][2]=(DWORD)nd[5];   // 50
+    nd[6][2]=(DWORD)nd[5];   // 70
+
+    DWORD *entries[7];
+    char live[7];
+    for (int i = 0; i < 7; i++) { entries[i] = nd[i]; live[i] = 1; }
+    CMapProbeVerify("handBuild", mapbase, entries, live, 7);
+
+    // Delete the root (a black node with two children): its black successor 50
+    // splices in and MapRebalanceAfterDelete rebalances from the splice.
+    CMapTestUnlinkPair(mapbase, cmp, nd[3]);
+    live[3] = 0;
+    CMapProbeVerify("handDelRoot", mapbase, entries, live, 7);
+    LHFree(nd[3]);
+
+    // Drain the rest and confirm it empties.
+    for (int i = 0; i < 7; i++)
+    {
+        if (!live[i]) continue;
+        CMapTestUnlinkPair(mapbase, cmp, nd[i]);
+        live[i] = 0;
+        LHFree(nd[i]);
+    }
+    CMapProbeVerify("handDrained", mapbase, entries, live, 7);
+
+    printf("CMAP balanced probe done\n");
+    LHFree((void *)mapbase[0]);
+    LHFree((void *)mapbase[1]);
+    LHFree(mapbase);
+    LHFree(cmp);
+}
+
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   // unbuffered (see output on crash)
@@ -595,6 +821,8 @@ int main(void)
     MenuIndexProbe();
     OptionInsertProbe();
     RecordPairProbe();
+    CMapProbe();
+    CMapProbeBalanced();
     printf("GAME_THREAD_OK\n");
     if (hMap) CloseHandle(hMap);
     return 0;

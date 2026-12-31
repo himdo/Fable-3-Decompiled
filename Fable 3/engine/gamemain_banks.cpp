@@ -4480,12 +4480,12 @@ static void *CDocumentDtor(void *obj)
 //  serialisation error-reporting CCharString helpers (sub_1463xxx).
 //
 //  Left as documented [STUB]s per the project's stub-leaf pattern: the four
-//  tag-tokenizer internals (sub_150CC00 / sub_150CBB0 / sub_150C960 /
-//  sub_150CC80), the 541-byte deletion rebalance sub_150C230, the eleven big
-//  section readers + the five final checks behind sub_149B750, and the
-//  4774-byte deflate core sub_189DB70.  The tag tree is therefore never
-//  built and the XML parse chain reports failure -- exactly the dead-path
-//  behaviour of the original in this build.
+//  tag-tokenizer internals (sub_150CC00 / sub_150CBB0 / sub_150CC80 -- the
+//  fourth, sub_150C960, is TagCtxExpectChar), the eleven big section readers
+//  + the five final checks
+//  behind sub_149B750, and the 4774-byte deflate core sub_189DB70.  The tag
+//  tree is therefore never built and the XML parse chain reports failure --
+//  exactly the dead-path behaviour of the original in this build.
 // =============================================================
 
 //  SerialisationTopBitIndex / SerialisationEnsureBufferCapacity /
@@ -4647,6 +4647,19 @@ static void *ErrorAppendAnsi(void *obj, const char *src)
     return obj;
 }
 
+//  ErrorAppendChar  (sub_1_1463EB0, 0x1463EC0 - 0x1463ED6) -- append one char
+//  to the error object's slot (obj+4) through SlotAppendChar and return the
+//  object (thiscall + retn 4) so the callers chain it exactly like the other
+//  appenders.  Its only two callers are the tag tokenizer's
+//  "Expecting 'x', got 'y'" builder (TagCtxExpectChar below).
+static F3SharedBuffer **SlotAppendChar(F3SharedBuffer **slot, char c);
+
+static void *ErrorAppendChar(void *obj, char c)
+{
+    SlotAppendChar((F3SharedBuffer **)((char *)obj + 4), c);
+    return obj;
+}
+
 static void *ErrorAppendUint(void *obj, unsigned int value)
 {
     F3SharedBuffer *tmpVar = 0;
@@ -4759,8 +4772,9 @@ static F3SharedBuffer **SlotAppendChar(F3SharedBuffer **slot, char c)
 //  MapFirstNode  (sub_1_150B9A0, 0x150B9B0 - 0x150B9D6) -- the intrusive map's
 //  leftmost-key walk (thiscall): follow the word-0 (left) links from the root
 //  sentinel's left child until the nil sentinel (mapbase[1]), returning the
-//  found node's key object (node word 4) or 0.
-static void *MapFirstNode(void *mapbase)
+//  found node's key object (node word 4) or 0.  Exported: the audio module's
+//  block-list teardown walks the same map (see gamemain_internal.h).
+extern void *MapFirstNode(void *mapbase)
 {
     DWORD *mb = (DWORD *)mapbase;
     DWORD nil = mb[1];
@@ -4901,14 +4915,147 @@ static void *MapLookupNode(void *mapbase, void *comparator, void *keyA, void *ke
     return (void *)node[4];
 }
 
-//  MapRebalanceAfterDelete  (sub_1_150C230, 0x150C240 - 0x150C45A) -- the
-//  541-byte deletion rebalance.  [STUB] -- its private closure (the double-
-//  black fixup rotations) is out of scope; the parser family only unlinks
-//  single-entry trees here, so returning 0 keeps the observable behaviour.
+//  MapTreeRotateLeft / MapTreeRotateRight -- the CMap-family red-black
+//  rotations over the {left, right, parent, colour, key} node layout (mb =
+//  mapbase: word 0 = root sentinel, word 1 = nil sentinel; a node is
+//  [0]=left [1]=right [2]=parent [3]=colour [4]=key).  A left rotate lifts
+//  x's right child into x's slot (x becomes its left child); the right
+//  rotate mirrors it.  Extracted so the 0x150C240 deletion rebalance stays
+//  readable.  [NOT byte-identical] -- the original inlines every rotation
+//  and reaches them through rel32 jumps; the helper is a literal C++ port
+//  of each rotation's instruction sequence.
+static void MapTreeRotateLeft(DWORD *x, DWORD nil)
+{
+    DWORD *y = (DWORD *)x[1];              // y = x->right
+    x[1] = y[0];                           // x->right = y->left
+    if (y[0] != nil)
+        ((DWORD *)y[0])[2] = (DWORD)x;     // y->left->parent = x
+    y[2] = x[2];                           // y->parent = x->parent
+    DWORD *p = (DWORD *)x[2];
+    if ((DWORD)x == p[0])
+        p[0] = (DWORD)y;                   // reattach y where x was
+    else
+        p[1] = (DWORD)y;
+    y[0] = (DWORD)x;                       // y->left = x
+    x[2] = (DWORD)y;                       // x->parent = y
+}
+
+static void MapTreeRotateRight(DWORD *x, DWORD nil)
+{
+    DWORD *y = (DWORD *)x[0];              // y = x->left
+    x[0] = y[1];                           // x->left = y->right
+    if (y[1] != nil)
+        ((DWORD *)y[1])[2] = (DWORD)x;     // y->right->parent = x
+    y[2] = x[2];                           // y->parent = x->parent
+    DWORD *p = (DWORD *)x[2];
+    if ((DWORD)x == p[0])
+        p[0] = (DWORD)y;
+    else
+        p[1] = (DWORD)y;
+    y[1] = (DWORD)x;                       // y->right = x
+    x[2] = (DWORD)y;                       // x->parent = y
+}
+
+//  MapRebalanceAfterDelete  (sub_1_150C230, 0x150C240 - 0x150C45D) -- the
+//  541-byte CMap red-black deletion rebalance (thiscall + retn 4).  `node` is
+//  the subtree that spliced in for the unlinking victim (see MapNodeUnlink);
+//  while it is black (word 3 == 0) and is not the root, clear the double-black
+//  with the standard sibling recolour + rotation cases: a red sibling is
+//  recoloured and rotated first, then either a near-nephew-red double rotation
+//  (which resets the walk to the root and finishes) or the both-black case
+//  (recolour the sibling red and climb to the parent).  The tree root is
+//  captured once at entry (mapbase->root->left) and never refreshed -- the
+//  far cases reset the walk to that captured root and the loop then breaks,
+//  and the final node is recoloured black.  [NOT byte-identical] -- the body
+//  mixes rel8/rel32 jumps (0F 8x + E9), so this is a literal C++ port (the
+//  same approach as the sibling MapInsertRebalance); the rotations are the
+//  MapTreeRotate* helpers above.
 static void *MapRebalanceAfterDelete(void *mapbase, void *node)
 {
-    (void)mapbase; (void)node;
-    return 0;
+    DWORD *mb = (DWORD *)mapbase;
+    DWORD nil = mb[1];
+    DWORD *result = (DWORD *)mb[0];         // result = *this (root sentinel)
+    DWORD *root = (DWORD *)result[0];       // v22 = **this -- captured once
+    DWORD *v3 = (DWORD *)node;
+
+    while (v3[3] == 0)                      // while the node is black
+    {
+        if (root == v3)                     // reached the root
+            break;
+        DWORD *parent = (DWORD *)v3[2];
+        if (v3 == (DWORD *)parent[0])       // ---- node is a left child ----
+        {
+            DWORD *sib = (DWORD *)parent[1];         // the sibling
+            result = sib;
+            if (sib[3] != 0)                // sibling red: recolour + rotate
+            {
+                sib[3] = 0;
+                parent[3] = 1;
+                MapTreeRotateLeft(parent, nil);
+                parent = (DWORD *)v3[2];
+                sib = (DWORD *)parent[1];
+                result = sib;
+            }
+            if (((DWORD *)sib[1])[3] != 0 || ((DWORD *)sib[0])[3] != 0)
+            {
+                if (((DWORD *)sib[1])[3] == 0)   // near-nephew (sib->left) red
+                {
+                    ((DWORD *)sib[0])[3] = 0;
+                    sib[3] = 1;
+                    MapTreeRotateRight(sib, nil);   // lift sib->left up
+                    parent = (DWORD *)v3[2];
+                    sib = (DWORD *)parent[1];
+                    result = sib;
+                }
+                result = sib;
+                sib[3] = parent[3];
+                parent[3] = 0;
+                ((DWORD *)sib[1])[3] = 0;
+                MapTreeRotateLeft(parent, nil);
+                v3 = root;                  // reset to the captured root
+                continue;
+            }
+            sib[3] = 1;                     // near case: climb to the parent
+            v3 = parent;
+        }
+        else                                // ---- node is a right child ----
+        {
+            DWORD *sib = (DWORD *)parent[0];
+            result = sib;
+            if (sib[3] != 0)
+            {
+                sib[3] = 0;
+                parent[3] = 1;
+                MapTreeRotateRight(parent, nil);
+                parent = (DWORD *)v3[2];
+                sib = (DWORD *)parent[0];
+                result = sib;
+            }
+            if (((DWORD *)sib[1])[3] != 0 || ((DWORD *)sib[0])[3] != 0)
+            {
+                if (((DWORD *)sib[0])[3] == 0)   // near-nephew (sib->right) red
+                {
+                    ((DWORD *)sib[1])[3] = 0;
+                    sib[3] = 1;
+                    MapTreeRotateLeft(sib, nil);    // lift sib->right up
+                    parent = (DWORD *)v3[2];
+                    sib = (DWORD *)parent[0];
+                    result = sib;
+                }
+                result = sib;
+                sib[3] = parent[3];
+                parent[3] = 0;
+                ((DWORD *)sib[0])[3] = 0;
+                MapTreeRotateRight(parent, nil);
+                v3 = root;                  // reset to the captured root
+                continue;
+            }
+            sib[3] = 1;
+            v3 = parent;
+        }
+    }
+    v3[3] = 0;
+    return result;
 }
 
 //  MapNodeUnlink  (sub_1_150C450, 0x150C460 - 0x150C539) -- splice a node out
@@ -4980,8 +5127,9 @@ static void *MapNodeUnlinkPair(void *mapbase, void *comparator, void *object)
 //  advance to the node's in-order successor via MapNodeSuccessor and return the
 //  successor node's owning entry (node word 4) -- the nil sentinel's word 4 when
 //  the entry was last.  [NOT byte-identical] -- placement-dependent (the
-//  relative E8 call to MapNodeSuccessor).
-static void *MapSuccessorEntry(void *mapbase, void *comparator, void *entry)
+//  relative E8 call to MapNodeSuccessor).  Exported for the audio module's
+//  block-list teardown walk (see gamemain_internal.h).
+extern void *MapSuccessorEntry(void *mapbase, void *comparator, void *entry)
 {
     int keyOff = ((int (WINAPI *)(void *))F3_VT(comparator)[4])(comparator);
     void *succ = MapNodeSuccessor(mapbase, (char *)entry + keyOff);
@@ -5112,6 +5260,22 @@ static void *MapInsertRebalance(void *mapbase, void *comparator, void *entry)
     DWORD *result = (DWORD *)mb[0];
     result[3] = 0;
     return result;
+}
+
+//  CMapTestInsert / CMapTestUnlinkPair -- extern test drivers for the
+//  intrusive CMap family.  They expose the file-static MapInsertRebalance /
+//  MapNodeUnlinkPair so test_engine.cpp's CMapProbe can build a multi-node
+//  tree, delete nodes and walk it, exercising the deletion rebalance
+//  (MapRebalanceAfterDelete, 0x150C240) on trees deeper than a single entry.
+//  See gamemain_internal.h.
+extern void *CMapTestInsert(void *mapbase, void *comparator, void *entry)
+{
+    return MapInsertRebalance(mapbase, comparator, entry);
+}
+
+extern void *CMapTestUnlinkPair(void *mapbase, void *comparator, void *object)
+{
+    return MapNodeUnlinkPair(mapbase, comparator, object);
 }
 
 // ---- the version / token helpers ----
@@ -5856,21 +6020,136 @@ static void TagNodeRelease(void *objArg)
 
 // ---- the tag tokenizer ----
 
-//  TagCtxScanA / TagCtxScanB / TagCtxCheck / TagCtxParseCore  (sub_150CC00 /
-//  sub_150CBB0 / sub_150C960 / sub_150CC80) -- the four tokenizer internals.
-//  [STUB]s -- out of scope: they build the tag tree (119 / 71 / 165 / 1053
-//  bytes); with them inert the tree stays empty and the XML chain reports
-//  failure, matching the dead paths of the original in this build.
+//  TagCtxScanA / TagCtxScanB / TagCtxParseCore  (sub_150CC00 / sub_150CBB0 /
+//  sub_150CC80) -- three of the four tokenizer internals.  [STUB]s -- out of
+//  scope: they build the tag tree (119 / 71 / 1053 bytes); with them inert the
+//  tree stays empty and the XML chain reports failure, matching the dead paths
+//  of the original in this build.  The fourth, the 165-byte sub_150C960, is
+//  TagCtxExpectChar below.
 static void TagCtxScanA(void *ctx)  { (void)ctx; }
 static void TagCtxScanB(void *ctx)  { (void)ctx; }
-static char TagCtxCheck(void *ctx, int c) { (void)ctx; (void)c; return 0; }
 static void TagCtxParseCore(void *ctx) { (void)ctx; }
+
+//  TagCtxSkipComments  (sub_1_150C740, 0x150C750 - 0x150C7B3) -- step the
+//  parse cursor over every "<!-- ... -->" comment it sits on (thiscall, no
+//  stack args).  Bails straight out on end of text (before the ebx push),
+//  otherwise, while the cursor is on a "<!--" opener: skip the four-byte
+//  opener, then walk forward one char at a time to the "-->" terminator and
+//  step over those three chars (running off the end of the text instead
+//  records the cursor in the position word, ctx word 3, and stops).  The
+//  cursor is re-tested afterwards, so a run of back-to-back comments is
+//  skipped in one call.  [BYTE-IDENTICAL] -- no E8 call, no E9 jmp, no 0F 8x
+//  long conditional and no absolute / high-VA ref; every branch is a short
+//  rel8, so the naked-asm body below reproduces the original's exact 99 bytes
+//  (the no-op `lea ecx,[ecx+0]` is emitted raw as the original's three-byte
+//  8D 49 00 -- ml would fold it to the two-byte 8D 09 -- which also puts the
+//  leading jz's rel8 back on 5Ah).
+static __declspec(naked) void TagCtxSkipComments(void)
+{
+    __asm {
+        mov     eax, [ecx+8]
+        cmp     byte ptr [eax], 0
+        jz      short TCS_out
+        push    ebx
+        mov     dl, 2Dh                     // '-'
+        mov     bl, 3Eh                     // '>'
+        _emit   8Dh                         ; the original's 3-byte alignment nop:
+        _emit   49h                         ; lea ecx, [ecx + 0] -- ml folds the
+        _emit   00h                         ; zero-displacement lea to 8D 09 otherwise
+    TCS_loop:
+        mov     eax, [ecx+8]
+        cmp     byte ptr [eax], 3Ch         // '<'
+        jnz     short TCS_pop
+        cmp     byte ptr [eax+1], 21h       // '!'
+        jnz     short TCS_pop
+        cmp     [eax+2], dl
+        jnz     short TCS_pop
+        cmp     [eax+3], dl
+        jnz     short TCS_pop
+        add     eax, 4                      // step over "<!--"
+        mov     [ecx+8], eax
+        cmp     byte ptr [eax], 0
+        jz      short TCS_mark
+    TCS_scan:
+        mov     eax, [ecx+8]
+        cmp     [eax], dl
+        jnz     short TCS_step
+        cmp     [eax+1], dl
+        jnz     short TCS_step
+        cmp     [eax+2], bl
+        jz      short TCS_close
+    TCS_step:
+        inc     eax
+        mov     [ecx+8], eax
+        cmp     byte ptr [eax], 0
+        jnz     short TCS_scan
+    TCS_mark:
+        mov     eax, [ecx+8]
+        mov     [ecx+0Ch], eax              // the text ran out inside a comment
+        jmp     short TCS_retest
+    TCS_close:
+        add     dword ptr [ecx+8], 3        // step over "-->"
+    TCS_retest:
+        mov     eax, [ecx+8]
+        cmp     byte ptr [eax], 0
+        jnz     short TCS_loop
+    TCS_pop:
+        pop     ebx
+    TCS_out:
+        ret                                 // (the end-of-text bail skips the pop)
+    }
+}
+
+//  TagCtxExpectChar  (sub_1_150C960, 0x150C970 - 0x150CA15) -- consume the
+//  character the parse cursor sits on and require it to be `c` (thiscall +
+//  retn 4; the parse context in ECX, the expected char on the stack).
+//  ctx = {tagCreator, text, text, pos, errorObject}.
+//  At end of text nothing is consumed: the error object is reset and rebuilt
+//  as "Expecting '<c>', got EOF", the cursor is recorded in the position word
+//  (ctx word 3) and 0 is returned.  Otherwise the char is consumed, the cursor
+//  advanced and any comments it uncovers skipped (TagCtxSkipComments); a
+//  mismatch resets the error object to "Expecting '<c>', got '<x>'" (the
+//  position recorded, 0 returned) while a match returns 1.
+//  [NOT byte-identical] placement-dependent -- the four relative E8 calls to
+//  CCharStringAssignAnsi / ErrorAppendAnsi / ErrorAppendChar and the
+//  TagCtxSkipComments call are rebased, and the error strings live at high VAs.
+static char TagCtxExpectChar(void *obj, char c)
+{
+    DWORD *ctx = (DWORD *)obj;
+    const char *p = (const char *)ctx[2];
+    char got = *p;
+    if (got == 0)
+    {
+        void *err = (void *)ctx[4];
+        CCharStringAssignAnsi(err, "");
+        ErrorAppendAnsi(err, "Expecting '");
+        ErrorAppendChar(err, c);
+        ErrorAppendAnsi(err, "', got EOF");
+        ctx[3] = ctx[2];
+        return 0;
+    }
+    ctx[2] = (DWORD)(p + 1);
+    TagCtxSkipComments();
+    if (got == c)
+        return 1;
+    {
+        void *err = (void *)ctx[4];
+        CCharStringAssignAnsi(err, "");
+        ErrorAppendAnsi(err, "Expecting '");
+        ErrorAppendChar(err, c);
+        ErrorAppendAnsi(err, "', got '");
+        ErrorAppendChar(err, got);
+        ErrorAppendAnsi(err, "'");
+        ctx[3] = ctx[2];
+    }
+    return 0;
+}
 
 //  TagCtxInit  (sub_1_150D0C0, 0x150D0D0 - 0x150D129) -- the parse-context
 //  init (thiscall + retn 0Ch): store {tagCreator, text, text, 0, stream},
 //  reset the stream, run the first scan pass and -- while no error position
-//  (ctx word 3) was recorded -- the second pass plus the '<' check and the
-//  1053-byte core.
+//  (ctx word 3) was recorded -- the second pass plus the '<' expect-char check
+//  and the 1053-byte core.
 static void *TagCtxInit(void *ctx, const char *text, void *tagCreator, void *stream)
 {
     DWORD *c = (DWORD *)ctx;
@@ -5884,7 +6163,7 @@ static void *TagCtxInit(void *ctx, const char *text, void *tagCreator, void *str
     if (c[3] == 0)
     {
         TagCtxScanB(ctx);
-        if (TagCtxCheck(ctx, 0x3C) != 0)
+        if (TagCtxExpectChar(ctx, 0x3C) != 0)
             TagCtxParseCore(ctx);
     }
     return ctx;
@@ -6143,11 +6422,851 @@ static char SectionReaderCategoryMixer(void *logic, void *target)
     return ((char (WINAPI *)(void *, void *))F3_VT(logic)[8])(logic, target);
 }
 
-//  The five final checks behind CDocumentReadSections -- [STUB]s reporting
-//  "pass" (the fader-name uniqueness check sub_14AE520, the duplicate source
-//  ids check sub_149B090, the source effect index sub_149B280, the dependency
-//  check sub_149A6B0 and the LinkSources relink sub_149B670).
-static char SectionCheckFaderNames(void *tables)    { (void)tables; return 1; }
+// ---- the fader collection: the two sort clusters + the name check ----
+
+/*
+ *  The CDocument "Faders" block (the tables block's +0x68 member -- the same
+ *  target SectionReaderFaders fills and the final fader-name check probes) is
+ *  a 12-byte {entry array +0x00, never-read word +0x04, count +0x08} record.
+ *  Every entry is an 8-byte {id +0x00, name handle +0x04} pair whose name is
+ *  read *through* the handle (the 0x1BD44D7 empty string when the handle is
+ *  null).
+ *
+ *  SectionCheckFaderNames (sub_1_14AE520) sorts the array by name, probes it
+ *  for a non-strictly-increasing neighbour pair (which after the name sort
+ *  means two entries share a name -- the "Fader names are not unique." case)
+ *  and re-sorts it by id to put the document order back.
+ *
+ *  The two sorts are the MSVC std::sort introsort family compiled twice, once
+ *  per comparator -- the same shape as the EntityKey* cluster in
+ *  engine/gamemain_gui.cpp, but over 4-byte pointer elements with the
+ *  comparator inlined (no handle refcounts), so the whole family is here.
+ *  The original's trailing template parameters (the unused level-count seed
+ *  and the unused predicate artifact) are dropped, and the heap helpers'
+ *  leftover EAX tails are dead at every call site, so they return void.
+ */
+typedef struct F3FaderEntry
+{
+    int     m_Id;     //  +0x00 -- the id the second sort orders by
+    char **m_pName;   //  +0x04 -- *m_pName is the name; null reads as ""
+} F3FaderEntry;
+
+typedef struct F3FaderList
+{
+    F3FaderEntry **m_ppEntries;  //  +0x00 -- the entry array
+    void          *m_pUnused;    //  +0x04 -- never read by this cluster
+    int            m_Count;      //  +0x08 -- the entry count
+} F3FaderList;
+
+//  FaderListEntryName -- the entry's name string, read through its +0x04
+//  handle; the 0x1BD44D7 empty string when the handle is null.  Inlined by
+//  the original at every comparison site.
+static const char *FaderListEntryName(F3FaderEntry *entry)
+{
+    char **pName = entry->m_pName;
+
+    return pName != 0 ? *pName : "";
+}
+
+//  FaderListNameLess / FaderListIdLess -- the two orderings the two sort
+//  compilations use: _stricmp on the names, and the unsigned id.
+static int FaderListNameLess(F3FaderEntry *a, F3FaderEntry *b)
+{
+    return _stricmp(FaderListEntryName(a), FaderListEntryName(b)) < 0;
+}
+
+static int FaderListIdLess(F3FaderEntry *a, F3FaderEntry *b)
+{
+    return (unsigned)a->m_Id < (unsigned)b->m_Id;
+}
+
+//  The array-slot overloads: the partition / median helpers compare through
+//  their cursor slots, the entry-level ones compare resolved entries.
+static int FaderListNameLess(F3FaderEntry **a, F3FaderEntry **b)
+{
+    return FaderListNameLess(*a, *b);
+}
+
+static int FaderListIdLess(F3FaderEntry **a, F3FaderEntry **b)
+{
+    return FaderListIdLess(*a, *b);
+}
+
+//  F3FaderEntrySwap -- the cluster's iter_swap: swap two array slots, the
+//  original's iter_swap pointer-equality guard included.
+static void F3FaderEntrySwap(F3FaderEntry **a, F3FaderEntry **b)
+{
+    F3FaderEntry *t;
+
+    if (a != b)
+    {
+        t = *a;
+        *a = *b;
+        *b = t;
+    }
+}
+
+//  FaderNameOrderCheck  (sub_1_14A0210, 0x14A0220 - 0x14A027C, 92 B) --
+//  thiscall over the fader block: walk the entries and require every adjacent
+//  name pair to be strictly increasing (_stricmp(prev, cur) < 0), reporting 0
+//  on the first non-strict pair (which after the name sort means two entries
+//  share a name) and 1 for an ordered / one-or-fewer-entry list.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  __stricmp and the two name-handle indirections).
+//  IDA renamed sub_1_14A0210 -> FaderNameOrderCheck.
+static char FaderNameOrderCheck(F3FaderList *obj)
+{
+    int i = 1;
+
+    if (obj->m_Count <= 1)
+        return 1;
+    for (;; )
+    {
+        if (!FaderListNameLess(obj->m_ppEntries[i - 1], obj->m_ppEntries[i]))
+            return 0;
+        if (++i >= obj->m_Count)
+            return 1;
+    }
+}
+
+//  FaderListMedian3Name  (sub_1_14A1A80, 0x14A1A90 - 0x14A1B59, 217 B) -- the
+//  name-ordered median-of-three: sort the middle slot into place with the
+//  three {x<y, y<z, y<x} comparisons, each carrying the original's iter_swap
+//  pointer-equality guard.  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_14A1A80 -> FaderListMedian3Name.
+static void FaderListMedian3Name(F3FaderEntry **x, F3FaderEntry **y,
+                                 F3FaderEntry **z)
+{
+    if (FaderListNameLess(*y, *x) && y != x)
+        F3FaderEntrySwap(x, y);
+    if (FaderListNameLess(*z, *y) && z != y)
+        F3FaderEntrySwap(y, z);
+    if (FaderListNameLess(*y, *x) && y != x)
+        F3FaderEntrySwap(x, y);
+}
+
+//  FaderListPivotSortName  (sub_1_14A4600, 0x14A4610 - 0x14A46B6, 166 B) --
+//  the partition's pivot pre-sort: for a range of 40 elements or fewer a
+//  single FaderListMedian3Name over the three sampled slots, otherwise the
+//  roundup(n + 1, 8) block sampling -- three block medians plus the final
+//  middle-of-medians.  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_14A4600 -> FaderListPivotSortName.
+static void FaderListPivotSortName(F3FaderEntry **a1, F3FaderEntry **a2,
+                                   F3FaderEntry **a3)
+{
+    int n = ((int)a3 - (int)a1) >> 2;
+    int k;
+
+    if (n <= 40)
+    {
+        FaderListMedian3Name(a1, a2, a3);
+        return;
+    }
+    k = (n + 1) / 8;
+    FaderListMedian3Name(a1, a1 + k, a1 + 2 * k);
+    FaderListMedian3Name(a2 - k, a2, a2 + k);
+    FaderListMedian3Name(a3 - 2 * k, a3 - k, a3);
+    FaderListMedian3Name(a1 + k, a2, a3 - k);
+}
+
+//  FaderListInsertionSortName  (sub_1_14A46B0, 0x14A46C0 - 0x14A47A4, 228 B) --
+//  the name-ordered insertion sort (the MSVC __unguarded_insertion_sort): save
+//  the current entry and either shift the whole sorted prefix right with the
+//  original's _memmove_s block move and drop it at the head, or walk the hole
+//  backwards while the saved entry beats the entry before it.  The empty-range
+//  / one-element short circuits match the original.  [NOT byte-identical]
+//  placement-dependent (memmove for the _memmove_s, and the relative calls).
+//  IDA renamed sub_1_14A46B0 -> FaderListInsertionSortName.
+static void FaderListInsertionSortName(F3FaderEntry **first, F3FaderEntry **last)
+{
+    F3FaderEntry **unsorted;
+
+    if (first == last)
+        return;
+    for (unsorted = first + 1; unsorted != last; unsorted += 1)
+    {
+        F3FaderEntry *saved = *unsorted;
+
+        if (FaderListNameLess(saved, *first))
+        {
+            memmove(first + 1, first,
+                    (size_t)(unsorted - first) * sizeof(F3FaderEntry *));
+            *first = saved;
+        }
+        else
+        {
+            F3FaderEntry **hole = unsorted;
+            F3FaderEntry **prev = unsorted - 1;
+
+            while (FaderListNameLess(saved, *prev))
+            {
+                *hole = *prev;
+                hole = prev;
+                prev -= 1;
+            }
+            *hole = saved;
+        }
+    }
+}
+
+//  FaderListHeapPlaceName  (sub_1_14A1EC0, 0x14A1ED0 - 0x14A1F51, 129 B) --
+//  the name-ordered heap cluster's sift-up-and-place: when the hole did not
+//  move (limit >= hole) drop the saved entry straight in, otherwise walk the
+//  parent chain while the parent's name is below the saved entry's (moving
+//  each parent down) and place the saved entry at the final hole.  The
+//  original's EAX tail is dead at every call site.  [NOT byte-identical]
+//  placement-dependent.
+//  IDA renamed sub_1_14A1EC0 -> FaderListHeapPlaceName.
+static void FaderListHeapPlaceName(F3FaderEntry **first, int hole, int limit,
+                                   F3FaderEntry *saved)
+{
+    int parent = (hole - 1) / 2;
+
+    if (limit >= hole)
+    {
+        first[hole] = saved;
+        return;
+    }
+    do
+    {
+        if (_stricmp(FaderListEntryName(first[parent]),
+                     FaderListEntryName(saved)) >= 0)
+            break;
+        first[hole] = first[parent];
+        hole = parent;
+        parent = (parent - 1) / 2;
+    }
+    while (limit < hole);
+    first[hole] = saved;
+}
+
+//  FaderListSiftDownName  (sub_1_14A4D90, 0x14A4DA0 - 0x14A4E34, 148 B) --
+//  the name-ordered heap sift-down: sink the hole while it has children, each
+//  step taking the child whose name is *below* its sibling's (the original's
+//  `if (name(right) < name(left)) --child` pick), then take the dangling last
+//  element when the right child index lands exactly on the count, and hand the
+//  hole to FaderListHeapPlaceName with the original hole index as the limit.
+//  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_14A4D90 -> FaderListSiftDownName.
+static void FaderListSiftDownName(F3FaderEntry **first, int hole, int count,
+                                  F3FaderEntry *saved)
+{
+    int original = hole;
+    int child = 2 * hole + 2;
+
+    if (child < count)
+    {
+        do
+        {
+            if (FaderListNameLess(first[child], first[child - 1]))
+                child -= 1;
+            first[hole] = first[child];
+            hole = child;
+            child = 2 * hole + 2;
+        }
+        while (child < count);
+    }
+    if (child == count)
+    {
+        first[hole] = first[count - 1];
+        hole = count - 1;
+    }
+    FaderListHeapPlaceName(first, hole, original, saved);
+}
+
+//  FaderListHeapSortName  (sub_1_14A9300, 0x14A9310 - 0x14A934E, 62 B) -- the
+//  name-ordered depth-exhausted fallback's build-heap pass: sift down each of
+//  the first count / 2 interior nodes from the last parent up.  [NOT
+//  byte-identical] placement-dependent.
+//  IDA renamed sub_1_14A9300 -> FaderListHeapSortName.
+static void FaderListHeapSortName(F3FaderEntry **first, F3FaderEntry **last,
+                                  int unused)
+{
+    int count = ((int)last - (int)first) >> 2;
+    int i = (count - (count >> 31)) >> 1;
+
+    (void)unused;
+    while (i > 0)
+    {
+        F3FaderEntry *saved = first[i - 1];
+
+        i -= 1;
+        FaderListSiftDownName(first, i, count, saved);
+    }
+}
+
+//  FaderListHeapFinishName  (sub_1_14ABCD0, 0x14ABCE0 - 0x14ABD28, 72 B) --
+//  the name-ordered heap-sort drain: move the array head to the shrinking
+//  tail slot and sift the freed root back down, until one element is left.
+//  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_14ABCD0 -> FaderListHeapFinishName.
+static void FaderListHeapFinishName(F3FaderEntry **first, F3FaderEntry **last,
+                                    int unused)
+{
+    int bytes = (int)last - (int)first;
+    int count = bytes >> 2;
+
+    (void)unused;
+    if (count <= 1)
+        return;
+    do
+    {
+        F3FaderEntry *saved = first[(bytes - 4) >> 2];
+
+        first[(bytes - 4) >> 2] = *first;
+        FaderListSiftDownName(first, 0, (bytes - 4) >> 2, saved);
+        bytes -= 4;
+        count = bytes >> 2;
+    }
+    while (count > 1);
+}
+
+//  FaderListPartitionName  (sub_1_14A85B0, 0x14A85C0 - 0x14A88E4, 804 B) --
+//  the name-sorted partition step of the sort cluster: FaderListPivotSortName
+//  the three sampled elements, walk the pivot and the range ends onto the two
+//  equal-key elements, then the two-cursor Hoare partition (the equal-key
+//  elements swapped inward, the end-collision fix-ups) writing the
+//  {pivotLeft, pivotRight} pair into the out slot.  The 804 bytes are the
+//  inlined name-handle resolution at every comparison.  [NOT byte-identical]
+//  placement-dependent.
+//  IDA renamed sub_1_14A85B0 -> FaderListPartitionName.
+static void FaderListPartitionName(F3FaderEntry ***out, F3FaderEntry **first,
+                                   F3FaderEntry **last)
+{
+    F3FaderEntry **pivot;
+    F3FaderEntry **lo;
+    F3FaderEntry **hi;
+
+    pivot = first + ((((int)last - (int)first) >> 2) / 2);
+    FaderListPivotSortName(first, pivot, last - 1);
+    hi = pivot + 1;
+    if (first < pivot)
+    {
+        F3FaderEntry **back = pivot - 1;
+
+        do
+        {
+            if (FaderListNameLess(back, pivot))
+                break;
+            if (FaderListNameLess(pivot, back))
+                break;
+            pivot -= 1;
+            back -= 1;
+        }
+        while (first < pivot);
+    }
+    for (; hi < last; hi += 1)
+    {
+        if (FaderListNameLess(hi, pivot))
+            break;
+        if (FaderListNameLess(pivot, hi))
+            break;
+    }
+    lo = pivot;
+    for (;; )
+    {
+        int hitLeft;
+
+        for (;; )
+        {
+            for (; hi < last; hi += 1)
+            {
+                if (!FaderListNameLess(pivot, hi))
+                {
+                    if (FaderListNameLess(hi, pivot))
+                        break;
+                    F3FaderEntrySwap(lo, hi);
+                    lo += 1;
+                }
+            }
+            hitLeft = (lo == first);
+            if (lo > first)
+            {
+                F3FaderEntry **cursor = lo;
+
+                for (;; )
+                {
+                    F3FaderEntry **back = cursor - 1;
+
+                    if (!FaderListNameLess(back, pivot))
+                    {
+                        if (FaderListNameLess(pivot, back))
+                            break;
+                        pivot -= 1;
+                        F3FaderEntrySwap(pivot, back);
+                    }
+                    cursor -= 1;
+                    if (!(first < cursor))
+                        break;
+                }
+                lo = cursor;
+                hitLeft = (cursor == first);
+            }
+            if (hitLeft)
+                break;
+            lo -= 1;
+            if (hi == last)
+            {
+                pivot -= 1;
+                F3FaderEntrySwap(lo, pivot);
+                hi -= 1;
+                F3FaderEntrySwap(pivot, hi);
+            }
+            else
+            {
+                F3FaderEntry **saved = hi;
+
+                hi += 1;
+                F3FaderEntrySwap(saved, lo);
+            }
+        }
+        if (hi == last)
+            break;
+        if (lo != hi && pivot != lo)
+            F3FaderEntrySwap(pivot, lo);
+        {
+            F3FaderEntry **savedHi = hi;
+            F3FaderEntry **savedPivot = pivot;
+
+            lo += 1;
+            hi += 1;
+            pivot += 1;
+            F3FaderEntrySwap(savedPivot, savedHi);
+        }
+    }
+    out[1] = hi;
+    out[0] = pivot;
+}
+
+//  FaderListSortByName  (sub_1_14ACE10, 0x14ACE20 - 0x14ACF10, 240 B) -- the
+//  MSVC std::sort driver over the name ordering: ranges of 32 elements or
+//  fewer go to FaderListInsertionSortName, otherwise the introsort loop
+//  (partition, recurse into the shorter half, levels = levels / 2 +
+//  levels / 4) down to the depth-exhausted heap-sort fallback.  [NOT
+//  byte-identical] placement-dependent.
+//  IDA renamed sub_1_14ACE10 -> FaderListSortByName.
+static void FaderListSortByName(F3FaderEntry **first, F3FaderEntry **last,
+                                int levels, int unused)
+{
+    F3FaderEntry **lo = first;
+    F3FaderEntry **hi = last;
+    int count = ((int)hi - (int)lo) >> 2;
+
+    (void)unused;
+    if (count <= 32)
+    {
+        if (count > 1)
+            FaderListInsertionSortName(lo, hi);
+        return;
+    }
+    while (levels > 0)
+    {
+        F3FaderEntry **out[2];
+        F3FaderEntry **leftPivot;
+        F3FaderEntry **rightPivot;
+
+        FaderListPartitionName(out, lo, hi);
+        leftPivot = out[0];
+        rightPivot = out[1];
+        levels = levels / 2 + (levels / 2) / 2;
+        if ((((int)leftPivot - (int)lo) & ~3) >= (((int)hi - (int)rightPivot) & ~3))
+        {
+            FaderListSortByName(rightPivot, hi, levels, unused);
+            hi = leftPivot;
+        }
+        else
+        {
+            FaderListSortByName(lo, leftPivot, levels, unused);
+            lo = rightPivot;
+        }
+        count = ((int)hi - (int)lo) >> 2;
+        if (count <= 32)
+        {
+            if (count > 1)
+                FaderListInsertionSortName(lo, hi);
+            return;
+        }
+    }
+    if ((((int)hi - (int)lo) & ~3) > 4)
+        FaderListHeapSortName(lo, hi, unused);
+    FaderListHeapFinishName(lo, hi, unused);
+}
+
+//  FaderListMedian3Id  -- the id-ordered median-of-three.  The original has no
+//  separate function for it: its body is inlined four times into
+//  FaderListPivotSortId (the name compilation shares FaderListMedian3Name),
+//  so this is the one helper the port factors out.  [NOT byte-identical].
+static void FaderListMedian3Id(F3FaderEntry **x, F3FaderEntry **y,
+                               F3FaderEntry **z)
+{
+    if (FaderListIdLess(*y, *x) && y != x)
+        F3FaderEntrySwap(x, y);
+    if (FaderListIdLess(*z, *y) && z != y)
+        F3FaderEntrySwap(y, z);
+    if (FaderListIdLess(*y, *x) && y != x)
+        F3FaderEntrySwap(x, y);
+}
+
+//  FaderListPivotSortId  (sub_1_14A47A0, 0x14A47B0 - 0x14A4932, 386 B) -- the
+//  id-ordered pivot pre-sort, the FaderListPivotSortName twin over the unsigned
+//  id key (its 386 bytes are the four inlined median networks).  [NOT
+//  byte-identical] placement-dependent.
+//  IDA renamed sub_1_14A47A0 -> FaderListPivotSortId.
+static void FaderListPivotSortId(F3FaderEntry **a1, F3FaderEntry **a2,
+                                 F3FaderEntry **a3)
+{
+    int n = ((int)a3 - (int)a1) >> 2;
+    int k;
+
+    if (n <= 40)
+    {
+        FaderListMedian3Id(a1, a2, a3);
+        return;
+    }
+    k = (n + 1) / 8;
+    FaderListMedian3Id(a1, a1 + k, a1 + 2 * k);
+    FaderListMedian3Id(a2 - k, a2, a2 + k);
+    FaderListMedian3Id(a3 - 2 * k, a3 - k, a3);
+    FaderListMedian3Id(a1 + k, a2, a3 - k);
+}
+
+//  FaderListInsertionSortId  (sub_1_14A4970, 0x14A4980 - 0x14A49FF, 127 B) --
+//  the id-ordered insertion sort, the FaderListInsertionSortName twin over the
+//  unsigned id key.  [NOT byte-identical] placement-dependent (memmove for the
+//  _memmove_s, and the relative calls).
+//  IDA renamed sub_1_14A4970 -> FaderListInsertionSortId.
+static void FaderListInsertionSortId(F3FaderEntry **first, F3FaderEntry **last)
+{
+    F3FaderEntry **unsorted;
+
+    if (first == last)
+        return;
+    for (unsorted = first + 1; unsorted != last; unsorted += 1)
+    {
+        F3FaderEntry *saved = *unsorted;
+
+        if (FaderListIdLess(saved, *first))
+        {
+            memmove(first + 1, first,
+                    (size_t)(unsorted - first) * sizeof(F3FaderEntry *));
+            *first = saved;
+        }
+        else
+        {
+            F3FaderEntry **hole = unsorted;
+            F3FaderEntry **prev = unsorted - 1;
+
+            while (FaderListIdLess(saved, *prev))
+            {
+                *hole = *prev;
+                hole = prev;
+                prev -= 1;
+            }
+            *hole = saved;
+        }
+    }
+}
+
+//  FaderListHeapPlaceId  (sub_1_149EA80, 0x149EA90 - 0x149EADD, 77 B) -- the
+//  id-ordered heap sift-up-and-place, the FaderListHeapPlaceName twin over the
+//  unsigned id key.  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_149EA80 -> FaderListHeapPlaceId.
+static void FaderListHeapPlaceId(F3FaderEntry **first, int hole, int limit,
+                                 F3FaderEntry *saved)
+{
+    int parent = (hole - 1) / 2;
+
+    if (limit >= hole)
+    {
+        first[hole] = saved;
+        return;
+    }
+    do
+    {
+        F3FaderEntry *up = first[parent];
+
+        if ((unsigned)up->m_Id >= (unsigned)saved->m_Id)
+            break;
+        first[hole] = up;
+        hole = parent;
+        parent = (parent - 1) / 2;
+    }
+    while (limit < hole);
+    first[hole] = saved;
+}
+
+//  FaderListSiftDownId  (sub_1_14A1BE0, 0x14A1BF0 - 0x14A1C54, 100 B) -- the
+//  id-ordered heap sift-down, the FaderListSiftDownName twin over the unsigned
+//  id key.  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_14A1BE0 -> FaderListSiftDownId.
+static void FaderListSiftDownId(F3FaderEntry **first, int hole, int count,
+                                F3FaderEntry *saved)
+{
+    int original = hole;
+    int child = 2 * hole + 2;
+
+    if (child < count)
+    {
+        do
+        {
+            if (FaderListIdLess(first[child], first[child - 1]))
+                child -= 1;
+            first[hole] = first[child];
+            hole = child;
+            child = 2 * hole + 2;
+        }
+        while (child < count);
+    }
+    if (child == count)
+    {
+        first[hole] = first[count - 1];
+        hole = count - 1;
+    }
+    FaderListHeapPlaceId(first, hole, original, saved);
+}
+
+//  FaderListHeapSortId  (sub_1_14A4930, 0x14A4940 - 0x14A497E, 62 B) -- the
+//  id-ordered build-heap pass, the FaderListHeapSortName twin.  [NOT
+//  byte-identical] placement-dependent.
+//  IDA renamed sub_1_14A4930 -> FaderListHeapSortId.
+static void FaderListHeapSortId(F3FaderEntry **first, F3FaderEntry **last,
+                                int unused)
+{
+    int count = ((int)last - (int)first) >> 2;
+    int i = (count - (count >> 31)) >> 1;
+
+    (void)unused;
+    while (i > 0)
+    {
+        F3FaderEntry *saved = first[i - 1];
+
+        i -= 1;
+        FaderListSiftDownId(first, i, count, saved);
+    }
+}
+
+//  FaderListHeapFinishId  (sub_1_14AAE80, 0x14AAE90 - 0x14AAED8, 72 B) -- the
+//  id-ordered heap-sort drain, the FaderListHeapFinishName twin.  [NOT
+//  byte-identical] placement-dependent.
+//  IDA renamed sub_1_14AAE80 -> FaderListHeapFinishId.
+static void FaderListHeapFinishId(F3FaderEntry **first, F3FaderEntry **last,
+                                  int unused)
+{
+    int bytes = (int)last - (int)first;
+    int count = bytes >> 2;
+
+    (void)unused;
+    if (count <= 1)
+        return;
+    do
+    {
+        F3FaderEntry *saved = first[(bytes - 4) >> 2];
+
+        first[(bytes - 4) >> 2] = *first;
+        FaderListSiftDownId(first, 0, (bytes - 4) >> 2, saved);
+        bytes -= 4;
+        count = bytes >> 2;
+    }
+    while (count > 1);
+}
+
+//  FaderListPartitionId  (sub_1_14A8900, 0x14A8910 - 0x14A8A8F, 399 B) -- the
+//  id-ordered partition step, the FaderListPartitionName twin (the smaller
+//  size is simply the `**p` key compare replacing the inlined name resolution).
+//  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_14A8900 -> FaderListPartitionId.
+static void FaderListPartitionId(F3FaderEntry ***out, F3FaderEntry **first,
+                                 F3FaderEntry **last)
+{
+    F3FaderEntry **pivot;
+    F3FaderEntry **lo;
+    F3FaderEntry **hi;
+
+    pivot = first + ((((int)last - (int)first) >> 2) / 2);
+    FaderListPivotSortId(first, pivot, last - 1);
+    hi = pivot + 1;
+    if (first < pivot)
+    {
+        F3FaderEntry **back = pivot - 1;
+
+        do
+        {
+            if (FaderListIdLess(back, pivot))
+                break;
+            if (FaderListIdLess(pivot, back))
+                break;
+            pivot -= 1;
+            back -= 1;
+        }
+        while (first < pivot);
+    }
+    for (; hi < last; hi += 1)
+    {
+        if (FaderListIdLess(hi, pivot))
+            break;
+        if (FaderListIdLess(pivot, hi))
+            break;
+    }
+    lo = pivot;
+    for (;; )
+    {
+        int hitLeft;
+
+        for (;; )
+        {
+            for (; hi < last; hi += 1)
+            {
+                if (!FaderListIdLess(pivot, hi))
+                {
+                    if (FaderListIdLess(hi, pivot))
+                        break;
+                    F3FaderEntrySwap(lo, hi);
+                    lo += 1;
+                }
+            }
+            hitLeft = (lo == first);
+            if (lo > first)
+            {
+                F3FaderEntry **cursor = lo;
+
+                for (;; )
+                {
+                    F3FaderEntry **back = cursor - 1;
+
+                    if (!FaderListIdLess(back, pivot))
+                    {
+                        if (FaderListIdLess(pivot, back))
+                            break;
+                        pivot -= 1;
+                        F3FaderEntrySwap(pivot, back);
+                    }
+                    cursor -= 1;
+                    if (!(first < cursor))
+                        break;
+                }
+                lo = cursor;
+                hitLeft = (cursor == first);
+            }
+            if (hitLeft)
+                break;
+            lo -= 1;
+            if (hi == last)
+            {
+                pivot -= 1;
+                F3FaderEntrySwap(lo, pivot);
+                hi -= 1;
+                F3FaderEntrySwap(pivot, hi);
+            }
+            else
+            {
+                F3FaderEntry **saved = hi;
+
+                hi += 1;
+                F3FaderEntrySwap(saved, lo);
+            }
+        }
+        if (hi == last)
+            break;
+        if (lo != hi && pivot != lo)
+            F3FaderEntrySwap(pivot, lo);
+        {
+            F3FaderEntry **savedHi = hi;
+            F3FaderEntry **savedPivot = pivot;
+
+            lo += 1;
+            hi += 1;
+            pivot += 1;
+            F3FaderEntrySwap(savedPivot, savedHi);
+        }
+    }
+    out[1] = hi;
+    out[0] = pivot;
+}
+
+//  FaderListSortById  (sub_1_14AC400, 0x14AC410 - 0x14AC500, 240 B) -- the
+//  MSVC std::sort driver over the id ordering, the FaderListSortByName twin;
+//  this is the re-sort SectionCheckFaderNames tails into to put the document
+//  order back.  [NOT byte-identical] placement-dependent.
+//  IDA renamed sub_1_14AC400 -> FaderListSortById.
+static void FaderListSortById(F3FaderEntry **first, F3FaderEntry **last,
+                              int levels, int unused)
+{
+    F3FaderEntry **lo = first;
+    F3FaderEntry **hi = last;
+    int count = ((int)hi - (int)lo) >> 2;
+
+    (void)unused;
+    if (count <= 32)
+    {
+        if (count > 1)
+            FaderListInsertionSortId(lo, hi);
+        return;
+    }
+    while (levels > 0)
+    {
+        F3FaderEntry **out[2];
+        F3FaderEntry **leftPivot;
+        F3FaderEntry **rightPivot;
+
+        FaderListPartitionId(out, lo, hi);
+        leftPivot = out[0];
+        rightPivot = out[1];
+        levels = levels / 2 + (levels / 2) / 2;
+        if ((((int)leftPivot - (int)lo) & ~3) >= (((int)hi - (int)rightPivot) & ~3))
+        {
+            FaderListSortById(rightPivot, hi, levels, unused);
+            hi = leftPivot;
+        }
+        else
+        {
+            FaderListSortById(lo, leftPivot, levels, unused);
+            lo = rightPivot;
+        }
+        count = ((int)hi - (int)lo) >> 2;
+        if (count <= 32)
+        {
+            if (count > 1)
+                FaderListInsertionSortId(lo, hi);
+            return;
+        }
+    }
+    if ((((int)hi - (int)lo) & ~3) > 4)
+        FaderListHeapSortId(lo, hi, unused);
+    FaderListHeapFinishId(lo, hi, unused);
+}
+
+//  SectionCheckFaderNames  (sub_1_14AE520, 0x14AE530 - 0x14AE594, 100 B) --
+//  the CDocumentReadSections fader check (thiscall over the tables block's
+//  +0x68 fader collection): sort the entry array by fader name, probe the
+//  sorted array for a duplicate name (FaderNameOrderCheck -- a name that is
+//  not strictly above its predecessor), then re-sort the array by id so the
+//  document's own ordering survives the probe.  Returns 1 when the names are
+//  unique; the caller reports "Fader names are not unique.".
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the two
+//  sort drivers and to the order check).  The original guards each sort's
+//  `first + count` computation on a non-zero count and still calls through
+//  with the stale EAX when the count is zero -- an empty array sorts to a
+//  no-op either way, so the guard is kept as a real branch here.
+//  IDA renamed sub_1_14AE520 -> SectionCheckFaderNames.
+static char SectionCheckFaderNames(void *tables)
+{
+    F3FaderList *obj = (F3FaderList *)tables;
+    F3FaderEntry **entries = obj->m_ppEntries;
+    int count = obj->m_Count;
+    char ordered;
+
+    if (count != 0)
+        FaderListSortByName(entries, entries + count, count, 0);
+    ordered = FaderNameOrderCheck(obj);
+    if (count != 0)
+        FaderListSortById(entries, entries + count, count, 0);
+    return ordered;
+}
+
+//  The four remaining final checks behind CDocumentReadSections -- [STUB]s
+//  reporting "pass" (the duplicate source ids check sub_149B090, the source
+//  effect index sub_149B280, the dependency check sub_149A6B0 and the
+//  LinkSources relink sub_149B670).
 static char SectionCheckSourceIds(void *tables)     { (void)tables; return 1; }
 static char SectionCheckSourceEffects(void *tables) { (void)tables; return 1; }
 static char SectionCheckDependencies(void *tables)  { (void)tables; return 1; }

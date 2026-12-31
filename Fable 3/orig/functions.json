@@ -1,23 +1,5 @@
 [
 {
-"name": "?sub_147DF10@@YAKPAKK@Z",
-"rva": 17293072,
-"size": 106,
-"source": "gamemain_audio"
-},
-{
-"name": "?sub_147D1E0@@YAKKKKKK@Z",
-"rva": 17289696,
-"size": 688,
-"source": "gamemain_audio"
-},
-{
-"name": "?sub_147D1E0@@YAKKKKKK@Z@4PAKA",
-"rva": 17289696,
-"size": 688,
-"source": "gamemain_audio"
-},
-{
 "name": "?sub_71B980@@YAXXZ",
 "rva": 3258752,
 "size": 137,

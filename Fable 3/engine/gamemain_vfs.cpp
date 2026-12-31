@@ -4224,6 +4224,34 @@ extern void **GetRequestManagerSlot(void **out)
 }
 
 
+//  GetMemoryDeviceSlot  (sub_18A4230, 0x18A4230 - 0x18A426A)  -- the
+//  LHVFS::CMemoryDevice singleton accessor (the same shape as
+//  GetRequestManagerSlot): on first use, set the init flag (bit 0 of the
+//  0x2127280 word) and install the CMemoryDevice vftable (0x01BF7B60)
+//  into the 0x212727C singleton's vptr slot.  Then store the singleton's
+//  address into the caller's out slot, AddRef it through its vt[1] and
+//  return the out slot -- every caller reads the object back with
+//  `*GetMemoryDeviceSlot(&s)` (the XWMA item-check chain compares the
+//  codec object's vt[9] stream result against it).  [NOT byte-identical]
+//  placement-dependent (the E8 AddRef dispatch + the high-VA globals).
+static DWORD g_dword_212727C = 0;   // 0x212727C: the CMemoryDevice singleton's vptr slot
+static DWORD g_dword_2127280 = 0;   // 0x2127280: the singleton's init flag (bit 0)
+static const DWORD kCMemoryDeviceVftable = 0x01BF7B60;  // LHVFS::CMemoryDevice vftable
+
+void **GetMemoryDeviceSlot(void **out)
+{
+    if ((g_dword_2127280 & 1) == 0)
+    {
+        g_dword_2127280 |= 1;
+        g_dword_212727C = kCMemoryDeviceVftable;
+    }
+    void *memDev = &g_dword_212727C;
+    ((void (WINAPI *)(void *))F3_VT(memDev)[1])(memDev);   // AddRef (vtable slot 1)
+    *out = memDev;
+    return out;
+}
+
+
 // EventStringCtor  (0x18C4690 - 0x18C46D5)  -- thiscall + retn 0Ch.  The 0x84-byte
 //  event-wrapper string writer: copies Source into the 0x80-byte Destination buffer
 //  (strcpy_s), then creates a Win32 event at Destination+0x80

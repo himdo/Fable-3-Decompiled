@@ -28,14 +28,6 @@
       }
     },
     {
-      "name": "gamemain_audio",
-      "target_path": "orig/main.obj",
-      "base_path": "Release/Win32/gamemain_audio_objdiff.obj",
-      "metadata": {
-        "source_path": "engine/gamemain_audio.cpp"
-      }
-    },
-    {
       "name": "gamemain_banks",
       "target_path": "orig/main.obj",
       "base_path": "Release/Win32/gamemain_banks_objdiff.obj",

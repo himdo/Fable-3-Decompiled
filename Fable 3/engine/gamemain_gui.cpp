@@ -47794,6 +47794,45 @@ static float Vector2Length(const float *v)
     return sqrtf(v[0] * v[0] + v[1] * v[1]);
 }
 
+//  Vector2NormaliseEps  (sub_1_46B0B0, 0x46B0C0 - 0x46B139, 122 B) -- cdecl:
+//  the guarded in-place twin of Vector2Length -- the 2D unit normalise with the
+//  caller's eps floor (returns the length, 0.0f on the short path).  Runs
+//  Vector2Length first, then the `fcomi` gate against the promoted float eps:
+//  under the floor the 0x1BD1730 {0, -1, 0, -1} andps mask keeps lanes 1 / 3
+//  (clearing the x and the z lanes) and the function hands back 0.0f; at or
+//  above it the 0x1BD2A1C 1.0f is divided by the FST m32 float-truncated
+//  length, broadcast, multiplied into the vector and blended over the
+//  0x1BD16D0 {-1, -1, 0, -1} lane selector -- lanes 0 / 1 / 3 take the scaled
+//  bits while lane 2 (the z lane) is preserved untouched.  195 call sites
+//  binary-wide, every one passing the 0x1BCEC6C 0.0001f floor: the Physics
+//  component's SetFacingVector member (PhysicsSetFacingVector, sub_1_E757E0 --
+//  see its own row) and its ResetFacingVector twin (sub_1_E75890, 0xE758A0 --
+//  still unimplemented here), sub_1_F774C0's direction seed (0xF775B9) and the
+//  0x77xxxx / 0x79xxxx vector-leaf family.
+//  [NOT byte-identical] placement-dependent -- the relative E8 call to
+//  Vector2Length plus the original's `and esp,-10h` / `sub esp,0Ch` SSE frame
+//  prologue and the high-VA 0x1BD2A1C / 0x1BD16D0 / 0x1BD1730 .rdata refs (the
+//  two mask blends collapse into the scalar lane stores below).
+//  IDA renamed sub_1_46B0B0 -> Vector2NormaliseEps.
+static float Vector2NormaliseEps(float *v, float eps)
+{
+    float len = Vector2Length(v);
+
+    if (len < eps)
+    {
+        v[0] = 0.0f;                     // the 0x1BD1730 {0, -1, 0, -1} mask
+        v[2] = 0.0f;
+        return 0.0f;
+    }
+    {                                   // the 0x1BD16D0 {-1, -1, 0, -1} blend:
+        float inv = 1.0f / len;          // lanes 0 / 1 / 3 scale, lane 2 is kept
+        v[0] *= inv;
+        v[1] *= inv;
+        v[3] *= inv;
+    }
+    return len;
+}
+
 //  Vector2LengthSquared  (sub_1_46B550, 0x46B560 - 0x46B5A4, 68 B) -- cdecl:
 //  the sqrt-free twin of Vector2Length -- x*x + y*y over the first two floats
 //  of the vector (the original squares the full vec4 with mulps, folds y into
@@ -52301,6 +52340,41 @@ static float *OrientationRotateVec(float *out, const float *seed, const float *o
     return QuatRotateVec(out, mid, ori);
 }
 
+//  OrientationAxisYVectorSeed  (sub_1_77CD90, 0x77CDA0 - 0x77CDE1, 65 B) --
+//  the orientation's Y-axis vector with the in-place seed store (cdecl: the
+//  16-byte out, the orientation quat pointer; returns out).  Broadcasts the
+//  0x1AE4618 1.0f into lane 0 over a zeroed quad (xorps / movss), andps-masks
+//  it with the 0x1BD16A0 {0xFFFFFFFF, 0, 0, 0} lane selector (IDA's stale
+//  xmmword_3_1BD1670) and shufps 0x51's the (1,0,0,0) result into the
+//  (0, 1.0f, 0, 1.0f) unit-Y seed quad -- stores that quad into *out and then
+//  rotates it in place through sub_1_5468C0 (0x5468D0, left a [remaining
+//  stub]: the in-place twin of OrientationRotateVec -- the same 0x1BD16C0
+//  XYZ-masked seed, the same 0x1BD1660 sign-flipped lanes-0-2 orientation
+//  blend and the same double QuatRotateVec pair), so the net effect is
+//  OrientationRotateVec(out, (0, 1.0f, 0, 0), ori) -- the orientation's Y /
+//  forward axis in the parent frame.  18 call sites binary-wide, including
+//  the FieldElementChildScaledQuery pair's sub_1_969650 +0x10-quad feed and
+//  sub_1_BB53E0's 0xBB5534 block; PhysicsGetFacingVector (sub_1_E75590,
+//  implemented below) is its vt[21]-driven wrapper.
+//  [NOT byte-identical] placement-dependent -- the original routes the
+//  rotation through the sub_1_5468C0 stub instead of OrientationRotateVec
+//  directly, plus the `and esp,-10h` SSE frame and the high-VA 0x1AE4618 /
+//  0x1BD16A0 .rdata refs.
+//  IDA renamed sub_1_77CD90 -> OrientationAxisYVectorSeed.
+static float *OrientationAxisYVectorSeed(float *out, const float *ori)
+{
+    //  the (0, 1.0f, 0, 1.0f) unit-Y seed quad: lane 0 = the 0x1AE4618 1.0f
+    //  kept by the 0x1BD16A0 {0xFFFFFFFF, 0, 0, 0} andps mask, then shufps
+    //  0x51's into (a[1], a[0], a[0], a[1]).  The rotation masks lane 3 back
+    //  to 0, so the effective seed is (0, 1.0f, 0, 0).
+    float seed[4];
+    seed[0] = 0.0f;
+    seed[1] = 1.0f;
+    seed[2] = 0.0f;
+    seed[3] = 1.0f;
+    return OrientationRotateVec(out, seed, ori);
+}
+
 //  StateBlockProjectQuery  (sub_1_1A21060, 0x1A21070 - 0x1A21281, 529 B) --
 //  the state-block query projection (cdecl: the 16-byte out, the query vec,
 //  the rect / state block; returns out).  Lazy-inits the 1/sqrt(2) factor
@@ -53085,7 +53159,8 @@ static int *RefCountBoxInit(int *box)
 //  quad is simply the 1.0f broadcast (1, 1, 1, 1).  74 original callers; the
 //  sibling wrappers are sub_1_9695E0 (copies the +0x20 pair out), sub_1_9696D0
 //  (0x9696E0, copies the +0x10 quad out) and sub_1_969650 (0x969660, hands the
-//  +0x10 quad to sub_1_77CD90).
+//  +0x10 quad to sub_1_77CD90 -- now OrientationAxisYVectorSeed, see its own
+//  row up in the OrientationRotateVec cluster).
 //  [NOT byte-identical] placement-dependent (the relative E8 call into
 //  InitSharedSlot plus the high-VA .rdata operand).
 //  IDA renamed sub_1_976DF0 -> FieldChildQueryBlockInit.
@@ -88517,7 +88592,8 @@ static F3SharedBuffer *g_slot_1DD8B4C = (F3SharedBuffer *)-1;   // 0x1DD8B4C -- 
 //  MaxTurnSpeedRunning / MaxTurnSpeedStatic block at 0xF34734, sub_1_D3AA80 /
 //  sub_1_C505F0's Vector2LengthSquared gates).  The sibling thunk sub_1_E75590
 //  (0xE755A0, the vt[21] twin -- 130 call sites, IsThingAlmostFacingDirection
-//  among them) stays a [remaining stub].
+//  among them) is now the real PhysicsGetFacingVector, implemented below in
+//  the HandHold stub cluster (see its own row).
 //  The body has no E8 call, no E9 jmp, no 0F 8x long conditional and no global
 //  / IAT ref (its only call is the position-independent `FF D2`), so
 //  __declspec(naked) emits the original's 30 bytes exactly.
@@ -99801,10 +99877,90 @@ static int HandHoldFollowLatchEval(int self)
     }
     return partner;
 }
-static int sub_E755A0_stub(int self, int a2)
-{ (void)self; (void)a2; return 0; }                        // 0xE755A0 -- sub_1_E75590: the vt[21] twin (thiscall + retn 4: the +0x98 physics holder in ECX, the 16-byte out on the stack; returns eax -- the AecPhysicsVectorQuery sibling noted at 0x78110)
-static void sub_E757F0_stub(int self, int a2)
-{ (void)self; (void)a2; }                                  // 0xE757F0 -- sub_1_E757E0: the physics-holder value step (thiscall + retn 4: the +0x98 holder in ECX, the value / out pointer on the stack)
+//  PhysicsGetFacingVector  (sub_1_E75590, 0xE755A0 - 0xE755CC, 44 B) --
+//  the CAECPhysics component's script-bound GetFacingVector member (the
+//  "Physics" / "GetFacingVector" registration pair at 0xE76512 / 0xE76530 in
+//  the sub_1_E763C0 binding table; the SetFacingVector sibling is 0xE757F0 --
+//  PhysicsSetFacingVector, see its own row).  thiscall + `retn 4` (the +0x98 physics
+//  holder in ECX, the 16-byte out buffer pushed, the callee cleans; returns
+//  the out pointer in EAX): fill a 16-byte scratch through the holder's
+//  vt[21] (offset 0x54) orientation query -- the base CAECPhysics vt[21]
+//  sub_1_E753F0 fills it with the 0x1DD52B0 0xFFFFFFFF sentinel while the
+//  simulated family overrides the slot -- then hand the (out, ori) pair to
+//  OrientationAxisYVectorSeed (sub_1_77CD90) and return the caller's out.
+//  123 direct call sites binary-wide, every one loading the holder from a
+//  +0x98 word: IsThingAlmostFacingDirection (0x6EFEC0 -- the produced facing
+//  direction feeds the sub_1_1A158E0 angle gate), sub_1_BB53E0's tracked
+//  pair-miss fallback (0xBB5603) and HandHoldInitiateStep's live-holder
+//  publish path (0x7FE59D -- the old holder's facing vector published onto
+//  the resolved partner's holder through PhysicsSetFacingVector).
+//  [NOT byte-identical] placement-dependent -- the relative E8 call to
+//  OrientationAxisYVectorSeed plus the original's `and esp,-10h` /
+//  `sub esp,1Ch` SSE frame prologue (the C++ form uses the plain frame; the
+//  vt[21] dispatch itself is the position-independent indirect call).
+//  Replaces the sub_E755A0_stub in the HandHold stub cluster.
+//  IDA renamed sub_1_E75590 -> PhysicsGetFacingVector.
+static int PhysicsGetFacingVector(int holder, int out)
+{
+    int oriBuf[4];                                            // the 16-byte vt[21] scratch
+    int (__thiscall *vt21)(int, int) =
+        (int (__thiscall *)(int, int))(*(int **)holder)[21];  // the orientation query
+    int ori = vt21(holder, (int)oriBuf);                      // returns the ori buffer
+    OrientationAxisYVectorSeed((float *)out, (const float *)ori);
+    return out;
+}
+//  PhysicsSetFacingVector  (sub_1_E757E0, 0xE757F0 - 0xE7589A, 170 B) -- the
+//  CAECPhysics component's script-bound SetFacingVector member (the
+//  "Physics" / "SetFacingVector" registration pair at 0xE7655C / 0xE7657A in
+//  the sub_1_E763C0 binding table; the GetFacingVector sibling is 0xE755A0 --
+//  PhysicsGetFacingVector, see its own row -- and ResetFacingVector is 0xE758A0,
+//  the same body dispatching the vt[34] slot instead, still unimplemented).
+//  thiscall + `retn 4` (the +0x98 physics holder in ECX, the 16-byte direction
+//  quad pushed, the callee cleans; returns the holder's vt[31] result -- dead at
+//  all 116 call sites): clear the incoming quad's lane 2 through the 0x1BD16D0
+//  {-1, -1, 0, -1} mask, run Vector2NormaliseEps over it at the 0x1BCEC6C
+//  0.0001f floor and -- only when the direction is non-degenerate (the
+//  returned length is non-zero; the original's `fldz` / `fxch` / `fucomip` /
+//  `lahf` / `test ah,44h` / `jnp` pair) -- build the (0, 0, 1.0f, 0) unit-Z
+//  seed quad (the 0x1AE4618 1.0f broadcast into lane 0 over a zeroed quad, then
+//  sign-cleared through the 0x1BD1670 {0x7FFFFFFF x4} mask and shufps 0x45'd
+//  into (0, 0, 1.0f, 0)), hand the (unitZ, dir) pair to QuatFromVecPair and
+//  dispatch the resulting quaternion through the holder's vt[31] (offset 0x7C --
+//  the base CAECPhysics sub_1_E75540 CMessageOnPhysicsStateChanged poster).
+//  A degenerate direction (a sub-1e-4 x / y plane) is a no-op exit.  116 call
+//  sites binary-wide, every one loading the holder from a +0x98 word:
+//  HandHoldInitiateStep's two position-publish paths (0x7FE5A5 / 0x7FE5FF /
+//  0x7FE612 -- the old holder's facing vector, and the a5-path lane-2-cleared
+//  out block), sub_1_7A7A90's spawn facing (0x7A7BFB) and sub_1_1417F10's
+//  tracked-pair publish (0x1418102).
+//  [NOT byte-identical] placement-dependent -- the relative E8 calls to
+//  Vector2NormaliseEps / QuatFromVecPair plus the `call edx` vt[31] dispatch,
+//  the ___security_cookie prologue and the high-VA 0x1BCEC6C / 0x1BD16D0 /
+//  0x1AE4618 / 0x1BD1670 .rdata refs.
+//  Replaces the sub_E757F0_stub in engine/gamemain_gui.cpp; the
+//  HandHoldInitiateStep call sites now run the real step.
+//  IDA renamed sub_1_E757E0 -> PhysicsSetFacingVector.
+static int PhysicsSetFacingVector(int holder, int vec)
+{
+    float dir[4];
+    float unitZ[4];
+    float quat[4];
+    float len;
+    int i;
+
+    for (i = 0; i < 4; ++i)
+        dir[i] = ((const float *)vec)[i];
+    dir[2] = 0.0f;                                       // the 0x1BD16D0 {-1, -1, 0, -1} mask
+    len = Vector2NormaliseEps(dir, 1.0e-4f);             // the 0x1BCEC6C 0.0001f floor
+    if (len == 0.0f)
+        return 0;                                        // the degenerate-direction no-op exit
+    unitZ[0] = 0.0f;
+    unitZ[1] = 0.0f;
+    unitZ[2] = g_f32_1AE45E8;                            // the 0x1AE4618 1.0f (sign-cleared)
+    unitZ[3] = 0.0f;
+    QuatFromVecPair(quat, unitZ, dir);
+    return (*(int (__thiscall *)(int, int))(*(int **)holder)[31])(holder, (int)quat);
+}
 //  OrientationAxisXVector  (sub_1_439AD0, 0x439AE0 - 0x439B23, 68 B) -- the
 //  orientation's local X axis (cdecl: the 16-byte out, the orientation quat, a
 //  plain `retn` -- the caller cleans the 8 stack bytes; returns out).
@@ -99824,7 +99980,8 @@ static void sub_E757F0_stub(int self, int a2)
 //  Two call sites: HandHoldInitiateStep's a5 != 0 position-publish path
 //  (0x7FE5D5 -- the +0x98 physics holder's vt[21] orientation result is the
 //  `ori` argument and the produced X axis lands in the out buffer that
-//  VecLane2Set then lane-2-clears before the two sub_E757F0 publishes) and
+//  VecLane2Set then lane-2-clears before the two PhysicsSetFacingVector
+//  publishes) and
 //  sub_1_19CBDB0's 0x19CC19A axis-record publish (the {+0x20 .. +0x2C} quat
 //  block's X axis into the 0x13B record key, beside the sub_1_439B20 Y axis
 //  under 0x13C; sub_1_19CBDB0 is still an unimplemented function here).
@@ -100871,9 +101028,9 @@ static int g_dword_1DC9D24 = -1;           // 0x1DC9D24 -- the field-0xF publish
 //  HasMode / ModeManagerRemoveMode notify; the this+4 field-0x39 vt[22] dispatch; the
 //  HandHoldFollowLatchEval self step; then the +0x17-gated position publish -- the live
 //  this+0xD0 holder path queries the old (this+4) / new (sub_6CD070(this+0x40))
-//  +0x98 physics holders through sub_E755A0 / sub_E757F0, else the a5 != 0 path
-//  runs the holder vt[21] + sub_439AE0 + VecLane2Set(0.0f) + the two
-//  sub_E757F0 publishes.  The tail: the entity field-0xF FieldPublishByHash(-1)
+//  +0x98 physics holders through PhysicsGetFacingVector / PhysicsSetFacingVector,
+//  else the a5 != 0 path runs the holder vt[21] + sub_439AE0 + VecLane2Set(0.0f)
+//  + the two PhysicsSetFacingVector publishes.  The tail: the entity field-0xF FieldPublishByHash(-1)
 //  publish (bit 15 gate), the this+0x40 shared-node partner resolve (the
 //  PauseDebugSharedNodeRelease dead-node path) and the partner's field-0x1C
 //  CarryingNamedCarrierGate gate + the resolved entity's field-0x25
@@ -100978,8 +101135,8 @@ static void HandHoldInitiateStep(int self, int entity, char a3, char a4, char a5
             int physOld = *(int *)(owner + 0x98);
             int resolved = sub_6CD070(slot40);
             int physNew = *(int *)(resolved + 0x98);
-            int r = sub_E755A0_stub(physOld, (int)outBuf);
-            sub_E757F0_stub(physNew, r);
+            int r = PhysicsGetFacingVector(physOld, (int)outBuf);
+            PhysicsSetFacingVector(physNew, r);
         }
         else if (a5 != 0)
         {
@@ -100992,8 +101149,8 @@ static void HandHoldInitiateStep(int self, int entity, char a3, char a4, char a5
             OrientationAxisXVector((float *)outB, (const float *)r);   // 0x7FE5D5: the X axis of the holder orientation
             VecLane2Set((float *)outB, 0.0f);   // the lane-2 clear (0x7FE5E6)
             int resolved2 = sub_6CD070(slot40);
-            sub_E757F0_stub(*(int *)(resolved2 + 0x98), (int)outB);
-            sub_E757F0_stub(*(int *)(owner + 0x98), (int)outB);
+            PhysicsSetFacingVector(*(int *)(resolved2 + 0x98), (int)outB);
+            PhysicsSetFacingVector(*(int *)(owner + 0x98), (int)outB);
         }
     }
 
@@ -103757,7 +103914,7 @@ static int SubNodeListHasPair(int obj, const int *key)
 //  binary-wide (0xF80F89 / 0xF81049 here / 0xF8106D / 0xF81083 / 0xF810B9 /
 //  0xF81169 / 0xF81189 / 0xF811B9 / 0xF811EA / 0xF8123E / 0xF812AE / 0xF81309 /
 //  0xF82C3E / 0xF82E53 / 0xF8381F / 0xF86F7F / 0xF87BD7 / 0xF88D01 / 0xF893AE /
-//  0xF8A861) -- the sub_1_F81050 two-slot probe and the rest of the
+//  0xF8A861) -- the TwoSlotChildListHoldsPair two-slot probe and the rest of the
 //  sub_1_F810xx / sub_1_F82xxx slot-family thunks.  [NOT byte-identical]
 //  placement-dependent (the relative E8 calls to SharedPairLive /
 //  PauseDebugCompare / SubNodeListHasPair / SubPairAt20Equals /
@@ -104271,25 +104428,156 @@ static int FieldElementChildListPublish(int element, int entB)
     return 0;
 }
 //
-//  sub_1_F81050  (0xF81060 - 0xF8109D, 61 B) -- thiscall + retn 8: the two-slot
-//  membership probe over the object's +0xC / +0x28 owner vectors --
-//  sub_1_F7FF60(obj + 0xC, a2) != 0 || (a3 != 0 && sub_1_F7FF60(obj + 0x28, a2)
-//  != 0).  8 call sites binary-wide (0xC3FC82 here, sub_1_D10160 0xD1023A,
-//  sub_1_DD8DB0 0xDD8E3B, sub_1_DD9250 0xDD9399, sub_1_1076070 0x107616F,
-//  sub_1_11AB1B0 0x11AB2CE, sub_1_11AC4C0 0x11AC672, sub_1_1278620 0x1278867).
-static int sub_F81060_stub(int self, int a2, int a3)
-{ (void)self; (void)a2; (void)a3; return 0; }              // 0xF81060 -- sub_1_F81050: the sub_1_F7FF60 +0xC / +0x28 probe pair (retn 8)
+//  TwoSlotChildListHoldsPair  (sub_1_F81050, 0xF81060 - 0xF8109D, 61 B) --
+//  thiscall + `retn 8` (the owner object in ECX, the candidate id pair and a
+//  second-slot flag on the stack): the two-slot membership probe -- does the
+//  owner's +0x0C child list already hold the pair, or (only when the third
+//  argument is non-zero) the owner's +0x28 child list?  Both slots run through
+//  ChildListPairFind (sub_1_F7FF60); the first hit wins and the second slot is
+//  only probed on a first-slot miss with the flag set (the 0xF81076
+//  `cmp a3, 0` / `jz` gate).  8 call sites binary-wide (0xC3FC82 in
+//  FieldElementTrackedEntityPublish, sub_1_D10160 0xD1023A, sub_1_DD8DB0
+//  0xDD8E3B, sub_1_DD9250 0xDD9399, sub_1_1076070 0x107616F, sub_1_11AB1B0
+//  0x11AB2CE, sub_1_11AC4C0 0x11AC672, sub_1_1278620 0x1278867).
+//  [NOT byte-identical] placement-dependent -- the two 5-byte E8 rel32 calls
+//  to ChildListPairFind are rebased; the other bytes are the original's exact
+//  sequence.  Replaces the sub_F81060_stub in engine/gamemain_gui.cpp; the
+//  0xC3FC82 field-element refresh probe now runs the real two-slot membership
+//  test.  IDA renamed sub_1_F81050 -> TwoSlotChildListHoldsPair.
+static int TwoSlotChildListHoldsPair(int self, const int *key, int checkSecondSlot)
+{
+    if (ChildListPairFind(self + 0xC, key) != 0)
+        return 1;
+    if (checkSecondSlot == 0)
+        return 0;
+    return ChildListPairFind(self + 0x28, key) != 0;
+}
 //
-//  sub_1_F859F0  (0xF85A00 - 0xF85B1B, 283 B) -- the 100-unit timer refresh
-//  (thiscall, no stack args): VmCoreSlot1C(KoreGetVMCore()) + CGuiMaybeCoreValue();
-//  while now - obj->+0x48 >= 100 it re-arms +0x48, clears the +0x54 flag and
-//  walks the obj->+0x20 node list running sub_1_F816F0(child[+4], 1, 0) per
-//  child plus the +0x9C / +0xB4 speech-bank-prefix probe (RefSharedSlot +
-//  SpeechBankPrefixTest over byte_3_1BCE4F3), then tail-jumps sub_1_F84FF0(obj);
-//  on a miss it just returns `now`.  3 call sites binary-wide (0xC3FC8D here,
-//  sub_1_F87B50 0xF87BA7, sub_1_1076070 0x107617A).
-static int sub_F85A00_stub(int self)
-{ (void)self; return 0; }                                  // 0xF85A00 -- sub_1_F859F0: the 100-unit timer refresh + the sub_1_F84FF0 tail
+//  sub_F81700_stub  (0xF81700) -- sub_1_F816F0: the child's per-refresh step
+//  (thiscall + `retn 0Ch`: the child in ECX, the owner field object, a delta and
+//  a flag on the stack, callee-popped; 1594 B) -- [remaining stub].  Under the
+//  owner's +0x34 bit-6 gate it resolves the child's tracked entity through
+//  SubObjSlot4(VmCoreSlot1C(KoreGetVMCore())) / MapKeySlotValue, drives the
+//  child's +8 container (sub_1_1380E50 / sub_1_1380E80 / sub_1_1380EB0) and the
+//  child's +0x9C stage word (the 1 / 2 / 3 / 4 ladder off the child's +0xB0
+//  float), posts the event-149 / event-150 queue notices and ends in the
+//  sub_1_1382120 tail.  3 call sites binary-wide (sub_1_F83800 0xF83841,
+//  sub_1_F85100 0xF853A2 and ChildListTimedRefresh's 0xF85A80).
+static int sub_F81700_stub(int self, int owner, int delta, int flag)
+{ (void)self; (void)owner; (void)delta; (void)flag; return 0; }
+//
+//  sub_F85000_stub  (0xF85000) -- sub_1_F84FF0: the level-record publish tail
+//  (thiscall, no stack args, plain `retn`; 259 B) -- [remaining stub].  Under the
+//  owner's +0x2C bit-5 gate it resolves the 0x1DD66F0 level object's field-37
+//  record through the +0xA8 index-table / FieldArray8LowerBoundTwin pair and
+//  sub_1_916290, then branches on the +0x54 "a child is named" flag
+//  ChildListTimedRefresh latches: set with no record -> SetSharedSlot over the
+//  0x1AFC3F0 global slot + sub_1_9196C0(obj, slot, 150) + sub_1_9161A0(obj,
+//  60.0); clear with a record -> LevelSlotRecordRebind(obj).  2 call sites
+//  binary-wide (sub_1_F85100 0xF8543D and ChildListTimedRefresh's 0xF85B11 tail
+//  jmp).
+static int sub_F85000_stub(int self)
+{ (void)self; return 0; }
+//
+//  ChildListTimedRefresh  (sub_1_F859F0, 0xF85A00 - 0xF85B1B, 283 B) -- the
+//  object's +0x20 child-list timed refresh (thiscall, no stack args):
+//  VmCoreSlot1C(KoreGetVMCore()) + now = CGuiMaybeCoreValue(); while
+//  now - obj->+0x48 < 100 it just returns `now` (the 0xF85A27 `jl` gate).  On a
+//  hit it re-arms +0x48, clears the +0x54 "a child is named" flag and walks the
+//  obj->+0x20 node list -- the +0x20 word is the list's sentinel node, the walk
+//  starts at sentinel->next, each node's +0 word is the next link and its +8
+//  word the child -- running sub_1_F816F0(child, obj->+4, 1, 0) per child and
+//  then latching +0x54 when that child counts as "named": child->+0x9C non-zero
+//  latches outright, otherwise the child's +0xB4 name slot is copied into a local
+//  shared slot (RefSharedSlot) and tested through SpeechBankPrefixTest(slot, "")
+//  (byte_3_1BCE4F3, the empty string -- so the probe is a non-empty-name test)
+//  and the local slot is dropped again (ReleaseSharedSlot) under the original's
+//  deferred-release flag dword.  The MSVC debug-iterator guards ride along
+//  unchanged (the hoisted +0xC cursor handle re-validated against its own slot
+//  every step through the F3InvalidParam trap + LockCursorGuard re-checking the
+//  cursor target's +0x14 word against the current node before the child read and
+//  again before the advance -- the second check exists because the child's step
+//  may unlink the node it is standing on).  On the walk's end the function
+//  tail-jumps sub_1_F84FF0(obj) and returns its answer.  3 call sites binary-wide
+//  (0xC3FC8D in FieldElementTrackedEntityPublish -- the field-0x52 refresh tail,
+//  now running the real refresh -- sub_1_F87B50 0xF87BA7 and sub_1_1076070
+//  0x107617A).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  KoreGetVMCore / VmCoreSlot1C / CGuiMaybeCoreValue / F3InvalidParam /
+//  LockCursorGuard / sub_F81700_stub / RefSharedSlot / SpeechBankPrefixTest /
+//  ReleaseSharedSlot / sub_F85000_stub, the two near `jl` / `jz` conditionals and
+//  the push edi / mov edi, ecx frame -- the original carries no
+//  __security_cookie).  Replaces the sub_F85A00_stub in
+//  engine/gamemain_gui.cpp; the 0xC3FC8D field-0x52 refresh now runs the real
+//  refresh.  IDA renamed sub_1_F859F0 -> ChildListTimedRefresh.
+static int ChildListTimedRefresh(int self)
+{
+    F3SharedBuffer *nameSlot;         // the child's +0xB4 name-slot copy
+    int slotPending;                  // the original's deferred-release flag dword
+    int now;
+    int *node;
+    int *cursor;
+
+    //  0xF85A0E: the VM-core slot-0x1C touch + the current core value.
+    VmCoreSlot1C(KoreGetVMCore());
+    now = CGuiMaybeCoreValue();
+    if (now - *(int *)((char *)self + 0x48) < 100)
+        return now;                   // 0xF85A27: the 100-unit timer gate
+
+    //  0xF85A2D: re-arm the stamp and clear the "a child is named" flag.
+    *(int *)((char *)self + 0x48) = now;
+    *(unsigned char *)((char *)self + 0x54) = 0;
+
+    node = **(int ***)(self + 0x20);
+    cursor = *(int **)(self + 0xC);
+    slotPending = 0;
+
+    for (;;)
+    {
+        int child;
+        int keep;
+
+        //  the hoisted cursor handle must still be the +0xC slot's own value
+        if (cursor == 0 || cursor != *(int **)(self + 0xC))
+            F3InvalidParam();
+        if (node == *(int **)(self + 0x20))     // back at the sentinel -- done
+            break;
+
+        LockCursorGuard(cursor, node);
+        child = *(int *)((char *)node + 8);     // the node's +8 child
+
+        //  0xF85A73: the child's per-refresh step over the owner's +4 field object.
+        sub_F81700_stub(child, *(int *)(self + 4), 1, 0);
+
+        keep = 0;
+        if (*(int *)((char *)child + 0x9C) != 0)
+            keep = 1;                           // 0xF85A85: the child's stage word
+        else
+        {
+            //  0xF85A8E: copy the child's +0xB4 name slot and test it for a
+            //  non-empty name against byte_3_1BCE4F3 (the empty string).
+            slotPending |= 1;
+            RefSharedSlot(&nameSlot, (F3SharedBuffer **)(child + 0xB4));
+            if (SpeechBankPrefixTest((const char **)&nameSlot, "") == 0)
+                keep = 0;
+            else
+                keep = 1;
+        }
+        if ((slotPending & 1) != 0)
+        {
+            slotPending &= ~1;
+            ReleaseSharedSlot(&nameSlot);
+        }
+        if (keep != 0)
+            *(unsigned char *)((char *)self + 0x54) = 1;
+
+        LockCursorGuard(cursor, node);          // the step may have unlinked it
+        node = *(int **)node;
+    }
+
+    //  0xF85B11: the level-record publish tail (its answer is the result).
+    return sub_F85000_stub(self);
+}
 
 //  FieldElementTrackedEntityPublish  (sub_1_C3FB80, 0xC3FB90 - 0xC3FCBE, 302 B) --
 //  thiscall + retn 4: the field element in ECX, the candidate entity (entB) on
@@ -104309,13 +104597,14 @@ static int sub_F85A00_stub(int self)
 //  bit-0x12 (0x40000) gate: on it, resolve the field-0x52 object over entB --
 //  the original's 0xC3FC25 index-table fast path / 0xC3FC44 lower-bound pair is
 //  byte-for-byte the project's FieldObjectLookup -- and refresh it through
-//  sub_1_F859F0 when the sub_1_F81050 probe over the element's +4 object's +0x18
+//  ChildListTimedRefresh (sub_1_F859F0 -- implemented, see its own row) when the
+//  TwoSlotChildListHoldsPair probe over the element's +4 object's +0x18
 //  slot hits.  Returns 1 on the published path, 0 on every gate.
 //  [NOT byte-identical] placement-dependent (the relative E8 calls to
 //  KoreGetVMCore / VmCoreSlot58 / FieldElementChildVt0NotTwoGate /
 //  FieldElementChildVt2AnyGate /
 //  ResolveTrackedEntity / SubObjSlotGetRelease / sub_1_C3F8F0 / VectorLowerBoundKeyed
-//  / sub_1_F81050 / sub_1_F859F0 + the 0x1D81668 ___security_cookie global ref
+//  / TwoSlotChildListHoldsPair / ChildListTimedRefresh + the 0x1D81668 ___security_cookie global ref
 //  and the __security_check_cookie prologue/epilogue pair).  Replaces the
 //  sub_C3FB90_stub in engine/gamemain_gui.cpp; the kind-16 call site now runs
 //  the real publish.  IDA renamed sub_1_C3FB80 -> FieldElementTrackedEntityPublish.
@@ -104358,8 +104647,8 @@ static char FieldElementTrackedEntityPublish(int obj, int entB)
     if ((*(int *)((char *)entB + 0x30) >> 18) & 1)
     {
         int uiObj = FieldObjectLookup(entB, 0x52);
-        if (sub_F81060_stub(uiObj, *(int *)((char *)obj + 4) + 0x18, 0) != 0)
-            sub_F85A00_stub(uiObj);
+        if (TwoSlotChildListHoldsPair(uiObj, (const int *)(*(int *)((char *)obj + 4) + 0x18), 0) != 0)
+            ChildListTimedRefresh(uiObj);
     }
     return 1;
 }

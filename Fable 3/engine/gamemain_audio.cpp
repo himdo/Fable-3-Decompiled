@@ -572,15 +572,100 @@ static int AudioFaderAudioTeardown(void *obj)
 }
 
 
-//  AudioFaderObjectChainFree  (0x14806C0 - 0x14806DF)  -- thiscall: the +0x2F4 object-chain
-//  free (MapFirstNode / MapSuccessorEntry per-node teardown).  [remaining stub]
-static int AudioFaderObjectChainFree(void *obj) { (void)obj; return 0; }
+//  AudioFaderObjectChainFree  (sub_14806C0, 0x14806C0 - 0x14806F1, 49 B)  --
+//  thiscall: the intrusive-map object-chain free.  The map's two sentinels sit
+//  at obj + 4 while the comparator (the object whose vt[4] yields the key
+//  offset) is obj itself, i.e. the same mapbase-4 comparator relationship
+//  AudioFaderBlockListTeardown uses for a block-list node's +0x2C map:
+//    1. MapFirstNode(obj + 4) -- the leftmost owning entry (0 when empty);
+//    2. per entry, release the entry's +0x14 sub-object through its vtable
+//       slot 0 (the result is discarded);
+//    3. MapSuccessorEntry(obj + 4, obj, entry) -- the next owning entry -- and
+//       repeat until the successor is null.
+//  The sole callers (AudioEngineFaderDtor over the engine's +0x2F4 block and
+//  AudioFaderBlockListTeardown over a node's +0x28 block) discard the result,
+//  and the loop can only exit on the null successor, so the function always
+//  returns 0 -- the original simply leaves the final MapSuccessorEntry eax in
+//  place.  [NOT byte-identical] placement-dependent -- the two relative E8
+//  calls (MapFirstNode 0x150B9B0 / MapSuccessorEntry 0x150C1E0) plus the
+//  indirect vtable dispatch.
+static int AudioFaderObjectChainFree(void *obj)
+{
+    typedef char (__thiscall *F3VT0Fn)(void *);
+    char *o = (char *)obj;
+    char *mapbase = o + 4;
+    void *entry = MapFirstNode(mapbase);
+    while (entry != 0)
+    {
+        void *sub = *(void **)((char *)entry + 0x14);
+        (void)((F3VT0Fn)F3_VT(sub)[0])(sub);
+        entry = MapSuccessorEntry(mapbase, o, entry);
+    }
+    return (int)entry;
+}
 
 
-//  AudioFaderBlockListTeardown  (0x1480CD0 - 0x1480CE5)  -- thiscall: the +0xE0 block-list
-//  per-node teardown (AudioFaderObjectChainFree + MapFirstNode/MapSuccessorEntry per-node teardown).
-//  [remaining stub]
-static int AudioFaderBlockListTeardown(void *obj) { (void)obj; return 0; }
+//  AudioFaderBlockListTeardown  (0x1480CD0 - 0x1480D7E, 174 B)  -- thiscall.
+//  One +0xE0 block-list node's teardown (the sole caller AudioEngineFaderDtor
+//  walks the engine's +0xE0 node chain through it and discards the result):
+//    1. AudioFaderObjectChainFree(this + 0x28) -- the node's own object chain
+//       (the same leaf the dtor calls on the engine's +0x2F4 block);
+//    2. while the node cursor (this + 0x1C) still owns the list, per node:
+//       walk the node's +0x2C intrusive map with MapFirstNode /
+//       MapSuccessorEntry (the comparator at node + 0x28) and release every
+//       entry's +0x14 sub-object through its vtable slot 0; then latch the
+//       +0x3C flag object's +0x0C byte -- 1 when its +0x08 count is positive,
+//       otherwise the node's own vtable slot 2 result -- and advance through
+//       *(node + 0x10), stopping as soon as a node's +0x18 slot no longer
+//       points back at the cursor (the same +0x10 / +0x18 unlinking walk the
+//       dtor runs over the +0xE0 chain);
+//    3. when this + 0x38 is set, dispatch the node's vtable slot 1 and store
+//       the result byte at (*(this + 0x38)) + 8.
+//  Returns the last dispatch's result byte; the original simply leaves whatever
+//  the last eax-producing call left there on the paths that skip both latches,
+//  and the caller discards it.  [NOT byte-identical] placement-dependent (the
+//  relative E8 calls to AudioFaderObjectChainFree / MapFirstNode /
+//  MapSuccessorEntry plus the two indirect vtable dispatches).
+static char AudioFaderBlockListTeardown(void *obj)
+{
+    typedef char (__thiscall *F3VT0Fn)(void *);
+    char *o = (char *)obj;
+    char result = (char)AudioFaderObjectChainFree(o + 0x28);
+    char *cursor = o + 0x1C;
+    char *node = *(char **)(o + 0x1C);
+    while (node != 0)
+    {
+        char *mapbase = node + 0x2C;
+        char *comparator = node + 0x28;
+        void *entry = MapFirstNode(mapbase);
+        while (entry != 0)
+        {
+            void *sub = *(void **)((char *)entry + 0x14);
+            result = (char)((F3VT0Fn)F3_VT(sub)[0])(sub);
+            entry = MapSuccessorEntry(mapbase, comparator, entry);
+        }
+        char *flagObj = *(char **)(node + 0x3C);
+        if (flagObj != 0)
+        {
+            if (*(int *)(flagObj + 8) > 0)
+                *(BYTE *)(flagObj + 0x0C) = 1;
+            else
+                *(BYTE *)(flagObj + 0x0C) = (char)((F3VT0Fn)F3_VT(node)[2])(node);
+        }
+        char *next = *(char **)(node + 0x10);
+        if (*(char **)(node + 0x18) != cursor || next == 0
+            || *(char **)(next + 0x18) != cursor)
+            break;
+        node = next;
+    }
+    char *owner = *(char **)(o + 0x38);
+    if (owner != 0)
+    {
+        result = (char)((F3VT0Fn)F3_VT(o)[1])(o);
+        *(BYTE *)(owner + 8) = (BYTE)result;
+    }
+    return result;
+}
 
 
 //  AudioFaderNodeTeardown / AudioFaderEffectTeardown  -- the +0x18/+0x00-tag walk's per-node audio
@@ -787,8 +872,11 @@ static int ReleaseScratchSlot(void *obj)
 //       implemented: the SetListenerSpaceCmd command staging) /
 //       AudioFaderAudioTeardown(this) -- implemented: the +0x334/-1 audio
 //       teardown over AudioZoneEmitterFind + SetListenerEnvironmentalZoneCmd /
-//       AudioFaderObjectChainFree(this+0x2F4) -- deep stub
-//    2. the +0xE0 block-list free (AudioFaderBlockListTeardown, via the +0xE0 node chain)
+//       AudioFaderObjectChainFree(this+0x2F4) -- implemented: the +0x2F4
+//       intrusive-map chain free (MapFirstNode / MapSuccessorEntry + the
+//       per-entry +0x14 vtable-slot-0 release)
+//    2. the +0xE0 block-list free (AudioFaderBlockListTeardown, via the +0xE0 node chain --
+//       implemented: the per-node chain free + map release + flag latch)
 //    3. the +0xD8 node-list teardown (vtable slot 4 dispatch + vtable slot 2
 //       AddRef/Release + unlinking)
 //    4. the +0x338 object release (AudioFaderRelease)
@@ -797,8 +885,8 @@ static int ReleaseScratchSlot(void *obj)
 //    6. SetFrontendEvent(+0x33C) when +0x3C0 is set and +0xD8/+0x1C are empty
 //    7. the VfsDescDefaultCtor scratch block + ReleaseScratchSlot's release of the
 //       scratch slot
-//  The remaining stubs (AudioFaderObjectChainFree / AudioFaderBlockListTeardown /
-//  AudioFaderNodeTeardown / AudioFaderEffectTeardown) are unimplemented deep chains in this build.
+//  The remaining stubs (AudioFaderNodeTeardown / AudioFaderEffectTeardown) are
+//  unimplemented deep chains in this build.
 static int AudioEngineFaderDtor(void *obj)
 {
     DWORD *engine = (DWORD *)obj;
@@ -1194,42 +1282,411 @@ static int AudioTickEnterStep(void)
 }
 
 
-//  AudioDelegateTickStep  (0x1478F20 - 0x1478FE1)  -- the audio delegate tick
-//  step (thiscall, obj in ECX; the audio-engine object).  [STUB] -- the deep
-//  vtable-dispatch + __invalid_parameter_noinfo chain through two unimplemented
-//  callees (AudioNodeConsumedWalk 0x147AF40 and sub_147CC80 0x147CC80); the tick is never
-//  dispatched in this build -- the worker pool is never spawned, so no tick
-//  caller is reached.  What it does, for reference:
+//  forward declaration -- the definition is below (0x147AF40)
+static DWORD AudioNodeConsumedWalk(DWORD v3_current, DWORD v7);
+
+
+//  AudioTreeThrowOutOfRange  (the 0x147CC80 invalid-iterator throw)  -- noreturn.
 //
-//  Walks the element pointer-chain at the obj+0x100 header:
-//    v1  = **(_DWORD **)(obj + 0x118)   // the current element
-//    v2  = (_DWORD *)(obj + 0x100)      // the header
-//    v3  = *(_DWORD **)(obj + 0x100)    // the iterator pointer
+//  The original builds a std::out_of_range("invalid map/set<T> iterator")
+//  record over the CRT source-string machinery (F3AStringAssign +
+//  AStringAssignRange + the dword_4_1DDCF88 report hook + the vftable
+//  slot-+8 dtor + std::_Throw).  The guard is only reached on a sentinel
+//  element, which the game never passes here, so a plain std::out_of_range
+//  throw is functionally equivalent (the banktree.cpp precedent).
+static __declspec(noreturn) void AudioTreeThrowOutOfRange(void)
+{
+    throw std::out_of_range("invalid map/set<T> iterator");
+}
+
+
+//  AudioTreeLeftMost  (0x147AC10 - 0x147AC2A)  -- the leftmost (minimum) node
+//  of the subtree rooted at `node` (cdecl, one arg).  Walks the left-child
+//  (+0x00) chain and returns the last node whose +0x11 sentinel byte is clear.
+//  [BYTE-IDENTICAL] (naked asm -- no calls, no high-VA refs).
+static __declspec(naked) void *AudioTreeLeftMost(void *node)
+{
+    __asm {
+        mov     eax, [esp+4]
+        mov     ecx, [eax]
+        cmp     byte ptr [ecx+11h], 0
+        jnz     short atm_exit
+        lea     esp, [esp+0]            ; the original's alignment padding
+    atm_loop:
+        mov     eax, ecx
+        mov     ecx, [eax]
+        cmp     byte ptr [ecx+11h], 0
+        jz      short atm_loop
+    atm_exit:
+        ret
+    }
+}
+
+
+//  AudioTreeRightMost  (0x147ABF0 - 0x147AC0B)  -- the rightmost (maximum)
+//  node of the subtree rooted at `node` (cdecl, one arg).  Mirror of
+//  AudioTreeLeftMost over the right-child (+0x08) chain.
+//  [BYTE-IDENTICAL] (naked asm -- no calls, no high-VA refs).
+static __declspec(naked) void *AudioTreeRightMost(void *node)
+{
+    __asm {
+        mov     eax, [esp+4]
+        mov     ecx, [eax+8]
+        cmp     byte ptr [ecx+11h], 0
+        jnz     short arm_exit
+        lea     ecx, [ecx+0]            ; the original's alignment padding
+    arm_loop:
+        mov     eax, ecx
+        mov     ecx, [eax+8]
+        cmp     byte ptr [ecx+11h], 0
+        jz      short arm_loop
+    arm_exit:
+        ret
+    }
+}
+
+
+//  AudioTreeRotateLeft  (0x147B840 - 0x147B88B)  -- red-black rotate-left
+//  (original: thiscall + retn 4; obj in ECX, the node x on the stack).
+//  Standard MSVC _Rb_tree rotate-left of node `x` (y = x->right): y takes
+//  x's place (including the H[1] root slot / the parent-child relink), x
+//  becomes y's left child.  The sentinel byte is at +0x11, the color byte
+//  at +0x10 (the audio delegate tree's node layout).
+//  [NOT byte-identical] placement-dependent (the C++ convention passes both
+//  args on the stack instead of ECX + retn 4).
+static void AudioTreeRotateLeft(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = *(char **)(X + 8);              // y = x->right
+    char *yl = *(char **)Y;                   // y->left
+
+    *(char **)(X + 8) = yl;                   // x->right = y->left
+    if (*(BYTE *)(yl + 0x11) == 0)
+        *(char **)(yl + 4) = X;               // y->left->parent = x
+
+    char *xp = *(char **)(X + 4);             // x->parent
+    *(char **)(Y + 4) = xp;                   // y->parent = x->parent
+
+    char *H = *(char **)((char *)obj + 0x18);
+    if (X == *(char **)(H + 4))               // x was the root
+        *(char **)(H + 4) = Y;                // root = y
+    else if (X == *(char **)xp)               // x was the left child
+        *(char **)xp = Y;
+    else
+        *(char **)(xp + 8) = Y;               // x was the right child
+
+    *(char **)Y = X;                          // y->left = x
+    *(char **)(X + 4) = Y;                    // x->parent = y
+}
+
+
+//  AudioTreeRotateRight  (0x147AC50 - 0x147AC9F)  -- red-black rotate-right
+//  (original: thiscall + retn 4).  Mirror of AudioTreeRotateLeft (y = x->left).
+//  [NOT byte-identical] placement-dependent (the same convention difference).
+static void AudioTreeRotateRight(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = *(char **)X;                    // y = x->left
+    char *yr = *(char **)(Y + 8);             // y->right
+
+    *(char **)X = yr;                         // x->left = y->right
+    if (*(BYTE *)(yr + 0x11) == 0)
+        *(char **)(yr + 4) = X;               // y->right->parent = x
+
+    char *xp = *(char **)(X + 4);             // x->parent
+    *(char **)(Y + 4) = xp;                   // y->parent = x->parent
+
+    char *H = *(char **)((char *)obj + 0x18);
+    if (X == *(char **)(H + 4))               // x was the root
+        *(char **)(H + 4) = Y;                // root = y
+    else if (X == *(char **)(xp + 8))         // x was the right child
+        *(char **)(xp + 8) = Y;
+    else
+        *(char **)xp = Y;                     // x was the left child
+
+    *(char **)Y = X;                          // y->right = x
+    *(char **)(X + 4) = Y;                    // x->parent = y
+}
+
+
+//  AudioTreeEraseCurrent  (0x147CC80 - 0x147CF9D)  -- erase the current
+//  element from the audio delegate tree and advance the saved iterator.
+//  Original: thiscall + retn 0Ch (obj in ECX; a2 = the out pair, a3 = the
+//  iterator, a4 = the element).  Steps:
+//    1. the sentinel guard (element+0x11) -> AudioTreeThrowOutOfRange;
+//    2. the in-place pair advance: element = AudioNodeConsumedWalk(iter,
+//       element) (the original passes &arg_4 so the walk rewrites the
+//       element slot; the old element pointer is kept for the splice);
+//    3. the replacement selection: the left child when it is real and the
+//       right is the sentinel, else the right child (the disasm's
+//       promote-left splice at 0x147CD8F is dead code -- the both-real case
+//       keeps the right child);
+//    4. the splice (LABEL_10): the replacement takes the erased node's slot
+//       (the H[1] root slot / the parent's +0 / +8 slot), and the
+//       survivor->parent relink;
+//    5. the H[0] leftmost / H[2] rightmost slot fixups: when a slot pointed
+//       at the erased node it takes the replacement -- or its subtree edge
+//       (AudioTreeLeftMost / AudioTreeRightMost), or the parent when the
+//       replacement is the sentinel;
+//    6. the erase fix-up loop (the standard MSVC red-black erase rebalance:
+//       the sibling recolor + the AudioTreeRotateLeft / AudioTreeRotateRight
+//       pairs while the node is black (color byte 1), climbing the parent
+//       chain until the root slot), and the final root color force;
+//    7. LHFree(the erased node), the count decrement (this[7], when > 0),
+//       and the out pair { *obj, the advanced element }.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  walk / rotate / leftmost / rightmost helpers + LHFree + the throw path).
+static DWORD *AudioTreeEraseCurrent(void *obj, void *a2, DWORD iter, DWORD element)
+{
+    char *m = (char *)obj;
+    char *el = (char *)element;
+
+    if (*(BYTE *)(el + 0x11) != 0)
+        AudioTreeThrowOutOfRange();               // noreturn
+
+    // 2. the in-place pair advance (the walk rewrites the element slot)
+    DWORD newElement = AudioNodeConsumedWalk(iter, (DWORD)el);
+
+    // 3. the replacement selection
+    char *L = *(char **)el;
+    char *R = *(char **)(el + 8);
+    char *survivor;
+    if (*(BYTE *)(L + 0x11) != 0)
+        survivor = R;
+    else if (*(BYTE *)(R + 0x11) != 0)
+        survivor = L;
+    else
+        survivor = R;
+
+    // 4. the splice (LABEL_10)
+    char *parent = *(char **)(el + 4);
+    if (*(BYTE *)(survivor + 0x11) == 0)
+        *(char **)(survivor + 4) = parent;
+    char *H = *(char **)(m + 0x18);
+    if (*(char **)(H + 4) == el)
+        *(char **)(H + 4) = survivor;
+    else if (*(char **)parent == el)
+        *(char **)parent = survivor;
+    else
+        *(char **)(parent + 8) = survivor;
+
+    // 5. the leftmost-slot fixup (H[0])
+    H = *(char **)(m + 0x18);
+    if (*(char **)H == el)
+    {
+        char *repl = (*(BYTE *)(survivor + 0x11) != 0)
+                         ? parent
+                         : (char *)AudioTreeLeftMost(survivor);
+        *(char **)H = repl;
+    }
+    // the rightmost-slot fixup (H[2])
+    H = *(char **)(m + 0x18);
+    if (*(char **)(H + 8) == el)
+    {
+        char *repl = (*(BYTE *)(survivor + 0x11) != 0)
+                         ? parent
+                         : (char *)AudioTreeRightMost(survivor);
+        *(char **)(H + 8) = repl;
+    }
+
+    // 6. the erase fix-up loop (the erased node was black -- color byte 1)
+    if (*(BYTE *)(el + 0x10) == 1)
+    {
+        char *v6 = survivor;                      // the current node
+        char *v9 = parent;                        // the climbing parent
+        for (;;)
+        {
+            char *Hh = *(char **)(m + 0x18);
+            if (v6 == *(char **)(Hh + 4))
+                break;                            // reached the root slot
+            if (*(BYTE *)(v6 + 0x10) != 1)
+                break;                            // the current is red
+
+            char *v20;
+            if (v6 == *(char **)v9)
+            {
+                // the current is the parent's left child
+                v20 = *(char **)(v9 + 8);         // the sibling (right child)
+                if (*(BYTE *)(v20 + 0x10) == 0)
+                {
+                    *(BYTE *)(v20 + 0x10) = 1;
+                    *(BYTE *)(v9 + 0x10) = 0;
+                    AudioTreeRotateLeft(obj, v9);
+                    v20 = *(char **)(v9 + 8);
+                }
+                if (*(BYTE *)(v20 + 0x11) != 0)
+                {
+                    v6 = v9;                      // LABEL_56
+                    v9 = *(char **)(v9 + 4);
+                    continue;
+                }
+                if (*(BYTE *)(*(char **)v20 + 0x10) != 1
+                 || *(BYTE *)(*(char **)(v20 + 8) + 0x10) != 1)
+                {
+                    if (*(BYTE *)(*(char **)(v20 + 8) + 0x10) == 1)
+                    {
+                        *(BYTE *)(*(char **)v20 + 0x10) = 1;
+                        *(BYTE *)(v20 + 0x10) = 0;
+                        AudioTreeRotateRight(obj, v20);
+                        v20 = *(char **)(v9 + 8);
+                    }
+                    *(BYTE *)(v20 + 0x10) = *(BYTE *)(v9 + 0x10);
+                    *(BYTE *)(v9 + 0x10) = 1;
+                    *(BYTE *)(*(char **)(v20 + 8) + 0x10) = 1;
+                    AudioTreeRotateLeft(obj, v9);
+                    break;
+                }
+                *(BYTE *)(v20 + 0x10) = 0;
+                v6 = v9;
+                v9 = *(char **)(v9 + 4);
+                continue;
+            }
+            else
+            {
+                // the mirror: the current is the parent's right child
+                v20 = *(char **)v9;               // the sibling (left child)
+                if (*(BYTE *)(v20 + 0x10) == 0)
+                {
+                    *(BYTE *)(v20 + 0x10) = 1;
+                    *(BYTE *)(v9 + 0x10) = 0;
+                    AudioTreeRotateRight(obj, v9);
+                    v20 = *(char **)v9;
+                }
+                if (*(BYTE *)(v20 + 0x11) != 0)
+                {
+                    v6 = v9;                      // LABEL_56
+                    v9 = *(char **)(v9 + 4);
+                    continue;
+                }
+                if (*(BYTE *)(*(char **)(v20 + 8) + 0x10) != 1
+                 || *(BYTE *)(*(char **)v20 + 0x10) != 1)
+                {
+                    if (*(BYTE *)(*(char **)v20 + 0x10) == 1)
+                    {
+                        *(BYTE *)(*(char **)(v20 + 8) + 0x10) = 1;
+                        *(BYTE *)(v20 + 0x10) = 0;
+                        AudioTreeRotateLeft(obj, v20);
+                        v20 = *(char **)v9;
+                    }
+                    *(BYTE *)(v20 + 0x10) = *(BYTE *)(v9 + 0x10);
+                    *(BYTE *)(v9 + 0x10) = 1;
+                    *(BYTE *)(*(char **)v20 + 0x10) = 1;
+                    AudioTreeRotateRight(obj, v9);
+                    break;
+                }
+                *(BYTE *)(v20 + 0x10) = 0;
+                v6 = v9;
+                v9 = *(char **)(v9 + 4);
+                continue;
+            }
+        }
+        *(BYTE *)(v6 + 0x10) = 1;                 // the final color force
+    }
+
+    // 7. the free + the count decrement + the out pair
+    LHFree(el);
+    if (*(DWORD *)(m + 0x1C) != 0)
+        *(DWORD *)(m + 0x1C) -= 1;
+    ((DWORD *)a2)[0] = *(DWORD *)m;
+    ((DWORD *)a2)[1] = newElement;
+    return (DWORD *)a2;
+}
+
+
+//  AudioDelegateTickStep  (0x1478F20 - 0x1478FE1)  -- the audio delegate tick
+//  step (thiscall, obj in ECX; the audio-engine object).  Walks the element
+//  pointer-chain at the obj+0x100 header, processing or erasing each element:
+//    v1  = **(obj + 0x118)   // the current element
+//    v2  = obj + 0x100       // the header
+//    v3  = *v2               // the iterator pointer
 //    v10 = v1; v9 = v3;
 //  in a while (1) loop:
 //    v4 = v2[6];                         // = *(DWORD*)(obj + 0x118) -- sentinel
-//    if (v3 == nullptr || v3 != (_DWORD *)*v2) __invalid_parameter_noinfo();
+//    if (v3 == 0 || v3 != *v2) __invalid_parameter_noinfo();
 //    if (v1 == v4) break;
-//    v5 = (v3 != nullptr) ? *v3 : 0;     // (+ __invalid_parameter_noinfo in the null case)
-//    if (v1 == *(_DWORD *)(v5 + 24)) __invalid_parameter_noinfo();
-//    v6 = *(_DWORD *)(v1 + 12);
-//    if (*(_BYTE *)(v6 + 206) != 0 || (vtable dispatch via v6+0x10; v14 != v13)) {
-//        AudioNodeConsumedWalk(&v9);   // updates the saved v10 in place (v10 = consumed element)
-//        v1 = v10;
-//        v3 = v9;             // v9 itself is unchanged by the callee
+//    v5 = (v3 != 0) ? *v3 : 0;           // (+ __invalid_parameter_noinfo in the null case)
+//    if (v1 == *(v5 + 24)) __invalid_parameter_noinfo();
+//    v6 = *(v1 + 12);
+//    if (*(v6 + 206) != 0 || (vtable dispatch via v6+0x10; v14 != v13)) {
+//        AudioNodeConsumedWalk(&v9);     // updates the saved v10 in place (v10 = consumed element)
+//        v1 = v10;                       // v3 (v9) itself is unchanged by the callee
 //    } else {
-//        v7 = sub_147CC80(&v11, v3, v1);  // returns a 2-DWORD buffer
+//        v7 = AudioTreeEraseCurrent(v2, &v11, v3, v1);  // returns the 2-DWORD pair
 //        v3 = *(_DWORD **)v7;
 //        v1 = *(_DWORD *)(v7 + 4);
-//        v8 = vtable[18] via *(_DWORD *)v6;  // thiscall(v6, 1)
+//        v8 = vtable[18] via *(_DWORD *)v6;             // thiscall(v6, 1)
 //        v9 = v3; v10 = v1;
 //        v8(v6, 1);
 //    }
+//  The gate dispatch (the else-branch guard): A = *(v6 + 16); B = *A;
+//  C = *(B + 0x38); C(this = A, &gate) -- the gate buffer's dwords at +24
+//  (v13) and +28 (v14) are compared; v14 != v13 marks the element consumed.
 //  [NOT byte-identical] placement-dependent (the relative E8 calls to
-//  __invalid_parameter_noinfo / AudioNodeConsumedWalk / sub_147CC80 + the indirect
-//  vtable dispatch through the v6+0x10 pointer and the v6 vtable); the deep
-//  callee chain is the documented no-op stub.
-static void AudioDelegateTickStep(void *obj) { (void)obj; }
+//  __invalid_parameter_noinfo / AudioNodeConsumedWalk / AudioTreeEraseCurrent
+//  + the indirect vtable dispatch through the v6+0x10 pointer and the v6
+//  vtable).
+static void AudioDelegateTickStep(void *obj)
+{
+    char *o = (char *)obj;
+    DWORD *hdr = (DWORD *)(o + 0x100);            // v2: the element-chain header
+    DWORD v1 = **(DWORD **)(o + 0x118);           // the current element
+    DWORD v3 = *hdr;                              // the iterator pointer
+    DWORD v9 = v3;
+    DWORD v10 = v1;
+
+    for (;;)
+    {
+        DWORD v4 = hdr[6];                        // the sentinel
+        if (v3 == 0 || v3 != *hdr)
+            F3InvalidParam();                     // the original: __invalid_parameter_noinfo (no return)
+        if (v1 == v4)
+            break;
+
+        DWORD v5;
+        if (v3 != 0)
+            v5 = *(DWORD *)v3;
+        else
+        {
+            F3InvalidParam();
+            v5 = 0;
+        }
+        if (v1 == *(DWORD *)(v5 + 24))
+            F3InvalidParam();
+
+        DWORD v6 = *(DWORD *)(v1 + 12);
+        int consumed = *(BYTE *)(v6 + 206) != 0;
+        if (!consumed)
+        {
+            // the delegate query dispatch: C = (*(*(v6 + 16)))[0x38]; C(A, gate)
+            char gate[32];
+            DWORD a = *(DWORD *)(v6 + 16);
+            typedef void (__thiscall *AudioGateQueryFn)(DWORD holder, char *out);
+            ((AudioGateQueryFn)(void *)(*(DWORD *)(*(DWORD *)a + 0x38)))(a, gate);
+            int v13 = *(int *)(gate + 24);
+            int v14 = *(int *)(gate + 28);
+            consumed = (v14 != v13);
+        }
+
+        if (consumed)
+        {
+            // the consume walk: advance the saved {v9, v10} pair in place
+            v10 = AudioNodeConsumedWalk(v9, v10);
+            v1 = v10;                             // v3 (v9) is unchanged
+        }
+        else
+        {
+            // erase the current element + advance, then release the node
+            DWORD v11[2];
+            DWORD *v7 = AudioTreeEraseCurrent(hdr, v11, v3, v1);
+            v3 = v7[0];
+            v1 = v7[1];
+            v9 = v3;
+            v10 = v1;
+            typedef void (__thiscall *AudioReleaseFn)(DWORD holder, int flag);
+            ((AudioReleaseFn)(void *)(*(DWORD *)(*(DWORD *)v6 + 0x48)))(v6, 1);
+        }
+    }
+}
 
 
 // SpinlockAcquire  (0x18A6010 - 0x18A609F)  -- the spinlock acquire (thiscall;
@@ -1866,10 +2323,298 @@ static DWORD AudioQueueInsert(DWORD obj, DWORD a2, DWORD a3)
 }
 
 
-//  sub_147DF10  -- [STUB] the path builder (the stack-slot-backed path setter:
-//  the sub_147C530 / sub_147C2B0 / sub_147D100 chain).  Deep dependency chain --
-//  out of scope.
-static DWORD sub_147DF10(DWORD *a1, DWORD a2) { (void)a1; (void)a2; return 0; }
+//  AudioTreeKeyBoundPair  (0x147C530 - 0x147C677)  -- the audio delegate tree
+//  boundary-pair search (original thiscall + retn 8; obj in ECX = the chain --
+//  the +0x18 tree-header / +0x1C count layout -- a2 on the stack = the 4-DWORD
+//  out pair, a3 on the stack = the key-node pointer).  Two red-black descents
+//  over the tree (the root = H[1]; the node layout: +0x00 left / +0x04 parent /
+//  +0x08 right / +0x0C element / +0x11 sentinel-color byte):
+//    descent 1 -- at each real node the element is compared against the key
+//      with the chain-order rule (the element +0xBC limit vs the key +0xBC
+//      limit; the element +0xC8 status: 2 -> limit < / 1 -> limit > / anything
+//      else -> the raw element-pointer order): element < key -> descend the
+//      right child; element >= key -> when the B candidate is still the
+//      sentinel H and key < el (the reversed roles, gated on the key +0xC8
+//      status), record B = the node; then record A = the node and descend the
+//      left child; the loop ends when the left child is the sentinel.
+//    descent 2 -- starts at the root (when B == H) or at B's left child; with
+//      the key-status rule (the key +0xBC limit vs the element +0xBC limit;
+//      the key +0xC8 status: 2 -> key-limit < / 1 -> key-limit > / anything
+//      else -> the raw key-pointer < element-pointer order), when key < el
+//      records B = the node and descends left, else descends right; ends at
+//      the sentinel.
+//  The out pair = { obj[0], A, obj[0], B } -- the two boundary nodes of the
+//  key's equal range (H itself when the range is empty).  Returns the out
+//  pointer.
+//  [NOT byte-identical] the body is the original's exact instruction sequence
+//  (the setnbe / setb comparison trick + the short-jump layout) emitted as
+//  naked asm, with one unavoidable encoding difference: the original's 7-byte
+//  disp32 lea alignment padding at 0x147C559 (8D A4 24 00000000) assembles to
+//  the 3-byte form (8D 24 24) under the VS2008 inline assembler, shifting the
+//  body by 4 bytes (the near jnz displacement at 0x147C54D follows).  The
+//  same situation exists for AudioTreeLeftMost's padding.
+static __declspec(naked) DWORD *AudioTreeKeyBoundPair(void *obj, DWORD *out, DWORD *keyPtr)
+{
+    __asm
+    {
+        sub     esp, 8
+        mov     edx, ecx
+        mov     eax, [edx+18h]
+        mov     ecx, [eax+4]
+        cmp     byte ptr [ecx+11h], 0
+        push    ebx
+        push    ebp
+        push    esi
+        push    edi
+        mov     [esp+14h], edx             ; the this scratch (var_4)
+        mov     ebp, eax                   ; A = H
+        mov     [esp+10h], eax             ; B = H (var_8)
+        jnz     atbp_lf0                   ; the root is the sentinel -> descent 2
+atbp_l53:
+        mov     eax, [esp+20h]             ; a3 = the key pointer
+        mov     edi, [eax]                 ; the key node
+        lea     esp, [esp+0]               ; the original's alignment padding (the
+                                           ; original's 7-byte disp32 form assembles
+                                           ; to the 3-byte form -- see the header)
+atbp_l60:                                  ; the descent-1 loop
+        mov     eax, [ecx+0Ch]             ; the element
+        mov     edx, [eax+0BCh]            ; the element limit
+        mov     esi, [edi+0BCh]            ; the key limit
+        cmp     edx, esi
+        jz      short atbp_l8e             ; the limits equal -> the pointer order
+        mov     ebx, [eax+0C8h]            ; the element status
+        cmp     ebx, 2
+        jnz     short atbp_l82
+atbp_l7e:
+        cmp     edx, esi
+        jmp     short atbp_l90
+atbp_l82:
+        cmp     ebx, 1
+        jnz     short atbp_l8e
+        cmp     edx, esi
+        setnbe  dl                         ; status 1 -> the limit > (reverse)
+        jmp     short atbp_l93
+atbp_l8e:
+        cmp     eax, edi
+atbp_l90:
+        setb    dl                         ; the raw element-pointer order
+atbp_l93:
+        test    dl, dl
+        jz      short atbp_l9c
+        mov     ecx, [ecx+8]               ; element < key -> the right child
+        jmp     short atbp_lde
+atbp_l9c:
+        mov     edx, [esp+10h]             ; B
+        cmp     byte ptr [edx+11h], 0
+        jz      short atbp_lda
+        mov     edx, esi                   ; the reversed compare (key vs element)
+        mov     esi, [eax+0BCh]
+        cmp     edx, esi
+        jz      short atbp_lcd
+        mov     ebx, [edi+0C8h]            ; the key status
+        cmp     ebx, 2
+        jnz     short atbp_lc1
+atbp_lbd:
+        cmp     edx, esi
+        jmp     short atbp_lcf
+atbp_lc1:
+        cmp     ebx, 1
+        jnz     short atbp_lcd
+        cmp     edx, esi
+        setnbe  al
+        jmp     short atbp_ld2
+atbp_lcd:
+        cmp     edi, eax
+atbp_lcf:
+        setb    al
+atbp_ld2:
+        test    al, al
+        jz      short atbp_lda
+        mov     [esp+10h], ecx             ; B = the node (key < element)
+atbp_lda:
+        mov     ebp, ecx                   ; A = the node
+        mov     ecx, [ecx]                 ; the left child
+atbp_lde:
+        cmp     byte ptr [ecx+11h], 0
+        jz      atbp_l60                   ; real -> the descent-1 loop
+        mov     eax, [esp+10h]             ; B
+        mov     edx, [esp+14h]             ; the this
+atbp_lf0:
+        cmp     byte ptr [eax+11h], 0
+        jz      short atbp_lfe
+        mov     eax, [edx+18h]             ; H
+        mov     edi, [eax+4]               ; descent 2 starts at the root
+        jmp     short atbp_l00
+atbp_lfe:
+        mov     edi, [eax]                 ; descent 2 starts at B's left child
+atbp_l00:
+        cmp     byte ptr [edi+11h], 0
+        jnz     short atbp_l54
+atbp_l06:
+        mov     ecx, [esp+20h]             ; a3
+        mov     ecx, [ecx]                 ; the key node
+        mov     ebx, [ecx+0BCh]            ; the key limit
+atbp_l12:                                  ; the descent-2 loop
+        mov     eax, [edi+0Ch]
+        mov     edx, [eax+0BCh]
+        cmp     ebx, edx
+        jz      short atbp_l3a
+        mov     esi, [ecx+0C8h]            ; the key status
+        cmp     esi, 2
+        jnz     short atbp_l2e
+atbp_l2a:
+        cmp     ebx, edx
+        jmp     short atbp_l3c
+atbp_l2e:
+        cmp     esi, 1
+        jnz     short atbp_l3a
+        cmp     ebx, edx
+        setnbe  al
+        jmp     short atbp_l3f
+atbp_l3a:
+        cmp     ecx, eax
+atbp_l3c:
+        setb    al
+atbp_l3f:
+        test    al, al
+        jz      short atbp_l4b
+        mov     [esp+10h], edi             ; B = the node (key < element)
+        mov     edi, [edi]                 ; the left child
+        jmp     short atbp_l4e
+atbp_l4b:
+        mov     edi, [edi+8]               ; the right child
+atbp_l4e:
+        cmp     byte ptr [edi+11h], 0
+        jz      short atbp_l12
+atbp_l54:
+        mov     eax, [esp+1Ch]             ; out
+        mov     edx, [esp+14h]             ; the this
+        mov     ecx, [edx]                 ; obj[0]
+        pop     edi
+        pop     esi
+        mov     [eax], ecx
+        mov     [eax+4], ebp               ; A
+        mov     [eax+8], ecx
+        mov     ecx, [esp+8]               ; B (the var_8 slot, post-pops)
+        pop     ebp
+        mov     [eax+0Ch], ecx
+        pop     ebx
+        add     esp, 8
+        retn    8
+    }
+}
+
+
+//  AudioTreeBoundSpanCount  (0x147C2B0 - 0x147C2E1)  -- the boundary-span step
+//  counter (cdecl; a1 / a3 = the pair's two obj[0] words -- the F3InvalidParam
+//  check fires when a1 == 0 or a1 != a3 -- a2 / a4 = the two boundary nodes,
+//  a5 = the counter slot).  While a2 != a4: ++*a5 and a2 advances through
+//  AudioNodeConsumedWalk(a1, a2) (the original walks through the &a1 slot, so
+//  the a2 slot is rewritten in place and the walk's return value discarded).
+//  Returns the final a2.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  __invalid_parameter_noinfo / AudioNodeConsumedWalk).
+static DWORD AudioTreeBoundSpanCount(DWORD a1, DWORD a2, DWORD a3, DWORD a4, DWORD *a5)
+{
+    if (a1 == 0 || a1 != a3)
+        F3InvalidParam();
+    while (a2 != a4)
+    {
+        ++*a5;
+        a2 = AudioNodeConsumedWalk(a1, a2);
+    }
+    return a2;
+}
+
+
+//  AudioTreeBoundSpanErase  (0x147D100 - 0x147D1DE)  -- the boundary-span erase
+//  (original thiscall + retn 14h; obj in ECX = the chain, a2 on the stack =
+//  the 2-DWORD out pair, a3 / a5 = the pair's two obj[0] words, a4 / a6 = the
+//  boundary nodes).  The guards: a3 must be non-zero and equal obj[0] (the
+//  F3InvalidParam check, re-checked each loop iteration against a5).
+//    full-tree reset -- when a4 == H[0] && a6 == H: obj[0] = 0 (the
+//      sub_147BAE0 helper 0x147BAE0, *this = 0), the H self-links (H[1] = H,
+//      H[0] = H, H[8] = H) and the +0x1C count = 0; the out = { obj[0], H }.
+//    erase loop -- otherwise while a4 != a6: a4 advances through
+//      AudioNodeConsumedWalk(a3, a4) (the original walks through the &a3 slot,
+//      rewriting the a4 slot in place) and AudioTreeEraseCurrent(obj, scratch,
+//      a3, the old a4) erases the node; the out = { obj[0], the final a4 }.
+//  Returns the out pointer.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  __invalid_parameter_noinfo / sub_147BAE0 / AudioNodeConsumedWalk /
+//  AudioTreeEraseCurrent).
+static DWORD *AudioTreeBoundSpanErase(void *obj, DWORD *a2, DWORD a3, DWORD a4, DWORD a5, DWORD a6)
+{
+    char *m = (char *)obj;
+    char *H = *(char **)(m + 0x18);
+    DWORD first = *(DWORD *)m;
+
+    if (a3 == 0 || a3 != first)
+        F3InvalidParam();
+
+    if (a4 == (DWORD)*(char **)H)
+    {
+        if (a5 == 0 || a5 != first)
+            F3InvalidParam();
+        if (a6 == (DWORD)H)
+        {
+            // the full-tree reset
+            *(DWORD *)m = 0;                   // sub_147BAE0 (0x147BAE0): *this = 0
+            *(char **)(H + 4) = H;             // H[1] = H
+            *(DWORD *)(m + 0x1C) = 0;          // the +0x1C count = 0
+            *(char **)H = H;                   // H[0] = H
+            *(char **)(H + 8) = H;             // H[8] = H
+            a2[0] = *(DWORD *)m;               // out = { obj[0], H }
+            a2[1] = (DWORD)*(char **)H;
+            return a2;
+        }
+    }
+
+    // the erase loop
+    for (;;)
+    {
+        if (a3 == 0 || a3 != a5)
+            F3InvalidParam();
+        DWORD cur = a4;
+        if (cur == a6)
+            break;
+        a4 = AudioNodeConsumedWalk(a3, a4);    // the walk rewrites the a4 slot
+        DWORD scratch;
+        AudioTreeEraseCurrent(obj, &scratch, a3, cur);
+    }
+    a2[0] = *(DWORD *)m;
+    a2[1] = a4;
+    return a2;
+}
+
+
+//  AudioTreeKeyRangeErase  (0x147DF10 - 0x147DF7A)  -- the key equal-range
+//  erase (original thiscall + retn 4; obj in ECX = the chain, a2 on the stack
+//  = the key-node pointer).  The three-step chain:
+//    (1) AudioTreeKeyBoundPair(obj, pair, a2) -- the boundary-pair search
+//        (the pair = { obj[0], A, obj[0], B });
+//    (2) AudioTreeBoundSpanCount(obj[0], A, obj[0], B, &counter) -- counts the
+//        consume-walk steps from A to B (the number of equal nodes);
+//    (3) AudioTreeBoundSpanErase(obj, pair, obj[0], A, obj[0], B) -- erases
+//        the [A, B) span (or resets the whole tree when A == H[0] && B == H).
+//  Returns the counter.  Replaces the [STUB] no-op; the callers (the
+//  status-change tails of AudioDelegateNodeProcess / AudioDelegateNodeTeardown
+//  and the four chain status bodies) discard the return value.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  three chain helpers).
+static DWORD AudioTreeKeyRangeErase(void *obj, DWORD *a2)
+{
+    DWORD pair[4];
+    AudioTreeKeyBoundPair(obj, pair, a2);
+    DWORD v7  = pair[0];
+    DWORD v8  = pair[1];
+    DWORD v9  = pair[2];
+    DWORD v10 = pair[3];
+    DWORD counter = 0;
+    (void)AudioTreeBoundSpanCount(v7, v8, v9, v10, &counter);
+    (void)AudioTreeBoundSpanErase(obj, pair, v7, v8, v9, v10);
+    return counter;
+}
 
 
 //  ChainOrderCompare  (0x1477F10 - 0x1477F65)  -- the two-element chain-order
@@ -1930,14 +2675,142 @@ static __declspec(naked) BOOL ChainOrderCompare(DWORD a1, DWORD a2)
 }
 
 
-//  sub_147D1E0  -- [STUB] the deep chain-update path (LHAlloc + the exception
-//  throw via F3AStringAssign + sub_401BD0 + std::_Throw + the sub_147AC50
-//  helper chain).  Deep dependency chain -- out of scope.
-static DWORD sub_147D1E0(DWORD obj, DWORD a1, DWORD a2, DWORD a3, DWORD a4)
+//  AudioTreeTooLong  -- noreturn: the audio delegate tree's capacity guard.
+//
+//  The original builds a std::length_error("map/set<T> too long") record over
+//  the CRT source-string machinery (F3AStringAssign + AStringAssignRange + the
+//  dword_4_1DDCF88 report hook + the vftable slot-+8 dtor + std::_Throw).  The
+//  count guard (obj+0x1C >= 0x3FFFFFFE) is never approached in this build, so a
+//  plain std::length_error throw stands in (the BankCacheTreeTooLong /
+//  MapTreeTooLong precedent).
+static __declspec(noreturn) void AudioTreeTooLong(void)
 {
-    static DWORD buf[2];
-    (void)obj; (void)a1; (void)a2; (void)a3; (void)a4;
-    return (DWORD)buf;
+    throw std::length_error("map/set<T> too long");
+}
+
+
+//  AudioTreeInsertHinted  (0x147D1E0 - 0x147D490)  -- the audio delegate tree
+//  insert (original: thiscall + retn 10h; obj in ECX).  688 bytes.
+//
+//  void *AudioTreeInsertHinted(void *obj, void *out, int side, void *parent,
+//                              void *keyp)
+//  `side` picks the child slot when the parent is a real node (1 = left, 0 =
+//  right); `keyp` supplies the node key (*keyp).  The tree object's +0x18 slot
+//  holds the 20-byte head block H (H[0] = leftmost, H[1] = root, H[2] =
+//  rightmost, H+0x10 = black, H+0x11 = the sentinel byte) and +0x1C the node
+//  count; a node's +0x00 / +0x08 are its children, +0x04 its parent, +0x0C its
+//  key, +0x10 its colour (0 = red, 1 = black) and +0x11 its sentinel byte.
+//  Steps:
+//    1. the capacity guard (obj+0x1C >= 0x3FFFFFFE) -> AudioTreeTooLong;
+//    2. LHAlloc(20): the new node's children default to H, +0x04 = parent,
+//       +0x0C = *keyp, and the colour / sentinel bytes are cleared -- the whole
+//       initialisation is skipped when the allocation returns 0;
+//    3. the node-count bump (obj+0x1C, unconditional);
+//    4. the link: parent == H rebuilds the H triple (leftmost / root /
+//       rightmost all take the node -- the empty-tree case), otherwise the node
+//       is linked into the chosen child slot together with the H[0] leftmost /
+//       H[2] rightmost slot fixups;
+//    5. the insert fix-up loop (the standard MSVC red-black rebalance: the
+//       uncle-red recolor + climb, else the rotate pair, with the original's
+//       "i = parent" trick before the rotate) while the parent is red, then the
+//       final root-colour force (H[1] -> black);
+//    6. the out pair { *obj, the new node }.
+//  Returns the out pointer.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+//  AudioTreeRotateLeft / AudioTreeRotateRight / AudioTreeTooLong).
+static void *AudioTreeInsertHinted(void *obj, void *out, int side,
+                                   void *parent, void *keyp)
+{
+    char *m = (char *)obj;
+    char *H = *(char **)(m + 0x18);
+
+    if ((unsigned int)*(DWORD *)(m + 0x1C) >= 0x3FFFFFFEu)
+        AudioTreeTooLong();                     // throws; does not return
+
+    char *node = (char *)LHAlloc(20);
+    if (node != 0)
+    {
+        *(char **)node = H;                     // left  = the head block
+        *(char **)(node + 4) = (char *)parent;
+        *(char **)(node + 8) = H;               // right = the head block
+        *(int *)(node + 0xC) = *(int *)keyp;    // the key
+        *(BYTE *)(node + 0x10) = 0;             // red
+        *(BYTE *)(node + 0x11) = 0;             // not the sentinel
+    }
+
+    *(DWORD *)(m + 0x1C) += 1;
+
+    if (parent == (void *)H)
+    {
+        *(char **)(H + 4) = node;               // root
+        *(char **)H = node;                     // leftmost
+        *(char **)(H + 8) = node;               // rightmost
+    }
+    else if (side == 0)
+    {
+        *(char **)((char *)parent + 8) = node;  // parent->right
+        if (parent == *(void **)(H + 8))
+            *(void **)(H + 8) = node;           // the rightmost grew
+    }
+    else
+    {
+        *(char **)parent = node;                // parent->left
+        if (parent == *(void **)H)
+            *(void **)H = node;                 // the leftmost grew
+    }
+
+    // ---- the insert fix-up (the disasm's rebalance loop) ----
+    char *i = node;                             // the node being balanced
+    while (*(BYTE *)(*(char **)(i + 4) + 0x10) == 0)   // the parent is red
+    {
+        char *P = *(char **)(i + 4);            // the parent
+        char *G = *(char **)(P + 4);            // the grandparent
+        if (P == *(char **)G)                   // P == G->left
+        {
+            char *uncle = *(char **)(G + 8);
+            if (*(BYTE *)(uncle + 0x10) == 0)   // uncle is red: recolor + climb
+            {
+                *(BYTE *)(P + 0x10) = 1;
+                *(BYTE *)(uncle + 0x10) = 1;
+                *(BYTE *)(G + 0x10) = 0;
+                i = G;
+                continue;
+            }
+            if (i == *(char **)(P + 8))         // i == P->right
+            {
+                i = P;                          // the original's trick: the
+                AudioTreeRotateLeft(obj, P);    // recolor targets G below
+            }
+            *(BYTE *)(*(char **)(i + 4) + 0x10) = 1;
+            *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x10) = 0;
+            AudioTreeRotateRight(obj, *(char **)(*(char **)(i + 4) + 4));
+        }
+        else                                    // P == G->right
+        {
+            char *uncle = *(char **)G;
+            if (*(BYTE *)(uncle + 0x10) == 0)   // uncle is red: recolor + climb
+            {
+                *(BYTE *)(P + 0x10) = 1;
+                *(BYTE *)(uncle + 0x10) = 1;
+                *(BYTE *)(G + 0x10) = 0;
+                i = G;
+                continue;
+            }
+            if (i == *(char **)P)               // i == P->left
+            {
+                i = P;
+                AudioTreeRotateRight(obj, P);
+            }
+            *(BYTE *)(*(char **)(i + 4) + 0x10) = 1;
+            *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x10) = 0;
+            AudioTreeRotateLeft(obj, *(char **)(*(char **)(i + 4) + 4));
+        }
+    }
+    *(BYTE *)(*(char **)(H + 4) + 0x10) = 1;    // the root is forced black
+
+    *(void **)((char *)out + 4) = node;         // out[1] = the new node
+    *(void **)out = *(void **)m;                // out[0] = the base pointer
+    return out;
 }
 
 
@@ -2025,13 +2898,17 @@ static void ChainReseatIterator(void *obj)
 //  through the head's +0x00 pointer vs the "along" walk through the +0x08
 //  slot).  After the walk the base pointer (*this) is captured and the
 //  re-seat / sentinel checks run: when the walk advanced and the far node
-//  matches *(this[6]), the deep sub_147D1E0 path writes { *v17, v17[1], 1 }
+//  matches *(this[6]), the deep AudioTreeInsertHinted path writes { *v17, v17[1], 1 }
 //  to the out-slot; otherwise the ChainReseatIterator helper re-seats the
 //  saved state, and when the ChainOrderCompare check returns true, the
-//  sub_147D1E0 path writes { *v17, v17[1], 1 }; otherwise the out-slot is
-//  written { v14, v15, 0 }.  Returns the out-slot pointer.
+//  AudioTreeInsertHinted path writes { *v17, v17[1], 1 }; otherwise the
+//  out-slot is written { v14, the far node, 0 }.  Returns the out-slot pointer.
+//  The saved { base, node } pair (the original's var_8 / var_4 locals) is the
+//  one both helpers share: ChainReseatIterator re-seats it in place, and the
+//  node word keeps its pre-reseat value for the ChainOrderCompare check and the
+//  no-advance fallback (the original restores var_4 there).
 //  [NOT byte-identical] placement-dependent (the E8 calls to
-//  ChainReseatIterator / ChainOrderCompare / sub_147D1E0 + the
+//  ChainReseatIterator / ChainOrderCompare / AudioTreeInsertHinted + the
 //  __invalid_parameter_noinfo trap paths).
 static DWORD ChainTickAdvance(DWORD obj, DWORD outSlot, DWORD limitPtr)
 {
@@ -2039,7 +2916,7 @@ static DWORD ChainTickAdvance(DWORD obj, DWORD outSlot, DWORD limitPtr)
     DWORD v5 = *(DWORD *)(v4 + 4);             // v4[1] -- the chain node
     DWORD v6 = v4;                             // the far node (initial)
     bool v7 = true;                            // the tail-walk flag
-    BYTE v20 = 1;                              // the sub_147D1E0 a2 arg
+    BYTE v20 = 1;                              // the AudioTreeInsertHinted side arg
     if (*(BYTE *)(v5 + 0x11) == 0)
     {
         DWORD v8 = *(DWORD *)limitPtr;         // the element limit
@@ -2084,9 +2961,9 @@ static DWORD ChainTickAdvance(DWORD obj, DWORD outSlot, DWORD limitPtr)
         }
     }
     DWORD v14 = *(DWORD *)obj;                 // the base pointer
-    DWORD v15 = v6;
-    DWORD v22 = v6;
-    DWORD i = v14;
+    DWORD pair[2];                             // the saved { base, node } pair
+    pair[0] = v14;
+    pair[1] = v6;
     if (v7)
     {
         DWORD v16 = *(DWORD *)v4;              // *(this[6])
@@ -2094,30 +2971,29 @@ static DWORD ChainTickAdvance(DWORD obj, DWORD outSlot, DWORD limitPtr)
             F3InvalidParam();                  // original: __invalid_parameter_noinfo
         if (v6 == v16)
         {
-            DWORD v17 = sub_147D1E0(obj, (DWORD)&i, 1, v6, limitPtr);
+            DWORD v17 = (DWORD)AudioTreeInsertHinted(
+                (void *)obj, (void *)pair, 1, (void *)v6, (void *)limitPtr);
             *(DWORD *)outSlot = *(DWORD *)v17;
             *(DWORD *)(outSlot + 4) = *(DWORD *)(v17 + 4);
             *(BYTE *)(outSlot + 8) = 1;
             return outSlot;
         }
-        // the ChainReseatIterator helper re-seats the saved state
-        DWORD save[2];
-        save[0] = v14;
-        save[1] = v22;
-        ChainReseatIterator((void *)save);
-        v15 = save[1];
-        v14 = save[0];
+        // the ChainReseatIterator helper re-seats the saved state (the node
+        // word is deliberately left at its pre-reseat value below)
+        ChainReseatIterator((void *)pair);
+        v14 = pair[0];
     }
     typedef BOOL (__stdcall *ChainOrderCompareFn)(DWORD a1, DWORD a2);
-    if (((ChainOrderCompareFn)ChainOrderCompare)(*(DWORD *)(v15 + 0x0C), *(DWORD *)limitPtr) != 0)
+    if (((ChainOrderCompareFn)ChainOrderCompare)(*(DWORD *)(v6 + 0x0C), *(DWORD *)limitPtr) != 0)
     {
-        DWORD v17 = sub_147D1E0(obj, (DWORD)&i, (DWORD)v20, v6, limitPtr);
+        DWORD v17 = (DWORD)AudioTreeInsertHinted(
+            (void *)obj, (void *)pair, (DWORD)v20, (void *)v6, (void *)limitPtr);
         *(DWORD *)outSlot = *(DWORD *)v17;
         *(DWORD *)(outSlot + 4) = *(DWORD *)(v17 + 4);
         *(BYTE *)(outSlot + 8) = 1;
         return outSlot;
     }
-    *(DWORD *)(outSlot + 4) = v15;
+    *(DWORD *)(outSlot + 4) = v6;
     *(DWORD *)outSlot = v14;
     *(BYTE *)(outSlot + 8) = 0;
     return outSlot;
@@ -2450,7 +3326,7 @@ static DWORD AudioDelegateNodeTeardown(void *obj)
         if (result != 0)
         {
             DWORD slot1 = node;
-            result = sub_147DF10(&slot1, result);
+            result = AudioTreeKeyRangeErase((void *)result, &slot1);
         }
         if (status == 3u)
         {
@@ -2805,7 +3681,7 @@ static DWORD AudioDelegateNodeIncrementalDrain(void *obj)
 //      status = 1 write; the tick-counter advance + ChainTickAdvance; the +0xEC
 //      delegate invoke (GetProcessDelegate + AudioDelegateInvoke); the +0xEC reset);
 //  (5) the final +0x20 / +0x00-[0x34] dispatch chain (AudioDelegateNodeFullDrain / AudioDelegateNodeIncrementalDrain).
-//  The deep callee sub_147DF10 is a remaining no-op stub;
+//  The deep callee AudioTreeKeyRangeErase (sub_147DF10) is now implemented;
 //  AudioDelegateNodeIncrementalDrain (sub_1478500 -- the +0x34-slot incremental-drain
 //  step) is now implemented; AudioDelegateNodeTeardown / AudioDelegateNodeAudioStep /
 //  AudioEngineChainSelect / GetProcessDelegate / AudioQueueInsert /
@@ -2897,7 +3773,7 @@ static DWORD AudioDelegateNodeProcess(void *obj, DWORD a2)
             if (result != 0)
             {
                 DWORD slot2 = node;
-                result = sub_147DF10(&slot2, result);
+                result = AudioTreeKeyRangeErase((void *)result, &slot2);
             }
             if (v8 == 3u)
             {
@@ -3850,25 +4726,640 @@ static void *VfsAllocCodecComponent(DWORD vftable)
 }
 
 
-//  CodecXwmaItemCheck  (sub_150ADB0, 0x150ADB0 - 0x150AE86)  -- [STUB] the deep
-//  XWMA item check behind the worker callback: thiscall (this = the item).  The
-//  original dispatches through the item's vtable-held object (sub_1509DB0: the
-//  ini-header thunk -- raw -> byteswap -> a vtable[12] read-out into the 4-byte
-//  out buffer, then the sub_1509DB0's own argv-like walk), then copies 5 qwords
-//  via sub_1518AD0, looks up a default through sub_18A4230 (the singleton's
-//  vftable-backed map), dispatches the item's vtable[9] (the (int, int *)
-//  thiscall) and compares the result against the map entry, writing the bool
-//  to the item+0x8C byte, freeing an optional 4-byte out through the item's
-//  vtable[2], and -- only when the 2-byte state word (item+0x58) is 1, 2 or 6 --
-//  runs the sub_1518D20 state query (this+0x2C, 0, &v6) and returns its bool
-//  (the original returns 0 for a null-check miss and a 0/1 bool otherwise).
-//  [STUB] -- the deep chain is not implemented here; the stub returns 0 (the
-//  check fails), so the worker callback writes the 2-word literal 2 into the
-//  item's +0x90 slot on every non-empty item.
+// =============================================================
+//  The XWMA codec deep chain behind the worker callback's per-item
+//  check (CodecXwmaItemCheck, sub_150ADB0): the RIFF parse
+//  (CodecXwmaRiffParse, sub_1509DB0) + the CRIFF chunk helpers
+//  (sub_1518860 / sub_1518A30 / sub_15189F0) + the meta-block copy /
+//  index seek (sub_1518AD0 / sub_1518D20) + the LHVFS request
+//  creation (sub_1A03E00 and its two builders) the original
+//  dispatches through.  All placement-dependent (the relative E8
+//  calls, the high-VA vftables and globals); none is byte-identical.
+// =============================================================
+
+
+//  SharedRefAssign  (sub_5B56A0 -- the value-form twin of the
+//  gamemain_filesys.cpp SharedRefAssign static, which stands in for
+//  the sub_42D0D0 / sub_6C9520 pair): refcounted slot assign -- AddRef
+//  the source object (vtable slot 1), Release the old destination
+//  object (vtable slot 2), store the source, return dst.  [NOT
+//  byte-identical] placement-dependent.
+static void *SharedRefAssign(void **dst, void *value)
+{
+    if (value != 0)
+        ((void (WINAPI *)(void *))F3_VT(value)[1])(value);
+    void *old = *dst;
+    if (old != 0)
+        ((void (WINAPI *)(void *))F3_VT(old)[2])(old);
+    *dst = value;
+    return dst;
+}
+
+
+//  VfsEntrySet  (sub_5AFD30 == sub_1806290 -- the same body as the
+//  gamemain_filesys.cpp static): the object-into-slot assign: AddRef
+//  the source object, Release the destination's old object, store.
+//  [NOT byte-identical] placement-dependent (the two E8 vtable
+//  dispatches).
+static void VfsEntrySet(void **dst, void *src)
+{
+    if (src != 0)
+        ((void (WINAPI *)(void *))F3_VT(src)[1])(src);
+    if (*dst != 0)
+        ((void (WINAPI *)(void *))F3_VT(*dst)[2])(*dst);
+    *dst = src;
+}
+
+
+//  The original image VAs of the LHVFS request vftables the two request
+//  builders below store (the rebuilt image does not place .rdata there --
+//  they are only ever stored, never dispatched through).
+static const DWORD kVfsIRequestOperationVftable  = 0x01BC8550;  // ??_7IRequestOperation@LHVFS@@6B@
+static const DWORD kVfsAddRelQueryVftable        = 0x01BC84DC;  // CAddRelQueryImp<IRequest,IRequestOperation,CNULLCompose,CNULLCompose>
+static const DWORD kVfsAddRelQueryVftable0       = 0x01BC84AC;  // its IRequestOperation base view
+static const DWORD kVfsCompleteRequestVftable    = 0x01BF8B84;  // CBasicCompleteRequest vftable
+static const DWORD kVfsCompleteRequestVftable0   = 0x01BF8BC0;  // CBasicCompleteRequest vftable0
+static const DWORD kVfsBufferedRequestVftable    = 0x01BF7D98;  // CBasicBufferedRequest vftable
+static const DWORD kVfsBufferedRequestVftable0   = 0x01BF7DD4;  // CBasicBufferedRequest vftable0
+
+
+//  NewCompleteRequest  (sub_189D560, 0x189D560 - 0x189D5C4)  -- the
+//  LHVFS::CBasicCompleteRequest builder: LHAlloc(16), install the
+//  request vftables (+0x00 the CAddRelQueryImp pair, +0x04 the
+//  CBasicCompleteRequest pair, the +0x08 null word), store the caller's
+//  request object at +0x0C with an AddRef, store the result in the out
+//  slot with an AddRef, and return the out slot.  [NOT byte-identical]
+//  placement-dependent (the LHAlloc E8 + the high-VA vftables).
+static void *NewCompleteRequest(void *req, void **out)
+{
+    void *obj = LHAlloc(16);
+    if (obj != 0)
+    {
+        DWORD *o = (DWORD *)obj;
+        o[1] = kVfsIRequestOperationVftable;
+        o[0] = kVfsAddRelQueryVftable;
+        o[1] = kVfsAddRelQueryVftable0;
+        o[2] = 0;
+        o[0] = kVfsCompleteRequestVftable;
+        o[1] = kVfsCompleteRequestVftable0;
+        o[3] = (DWORD)req;
+        if (req != 0)
+            ((void (WINAPI *)(void *))F3_VT(req)[1])(req);   // AddRef
+    }
+    *out = obj;
+    if (obj != 0)
+        ((void (WINAPI *)(void *))F3_VT(obj)[1])(obj);       // AddRef
+    return out;
+}
+
+
+//  BufferedRequestCtor  (sub_1A03A60, 0x1A03A60 - 0x1A03AC1)  -- the
+//  40-byte LHVFS::CBasicBufferedRequest ctor over the caller's LHAlloc'd
+//  block (the original stages the block in ESI, the two pair objects in
+//  EAX / EDI and the flag on the stack, `retn 4`): the request vftables
+//  (+0x00 the CAddRelQueryImp pair, +0x04 the CBasicBufferedRequest
+//  pair), the +0x08 null word, the +0x0C..+0x14 zero words, the +0x18 /
+//  +0x1C pair-object slots (each AddRef'd), the +0x20 null word, the
+//  +0x24 flag byte and the +0x25 zero byte; returns the block.
+//  [NOT byte-identical] placement-dependent (the high-VA vftables).
+static void *BufferedRequestCtor(void *block, void *reqA, void *reqB, char flag)
+{
+    DWORD *o = (DWORD *)block;
+    BYTE *b = (BYTE *)block;
+    o[1] = kVfsIRequestOperationVftable;
+    o[0] = kVfsAddRelQueryVftable;
+    o[1] = kVfsAddRelQueryVftable0;
+    o[2] = 0;
+    o[0] = kVfsBufferedRequestVftable;
+    o[1] = kVfsBufferedRequestVftable0;
+    o[3] = 0;           // +0x0C
+    o[4] = 0;           // +0x10
+    o[5] = 0;           // +0x14
+    o[6] = (DWORD)reqA; // +0x18
+    if (reqA != 0)
+        ((void (WINAPI *)(void *))F3_VT(reqA)[1])(reqA);
+    o[7] = (DWORD)reqB; // +0x1C
+    if (reqB != 0)
+        ((void (WINAPI *)(void *))F3_VT(reqB)[1])(reqB);
+    o[8] = 0;           // +0x20
+    b[0x25] = 0;
+    b[0x24] = (BYTE)flag;
+    return block;
+}
+
+
+//  VfsCreateRequest  (sub_1A03E00, 0x1A03E00 - 0x1A04056)  -- the LHVFS
+//  request creator (cdecl, 8 args; the sole implemented caller
+//  CodecXwmaRiffParse passes (out, codecObj, posLo, posHi, chunkSize,
+//  1, 0, 0)): obj->vt[4](obj, &reqA, {0,0}, a3, a4, a5, a6, &reqB, 0)
+//  builds the request pair; on a null member the out slot is nulled and
+//  both released.  Otherwise reqA->vt[5](reqA, scratch)'s dereferenced
+//  result selects the wrap: non-null -> NewCompleteRequest(reqA) (the
+//  complete-request wrap), null -> LHAlloc(40) + BufferedRequestCtor over
+//  the pair.  The wrap's embedded +0x04 object is AddRef'd (v13) and the
+//  wrap itself AddRef'd through SharedRefAssign (v22, the local ref then
+//  dropped).  v22 null -> out nulled, the pair + inner released.  v22 set:
+//  outRef non-null -> *outRef = inner (AddRef'd); otherwise the request
+//  manager takes the inner object (GetRequestManagerSlot + vt[3]; a
+//  negative result nulls *reqB and unwinds).  Tail: *out = the wrap
+//  (AddRef'd), then inner / the wrap / both pair objects released.
+//  [NOT byte-identical] placement-dependent (the E8 calls, the
+//  indirect vtable dispatches).
+static void *VfsCreateRequest(void *outSlot, void *obj, int a3, int a4,
+                              int a5, int a6, void *outRef, char a8)
+{
+    typedef void (__thiscall *OpenPairFn)(void *, void *, void *, int, int,
+                                          int, int, void *, int);
+    typedef void * (__thiscall *ReqDataFn)(void *, void *);
+    typedef int  (__thiscall *MgrAddFn)(void *, void *);
+
+    // obj->vt[4](obj, &reqA, {0,0}, a3, a4, a5, a6, &reqB, 0)
+    void *reqA = 0;
+    void *reqB = 0;
+    void *desc[2];
+    desc[0] = 0;
+    desc[1] = 0;
+    ((OpenPairFn)F3_VT(obj)[4])(obj, &reqA, desc, a3, a4, a5, a6, &reqB, 0);
+    if (reqA == 0 || reqB == 0)
+    {
+        *(void **)outSlot = 0;
+        if (reqA != 0)
+            ((void (WINAPI *)(void *))F3_VT(reqA)[2])(reqA);
+        if (reqB != 0)
+            ((void (WINAPI *)(void *))F3_VT(reqB)[2])(reqB);
+        return outSlot;
+    }
+
+    void *wrapped = 0;   // v12 -- the request wrapper
+    void *inner = 0;     // v13 -- the wrapper's embedded +0x04 object
+    void *held = 0;      // v22 -- the AddRef'd wrapper (SharedRefAssign result)
+
+    void *scratch[2];
+    void *pData = ((ReqDataFn)F3_VT(reqA)[5])(reqA, scratch);
+    if (*(DWORD *)pData != 0)
+    {
+        // the complete-request wrap of reqA (AddRef'd inside)
+        void *complete = 0;
+        NewCompleteRequest(reqA, &complete);
+        wrapped = complete;
+        SharedRefAssign(&held, wrapped);
+        if (wrapped != 0)
+        {
+            inner = (void *)((BYTE *)wrapped + 4);
+            if (inner != 0)
+                ((void (WINAPI *)(void *))F3_VT(inner)[1])(inner);
+            ((void (WINAPI *)(void *))F3_VT(wrapped)[2])(wrapped);
+        }
+    }
+    else
+    {
+        // the buffered-request build over the pair
+        void *block = LHAlloc(40);
+        if (block != 0)
+        {
+            wrapped = BufferedRequestCtor(block, reqA, reqB, a8);
+            if (wrapped != 0)
+            {
+                ((void (WINAPI *)(void *))F3_VT(wrapped)[1])(wrapped);
+                SharedRefAssign(&held, wrapped);
+                inner = (void *)((BYTE *)wrapped + 4);
+                if (inner != 0)
+                    ((void (WINAPI *)(void *))F3_VT(inner)[1])(inner);
+                ((void (WINAPI *)(void *))F3_VT(wrapped)[2])(wrapped);
+            }
+        }
+    }
+
+    if (held == 0)
+    {
+        *(void **)outSlot = 0;
+        if (inner != 0)
+            ((void (WINAPI *)(void *))F3_VT(inner)[2])(inner);
+        if (reqA != 0)
+            ((void (WINAPI *)(void *))F3_VT(reqA)[2])(reqA);
+        if (reqB != 0)
+            ((void (WINAPI *)(void *))F3_VT(reqB)[2])(reqB);
+        return outSlot;
+    }
+
+    if (outRef != 0)
+    {
+        *(void **)outRef = inner;
+        ((void (WINAPI *)(void *))F3_VT(inner)[1])(inner);
+    }
+    else
+    {
+        void *mgr = 0;
+        GetRequestManagerSlot(&mgr);
+        int r = ((MgrAddFn)F3_VT(mgr)[3])(mgr, inner);
+        ((void (WINAPI *)(void *))F3_VT(mgr)[2])(mgr);
+        if (r < 0)
+        {
+            *(int *)reqB = 0;
+            if (inner != 0)
+                ((void (WINAPI *)(void *))F3_VT(inner)[2])(inner);
+            ((void (WINAPI *)(void *))F3_VT(held)[2])(held);
+            if (reqA != 0)
+                ((void (WINAPI *)(void *))F3_VT(reqA)[2])(reqA);
+            if (reqB != 0)
+                ((void (WINAPI *)(void *))F3_VT(reqB)[2])(reqB);
+            return outSlot;
+        }
+    }
+
+    *(void **)outSlot = held;
+    ((void (WINAPI *)(void *))F3_VT(held)[1])(held);       // AddRef
+    if (inner != 0)
+        ((void (WINAPI *)(void *))F3_VT(inner)[2])(inner);
+    ((void (WINAPI *)(void *))F3_VT(held)[2])(held);
+    if (reqA != 0)
+        ((void (WINAPI *)(void *))F3_VT(reqA)[2])(reqA);
+    if (reqB != 0)
+        ((void (WINAPI *)(void *))F3_VT(reqB)[2])(reqB);
+    return outSlot;
+}
+
+
+//  RiffChunkInit  (sub_1518860, 0x1518860 - 0x1518881)  -- thiscall +
+//  `retn 8`: the 20-byte CRIFFChunk slot's init-if-empty (the +0x04 pos /
+//  +0x08 size pair both zero): store the position and size, return 1;
+//  either word already set -> return 0.  [NOT byte-identical]
+//  placement-dependent (the retn-8 shape).
+static char RiffChunkInit(void *chunk, int pos, int size)
+{
+    DWORD *o = (DWORD *)chunk;
+    if (o[1] != 0 || o[2] != 0)
+        return 0;
+    o[1] = (DWORD)pos;
+    o[2] = (DWORD)size;
+    return 1;
+}
+
+
+//  RiffChunkSetBuffer  (sub_1518A30, 0x1518A30 - 0x1518A64)  -- thiscall
+//  + `retn 4`: free the slot's owned buffer (+0x0C, when the +0x10 owned
+//  byte is set), store the caller's buffer pointer and clear the owned
+//  byte.  The result is discarded by the caller.  [NOT byte-identical]
+//  placement-dependent (the LHFree E8 + the retn-4 shape).
+static void RiffChunkSetBuffer(void *chunk, void *buf)
+{
+    char *o = (char *)chunk;
+    if (o[0x10] != 0)
+    {
+        LHFree(*(void **)(o + 0xC));
+        o[0x10] = 0;
+    }
+    *(void **)(o + 0xC) = buf;
+    o[0x10] = 0;
+}
+
+
+//  RiffChunkRealloc  (sub_15189F0, 0x15189F0 - 0x1518A2E)  -- thiscall:
+//  free the slot's owned buffer (+0x0C, when the +0x10 owned byte is set),
+//  null the +0x0C slot, then LHAlloc the +0x08 size again; on success
+//  store it + set the owned byte and return it, else return 0 (the null
+//  size path also returns 0).  [NOT byte-identical] placement-dependent
+//  (the LHFree / LHAlloc E8s + the retn shape).
+static void *RiffChunkRealloc(void *chunk)
+{
+    char *o = (char *)chunk;
+    if (o[0x10] != 0)
+    {
+        LHFree(*(void **)(o + 0xC));
+        o[0x10] = 0;
+    }
+    int size = *(int *)(o + 8);
+    *(void **)(o + 0xC) = 0;
+    if (size != 0)
+    {
+        void *p = LHAlloc((unsigned int)size);
+        if (p != 0)
+        {
+            *(void **)(o + 0xC) = p;
+            o[0x10] = 1;
+            return p;
+        }
+    }
+    return 0;
+}
+
+
+//  RiffMetaCopy  (sub_1518AD0, 0x1518AD0 - 0x1518B16)  -- thiscall +
+//  `retn 4`: copy the container's +0x4C..+0x74 40-byte meta block (the
+//  five qwords) into the caller's out buffer; the +0x4C state word zero
+//  -> return 0 without copying.  The CodecXwmaItemCheck caller ignores
+//  the result (the out stays uninitialized on the miss, as in the
+//  original).  [NOT byte-identical] placement-dependent (the movq block
+//  + the retn-4 shape).
+static char RiffMetaCopy(void *container, void *out)
+{
+    char *c = (char *)container;
+    if (*(unsigned short *)(c + 0x4C) == 0)
+        return 0;
+    memcpy(out, c + 0x4C, 40);
+    return 1;
+}
+
+
+//  RiffMetaSeek  (sub_1518D20, 0x1518D20 - 0x1518DAA)  -- thiscall +
+//  `retn 8`: the meta-block index query.  a2 non-zero: the index array is
+//  the +0x74 pointer when the +0x40 flag is set and the +0x34 chunk-slot
+//  size (the +0x2C slot's +0x08 word, sub_1518900) is >= 4 (the count =
+//  (n + 8) >> 2), else the a3 pointer itself (count = a3 >> 2); walk it
+//  from index 2 for the first entry > a2 -- found: *a3 = the entry and
+//  the +0x78 word = (idx - 2) * the +0x58 state word; exhausted: +0x78 =
+//  0.  a2 zero: +0x78 = 0, *a3 = 0.  Always returns 1.  [NOT
+//  byte-identical] placement-dependent (the retn-8 shape + the
+//  index walk).
+static char RiffMetaSeek(void *container, unsigned int a2, DWORD *a3)
+{
+    DWORD *c = (DWORD *)container;
+    if (a2 != 0)
+    {
+        DWORD *arr;
+        unsigned int count;
+        if (c[0x10] != 0)                     // +0x40: the loaded flag
+        {
+            int n = c[0x0D];                  // +0x34: chunk slot 2's size
+            if (n >= 4)
+            {
+                arr = (DWORD *)c[0x1D];       // +0x74: the index array
+                count = (unsigned int)n + 8;
+            }
+            else
+            {
+                arr = (DWORD *)a3;
+                count = (unsigned int)a3;
+            }
+        }
+        else
+        {
+            arr = (DWORD *)a3;
+            count = (unsigned int)a3;
+        }
+        count >>= 2;
+        int idx = 2;
+        int mult = 0;
+        if (count > 2)
+        {
+            while (arr[idx] <= a2)
+            {
+                if (++idx >= (int)count)
+                {
+                    c[0x1E] = 0;              // +0x78
+                    return 1;
+                }
+            }
+            mult = idx - 2;
+            *a3 = arr[idx];
+        }
+        c[0x1E] = (DWORD)(mult * (int)*(unsigned short *)((BYTE *)c + 0x58));
+        return 1;
+    }
+    c[0x1E] = 0;
+    *a3 = 0;
+    return 1;
+}
+
+
+//  CodecXwmaRiffParse  (sub_1509DB0, 0x1509DB0 - 0x150A19F)  -- the XWMA
+//  item's RIFF parse: thiscall (ecx = the item+0x0C CRIFF container, the
+//  item+0x08 codec object on the stack, `retn 4`).  Null / already-loaded
+//  (container +0x40 set) -> 0.  NewBasicStream the codec object (the
+//  0x10000 width), AddRef it, attach it through the container's vt[2];
+//  then read the RIFF header (the FourCC + the payload size, both
+//  big-endian-swapped: 'RIFF' -> the +0x44 endianness flag 1, 'RIFX' ->
+//  0, else fail), the 4-byte form-type word (the container's vt[3]
+//  check) and the first 8-byte chunk header.  Per chunk: Tell the header
+//  position, the container's vt[5] yields the chunk kind, the size is
+//  swapped when the flag says big-endian; kinds 0..2 init the 20-byte
+//  CRIFFChunk slot (container + 4 + kind*20) and -- when the container's
+//  vt[6] says data chunk -- fill it: for the CMemoryDevice stream (the
+//  codec object's vt[9] result identity check) VfsCreateRequest the
+//  (pos, size) range and take the request's vt[5] buffer when non-null,
+//  else RiffChunkRealloc + the stream Read of the chunk size (the read
+//  clears the seek flag).  The walk continues while pos + size < the RIFF
+//  payload end + 8, seeking (stream vt[5], size, 0, 1) past un-read
+//  chunks and reading the next 8-byte header each step.  Done: the
+//  container's +0x40 slot takes the codec object (VfsEntrySet) and the
+//  container's vt[4] finalizes; the result byte is returned (the stream
+//  released on every exit).
+//  [NOT byte-identical] placement-dependent (the E8 calls, the indirect
+//  vtable dispatches, the retn-4 shape).
+static char CodecXwmaRiffParse(void *container, void *codecObj)
+{
+    typedef char (__thiscall *SetStreamFn)(void *, void *);
+    typedef char (__thiscall *CheckFormFn)(void *, int);
+    typedef int  (__thiscall *ChunkKindFn)(void *, int);
+    typedef char (__thiscall *IsDataChunkFn)(void *, int);
+    typedef char (__thiscall *ParseFinishFn)(void *);
+    typedef int  (__thiscall *StreamReadFn)(void *, void *, int);
+    typedef int  (__thiscall *StreamSeekFn)(void *, int, int, int);
+    typedef __int64 (__thiscall *StreamTellFn)(void *);
+    typedef void * (__thiscall *ReqDataFn)(void *, void *);
+    typedef void * (__thiscall *CodecStreamFn)(void *, void *);
+
+    DWORD *c = (DWORD *)container;
+
+    if (codecObj == 0)
+        return 0;
+    if (c[0x10] != 0)                          // +0x40: the container's entry slot
+        return 0;
+
+    void *stream = 0;
+    NewBasicStream(&stream, codecObj, 0, 0, 0x10000u);
+    if (stream == 0)
+        return 0;
+    ((void (WINAPI *)(void *))F3_VT(stream)[1])(stream);        // AddRef
+    if (!((SetStreamFn)F3_VT(c)[2])(c, stream))                 // vt[2]: attach
+    {
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+        return 0;
+    }
+
+    int riffSize = 0;         // the RIFF payload size
+    int pos = 0;              // the chunk-header Tell low dword
+    int data[2];              // the 8-byte header read buffer
+    int formWord = 0;         // the 4-byte form-type read buffer
+    int scratch[2];           // the 8-byte vt[5] scratch
+    void *desc[2];            // { bufPtr, field } the stream read descriptor
+    void *descForm[2];
+    void *descBuf[2];
+
+    // 1) the RIFF header: the FourCC + the payload size
+    desc[0] = data;
+    desc[1] = 0;
+    if (((StreamReadFn)F3_VT(stream)[3])(stream, desc, 8) < 0)
+    {
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+        return 0;
+    }
+    int fourcc = (int)_byteswap_ulong((unsigned int)data[0]);
+    if (fourcc == 0x52494646)                   // 'RIFF' -- little-endian payload
+        c[0x11] = 1;                            // +0x44: the endianness flag
+    else if (fourcc == 0x52494658)              // 'RIFX' -- big-endian payload
+        c[0x11] = 0;
+    else
+    {
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+        return 0;
+    }
+    riffSize = (c[0x11] != 1) ? (int)_byteswap_ulong((unsigned int)data[1])
+                              : data[1];
+
+    // 2) the 4-byte form-type word + the container's vt[3] check
+    formWord = 0;
+    descForm[0] = &formWord;
+    descForm[1] = 0;
+    if (((StreamReadFn)F3_VT(stream)[3])(stream, descForm, 4) < 0)
+    {
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+        return 0;
+    }
+    if (!((CheckFormFn)F3_VT(c)[3])(c, (int)_byteswap_ulong((unsigned int)formWord)))
+    {
+        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+        return 0;
+    }
+
+    // 3) the first chunk header
+    if (((StreamReadFn)F3_VT(stream)[3])(stream, desc, 8) < 0)
+        goto riffParseDone;
+
+    // 4) the chunk walk
+    while (1)
+    {
+        pos = (int)((StreamTellFn)F3_VT(stream)[6])(stream);
+        int kind = ((ChunkKindFn)F3_VT(c)[5])(c,
+                     (int)_byteswap_ulong((unsigned int)data[0]));
+        int chunkSize = (c[0x11] != 1) ? (int)_byteswap_ulong((unsigned int)data[1])
+                                       : data[1];
+        int needSeek = 1;
+        if (kind < 3)
+        {
+            char isData = ((IsDataChunkFn)F3_VT(c)[6])(c, kind);
+            void *memDev = 0;
+            GetMemoryDeviceSlot(&memDev);
+            void *streamOut = 0;
+            void *p9 = ((CodecStreamFn)F3_VT(codecObj)[9])(codecObj, &streamOut);
+            char isMem = (*(DWORD *)p9 == (DWORD)memDev);
+            if (memDev != 0)
+                ((void (WINAPI *)(void *))F3_VT(memDev)[2])(memDev);
+            if (streamOut != 0)
+                ((void (WINAPI *)(void *))F3_VT(streamOut)[2])(streamOut);
+
+            DWORD *slot = (DWORD *)((BYTE *)c + 4 + kind * 20);
+            if (!RiffChunkInit(slot, pos, chunkSize))
+            {
+                ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+                return 0;
+            }
+            if (isData)
+            {
+                int haveBuffer = 0;
+                if (isMem)
+                {
+                    __int64 pos64 = ((StreamTellFn)F3_VT(stream)[6])(stream);
+                    void *req = 0;
+                    VfsCreateRequest(&req, codecObj, (int)pos64,
+                                     (int)(pos64 >> 32), chunkSize, 1, 0, 0);
+                    if (req != 0)
+                    {
+                        void *pData = ((ReqDataFn)F3_VT(req)[5])(req, scratch);
+                        if (*(DWORD *)pData != 0)
+                        {
+                            RiffChunkSetBuffer(slot, *(void **)pData);
+                            haveBuffer = 1;
+                        }
+                        ((void (WINAPI *)(void *))F3_VT(req)[2])(req);
+                    }
+                }
+                if (!haveBuffer)
+                {
+                    void *buf = RiffChunkRealloc(slot);
+                    if (buf == 0)
+                    {
+                        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+                        return 0;
+                    }
+                    descBuf[0] = buf;
+                    descBuf[1] = 0;
+                    if (((StreamReadFn)F3_VT(stream)[3])(stream, descBuf, chunkSize) < 0)
+                    {
+                        ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+                        return 0;
+                    }
+                    needSeek = 0;
+                }
+            }
+        }
+
+        // the walk-continuation check: past the RIFF payload end -> done
+        if ((unsigned int)(chunkSize + pos) >= (unsigned int)riffSize + 8u)
+            goto riffParseDone;
+        if (needSeek)
+        {
+            if (((StreamSeekFn)F3_VT(stream)[5])(stream, chunkSize, 0, 1) < 0)
+            {
+                ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+                return 0;
+            }
+        }
+        if (((StreamReadFn)F3_VT(stream)[3])(stream, desc, 8) < 0)
+            goto riffParseDone;
+    }
+
+riffParseDone:
+    VfsEntrySet((void **)&c[0x10], codecObj);
+    char result = ((ParseFinishFn)F3_VT(c)[4])(c);
+    ((void (WINAPI *)(void *))F3_VT(stream)[2])(stream);
+    return result;
+}
+
+
+//  CodecXwmaItemCheck  (0x150ADB0 - 0x150AE86)  -- the XWMA item check
+//  behind the worker callback: thiscall (ecx = the item).  The deep
+//  chain: CodecXwmaRiffParse (the item+0x0C container / the item+0x08
+//  codec object) -- a miss fails the check; RiffMetaCopy the container's
+//  +0x4C 40-byte meta block (the result ignored, as in the original); the
+//  item's codec-object vt[9] stream result compared against the
+//  CMemoryDevice singleton (GetMemoryDeviceSlot) -- the bool written to
+//  item+0x8C, the optional stream out and the singleton released; then
+//  -- only when the meta block's state word (the copy's +0x02, i.e. the
+//  item+0x5A word) is 1, 2 or 6 -- the RiffMetaSeek query (container,
+//  0, &out) runs and its result (always 1 on that path) decides the
+//  check.  [NOT byte-identical] placement-dependent (the E8 calls + the
+//  indirect vtable dispatches + the security-cookie frame).
 static int CodecXwmaItemCheck(int obj)
 {
-    (void)obj;
-    return 0;
+    typedef void * (__thiscall *CodecStreamFn)(void *, void *);
+
+    char *item = (char *)obj;
+    void *container = item + 12;
+    void *codecObj = *(void **)(item + 8);
+
+    if (!CodecXwmaRiffParse(container, codecObj))
+        return 0;
+
+    int meta[10];                                   // the 40-byte meta block
+    RiffMetaCopy(container, meta);                  // the result is ignored
+
+    void *memDev = 0;
+    GetMemoryDeviceSlot(&memDev);
+    void *streamOut = 0;
+    void *p9 = ((CodecStreamFn)F3_VT(codecObj)[9])(codecObj, &streamOut);
+    *(BYTE *)(item + 0x8C) = (*(DWORD *)p9 == (DWORD)memDev);
+    if (streamOut != 0)
+        ((void (WINAPI *)(void *))F3_VT(streamOut)[2])(streamOut);
+    if (memDev != 0)
+        ((void (WINAPI *)(void *))F3_VT(memDev)[2])(memDev);
+
+    unsigned int state = *(unsigned short *)((char *)meta + 2);
+    if (state != 1 && state != 2 && state != 6)
+        return 0;
+
+    DWORD query = 0;
+    return RiffMetaSeek(container, 0, &query) != 0;
 }
 
 

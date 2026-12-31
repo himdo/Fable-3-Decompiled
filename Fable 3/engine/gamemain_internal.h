@@ -1055,6 +1055,23 @@ extern void *CreateFallbackVfs(void *out, DWORD archiveObj);
 
 extern void *CMapBaseCtor(void *obj);
 
+//  The NSupport::Containers::Intrusive map-iteration leaves (defined in
+//  engine/gamemain_banks.cpp): MapFirstNode (sub_1_150B9A0, 0x150B9B0) is the
+//  leftmost-key walk returning the first entry (or 0); MapSuccessorEntry
+//  (sub_1_150C1D0, 0x150C1E0) advances through the comparator's key offset to
+//  the next owning entry.  The audio module's AudioFaderBlockListTeardown
+//  (0x1480CD0) walks a block-list node's +0x2C map with exactly this pair.
+extern void *MapFirstNode(void *mapbase);
+extern void *MapSuccessorEntry(void *mapbase, void *comparator, void *entry);
+
+//  Test drivers for the intrusive CMap family (engine/gamemain_banks.cpp):
+//  CMapTestInsert wraps the static MapInsertRebalance (0x150C060) and
+//  CMapTestUnlinkPair wraps the static MapNodeUnlinkPair (0x150C540).  Used by
+//  test_engine.cpp's CMapProbe to build / delete multi-node trees, which drives
+//  the deletion rebalance MapRebalanceAfterDelete (0x150C240).
+extern void *CMapTestInsert(void *mapbase, void *comparator, void *entry);
+extern void *CMapTestUnlinkPair(void *mapbase, void *comparator, void *object);
+
 extern void *VfsRefCountCtor(void *obj);
 
 extern const DWORD kCProcessDelegateThiscallVftable;
@@ -1374,6 +1391,15 @@ extern void            F3DescInitSource(void *desc, const wchar_t *source);
 extern void           *Win32FileSystemCtor(void *obj, F3WString28 *srcPath,
                                            void *fsSub, void *device);
 extern void          **GetRequestManagerSlot(void **out);
+
+//  GetMemoryDeviceSlot (engine/gamemain_vfs.cpp, sub_18A4230) -- the
+//  LHVFS::CMemoryDevice singleton accessor: on first use it sets the init
+//  flag and installs the CMemoryDevice vftable (0x01BF7B60) into the
+//  0x212727C singleton's vptr slot, then stores the singleton's address
+//  into the caller's out slot (AddRef'd through its vt[1]) and returns the
+//  slot.  The XWMA item-check chain compares the codec object's vt[9]
+//  stream result against `*GetMemoryDeviceSlot(&s)`.
+extern void          **GetMemoryDeviceSlot(void **out);
 
 extern DWORD g_dword_20FC2D0;
 
