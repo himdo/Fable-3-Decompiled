@@ -91487,8 +91487,8 @@ static char InteractionTargetGate(int obj, int target)
 //  KoreRegisterBuiltinClosure(LuaSlunClosure) / KoreGlobalGetByIntPair /
 //  LuaPushGlobalValue / two LuaStackPushConverted / KoreHashTableInsert(3, 1,
 //  -5) call chain with the "ReturnFromFunction: " error lane.  The 0x1092B50
-//  sibling of sub_DE0F20_stub (0xDE0F20); single call site 0x108F636
-//  (OnActionUseCreateScriptCall); stays a [remaining stub].
+//  sibling of LuaCreateScriptCall (sub_1_DE0F10, 0xDE0F20); single call site
+//  0x108F636 (OnActionUseCreateScriptCall); stays a [remaining stub].
 static int  sub_1_1092B40_stub(int self, int a2, int a3, int a4, int a5)
 { (void)self; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 
@@ -103239,15 +103239,13 @@ static void InteractionModeMenuSwitchPanel(int menu, int mode, int entity,
 //  the named-global-function lookup over the pair's module value stack plus
 //  the ref-counted {callable object, ctrl block, name slot} triple assembly.
 
-//  sub_DE0F20_stub  (0xDE0F20 -- sub_1_DE0F10, 0xDE0F20 - 0xDE107D, 349 B) --
-//  the Lua function-call step (thiscall + `retn 10h`: the out triple in ECX,
-//  the path pair / the name pair / the holder / the entity pointer on the
-//  stack): the KoreRegisterBuiltinClosure / KoreGlobalGetByIntPair /
-//  LuaStackPushConverted pair / KoreHashTableInsert(3, 1, -5) call chain with
-//  the "ReturnFromFunction: " error lane.  Two call sites (0xDD3E64 /
-//  0x1296DF6); stays a [remaining stub].
-static void sub_DE0F20_stub(int self, int a2, int a3, int a4, int a5)
-{ (void)self; (void)a2; (void)a3; (void)a4; (void)a5; }
+//  The old sub_DE0F20_stub (0xDE0F20 -- sub_1_DE0F10, 0xDE0F20 - 0xDE107D,
+//  349 B) is now the real LuaCreateScriptCall in engine/luavm.cpp (declared in
+//  luavm.h): the ".Create" script function-call step -- the path-pair zero-init,
+//  the KoreRegisterBuiltinClosure / KoreGlobalGetByIntPair / LuaStackPushConverted
+//  pair / KoreHashTableInsert(3, 1, -5) chain with the "ReturnFromFunction: "
+//  lane and the LookupPairAssign (sub_64C1D0) counted-pair assign.  Two call sites
+//  (0xDD3E64 FieldCreateScriptCall below / 0x1296DF6 sub_1_1296CD0, unported).
 static char BeginInteractionStep(int self, int a2);   // forward: defined just below (0xCB44A0, the interaction begin step)
 
 //  GeneralScriptManagerAddScript  (sub_1_6F1AC0, 0x6F1AD0 - 0x6F1B6A, 154 B) --
@@ -103329,7 +103327,7 @@ static long LookupPairSlotRelease(int *triple)
 //  (base + ".Create") settings path is built (MakeSettingsFilePath), the
 //  "Create" function value triple is built over the first builtin pair
 //  (KoreLookupFunctionRef) and, when the triple's value word is live, the
-//  sub_1_DE0F10 call step runs over the path pair / the second name pair /
+//  LuaCreateScriptCall (sub_1_DE0F10) call step runs over the path pair / the second name pair /
 //  the element's +4 holder / the entity pointer, with the gated
 //  SerialiseOwnerAddScript(serialiseOwner, pathPair, 0) follow-up and the
 //  LookupPairSlotRelease / KoreReleaseLookupPair teardown of every pair.
@@ -103368,8 +103366,8 @@ static int FieldCreateScriptCall(int obj, int entity, F3SharedBuffer **nameSlot)
         ReleaseSharedSlot(pathPair);
         if (outTriple.obj != 0)
         {
-            sub_DE0F20_stub((int)&outTriple, (int)pathPair, (int)namePair,
-                            *(int *)(obj + 4), (int)&entity);
+            (void)LuaCreateScriptCall((int)&outTriple, (int)pathPair, (int)namePair,
+                                      *(int *)(obj + 4), (int)&entity);
             if (PairWordSet((int *)pathPair) != 0)
                 SerialiseOwnerAddScript(serialiseOwner, (int)pathPair, 0);
             KoreReleaseLookupPair((DWORD *)pathPair);

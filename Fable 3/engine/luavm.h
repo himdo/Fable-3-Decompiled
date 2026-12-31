@@ -269,6 +269,24 @@ int LuaCreateEffectCall(int this_, int a2, int a3, int a4, int a5);
 // sub_1_6FAB60 -> LuaAddScriptCall.
 int LuaAddScriptCall(int funcRef, int a2, unsigned char *flagPtr);
 
+// int LuaCreateScriptCall(int funcRef, int pathPair, int namePair, int holder,
+//                         int entity)
+//      (sub_1_DE0F10, 0xDE0F20 - 0xDE107D, 349 bytes)
+// -- __thiscall (the F3LuaFuncRef in ECX) + `retn 10h`: the ".Create" script
+// function-call step -- the sibling of LuaAddScriptCall / LuaCreateEffectCall /
+// CharacterInteractionClosure5/7.  Zero-initialises the path pair, then on a live
+// funcRef.obj registers the Slun builtin closure over the callable object's +4 VM
+// module, fetches the module global pair, pushes the converted name pair + the
+// dereferenced entity word and inserts the record (KoreHashTableInsert key 3 /
+// tag -5); the insert-hit lane builds + releases the throwaway shared slot and the
+// zero-insert "ReturnFromFunction: " lane (cursor-minus-8 cell tagged 5 / 12)
+// counted-assigns the "ReturnFromFunction: <name>" {block, ctrl} pair into the
+// path pair.  The holder argument is never read; the return (the path pair) is
+// dead at both call sites.  Declared here so engine/gamemain_gui.cpp's
+// FieldCreateScriptCall (sub_1_DD3CE0) can run it.  IDA renamed sub_1_DE0F10 ->
+// LuaCreateScriptCall.
+int LuaCreateScriptCall(int funcRef, int pathPair, int namePair, int holder, int entity);
+
 // int CharacterInteractionClosure7(int *funcRef, int a2, int a3, int *a4,
 //                                  int a5, int a6, int a7, int a8)
 //      (sub_CB4BE0, 0xCB4BE0 - 0xCB4CFD, 285 bytes)

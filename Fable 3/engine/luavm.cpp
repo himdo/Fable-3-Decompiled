@@ -20952,3 +20952,126 @@ int LuaAddScriptCall(int funcRef, int a2, unsigned char *flagPtr)
     }
     return result;
 }
+
+//  LookupPairAssign  (sub_1_64C1D0, 0x64C1E0 - 0x64C234, 84 B) -- the counted-pair
+//  assign (thiscall + `retn 4`: the destination {value, ctrl} pair in ECX, the
+//  source pair on the stack).  When the destination's ctrl word differs from the
+//  source's, release the old ctrl block (InterlockedDecrement + the b[1](b[2])
+//  dispatch + LHFree at zero -- the LookupPairSlotRelease idiom), store the
+//  source pair and InterlockedIncrement the new ctrl when live.  The binary-wide
+//  pair-copy core of the {value, ctrl} family (the HeightfieldPairSwap /
+//  GlobalPairStash shape in engine/gamemain.cpp); 62 call sites binary-wide,
+//  the only implemented one LuaCreateScriptCall below.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the InterlockedDecrement /
+//  InterlockedIncrement / LHFree IAT slots).  IDA renamed sub_1_64C1D0 ->
+//  LookupPairAssign (the sub_53C190 family in engine/gamemain_gui.cpp already
+//  carries the RefPairAssign name -- the same shape, the {block, lpAddend}
+//  usercall variant).
+static void LookupPairAssign(int *dst, int *src)
+{
+    int value = src[0];
+    int block = src[1];
+    int old = dst[1];
+    if (old != block)
+    {
+        if (old != 0 && InterlockedDecrement((volatile LONG *)old) == 0)
+        {
+            DWORD *b = (DWORD *)old;
+            ((void (*)(DWORD))b[1])(b[2]);
+            LHFree((void *)b);
+        }
+        dst[0] = value;
+        dst[1] = block;
+        if (block != 0)
+            InterlockedIncrement((volatile LONG *)block);
+    }
+}
+
+//  LuaCreateScriptCall  (sub_1_DE0F10, 0xDE0F20 - 0xDE107D, 349 B) -- the
+//  ".Create" script function-call step (thiscall + `retn 10h`: the F3LuaFuncRef
+//  in ECX; the path pair / the name pair / the holder / the entity pointer on
+//  the stack) -- the sibling of LuaAddScriptCall / LuaCreateEffectCall /
+//  CharacterInteractionClosure5/7.  Zero-initialises the path pair (the
+//  sub_67C080 ctor, the PDB's _ReaderWriterLock ctor); on a live funcRef.obj it
+//  registers the Slun builtin closure over the callable object's +4 VM module
+//  (KoreRegisterBuiltinClosure + LuaSlunClosure), fetches the module global pair
+//  (KoreGlobalGetByIntPair + LuaPushGlobalValue over the name pair), pushes the
+//  converted name pair + the dereferenced entity word (LuaStackPushConverted /
+//  LuaStackPushConvertedTwin) and inserts the record (KoreHashTableInsert key 3
+//  / tag -5).  On a non-zero insert the throwaway shared slot is built +
+//  released (LuaSlunBuffer + SetSharedSlot + ReleaseSharedSlot); on a zero insert
+//  the cursor-minus-8 cell is inspected -- when it is at or above the value-stack
+//  base and tagged 5 / 12, the "ReturnFromFunction: " lane builds the
+//  "ReturnFromFunction: <name>" string (SharedSlotConcatLiteral + GetSlotString
+//  over the funcRef's +8 name slot), assembles the {block, ctrl} temp pair
+//  (KoreBuiltinValueCtrlBlock), counted-assigns it into the path pair
+//  (LookupPairAssign, sub_64C1D0), releases the temp pair (KoreReleaseLookupPair)
+//  and releases the concat slot.  The holder argument is spilled but never read
+//  (the original reuses its spill slot as the temp pair's storage).  Always
+//  restores the saved value-stack depth (KoreValueStackSetDepth) and returns the
+//  path pair (dead at both call sites -- 0xDD3E64 FieldCreateScriptCall /
+//  0x1296DF6 sub_1_1296CD0).  Replaces the sub_DE0F20_stub in
+//  engine/gamemain_gui.cpp.  [NOT byte-identical] placement-dependent (the
+//  relative E8 calls + the __security_cookie prologue + the high-VA
+//  "ReturnFromFunction: " .rdata string).  IDA renamed sub_1_DE0F10 ->
+//  LuaCreateScriptCall.
+int LuaCreateScriptCall(int funcRef, int pathPair, int namePair, int holder, int entity)
+{
+    (void)holder;   // spilled in the original, never read (see the comment above)
+
+    //  the sub_67C080 pair zero-init over the path pair (the original's first
+    //  step -- the PDB's _ReaderWriterLock ctor zeroes the two words)
+    ((int *)pathPair)[0] = 0;
+    ((int *)pathPair)[1] = 0;
+
+    int obj = *(int *)funcRef;                       // the F3LuaFuncRef's object word
+    if (obj == 0)
+        return pathPair;                             // the null-obj lane (returns a1)
+
+    int *module = *(int **)(obj + 4);                // the callable object's +4 VM module
+    int savedDepth = (module[7] - module[8]) >> 3;
+    KoreRegisterBuiltinClosure((int)module, (int)LuaSlunClosure, 0);             // sub_5FD310
+    int *cursor = (int *)module[7];
+    KoreGlobalGetByIntPair((int)module, module[0] + 204, *(int *)(obj + 8), cursor);  // sub_5DF650
+    module[7] = (int)((char *)cursor + 8);
+    LuaPushGlobalValue((int *)namePair, (int)module); // sub_67BDC0 (thiscall over the name pair)
+    LuaStackPushConverted((int)module, namePair);    // sub_6F9A00
+    LuaStackPushConverted((int)module, *(int *)entity);   // sub_630BD0 -- the converted twin
+    if (KoreHashTableInsert((int)module, 3, 1, -5) != 0)  // sub_5EC960
+    {
+        //  the insert-hit lane: build + release the throwaway shared slot
+        F3SharedBuffer *tmpSlot = 0;
+        SetSharedSlot(&tmpSlot, LuaSlunBuffer(), -1);
+        (void)ReleaseSharedSlot(&tmpSlot);
+    }
+    else
+    {
+        //  the "ReturnFromFunction: " lane: the cursor-minus-8 cell must be at or
+        //  above the value-stack base and tagged 5 / 12 (the original re-reads
+        //  the cursor inside sub_67C090 -- the slot helpers in between never move
+        //  it, so the check-time values are faithful)
+        int cellBase = module[7] - 8;
+        if ((unsigned int)cellBase >= (unsigned int)module[8])
+        {
+            int tag = *(int *)(cellBase + 4);
+            if (tag == 5 || tag == 12)
+            {
+                F3SharedBuffer *nameSlot = 0;
+                F3SharedBuffer **concatDst = SharedSlotConcatLiteral(
+                    &nameSlot, "ReturnFromFunction: ",
+                    (F3SharedBuffer **)(funcRef + 2));              // sub_1A02200
+                const char *nameStr = GetSlotString(concatDst);     // sub_1A00C20
+                int tempPair[2];
+                tempPair[0] = 0;
+                tempPair[1] = 0;
+                KoreBuiltinValueCtrlBlock((DWORD *)module, nameStr, (DWORD *)tempPair,
+                                          (DWORD)cellBase, (DWORD)tag);   // sub_67C090 (0x67C090)
+                LookupPairAssign((int *)pathPair, tempPair);           // sub_64C1D0
+                (void)KoreReleaseLookupPair((DWORD *)tempPair);     // sub_6179D0
+                (void)ReleaseSharedSlot(&nameSlot);                 // sub_1A01320
+            }
+        }
+    }
+    KoreValueStackSetDepth((int)module, savedDepth); // sub_407440
+    return pathPair;
+}
