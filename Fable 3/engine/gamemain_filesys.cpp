@@ -10514,10 +10514,13 @@ static void *VecGrow28A(DWORD *vec, DWORD **a2, DWORD *tag,
 
 //  VecPush28A  (sub_17E2110) -- push_back the 28-byte name record: the
 //  in-place SSO reset + the whole-range assign + the end advance when the
-//  capacity suffices, the VecGrow28A insert otherwise.
+//  capacity suffices, the VecGrow28A insert otherwise.  Non-static: the XML
+//  module's XmlManagerPushElement (engine/gamemain_xml.cpp) pushes the parser's
+//  fresh empty element record through it, so it is declared extern there (its
+//  VecGrow28A / AStringAssignRange deps stay file-local in this TU).
 //  [NOT byte-identical] placement-dependent (the AStringAssignRange /
 //  VecGrow28A calls).
-static unsigned int VecPush28A(DWORD *vec, F3AString *rec)
+unsigned int VecPush28A(DWORD *vec, F3AString *rec)
 {
     DWORD begin = vec[3];
     unsigned int capUsed = begin ? ((vec[5] - begin) / 28) : 0;
@@ -14311,30 +14314,733 @@ static void VfsCollectionTreeIterAdvance(DWORD *it)
 }
 
 
+// ---- the 24-byte-node vector cluster's own MSVC _Rb_tree helpers ----
+// The VFS archive-collection vector is a second, independent compilation of
+// the same MSVC _Rb_tree template the tree cluster below uses, over 24-byte
+// nodes whose colour byte sits at +0x14 and whose end-of-tree sentinel flag
+// is +0x15 (the tree cluster's +0x28 / +0x29).  The four helpers below are
+// that cluster's private copies; each has exactly one caller here.
+
+// Forward declaration -- the vector element erase's invalid-iterator guard
+// throws through the shared throw helper defined in the tree-cluster section
+// below (its full definition stays there, next to the tree helpers).
+static __declspec(noreturn) void VfsTreeThrowOutOfRange(void);
+
+
+// sub_180DE30 (0x180DE30 - 0x180DE4B) -- rightmost node of the subtree rooted
+// at `node` (cdecl, one argument): follow the +0x08 right links while the
+// target is not the end-of-tree sentinel (byte +0x15 = 0) and return the last
+// real node.  The single reference is the sentinel +0x08 rightmost refresh in
+// VfsCollectionVecEraseElement.
+// [NOT byte-identical] placement-dependent (the relative self-branch of the
+// walk loop).
+static void *VfsVecRightmost(void *node)
+{
+    DWORD *x = (DWORD *)node;
+    while (((BYTE *)x[2])[21] == 0)
+        x = (DWORD *)x[2];
+    return x;
+}
+
+
+// sub_180DE50 (0x180DE50 - 0x180DE6A) -- leftmost node of the subtree rooted
+// at `node` (cdecl, one argument): the mirror of VfsVecRightmost over the
+// +0x00 left links.  The single reference is the sentinel +0x00 leftmost
+// refresh in VfsCollectionVecEraseElement.
+// [NOT byte-identical] placement-dependent (the relative self-branch).
+static void *VfsVecLeftmost(void *node)
+{
+    DWORD *x = (DWORD *)node;
+    while (((BYTE *)x[0])[21] == 0)
+        x = (DWORD *)x[0];
+    return x;
+}
+
+
+// sub_180E600 (0x180E600 - 0x180E64B) -- red-black rotate-left of node `x`
+// (thiscall + `retn 4`: the collection record in ECX, `x` on the stack).
+// The vector cluster's private copy of the tree cluster's VfsTreeRotateLeft:
+// y = x->right takes x's place, x becomes y's left child, and the record's
+// sentinel header (+0x18) root word (+0x04) is re-pointed when x was the
+// root; the sentinel flag here is +0x15, not +0x29.
+// [NOT byte-identical] placement-dependent (refs the high-VA sentinel through
+// obj+0x18 and carries the relative call / retn shape).
+static void VfsVecRotateLeft(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = (char *)*(void **)(X + 8);          // y = x->right
+    char *yl = (char *)*(void **)Y;               // y->left
+
+    *(void **)(X + 8) = yl;                       // x->right = y->left
+    if (*(BYTE *)(yl + 0x15) == 0)
+        *(void **)(yl + 4) = X;                   // y->left->parent = x
+
+    char *xp = (char *)*(void **)(X + 4);         // x->parent
+    *(void **)(Y + 4) = xp;                       // y->parent = x->parent
+
+    char *sent = (char *)*(void **)((char *)obj + 0x18);
+    if (X == *(void **)(sent + 4)) {              // x was the root
+        *(void **)(sent + 4) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    } else if (X == *(void **)(xp)) {             // x was the left child
+        *(void **)(xp) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    } else {                                      // x was the right child
+        *(void **)(xp + 8) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    }
+}
+
+
+// sub_180DE80 (0x180DE80 - 0x180DECF) -- red-black rotate-right of node `x`
+// (thiscall + `retn 4`).  Mirror of VfsVecRotateLeft (y = x->left), over the
+// +0x15 sentinel flag.
+// [NOT byte-identical] placement-dependent (as above).
+static void VfsVecRotateRight(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = (char *)*(void **)X;                // y = x->left
+    char *yr = (char *)*(void **)(Y + 8);         // y->right
+
+    *(void **)X = yr;                             // x->left = y->right
+    if (*(BYTE *)(yr + 0x15) == 0)
+        *(void **)(yr + 4) = X;                   // y->right->parent = x
+
+    char *xp = (char *)*(void **)(X + 4);         // x->parent
+    *(void **)(Y + 4) = xp;                       // y->parent = x->parent
+
+    char *sent = (char *)*(void **)((char *)obj + 0x18);
+    if (X == *(void **)(sent + 4)) {              // x was the root
+        *(void **)(sent + 4) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    } else if (X == *(void **)(xp + 8)) {         // x was the right child
+        *(void **)(xp + 8) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    } else {                                      // x was the left child
+        *(void **)(xp) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    }
+}
+
+
 // sub_180F450 (0x180F450 - 0x180F77F) -- erase one element from the VFS
-// archive-collection vector (the 815-byte red-black rebalance +
-// std::out_of_range throw).  Remaining no-op stub: only reachable from the
-// slow path of VfsCollectionVecEraseRange, which requires a non-empty
-// collection -- never the case in this build.
+// archive-collection vector (thiscall + `retn 0Ch`; the 0x20-byte collection
+// record in ECX, the 2-DWORD out-iterator scratch and the {base, node}
+// iterator pair on the stack).  The vector twin of
+// VfsCollectionTreeEraseElement over the 24-byte nodes (+0x14 colour /
+// +0x15 sentinel flag): `node` must not be the end-of-tree sentinel
+// (std::out_of_range otherwise).  It advances the {base, node} iterator to
+// the in-order successor (VfsCollectionVecIterAdvance), unlinks the erased
+// node -- splicing the successor into its place and relinking the successor's
+// own right subtree when it had two children -- refreshes the sentinel
+// header's root / leftmost / rightmost words (VfsVecLeftmost /
+// VfsVecRightmost), rebalances the red-black invariants when the erased node
+// was black (VfsVecRotateLeft / VfsVecRotateRight), releases the node's +0x10
+// payload block through its vtable slot 2, frees the node, decrements the
+// element count (+0x1C) and writes {wrapper, successor} to the out pair
+// (returned).
+// Only reachable from the slow path of VfsCollectionVecEraseRange, which
+// requires a non-empty collection -- never the case in this build.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// VfsCollectionVecIterAdvance / the four cluster rotations /
+// VfsVecLeftmost / VfsVecRightmost / F3CallVtable / LHFree, the high-VA
+// exception machinery, and the __security_cookie prologue the original's
+// frame does not carry here).
 static DWORD *VfsCollectionVecEraseElement(DWORD *obj, DWORD *out, DWORD base, DWORD node)
 {
-    (void)base;
-    out[0] = obj[0];
-    out[1] = node;
+    DWORD *m    = obj;
+    DWORD *sent = (DWORD *)obj[6];                // the 24-byte sentinel header
+
+    if (((BYTE *)node)[21] != 0)
+        VfsTreeThrowOutOfRange();                 // throws; does not return
+
+    DWORD *N = (DWORD *)node;                     // the erased node (ebp)
+
+    // Advance the {base, node} iterator to the in-order successor.  The
+    // original advances the caller's own arg_4 / arg_8 stack slots in place
+    // (they are adjacent); here the pair is staged in an adjacent 2-DWORD
+    // local so the successor lands in `node` (used for out[1]).
+    {
+        DWORD it[2];
+        it[0] = base;
+        it[1] = node;
+        VfsCollectionVecIterAdvance(it);
+        node = it[1];                             // node <- successor
+    }
+
+    // Register-style locals mirroring the original's working registers.
+    DWORD *eax = 0, *ecx = 0, *edx = 0, *esi = 0, *edi = 0;
+    BYTE dl = 0;
+    DWORD *left = 0, *right = 0;
+
+    // ---- pick the node `edi` to splice in / relink, and relink the tree ----
+    ecx = (DWORD *)N[0];                          // N->left
+    if (((BYTE *)ecx)[21] != 0) {                 // N->left is the sentinel
+        edi = (DWORD *)N[2];                      // edi = N->right
+        goto splice;
+    }
+    edx = (DWORD *)N[2];                          // N->right
+    if (((BYTE *)edx)[21] != 0) {                 // N->right is the sentinel
+        edi = ecx;                                // edi = N->left
+        goto splice;
+    }
+    // N has both children: the successor `S` moves into N's position.
+    eax = (DWORD *)node;                          // S
+    edi = (DWORD *)eax[2];                        // S->right
+    if (eax == N)                                 // degenerate (S == N)
+        goto splice;
+    goto relink_s;
+
+splice:
+    esi = (DWORD *)N[1];                          // esi = N->parent
+    if (((BYTE *)edi)[21] == 0)                   // splice in a real child
+        edi[1] = (DWORD)esi;                      // (edi)->parent = N->parent
+
+    if (sent[1] == (DWORD)N)                      // N was the root
+        sent[1] = (DWORD)edi;
+    else if (esi[0] == (DWORD)N)                  // N was the left child
+        esi[0] = (DWORD)edi;
+    else                                          // N was the right child
+        esi[2] = (DWORD)edi;
+
+    if (sent[0] == (DWORD)N) {                    // refresh the leftmost
+        if (((BYTE *)edi)[21] != 0)
+            sent[0] = (DWORD)esi;
+        else
+            sent[0] = (DWORD)VfsVecLeftmost((void *)edi);
+    }
+    if (sent[2] == (DWORD)N) {                    // refresh the rightmost
+        if (((BYTE *)edi)[21] != 0)
+            sent[2] = (DWORD)esi;
+        else
+            sent[2] = (DWORD)VfsVecRightmost((void *)edi);
+    }
+    goto rebalance;
+
+relink_s:
+    // S (=eax) takes N's spot; S's old position is spliced in S->right.
+    ecx[1] = (DWORD)eax;                          // (N->left)->parent = S
+    ecx = (DWORD *)N[0];                          // N->left
+    eax[0] = (DWORD)ecx;                          // S->left = N->left
+    if (eax != (DWORD *)N[2]) {                   // S is not directly N->right
+        esi = (DWORD *)eax[1];                    // esi = S->parent
+        if (((BYTE *)edi)[21] == 0)
+            edi[1] = (DWORD)esi;                  // (S->right)->parent
+        esi[0] = (DWORD)edi;                      // (S->parent)->left = S->right
+        eax[2] = N[2];                            // S->right = N->right
+        ((DWORD *)N[2])[1] = (DWORD)eax;          // (N->right)->parent = S
+    } else {
+        esi = eax;                                // esi = S (S is N->right)
+    }
+
+    // relink S (in N's spot) against N's parent
+    {
+        DWORD *Nparent = (DWORD *)N[1];
+        if (sent[1] == (DWORD)N)
+            sent[1] = (DWORD)eax;
+        else if (Nparent[0] == (DWORD)N)
+            Nparent[0] = (DWORD)eax;
+        else
+            Nparent[2] = (DWORD)eax;
+        eax[1] = (DWORD)Nparent;                  // S->parent = N->parent
+    }
+
+    // S takes N's colour (N is freed below); the original guards the swap
+    // with a "S->colour == N->colour" address comparison.
+    if ((char *)eax + 20 != (char *)N + 20)
+    {
+        BYTE c = *(BYTE *)((char *)N + 20);
+        *(BYTE *)((char *)N + 20) = *(BYTE *)((char *)eax + 20);
+        *(BYTE *)((char *)eax + 20) = c;
+    }
+    goto rebalance;
+
+rebalance:
+    if (*(BYTE *)((char *)N + 20) != 1)           // N was red -> no fix-up
+        goto free_node;
+    if (edi == (DWORD *)sent[1])                  // edi is the root
+        goto rebalance_done;
+    for (;;) {
+        if (*(BYTE *)((char *)edi + 20) != 1)     // edi is red
+            goto rebalance_done;
+
+        // ---- the sibling is `eax` (left or right of `esi` = N->parent) ----
+        eax = (DWORD *)esi[0];                    // esi->left
+        if (edi != eax)
+            goto edi_right;
+
+        // edi == esi->left: the sibling is esi->right
+        eax = (DWORD *)esi[2];
+        if (*(BYTE *)((char *)eax + 20) == 0) {   // sibling is red
+            *(BYTE *)((char *)eax + 20) = 1;
+            *(BYTE *)((char *)esi + 20) = 0;
+            VfsVecRotateLeft((void *)m, (void *)esi);
+            eax = (DWORD *)esi[2];
+        }
+        if (((BYTE *)eax)[21] != 0)               // sibling is the sentinel
+            goto advance;
+        left = (DWORD *)eax[0];
+        right = (DWORD *)eax[2];
+        if (*(BYTE *)((char *)left + 20) == 1 && *(BYTE *)((char *)right + 20) == 1) {
+            *(BYTE *)((char *)eax + 20) = 0;      // both children black
+            goto advance;
+        }
+        if (*(BYTE *)((char *)right + 20) == 1) { // far nephew black: swap
+            *(BYTE *)((char *)left + 20) = 1;
+            *(BYTE *)((char *)eax + 20) = 0;
+            VfsVecRotateRight((void *)m, (void *)eax);
+            eax = (DWORD *)esi[2];
+        }
+        // right is red: recolor, then rotate-left and finish
+        dl = *(BYTE *)((char *)esi + 20);
+        *(BYTE *)((char *)eax + 20) = dl;
+        *(BYTE *)((char *)esi + 20) = 1;
+        eax = (DWORD *)eax[2];
+        *(BYTE *)((char *)eax + 20) = 1;
+        VfsVecRotateLeft((void *)m, (void *)esi);
+        goto rebalance_done;
+
+edi_right:
+        // edi == esi->right: the sibling is esi->left
+        eax = (DWORD *)esi[0];
+        if (*(BYTE *)((char *)eax + 20) == 0) {   // sibling is red
+            *(BYTE *)((char *)eax + 20) = 1;
+            *(BYTE *)((char *)esi + 20) = 0;
+            VfsVecRotateRight((void *)m, (void *)esi);
+            eax = (DWORD *)esi[0];
+        }
+        if (((BYTE *)eax)[21] != 0)               // sibling is the sentinel
+            goto advance;
+        left = (DWORD *)eax[0];
+        right = (DWORD *)eax[2];
+        if (*(BYTE *)((char *)left + 20) == 1 && *(BYTE *)((char *)right + 20) == 1) {
+            *(BYTE *)((char *)eax + 20) = 0;      // both children black
+            goto advance;
+        }
+        if (*(BYTE *)((char *)left + 20) == 1) {  // left black (right red)
+            *(BYTE *)((char *)right + 20) = 1;
+            *(BYTE *)((char *)eax + 20) = 0;
+            VfsVecRotateLeft((void *)m, (void *)eax);
+            eax = (DWORD *)esi[0];
+        }
+        // left is red: recolor, then rotate-right and finish
+        dl = *(BYTE *)((char *)esi + 20);
+        *(BYTE *)((char *)eax + 20) = dl;
+        *(BYTE *)((char *)esi + 20) = 1;
+        eax = (DWORD *)eax[0];
+        *(BYTE *)((char *)eax + 20) = 1;
+        VfsVecRotateRight((void *)m, (void *)esi);
+        goto rebalance_done;
+
+advance:
+        edi = esi;                                // climb to the parent
+        esi = (DWORD *)esi[1];
+        if (edi == (DWORD *)sent[1])              // reached the root
+            goto rebalance_done;
+        continue;                                 // re-test at the new level
+
+rebalance_done:
+        *(BYTE *)((char *)edi + 20) = 1;          // mark the node black
+    }
+
+free_node:
+    // Release the erased node's +0x10 payload block through its vtable slot 2
+    // when non-null (the original never LHFree-s it directly), then free the
+    // node itself.
+    if (N[4] != 0)                                // +0x10 payload block
+        F3CallVtable((void *)N[4], 2);            // vtable slot 2 (Release)
+    LHFree((void *)N);
+    {
+        DWORD count = m[7];
+        if (count > 0)
+            m[7] = count - 1;
+    }
+    out[0] = m[0];                                // the 4-byte wrapper
+    out[1] = node;                                // the successor
     return out;
 }
 
 
+// ---- the 44-byte-node red-black cluster's own MSVC _Rb_tree helpers ----
+// The VFS archive-collection tree is a second, independent compilation of the
+// same MSVC _Rb_tree template the bank tree (engine/banktree.cpp) uses, over
+// 44-byte nodes whose colour byte sits at +0x28 and whose end-of-tree sentinel
+// flag is +0x29 (the bank tree's +0x14 / +0x15).  The four helpers below are
+// that cluster's private copies; each has exactly one caller cluster here.
+
+
+// sub_180DD60 (0x180DD60 - 0x180DD7C) -- rightmost node of the subtree rooted
+// at `node` (cdecl, one argument): follow the +0x08 right links while the
+// target is not the end-of-tree sentinel (byte +0x29 = 0) and return the last
+// real node.  The single reference is the sentinel +0x08 rightmost refresh in
+// VfsCollectionTreeEraseElement.
+// [NOT byte-identical] placement-dependent (the relative self-branch of the
+// walk loop).
+static void *VfsTreeRightmost(void *node)
+{
+    DWORD *x = (DWORD *)node;
+    DWORD *r = (DWORD *)x[2];
+    while (((BYTE *)r)[41] == 0)
+    {
+        x = r;
+        r = (DWORD *)x[2];
+    }
+    return x;
+}
+
+
+// sub_180DD80 (0x180DD80 - 0x180DD9B) -- leftmost node of the subtree rooted
+// at `node` (cdecl, one argument): the mirror of VfsTreeRightmost over the
+// +0x00 left links.  The single reference is the sentinel +0x00 leftmost
+// refresh in VfsCollectionTreeEraseElement.
+// [NOT byte-identical] placement-dependent (the relative self-branch).
+static void *VfsTreeLeftmost(void *node)
+{
+    DWORD *x = (DWORD *)node;
+    DWORD *l = (DWORD *)x[0];
+    while (((BYTE *)l)[41] == 0)
+    {
+        x = l;
+        l = (DWORD *)x[0];
+    }
+    return x;
+}
+
+
+// sub_180E5A0 (0x180E5A0 - 0x180E5EB) -- red-black rotate-left of node `x`
+// (thiscall + `retn 4`: the collection record in ECX, `x` on the stack).
+// Standard MSVC _RotateLeft: y = x->right takes x's place, x becomes y's left
+// child, and the record's sentinel header (+0x18) root word (+0x04) is
+// re-pointed when x was the root.  The header's leftmost / rightmost words are
+// not touched.
+// [NOT byte-identical] placement-dependent (refs the high-VA sentinel through
+// obj+0x18 and carries the relative call / retn shape).
+static void VfsTreeRotateLeft(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = (char *)*(void **)(X + 8);          // y = x->right
+    char *yl = (char *)*(void **)Y;               // y->left
+
+    *(void **)(X + 8) = yl;                       // x->right = y->left
+    if (*(BYTE *)(yl + 0x29) == 0)
+        *(void **)(yl + 4) = X;                   // y->left->parent = x
+
+    char *xp = (char *)*(void **)(X + 4);         // x->parent
+    *(void **)(Y + 4) = xp;                       // y->parent = x->parent
+
+    char *sent = (char *)*(void **)((char *)obj + 0x18);
+    if (X == *(void **)(sent + 4)) {              // x was the root
+        *(void **)(sent + 4) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    } else if (X == *(void **)(xp)) {             // x was the left child
+        *(void **)(xp) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    } else {                                      // x was the right child
+        *(void **)(xp + 8) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    }
+}
+
+
+// sub_180DDB0 (0x180DDB0 - 0x180DE00) -- red-black rotate-right of node `x`
+// (thiscall + `retn 4`).  Mirror of VfsTreeRotateLeft (y = x->left).  Also
+// referenced from sub_1810270 (0x1810270), the cluster's insert fix-up.
+// [NOT byte-identical] placement-dependent (as above).
+static void VfsTreeRotateRight(void *obj, void *x)
+{
+    char *X = (char *)x;
+    char *Y = (char *)*(void **)X;                // y = x->left
+    char *yr = (char *)*(void **)(Y + 8);         // y->right
+
+    *(void **)X = yr;                             // x->left = y->right
+    if (*(BYTE *)(yr + 0x29) == 0)
+        *(void **)(yr + 4) = X;                   // y->right->parent = x
+
+    char *xp = (char *)*(void **)(X + 4);         // x->parent
+    *(void **)(Y + 4) = xp;                       // y->parent = x->parent
+
+    char *sent = (char *)*(void **)((char *)obj + 0x18);
+    if (X == *(void **)(sent + 4)) {              // x was the root
+        *(void **)(sent + 4) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    } else if (X == *(void **)(xp + 8)) {         // x was the right child
+        *(void **)(xp + 8) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    } else {                                      // x was the left child
+        *(void **)(xp) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    }
+}
+
+
+// The original's invalid-iterator guard routes through the CRT source-string
+// builder (F3AStringAssign / AStringAssignRange), the std::logic_error
+// intermediate object and the dword_4_1DDCF88 report handler before throwing
+// std::out_of_range("invalid map/set<T> iterator"); the sentinel node the
+// guard rejects never reaches it in this build, so a plain throw stands in
+// (the BankTreeThrowOutOfRange precedent in engine/banktree.cpp).
+static __declspec(noreturn) void VfsTreeThrowOutOfRange(void)
+{
+    throw std::out_of_range("invalid map/set<T> iterator");
+}
+
+
 // sub_1810650 (0x1810650 - 0x18109AA) -- erase one element from the VFS
-// archive-collection tree (the 858-byte red-black rebalance +
-// std::out_of_range throw + the record-range release).  Remaining no-op
-// stub: only reachable from the slow path of VfsCollectionTreeEraseRange,
-// which requires a non-empty collection -- never the case in this build.
+// archive-collection tree (thiscall + `retn 0Ch`; the 0x20-byte collection
+// record in ECX, the 2-DWORD out-iterator scratch and the {base, node}
+// iterator pair on the stack):
+//
+//  DWORD *VfsCollectionTreeEraseElement(DWORD *obj, DWORD *out, DWORD base, DWORD node)
+//
+// `node` must not be the end-of-tree sentinel (std::out_of_range otherwise).
+// It advances the {base, node} iterator to the in-order successor
+// (VfsCollectionTreeIterAdvance), unlinks the erased node -- splicing the
+// successor into its place and relinking the successor's own right subtree
+// when it had two children -- refreshes the sentinel header's root /
+// leftmost / rightmost words, rebalances the red-black invariants when the
+// erased node was black, releases the node's 36-byte record range
+// (ReleaseRecordRange over [+0x1C, +0x20) plus the +0x10 block), frees the
+// node, decrements the element count (+0x1C) and writes {wrapper, successor}
+// to the out pair (returned).
+// Only reachable from the slow path of VfsCollectionTreeEraseRange, which
+// requires a non-empty collection -- never the case in this build.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// VfsCollectionTreeIterAdvance / the four cluster rotations /
+// VfsTreeLeftmost / VfsTreeRightmost / ReleaseRecordRange / LHFree, the
+// high-VA exception machinery, and the __security_cookie prologue the
+// original's frame does not carry here).
 static DWORD *VfsCollectionTreeEraseElement(DWORD *obj, DWORD *out, DWORD base, DWORD node)
 {
-    (void)base;
-    out[0] = obj[0];
-    out[1] = node;
+    DWORD *m    = obj;
+    DWORD *sent = (DWORD *)obj[6];                // the 44-byte sentinel header
+
+    if (((BYTE *)node)[41] != 0)
+        VfsTreeThrowOutOfRange();                 // throws; does not return
+
+    DWORD *N = (DWORD *)node;                     // the erased node (ebp)
+
+    // Advance the {base, node} iterator to the in-order successor.  The
+    // original advances the caller's own arg_4 / arg_8 stack slots in place
+    // (they are adjacent); here the pair is staged in an adjacent 2-DWORD
+    // local so the successor lands in `node` (used for out[1]).
+    {
+        DWORD it[2];
+        it[0] = base;
+        it[1] = node;
+        VfsCollectionTreeIterAdvance(it);
+        node = it[1];                             // node <- successor
+    }
+
+    // Register-style locals mirroring the original's working registers.
+    DWORD *eax = 0, *ecx = 0, *edx = 0, *esi = 0, *edi = 0;
+    BYTE dl = 0;
+    DWORD *left = 0, *right = 0;
+
+    // ---- pick the node `edi` to splice in / relink, and relink the tree ----
+    ecx = (DWORD *)N[0];                          // N->left
+    if (((BYTE *)ecx)[41] != 0) {                 // N->left is the sentinel
+        edi = (DWORD *)N[2];                      // edi = N->right
+        goto splice;
+    }
+    edx = (DWORD *)N[2];                          // N->right
+    if (((BYTE *)edx)[41] != 0) {                 // N->right is the sentinel
+        edi = ecx;                                // edi = N->left
+        goto splice;
+    }
+    // N has both children: the successor `S` moves into N's position.
+    eax = (DWORD *)node;                          // S
+    edi = (DWORD *)eax[2];                        // S->right
+    if (eax == N)                                 // degenerate (S == N)
+        goto splice;
+    goto relink_s;
+
+splice:
+    esi = (DWORD *)N[1];                          // esi = N->parent
+    if (((BYTE *)edi)[41] == 0)                   // splice in a real child
+        edi[1] = (DWORD)esi;                      // (edi)->parent = N->parent
+
+    if (sent[1] == (DWORD)N)                      // N was the root
+        sent[1] = (DWORD)edi;
+    else if (esi[0] == (DWORD)N)                  // N was the left child
+        esi[0] = (DWORD)edi;
+    else                                          // N was the right child
+        esi[2] = (DWORD)edi;
+
+    if (sent[0] == (DWORD)N) {                    // refresh the leftmost
+        if (((BYTE *)edi)[41] != 0)
+            sent[0] = (DWORD)esi;
+        else
+            sent[0] = (DWORD)VfsTreeLeftmost((void *)edi);
+    }
+    if (sent[2] == (DWORD)N) {                    // refresh the rightmost
+        if (((BYTE *)edi)[41] != 0)
+            sent[2] = (DWORD)esi;
+        else
+            sent[2] = (DWORD)VfsTreeRightmost((void *)edi);
+    }
+    goto rebalance;
+
+relink_s:
+    // S (=eax) takes N's spot; S's old position is spliced in S->right.
+    ecx[1] = (DWORD)eax;                          // (N->left)->parent = S
+    ecx = (DWORD *)N[0];                          // N->left
+    eax[0] = (DWORD)ecx;                          // S->left = N->left
+    if (eax != (DWORD *)N[2]) {                   // S is not directly N->right
+        esi = (DWORD *)eax[1];                    // esi = S->parent
+        if (((BYTE *)edi)[41] == 0)
+            edi[1] = (DWORD)esi;                  // (S->right)->parent
+        esi[0] = (DWORD)edi;                      // (S->parent)->left = S->right
+        eax[2] = N[2];                            // S->right = N->right
+        ((DWORD *)N[2])[1] = (DWORD)eax;          // (N->right)->parent = S
+    } else {
+        esi = eax;                                // esi = S (S is N->right)
+    }
+
+    // relink S (in N's spot) against N's parent
+    {
+        DWORD *Nparent = (DWORD *)N[1];
+        if (sent[1] == (DWORD)N)
+            sent[1] = (DWORD)eax;
+        else if (Nparent[0] == (DWORD)N)
+            Nparent[0] = (DWORD)eax;
+        else
+            Nparent[2] = (DWORD)eax;
+        eax[1] = (DWORD)Nparent;                  // S->parent = N->parent
+    }
+
+    // S takes N's colour (N is freed below); the original guards the swap
+    // with a "S->colour == N->colour" address comparison.
+    if ((char *)eax + 40 != (char *)N + 40)
+    {
+        BYTE c = *(BYTE *)((char *)N + 40);
+        *(BYTE *)((char *)N + 40) = *(BYTE *)((char *)eax + 40);
+        *(BYTE *)((char *)eax + 40) = c;
+    }
+    goto rebalance;
+
+rebalance:
+    if (*(BYTE *)((char *)N + 40) != 1)           // N was red -> no fix-up
+        goto free_node;
+    if (edi == (DWORD *)sent[1])                  // edi is the root
+        goto rebalance_done;
+    for (;;) {
+        if (*(BYTE *)((char *)edi + 40) != 1)     // edi is red
+            goto rebalance_done;
+
+        // ---- the sibling is `eax` (left or right of `esi` = N->parent) ----
+        eax = (DWORD *)esi[0];                    // esi->left
+        if (edi != eax)
+            goto edi_right;
+
+        // edi == esi->left: the sibling is esi->right
+        eax = (DWORD *)esi[2];
+        if (*(BYTE *)((char *)eax + 40) == 0) {   // sibling is red
+            *(BYTE *)((char *)eax + 40) = 1;
+            *(BYTE *)((char *)esi + 40) = 0;
+            VfsTreeRotateLeft((void *)m, (void *)esi);
+            eax = (DWORD *)esi[2];
+        }
+        if (((BYTE *)eax)[41] != 0)               // sibling is the sentinel
+            goto advance;
+        left = (DWORD *)eax[0];
+        right = (DWORD *)eax[2];
+        if (*(BYTE *)((char *)left + 40) == 1 && *(BYTE *)((char *)right + 40) == 1) {
+            *(BYTE *)((char *)eax + 40) = 0;      // both children black
+            goto advance;
+        }
+        if (*(BYTE *)((char *)right + 40) == 1) { // far nephew black: swap
+            *(BYTE *)((char *)left + 40) = 1;
+            *(BYTE *)((char *)eax + 40) = 0;
+            VfsTreeRotateRight((void *)m, (void *)eax);
+            eax = (DWORD *)esi[2];
+        }
+        // right is red: recolor, then rotate-left and finish
+        dl = *(BYTE *)((char *)esi + 40);
+        *(BYTE *)((char *)eax + 40) = dl;
+        *(BYTE *)((char *)esi + 40) = 1;
+        eax = (DWORD *)eax[2];
+        *(BYTE *)((char *)eax + 40) = 1;
+        VfsTreeRotateLeft((void *)m, (void *)esi);
+        goto rebalance_done;
+
+edi_right:
+        // edi == esi->right: the sibling is esi->left
+        eax = (DWORD *)esi[0];
+        if (*(BYTE *)((char *)eax + 40) == 0) {   // sibling is red
+            *(BYTE *)((char *)eax + 40) = 1;
+            *(BYTE *)((char *)esi + 40) = 0;
+            VfsTreeRotateRight((void *)m, (void *)esi);
+            eax = (DWORD *)esi[0];
+        }
+        if (((BYTE *)eax)[41] != 0)               // sibling is the sentinel
+            goto advance;
+        left = (DWORD *)eax[0];
+        right = (DWORD *)eax[2];
+        if (*(BYTE *)((char *)left + 40) == 1 && *(BYTE *)((char *)right + 40) == 1) {
+            *(BYTE *)((char *)eax + 40) = 0;      // both children black
+            goto advance;
+        }
+        if (*(BYTE *)((char *)left + 40) == 1) {  // left black (right red)
+            *(BYTE *)((char *)right + 40) = 1;
+            *(BYTE *)((char *)eax + 40) = 0;
+            VfsTreeRotateLeft((void *)m, (void *)eax);
+            eax = (DWORD *)esi[0];
+        }
+        // left is red: recolor, then rotate-right and finish
+        dl = *(BYTE *)((char *)esi + 40);
+        *(BYTE *)((char *)eax + 40) = dl;
+        *(BYTE *)((char *)esi + 40) = 1;
+        eax = (DWORD *)eax[0];
+        *(BYTE *)((char *)eax + 40) = 1;
+        VfsTreeRotateRight((void *)m, (void *)esi);
+        goto rebalance_done;
+
+advance:
+        edi = esi;                                // climb to the parent
+        esi = (DWORD *)esi[1];
+        if (edi == (DWORD *)sent[1])              // reached the root
+            goto rebalance_done;
+        continue;                                 // re-test at the new level
+
+rebalance_done:
+        *(BYTE *)((char *)edi + 40) = 1;          // mark the node black
+    }
+
+free_node:
+    // Release the erased node's payload: the 36-byte record range in
+    // [+0x1C, +0x20) and the +0x10 block, then the node itself.  The original
+    // pushes four values before ReleaseRecordRange (the caller's out slot and
+    // &node->+0x18 ride along as dead arguments) and cleans them together with
+    // the LHFree argument in one `add esp, 14h`.
+    if (N[7] != 0)                                // +0x1C record begin
+    {
+        ReleaseRecordRange((void *)N[7], (void *)N[8]);   // [+0x1C, +0x20)
+        LHFree((void *)N[7]);
+    }
+    N[7] = 0;
+    N[8] = 0;
+    N[9] = 0;
+    LHFree((void *)N[4]);                         // +0x10 payload block
+    LHFree((void *)N);
+    {
+        DWORD count = m[7];
+        if (count > 0)
+            m[7] = count - 1;
+    }
+    out[0] = m[0];                                // the 4-byte wrapper
+    out[1] = node;                                // the successor
     return out;
 }
 

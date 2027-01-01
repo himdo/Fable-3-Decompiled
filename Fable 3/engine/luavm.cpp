@@ -13531,8 +13531,10 @@ static F3SharedBuffer **SetInitialSaveGameName(F3SharedBuffer **arg) { return Co
 static F3SharedBuffer **SetInitialClientSaveGameName(F3SharedBuffer **arg) { return CopySharedSlot(&g_slot_1DBD070, arg); }
 // sub_615BE0 (0x615BE0 - 0x615BF0) -- SetGameflowScriptEnum.
 static F3SharedBuffer **SetGameflowScriptEnum(F3SharedBuffer **arg) { return CopySharedSlot(&g_slot_1DBD0CC, arg); }
-// sub_615BF0 (0x615BF0 - 0x615C00) -- SetGameflowScriptState.
-static F3SharedBuffer **SetGameflowScriptState(F3SharedBuffer **arg) { return CopySharedSlot(&g_slot_1DBD0D0, arg); }
+// sub_615BF0 (0x615BF0 - 0x615C00) -- SetGameflowScriptState. Non-static:
+// engine/gamethread.cpp's CStartupComponentImplRelease (0x71E630) round-trips
+// an empty shared slot through it during the impl release/rebuild.
+F3SharedBuffer **SetGameflowScriptState(F3SharedBuffer **arg) { return CopySharedSlot(&g_slot_1DBD0D0, arg); }
 // sub_615C00 (0x615C00 - 0x615C10) -- SetGUIWorldName.
 static F3SharedBuffer **SetGUIWorldName(F3SharedBuffer **arg) { return CopySharedSlot(&g_slot_1DBD074, arg); }
 // sub_615C10 (0x615C10 - 0x615C20) -- SetGUILevelName.

@@ -151,6 +151,11 @@ int   __stdcall XNetQosListen(void *pSession, int dwFlags, int cAddresses,
                               int pAddresses, int dwListenType);
 // XOnlineStartup         ordinal 5310  bare `retn`, ZERO args (cdecl)
 DWORD XOnlineStartup(void);
+// XOnlineGetNatType       ordinal 5324  bare `retn`, ZERO args (cdecl)
+// The Xbox Live NAT type (1 = open, 2 = moderate, 3 = strict).  Read by
+// OnlineNatTypeMapped (0xC1A150, gamemain_net.cpp) for the coop-failed /
+// coop-kicked screen-key selection.
+int XOnlineGetNatType(void);
 // XPresenceInitialize    ordinal 5313  stdcall @4
 DWORD __stdcall XPresenceInitialize(int dwTimeoutMs);
 // XLivePreTranslateMessage ordinal 5030 stdcall @4

@@ -3823,3 +3823,291 @@ long InitLipCultures(void)
     ReleaseSharedSlot(&textSlot);
     return ReleaseSharedSlot(&cultureName);
 }
+
+// ============================================================
+//  ReleaseLipRuntime cluster (sub_17CA260 and its remaining-stub callees).
+//  The XLip library iterator / container leaves below are unimplemented in
+//  this build; each is a documented no-op stub whose real body (per IDA) is
+//  described in its comment.  With the roots vector, the component-fallback
+//  map, the settings map and the culture list all empty, the stub equality
+//  probes return 0 and every walk in ReleaseLipRuntime falls out after zero
+//  iterations, exactly as the empty containers dictate.
+// ============================================================
+
+// 0x1E2C5E0 -- the component-fallback map object (the XLipGetComponentLanguage
+// comment's g_ComponentFallbacks): a name-keyed map, empty in this build.
+// Used here only as the `this` of the sub_17B63B0 / sub_17B4C10 / sub_17BD150
+// stubs; sized to cover the +0x18 head / +0x1C count fields the map resets
+// touch.
+static DWORD g_unk_1E2C5E0[12] = { 0 };
+// 0x1E2C660 -- the registered-roots manager header: the original image places
+// the 4-byte header immediately before the g_unk_1E2C664 roots vector (the
+// vector sits at header + 0x04); separate statics here, the header only ever
+// serving as the sub_17C9370 / sub_17C92D0 `this`.
+static DWORD g_dword_1E2C660 = 0;
+// 0x1E2C698 -- the registered-component manager header (its +0x04 vector is
+// g_unk_1E2C69C); same split as g_dword_1E2C660.
+static DWORD g_dword_1E2C698 = 0;
+
+//  XLipIsFSRoot  (sub_17D1800, 0x17D1800 - 0x17D1832)  -- the XLipFSRoot tag
+//  check: 1 when obj is non-null and obj + 0x04 carries the 8-byte
+//  "XLIPFSRT" magic, 0 otherwise.  cdecl, one arg.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  _memcmp relocates).
+static int XLipIsFSRoot(void *obj)
+{
+    return (obj != 0 && memcmp((const char *)obj + 4, "XLIPFSRT", 8) == 0) ? 1 : 0;
+}
+
+// ---- the remaining-stub iterator / container leaves ----------------------
+
+// sub_17C7050 / sub_17C7080 (0x17C7050 - 0x17C7073 / 0x17C7080 - 0x17C70A3,
+// 35 bytes each) -- the roots-vector iterator constructors (thiscall,
+// (vec, out), returns out): build the out iterator over vec->begin (+0x0C) /
+// vec->end (+0x10) through sub_17C8460.  [STUB -- no-op]
+static void *sub_17C7050(void *vec, void *out) { (void)vec; return out; }
+static void *sub_17C7080(void *vec, void *out) { (void)vec; return out; }
+// sub_17C7EA0 (0x17C7EA0 - 0x17C7EC3, 35 bytes) -- thiscall (it, other):
+// !sub_17C84E0(it, other), the iterator equality probe; 0 here so the walk
+// in ReleaseLipRuntime falls out immediately (the roots vector is empty in
+// this build).  [STUB]
+static int sub_17C7EA0(void *it, void *other) { (void)it; (void)other; return 0; }
+// sub_17C9510 (0x17C9510 - 0x17C9523, 19 bytes) -- thiscall (it): sub_17C88C0
+// (it), the iterator's current-element slot pointer.  [STUB]
+static void *sub_17C9510(void *it) { (void)it; return 0; }
+// sub_17CA780 (0x17CA780 - 0x17CA796, 22 bytes) -- thiscall (it): sub_17C1DB0
+// (it), the iterator advance.  [STUB]
+static void *sub_17CA780(void *it) { (void)it; return 0; }
+// sub_17B63B0 (0x17B63B0 - 0x17B63D7, 39 bytes) -- thiscall (map, out): the
+// fallback-map value-iterator constructor: sub_17B7780(map) + sub_17B7480
+// (out, *that, map).  [STUB -- no-op]
+static void *sub_17B63B0(void *map, void *out) { (void)map; return out; }
+// sub_17B4C10 (0x17B4C10 - 0x17B4C33, 35 bytes) -- thiscall (map, out): the
+// map end-iterator constructor: sub_17B7480(out, map->end-slot (+0x18), map).
+// [STUB]
+static void *sub_17B4C10(void *map, void *out) { (void)map; return out; }
+// sub_17BD1F0 (0x17BD1F0 - 0x17BD213, 35 bytes) -- thiscall (it, other):
+// !sub_17B5CB0, the map-iterator equality probe; 0 here (the map is empty in
+// this build).  [STUB]
+static int sub_17BD1F0(void *it, void *other) { (void)it; (void)other; return 0; }
+// sub_17B5CA0 (0x17B5CA0 - 0x17B5CB3, 19 bytes) -- thiscall (it): sub_17B74C0
+// (it, it), the current map-value pointer.  [STUB]
+static void *sub_17B5CA0(void *it) { (void)it; return 0; }
+// sub_17B8730 (0x17B8730 - 0x17B874B, 27 bytes) -- thiscall (obj): sub_17B9080
+// (obj) + sub_17B90E0(obj), the map value's +0x1C sub-object clear pair.
+// [STUB]
+static int sub_17B8730(void *obj) { (void)obj; return 0; }
+// sub_17CA7A0 (0x17CA7A0 - 0x17CA7B6, 22 bytes) -- thiscall (it): sub_17B7510
+// (it), the map-iterator advance.  [STUB]
+static void *sub_17CA7A0(void *it) { (void)it; return 0; }
+
+// sub_17CB800 / sub_17C9D50 / sub_17C9890 / sub_17BB470 (0x17CB800 -
+// 0x17CB86A / 0x17C9D50 - 0x17C9DBA / 0x17C9890 - 0x17C98FA / 0x17BB470 -
+// 0x17BB4DA, ~106 bytes each, identical template instantiations) -- the
+// 24-byte vector destroy + deallocate (thiscall): when begin (+0x0C) is
+// non-null, run the element destructor over [begin, end) through the +0x08
+// allocator wrapper (sub_17CBB20 / sub_17C7D60 / sub_17C7D00 / sub_17BA0E0),
+// free the block through the same allocator (sub_17CBB50 / sub_17C7D90 /
+// sub_17C7D30 / sub_17BA110) and zero begin / end / allocEnd.  All the vectors
+// they clear are empty in this build.  [STUB -- no-op]
+static void sub_17CB800(void *vec) { (void)vec; }
+static void sub_17C9D50(void *vec) { (void)vec; }
+static void sub_17C9890(void *vec) { (void)vec; }
+static void sub_17BB470(void *vec) { (void)vec; }
+
+// sub_17C9C90 / sub_17B9760 (0x17C9C90 - 0x17C9D4C / 0x17B9760 - 0x17B981C,
+// 188 bytes each, the iterate-and-destroy twins of XLipClearCultureList's
+// loop, thiscall + `retn 4`) -- walk the +0x04 vector, destroy each element
+// when the flag is set (the component-string dtor sub_17C9DE0 / the
+// language-string dtor sub_17B9D50), then shift-erase it.  Empty in this
+// build.  [STUB -- no-op]
+static int sub_17C9C90(void *obj, int freeFlag) { (void)obj; (void)freeFlag; return 0; }
+static int sub_17B9760(void *obj, int freeFlag) { (void)obj; (void)freeFlag; return 0; }
+
+// sub_17C9370 (0x17C9370 - 0x17C9413, thiscall + `retn 4`) -- the roots-
+// manager header release: walk the +0x04 roots vector; per element, when the
+// flag is set, free the element's +0x00 block (sub_17C94D0 -> LHFreeCore),
+// then shift-erase the slot (sub_17C70A0).  The roots vector is empty in this
+// build.  [STUB -- no-op]
+static int sub_17C9370(void *mgr, int freeFlag) { (void)mgr; (void)freeFlag; return 0; }
+// sub_17C92D0 (0x17C92D0 - 0x17C92F0) -- thiscall (mgr): sub_17C9370(mgr, 1)
+// + the +0x04 vector destroy (sub_17C9410).  [STUB -- no-op]
+static int sub_17C92D0(void *mgr) { (void)mgr; return 0; }
+
+// sub_17BD150 (0x17BD150 - 0x17BD1A8) -- thiscall (map): the component-
+// fallback map tree reset: release the head node's block (sub_17BD210 over
+// the sub_17B78D0 slot), re-point the three sentinel links (the sub_17B78D0 /
+// sub_17B7780 / sub_17B6AF0 slots) at the map's +0x18 head value and zero the
+// +0x1C count.  The map is empty in this build (the sentinel re-loop is a
+// no-op on it).  [STUB -- no-op]
+static void *sub_17BD150(void *map) { (void)map; return 0; }
+// sub_17BDD20 (0x17BDD20 - 0x17BDD78) -- thiscall (map): the same tree reset
+// over the component-settings map (the sub_17B7C90 / sub_17BDDB0 /
+// sub_17B5920 / sub_17B7280 slots).  Empty in this build.  [STUB -- no-op]
+static void *sub_17BDD20(void *map) { (void)map; return 0; }
+
+// sub_17CA720 (0x17CA720 - 0x17CA777) -- thiscall (vec): the culture-class-id
+// vector clear: snapshot begin / end (sub_17CA7E0 / sub_17CA7B0) and run the
+// element-destroy + deallocate chain (sub_17CA810) over the six class-id
+// slots.  [STUB -- no-op; the six-element block stays allocated -- the
+// runtime is torn down once at engine cleanup]
+static void *sub_17CA720(void *vec) { (void)vec; return 0; }
+
+// ---- the five embedded-container reset wrappers --------------------------
+
+// sub_17CB720 (0x17CB720 - 0x17CB740) -- the XLipPtrVector<_tagXLIPCULTUREINFO>
+// object reset (thiscall, obj = the 0x1E2C6D4 object): XLipClearCultureList
+// (obj, 1) (implemented above; the definitions vector at +0x04) + the vector
+// destroy / deallocate (sub_17CB800, stub).
+static void XLipCultureListObjectReset(void *obj)
+{
+    XLipClearCultureList(obj, 1);
+    sub_17CB800((char *)obj + 4);
+}
+// sub_17C9BF0 (0x17C9BF0 - 0x17C9C10) -- the registered-component manager
+// reset (thiscall, obj = the 0x1E2C698 header): the +0x04 component-vector
+// iterate-and-destroy (sub_17C9C90, stub) + the vector destroy / deallocate
+// (sub_17C9D50, stub).
+static void XLipComponentRegistryReset(void *obj)
+{
+    sub_17C9C90(obj, 1);
+    sub_17C9D50((char *)obj + 4);
+}
+// sub_17C97F0 (0x17C97F0 - 0x17C9810) -- the task / culture vector reset
+// (thiscall, obj = the 0x1E2C67C task vector): XLipClearTaskVector(obj, 1)
+// (implemented above) + the +0x04 registered-culture vector destroy /
+// deallocate (sub_17C9890, stub).
+static void XLipTaskCultureReset(void *obj)
+{
+    XLipClearTaskVector((LipDwordVec *)obj, 1);
+    sub_17C9890((char *)obj + 4);
+}
+// sub_17BB3D0 (0x17BB3D0 - 0x17BB3F0) -- the previous-session language list
+// reset (thiscall, obj = the 0x1E2C5C4 XlipOldLanguageList): the +0x04
+// language-vector iterate-and-destroy (sub_17B9760, stub) + the vector
+// destroy / deallocate (sub_17BB470, stub).
+static void XLipOldLanguageReset(void *obj)
+{
+    sub_17B9760(obj, 1);
+    sub_17BB470((char *)obj + 4);
+}
+
+// ============================================================
+//  ReleaseLipRuntime  (sub_17CA260, 0x17CA260 - 0x17CA3FB)  -- release the
+//  lip culture runtime (XLipCultures.cpp): the teardown counterpart of
+//  InitLipRuntime (sub_17CA130), tail-jumped to by the engine-side stop
+//  driver ReleaseLipSystem (sub_718C50, gamethread.cpp) right after
+//  ReleaseLipCultures.
+//  [NOT byte-identical] placement-dependent (relative calls to the iterator /
+//  container stubs above, XLipMapClear / XLipCultureParamsDtor /
+//  XLipClearTaskVector and the __imp_SetLastError IAT thunk) and refs the
+//  high-VA globals byte_1E2C6B4 (0x01E2C6B4) / dword_1E2C6D0 (0x01E2C6D0) /
+//  unk_1E2C6B8 (0x01E2C6B8) / unk_1E2C620 / unk_1E2C640 / unk_1E2C6D4 /
+//  unk_1E2C5C4 / unk_1E2C67C at their original VAs.
+//
+//  void ReleaseLipRuntime(void)   -- original: cdecl, plain `retn`
+//
+//  Gated by the init flag byte_1E2C6B4: unset -- SetLastError(0x15) (21) and
+//  return.  Set -- SetLastError(0), then:
+//   (1) walk the registered FS roots (g_unk_1E2C664) with the vector
+//       iterator family (sub_17C7050 / sub_17C7080 / sub_17C7EA0 / sub_17C9510
+//       / sub_17CA780, stubs) and, per root carrying the "XLIPFSRT" tag
+//       (XLipIsFSRoot, sub_17D1800), run its vtable slot 7 (+0x1C) with 1
+//       (the root release);
+//   (2) release the roots-manager header (sub_17C9370 (0) + sub_17C92D0,
+//       stubs over the 0x1E2C660 header);
+//   (3) walk the component-fallback map (g_unk_1E2C5E0) with its value
+//       iterator family (sub_17B63B0 / sub_17B4C10 / sub_17BD1F0 / sub_17B5CA0
+//       / sub_17CA7A0, stubs) and, per map value, clear its +0x1C sub-object
+//       (sub_17B8730, stub);
+//   (4) reset the component-fallback map tree (sub_17BD150, stub);
+//   (5) reset the five embedded containers: the culture-list object
+//       (XLipCultureListObjectReset, sub_17CB720), the component-registry
+//       header (XLipComponentRegistryReset, sub_17C9BF0), the task / culture
+//       vectors (XLipTaskCultureReset, sub_17C97F0), the previous-session
+//       language list (XLipOldLanguageReset, sub_17BB3D0) and the settings
+//       map tree (sub_17BDD20, stub);
+//   (6) clear the two culture maps (XLipMapClear over unk_1E2C620 /
+//       unk_1E2C640), free the default-params object (XLipCultureParamsDtor
+//       (dword_1E2C6D0, 1)), clear the culture-class-id vector (sub_17CA720,
+//       stub) and clear the init flag.
+//  In this build the roots vector, the fallback map, the settings map and the
+//  culture list are empty and the stub equality probes fall out after zero
+//  iterations, so the release reduces to the two map clears, the params free
+//  and the flag clear.
+// ============================================================
+void ReleaseLipRuntime(void)
+{
+    if (g_byte_1E2C6B4 == 0)
+    {
+        SetLastError(0x15);          // the runtime was never initialized
+        return;
+    }
+    SetLastError(0);
+
+    // (1) release the tagged FS roots.  The original enters the loop body
+    // past the advance (the 0x17CA296 jmp) and performs it at the loop head
+    // on every later pass; the rotated form below is equivalent.
+    {
+        char iter[8];                // the original's var_10 iterator state
+        char iterEnd[8];             // the original's var_18 end-iterator state
+        sub_17C7050(&g_unk_1E2C664, iter);            // it = roots.begin() [STUB]
+        for (;;)
+        {
+            sub_17C7080(&g_unk_1E2C664, iterEnd);     // end iterator [STUB]
+            if (!sub_17C7EA0(iter, iterEnd))          // it == end? [STUB -> 0]
+                break;
+            void *root = *(void **)sub_17C9510(iter); // the current root [STUB]
+            if (XLipIsFSRoot(root))                   // sub_17D1800, the "XLIPFSRT" tag
+            {
+                void *root2 = *(void **)sub_17C9510(iter);
+                if (root2 != 0)
+                {
+                    void **vt = (void **)root2;
+                    ((void (__thiscall *)(void *, int))vt[7])(root2, 1);   // the root release, slot +0x1C
+                }
+            }
+            sub_17CA780(iter);                        // ++it [STUB]
+        }
+    }
+
+    // (2) release the roots-manager header (this = the 0x1E2C660 header whose
+    // +0x04 vector is g_unk_1E2C664).
+    sub_17C9370(&g_dword_1E2C660, 0);                 // [STUB]
+    sub_17C92D0(&g_dword_1E2C660);                    // [STUB]
+
+    // (3) clear the fallback-map values' +0x1C sub-objects (the same rotated
+    // iterator shape as (1)).
+    {
+        char iter[8];
+        char iterEnd[8];
+        sub_17B63B0(&g_unk_1E2C5E0, iter);            // value iterator ctor [STUB]
+        for (;;)
+        {
+            sub_17B4C10(&g_unk_1E2C5E0, iterEnd);     // end iterator [STUB]
+            if (!sub_17BD1F0(iter, iterEnd))          // iter == end? [STUB -> 0]
+                break;
+            void *value = sub_17B5CA0(iter);          // the map value [STUB]
+            sub_17B8730((char *)value + 0x1C);        // the value's +0x1C clear pair [STUB]
+            sub_17CA7A0(iter);                        // ++it [STUB]
+        }
+    }
+
+    // (4) reset the component-fallback map tree.
+    sub_17BD150(&g_unk_1E2C5E0);                      // [STUB]
+
+    // (5) reset the five embedded containers.
+    XLipCultureListObjectReset(g_unk_1E2C6D4);        // sub_17CB720 (the definitions vector at 0x1E2C6D8)
+    XLipComponentRegistryReset(&g_dword_1E2C698);     // sub_17C9BF0 (the +0x04 vector is g_unk_1E2C69C)
+    XLipTaskCultureReset(&g_unk_1E2C67C);             // sub_17C97F0 (the +0x04 vector is g_unk_1E2C680)
+    XLipOldLanguageReset(&g_unk_1E2C5C4);             // sub_17BB3D0 (the +0x04 vector is g_unk_1E2C5C8)
+    sub_17BDD20(&g_xlipSettingsMap);                  // the settings-map tree reset [STUB]
+
+    // (6) the culture maps, the params object, the class-id vector, the flag.
+    XLipMapClear(&g_unk_1E2C620);
+    XLipMapClear(&g_unk_1E2C640);
+    if (g_dword_1E2C6D0 != 0)
+        XLipCultureParamsDtor((void *)g_dword_1E2C6D0, 1);
+    sub_17CA720(&g_unk_1E2C6B8);                      // [STUB]
+    g_byte_1E2C6B4 = 0;
+}

@@ -15,6 +15,7 @@ EXPORTS
     XSessionDelete@8 @5330
     XNetQosListen@20 @69
     XOnlineStartup @5310
+    XOnlineGetNatType @5324
     XPresenceInitialize@4 @5313
     XLivePreTranslateMessage@4 @5030
     XLiveRender@0 @5002

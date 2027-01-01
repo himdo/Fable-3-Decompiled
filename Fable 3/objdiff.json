@@ -20,6 +20,14 @@
   ],
   "units": [
     {
+      "name": "XLip",
+      "target_path": "orig/main.obj",
+      "base_path": "Release/Win32/XLip_objdiff.obj",
+      "metadata": {
+        "source_path": "XLip.cpp"
+      }
+    },
+    {
       "name": "gamemain",
       "target_path": "orig/main.obj",
       "base_path": "Release/Win32/gamemain_objdiff.obj",
@@ -49,14 +57,6 @@
       "base_path": "Release/Win32/gamemain_gui_objdiff.obj",
       "metadata": {
         "source_path": "engine/gamemain_gui.cpp"
-      }
-    },
-    {
-      "name": "gamemain_net",
-      "target_path": "orig/main.obj",
-      "base_path": "Release/Win32/gamemain_net_objdiff.obj",
-      "metadata": {
-        "source_path": "engine/gamemain_net.cpp"
       }
     },
     {

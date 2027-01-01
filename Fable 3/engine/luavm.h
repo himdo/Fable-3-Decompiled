@@ -338,4 +338,12 @@ void KoreHeapSizeClassTableRelease(void *table);
 // 80-byte audio VM-heap block at 0x1DD4228.
 void KoreHeapRegionListRelease(void *obj);
 
+// F3SharedBuffer **SetGameflowScriptState(F3SharedBuffer **arg)
+//      (sub_615BF0, 0x615BF0 - 0x615C00, 16 bytes)
+// -- copies the arg slot into the GameflowScriptState slot (0x1DBD0D0) via
+// CopySharedSlot.  Declared here so engine/gamethread.cpp's
+// CStartupComponentImplRelease (0x71E630) can run its empty-string slot
+// round trip during the impl release/rebuild.
+F3SharedBuffer **SetGameflowScriptState(F3SharedBuffer **arg);
+
 #endif // F3_LUAVM_H

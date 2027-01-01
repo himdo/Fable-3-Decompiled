@@ -15,11 +15,15 @@
 #include "gameengine.h"           // CGameEngineCtor
 #include "gamemain.h"             // RunFrontEnd
 #include "netinit.h"              // g_dword_1DC2550/554 + CNetManagerShutdown
+#include "xlip.h"                 // ReleaseLipCultures / ReleaseLipRuntime
+#include "luavm.h"                // WorkerChannelFlushIndex / ResumeIndex / SetGameflowScriptState
+#include "worker.h"               // ClearCurrentThreadId
 
 #include <windows.h>
 #include <string.h>
 #include <wchar.h>
 #include <stdio.h>
+#include <process.h>              // _beginthread
 
 // 0x1DBD008: 1 when the shared-memory blob was loaded, 0 otherwise.
 static BYTE  g_byte_1DBD008 = 0;
@@ -277,13 +281,325 @@ static void *g_CStartupComponentImplVtable[8] = {
     0, 0, 0, 0, 0, 0, 0,        // 0x71E3B0..0x71E4C0, nullsub_4602 -- remaining stubs
 };
 
-// The implementation's big method bodies, reached through the CStartupComponent
-// vtable slots. They are remaining stubs: the 724-byte release (0x71E630), the
-// 333-byte second release (0x71D000), and the 2327-byte tick (0x71EA00). The
-// tick's return value (the next component, or 0) drives the shutdown pump;
-// returning 0 ends the pump after the first iteration, as the original does
-// once the shutdown chain is exhausted.
-static int   CStartupComponentImplRelease(void *impl)   { (void)impl; return 0; }   // 0x71E630
+// ---- CStartupComponentImplRelease (0x71E630): module globals ----
+// 0x1DBCFD8: cleared at the top of the release body (rebuild gate).
+static BYTE  g_byte_1DBCFD8 = 0;
+// 0x1C86B99: the net-side gate byte (three reads in the release body: the
+// worker-spawn skip, the +0x48 sub-object rebuild, and the net-resume tail).
+static BYTE  g_byte_1C86B99 = 0;
+// 0x1DC2828: passed to the +0x14 sub-block initializer (sub_1_7E24C0).
+static DWORD g_dword_1DC2828 = 0;
+// 0x1DBCFEE: cleared by the +0x48 rebuild branch (the save-game-name
+// self-ref gate; gamemain_gui.cpp keeps its own copy).
+static BYTE  g_byte_1DBCFEE = 0;
+// 0x1DC282C: set to 1 just before the CS leave at the end of the rebuild.
+static BYTE  g_byte_1DC282C = 0;
+// 0x1DBCFF8: cleared by the net-resume tail.
+static DWORD g_dword_1DBCFF8 = 0;
+// 0x1DBCFDD: set to 1 by the net-resume tail.
+static BYTE  g_byte_1DBCFDD = 0;
+
+// Placeholder vtable for the 84-byte CGameMeshManager the release body
+// allocates at impl+0x18 (the original stores 0x1AEF328).
+static void *g_CGameMeshManagerVtable[1] = { 0 };
+
+// Cross-module callees used by the release body (defined elsewhere).
+extern void *GetPauseDebugInstance(void);   // 0x67E460 -- gamemain_mastering.cpp
+extern void  StartWorkerThread(void *obj);  // 0x72FAE0 -- gamemain_net.cpp
+
+// ---- remaining stubs for CStartupComponentImplRelease's callees ----
+
+// sub_B6E9C0 (0xB6E9C0, 262 B) -- thiscall ctor of the fresh 204-byte +0x1C
+// sub-object (the input-process family; the teardown-side pair is sub_B6EB80 /
+// sub_B6EB90). Returns the object.
+static void *CImpl1CCtor(void *obj) { return obj; }
+
+// sub_B6EB80 (0xB6EB80, 446 B) -- the old +0x1C object's pre-free step, run
+// right before LHFree.
+static void CImpl1CPreFree(void *obj) { (void)obj; }
+
+// sub_61A2D0 (0x61A2D0, 7 B) -- EngineScriptHandleManager_0: returns the
+// engine's +0xA8 script-handle-manager object.
+void *EngineScriptHandleManager_0(void *engine) { (void)engine; return 0; }
+
+// sub_753790 (0x753790, 229 B) -- thiscall step over that script-handle
+// manager object: the busy-flag / NetSaveGame publish cluster.
+static void ScriptHandleBusyStep(void *obj) { (void)obj; }
+
+// sub_61A210 (0x61A210, 7 B) -- Concurrency::details::InternalContextBase::
+// GetProxy: returns the engine's +0x98 IThreadProxy slot.
+static void *EngineGetProxy(void *engine) { (void)engine; return 0; }
+
+// sub_7E2520 (0x7E2520, 61 B) -- thiscall ctor of the fresh 8-byte +0x14 Kore
+// state sub-block. Returns the object.
+static void *KoreStateBlockCtor(void *obj) { return obj; }
+
+// sub_7E24C0 (0x7E24C0, 8 B) -- thiscall init: the obj+4 inner pointer is
+// fed to sub_7E2600 with the dword_1DC2828 argument.
+static void KoreStateBlockInit(void *obj, DWORD arg) { (void)obj; (void)arg; }
+
+// sub_7E2430 (0x7E2430, 8 B) -- thiscall step: the obj+4 inner pointer is
+// fed to sub_7E2150.
+static void KoreStateBlockStep(void *obj) { (void)obj; }
+
+// sub_1896DC0 (0x1896DC0, 228 B) -- thiscall ctor of the fresh 84-byte
+// CGameMeshManager (impl+0x18). Result unused by the caller.
+static void CGameMeshManagerCtor(void *obj) { (void)obj; }
+
+// sub_67A1D0 (0x67A1D0, 12 B) -- thiscall over the mesh object's +0x34
+// sub-object with two shared-slot stack locals (the same address pushed
+// twice).
+static void MeshSub34Init(void *obj, void *slotA, void *slotB)
+{ (void)obj; (void)slotA; (void)slotB; }
+
+// sub_B2BAA0 (0xB2BAA0, 368 B) -- the seed generator whose result feeds
+// sub_1896EA0 (the mesh-manager seed step).
+static int GetMeshSeed(void) { return 0; }
+
+// sub_1896EA0 (0x1896EA0, 66 B) -- applies the seed to the mesh-manager
+// family.
+static void MeshSeedSet(int seed) { (void)seed; }
+
+// sub_72F8D0 (0x72F8D0, 66 B) -- the proxy worker's busy check: reads the
+// proxy's +4 critical section and returns its RecursionCount under the CS
+// guard (0 = idle; the caller then starts the worker thread).
+static int ProxyBusyCheck(void *proxy) { (void)proxy; return 0; }
+
+// sub_1_1A00A50 (0x1A00A60, 8 B) -- the EnterCriticalSection wrapper.
+static void EnterCsWrapper(CRITICAL_SECTION *cs) { EnterCriticalSection(cs); }
+
+// sub_1_1A00A40 (0x1A00A50, 8 B) -- the LeaveCriticalSection wrapper.
+static void LeaveCsWrapper(CRITICAL_SECTION *cs) { LeaveCriticalSection(cs); }
+
+// sub_ED0E60 (0xED0E60, 85 B) -- thiscall ctor of the fresh 12-byte +0x48
+// sub-object (the net-side rebuild branch). Returns the object.
+static void *CImpl48Ctor(void *obj) { return obj; }
+
+// sub_6B7BC0 (0x6B7BC0, 318 B) -- thiscall ctor of the fresh 40-byte +0x20
+// sub-object. Returns the object.
+static void *CImpl20Ctor(void *obj) { return obj; }
+
+// sub_B6D4E0 (0xB6D4E0, 171 B) -- CGuiEntitySourceReplace_0: thiscall over
+// the fresh +0x1C object with the impl as its argument.
+static void CGuiEntitySourceReplace_0(void *obj, void *impl)
+{ (void)obj; (void)impl; }
+
+// sub_9FA670 (0x9FA670, 405 B) -- thiscall ctor of the fresh 4980-byte +0x8C
+// sub-object. Returns the object.
+static void *CImpl8CCtor(void *obj) { return obj; }
+
+// sub_61A240 (0x61A240, 4 B) -- EngineSlot28: returns the engine's +0x28 slot.
+// file-local copy (gamemain_gui.cpp exports the real one via
+// gamemain_internal.h; this TU keeps its own zero stub).
+static int EngineSlot28(int engine) { (void)engine; return 0; }
+
+// sub_732230 (0x732230, 65 B) -- LockGuardedFlag: the engine-lock guard
+// check over the +0x28 holder object.
+// file-local copy (gamemain_gui.cpp exports the real one via
+// gamemain_internal.h; this TU keeps its own zero stub).
+static int LockGuardedFlag(int holder) { (void)holder; return 0; }
+
+// sub_733610 (0x733610, 426 B) -- EngineLockWorkerJoinGuarded_0: thiscall
+// join guard with the flag argument 1.
+static void EngineLockWorkerJoinGuarded_0(int holder, int flag)
+{ (void)holder; (void)flag; }
+
+// sub_67CC80 (0x67CC80, 5 B) -- tail-jmp into CApplicationPacketDtor over the
+// pause-debug instance (a no-op slot in this build).
+static void PauseDebugPacketRelease(void *obj) { (void)obj; }
+
+// sub_683600 (0x683600, 21 B) -- NetSessionClientReady: the session's +0x3C /
+// +0x3E byte pair (both non-zero).
+static int NetSessionClientReady(void *session) { (void)session; return 0; }
+
+// sub_684640 (0x684640, 44 B) -- the net-session resume step (the +0x3C /
+// +0x3D / +0xB8 / +0x3E / +0x94 gate into sub_683D20).
+void NetSessionResumeStep(void *session) { (void)session; }
+
+// sub_6A68A0 (0x6A68A0, 4 B) -- NetManagerSlot10: returns the net manager's
+// +0x10 session object.
+static int NetManagerSlot10(void *obj) { (void)obj; return 0; }
+
+// sub_6A8760 (0x6A8760, 19 B) -- NetClientSideActive: the tail-jmp wrapper
+// NetSessionClientReady(NetManagerSlot10(GetNetManager())).
+static int NetClientSideActive(void) { return 0; }
+
+// sub_71D2B0 (0x71D2C0, 83 B) -- the _beginthread entry of the worker-spawn
+// branch (the impl arrives as its argument).
+static void StartupWorkerThreadEntry(void *arg) { (void)arg; }
+
+// ============================================================
+//  CStartupComponentImplRelease  (0x71E630 - 0x71E904)  -- impl release/rebuild
+//  [NOT byte-identical] placement-dependent (the relative E8 calls throughout
+//  plus the high-VA .data globals above and the 0x1AEF328 vtable store).
+//
+//  int CStartupComponentImplRelease(void *impl)
+//
+//  Thiscall (the 152-byte impl in ECX), retn, no stack args. Clears the
+//  0x1DBCFD8 gate, then rebuilds six sub-object slots in place -- each one
+//  allocates the fresh object on the game heap, constructs it, releases the
+//  old object through its vtable slot 0 (or the input-process family's
+//  sub_B6EB80 + LHFree pair for +0x1C), and stores the new pointer:
+//    +0x1C  204 B  input-process family (CImpl1CCtor / CImpl1CPreFree)
+//    +0x14  8 B    Kore state sub-block (KoreStateBlock* + dword_1DC2828)
+//    +0x18  84 B   CGameMeshManager (vtable store + the seed pair)
+//    +0x48  12 B   net-side branch only (g_byte_1C86B99 gate, clears 0x1DBCFEE)
+//    +0x20  40 B   (CImpl20Ctor, then CGuiEntitySourceReplace_0 over +0x1C)
+//    +0x8C  4980 B (CImpl8CCtor)
+//  Between the +0x14 and +0x18 rebuilds it re-stamps the engine's
+//  script-handle manager (EngineScriptHandleManager_0 + sub_753790) and the
+//  +0x10 concurrency proxy (GetProxy), flushes worker channel 1, and starts
+//  the worker thread when the proxy reports idle (ProxyBusyCheck == 0).
+//  The +0x48 through +0x8C rebuilds run inside the impl's +0x70 critical
+//  section (the Enter/Leave wrappers), with 0x1DC282C set to 1 before the
+//  leave; afterwards it takes the engine-lock join-guard step when
+//  LockGuardedFlag(EngineSlot28(engine)) is set, releases the pause-debug
+//  instance, and round-trips an empty shared slot through
+//  SetGameflowScriptState. On the net-side gate (0x1C86B99): when the client
+//  session is ready it latches the +0x6C byte and resumes worker channel 1;
+//  otherwise it runs the session resume step and clears 0x1DBCFF8 / latches
+//  0x1DBCFDD before the same channel-1 resume. The worker-spawn branch at
+//  the top (_beginthread(sub_71D2C0, 0x40000, impl), handle -> +0x4C, the
+//  +0x68/+0x69/+0x6A byte dance) runs only while 0x1C86B99 is clear and the
+//  +0x69 pending flag is set.
+//
+//  Returns the WorkerChannelResumeIndex tail result; the channel pair is a
+//  documented no-op in this build (the channels are never created), so the
+//  body returns 0.
+// ============================================================
+static int CStartupComponentImplRelease(void *impl)
+{
+    char  *b = (char *)impl;
+    void **d = (void **)impl;
+    void  *o;
+    void  *fresh;
+
+    g_byte_1DBCFD8 = 0;
+
+    // +0x1C: fresh 204-byte input-process object replaces the old one.
+    o = LHAlloc(204);
+    fresh = (o != 0) ? CImpl1CCtor(o) : 0;
+    if ((o = d[7]) != 0)
+    {
+        CImpl1CPreFree(o);
+        LHFree(o);
+    }
+    d[7] = fresh;
+
+    // Worker-thread spawn: only while the net-side byte is clear and the
+    // +0x69 pending flag is set.
+    if (g_byte_1C86B99 == 0 && b[0x69] != 0)
+    {
+        b[0x68] = 0;
+        *(void **)(b + 0x4C) = (void *)_beginthread(StartupWorkerThreadEntry, 0x40000u, impl);
+        b[0x6A] = 1;
+        b[0x69] = 0;
+    }
+
+    // Re-stamp the engine's script-handle manager and the +0x10 proxy.
+    ScriptHandleBusyStep(EngineScriptHandleManager_0(d[16]));
+    d[4] = EngineGetProxy(d[16]);
+
+    // +0x14: fresh 8-byte Kore state sub-block replaces the old one.
+    o = LHAlloc(8);
+    fresh = (o != 0) ? KoreStateBlockCtor(o) : 0;
+    if ((o = d[5]) != 0)
+        F3ReleaseOne(o);
+    d[5] = fresh;
+    KoreStateBlockInit(fresh, g_dword_1DC2828);
+    WorkerChannelFlushIndex(1, 0.0);
+    KoreStateBlockStep(d[5]);
+
+    // +0x18: fresh 84-byte CGameMeshManager replaces the old one.
+    o = LHAlloc(84);
+    fresh = 0;
+    if (o != 0)
+    {
+        fresh = o;
+        CGameMeshManagerCtor(o);
+        *(void **)o = g_CGameMeshManagerVtable;   // 0x1AEF328 in the original
+        F3SharedBuffer *meshSlot = 0;             // the same local pushed twice
+        MeshSub34Init((char *)o + 0x34, &meshSlot, &meshSlot);
+    }
+    if ((o = d[6]) != 0)
+        F3ReleaseOne(o);
+    d[6] = fresh;
+    MeshSeedSet(GetMeshSeed());
+
+    // Start the worker thread when the proxy reports idle.
+    if (ProxyBusyCheck(d[4]) == 0)
+    {
+        ClearCurrentThreadId();
+        StartWorkerThread(d[4]);
+    }
+
+    EnterCsWrapper((CRITICAL_SECTION *)(b + 0x70));
+
+    // +0x48: net-side branch only.
+    if (g_byte_1C86B99 != 0)
+    {
+        o = LHAlloc(12);
+        fresh = (o != 0) ? CImpl48Ctor(o) : 0;
+        if ((o = d[18]) != 0)
+            F3ReleaseOne(o);
+        d[18] = fresh;
+        g_byte_1DBCFEE = 0;
+    }
+
+    // +0x20: fresh 40-byte sub-object, then the GUI entity-source rebind.
+    o = LHAlloc(40);
+    fresh = (o != 0) ? CImpl20Ctor(o) : 0;
+    if ((o = d[8]) != 0)
+        F3ReleaseOne(o);
+    d[8] = fresh;
+    CGuiEntitySourceReplace_0(d[7], impl);
+
+    // +0x8C: fresh 4980-byte sub-object.
+    o = LHAlloc(4980);
+    fresh = (o != 0) ? CImpl8CCtor(o) : 0;
+    if ((o = d[35]) != 0)
+        F3ReleaseOne(o);
+    d[35] = fresh;
+
+    g_byte_1DC282C = 1;
+    LeaveCsWrapper((CRITICAL_SECTION *)(b + 0x70));
+
+    // Engine-lock join guard.
+    if (LockGuardedFlag(EngineSlot28((int)d[16])) != 0)
+        EngineLockWorkerJoinGuarded_0(EngineSlot28((int)d[16]), 1);
+
+    PauseDebugPacketRelease(GetPauseDebugInstance());
+
+    // Empty-string shared-slot round trip into the gameflow-script state.
+    F3SharedBuffer *stateSlot = 0;
+    SetSharedSlot(&stateSlot, "", -1);   // 0x1BCE523: the empty string
+    SetGameflowScriptState(&stateSlot);
+    ReleaseSharedSlot(&stateSlot);
+
+    // Net-resume tail.
+    if (g_byte_1C86B99 != 0)
+    {
+        if (NetClientSideActive() != 0 &&
+            NetSessionClientReady((void *)NetManagerSlot10(GetNetManager())) != 0)
+        {
+            b[0x6C] = 1;
+            WorkerChannelResumeIndex(1);
+            return 0;
+        }
+        NetSessionResumeStep((void *)NetManagerSlot10(GetNetManager()));
+        g_dword_1DBCFF8 = 0;
+        g_byte_1DBCFDD = 1;
+    }
+    WorkerChannelResumeIndex(1);
+    return 0;
+}
+
+// The implementation's remaining big method bodies, reached through the
+// CStartupComponent vtable slots: the 333-byte second release (0x71D000) and
+// the 2327-byte tick (0x71EA00) are remaining stubs. The tick's return value
+// (the next component, or 0) drives the shutdown pump; returning 0 ends the
+// pump after the first iteration, as the original does once the shutdown
+// chain is exhausted.
 static int   CStartupComponentImplRelease2(void *impl)  { (void)impl; return 0; }   // 0x71D000
 static void *CStartupComponentImplUpdate(void *impl)    { (void)impl; return 0; }   // 0x71EA00
 
@@ -739,21 +1055,136 @@ void CGameEngineShutdown(CGameEngine *obj)
 //
 // Engine-service teardown + unimplemented callees of CGameEngineCleanup.
 //
-// The 0x18E-series engine-time / audio-queue teardown (remaining stubs):
-//  sub_18EC3E0  resets two global node lists (dword_20FD110 / dword_20FD0B4)
-//               and clears byte_2075F28; sub_18E7710  spin-waits (SwitchToThread)
+// The 0x18E-series engine-time / audio-queue teardown:
+//  EngineTimeReset (sub_18EC3E0, implemented below) clears the two global
+//               _Rb_tree collections (sentinel heads 0x20FD110 / 0x20FD0B4,
+//               counts 0x20FD114 / 0x20FD0B8) through their collection-object
+//               tree probes (sub_5711E0 / sub_570640, still stubs), re-loops
+//               each sentinel, zeroes the counts, runs the collection-range
+//               append (sub_570DA0, stub) and re-arms the one-shot global-init
+//               flag (g_byte_2075F28); sub_18E7710  spin-waits (SwitchToThread)
 //               for byte_2075F38 to clear under stru_20FD1B4 (arming
 //               byte_2075F39 when it was set); sub_18E7830  drains four queue
 //               lists (sub_584870 release + list reset each) and frees the
 //               dword_1DB12E8 block through the heap table; sub_18E8B70  is
 //               sub_57FDF0() + dword_20FD1AC = 0.
-static void  EngineTimeReset(void) { }                                    // sub_18EC3E0
+
+// Globals owned by other modules, declared here to stay local (their canonical
+// declarations live in gamemain_internal.h / gamemain_gui.cpp).
+extern BYTE  g_byte_2075F28;      // 0x2075F28 -- the one-shot global-init flag (gamemain.cpp)
+extern DWORD g_dword_20FD164;     // 0x20FD164 -- the collection range begin (gamemain_gui.cpp)
+extern DWORD g_dword_20FD168;     // 0x20FD168 -- the collection range end   (gamemain_gui.cpp)
+
+// ---- EngineTimeReset (sub_18EC3E0) dependencies ---------------------------
+//
+// The two global _Rb_tree collections EngineTimeReset clears.  The MSVC
+// _Rb_tree layout is documented in engine/banktree.h: a collection object
+// carries a head at +0x00, a sentinel-node pointer at +0x18 and a node count
+// at +0x1C.  Collection 1's object is at 0x20FD0F8 (sentinel ptr 0x20FD110,
+// count 0x20FD114); collection 2's is at 0x20FD09C (sentinel ptr 0x20FD0B4,
+// count 0x20FD0B8).  The sentinel nodes are file-scope statics so the head
+// pointers stay valid even before the (stubbed) collection machinery runs; a
+// reset re-loops the sentinel's three links (left / parent / right) at itself
+// and zeroes the node count.
+struct F3RbTreeSentinel { void *left; void *parent; void *right; };  // +0x00 / +0x04 / +0x08
+static F3RbTreeSentinel g_coll1_sentinel = {0, 0, 0};
+static F3RbTreeSentinel g_coll2_sentinel = {0, 0, 0};
+static void *g_dword_20FD110 = &g_coll1_sentinel;   // 0x20FD110 -- collection 1 sentinel pointer
+static DWORD g_dword_20FD114 = 0;                   // 0x20FD114 -- collection 1 node count
+static void *g_dword_20FD0B4 = &g_coll2_sentinel;   // 0x20FD0B4 -- collection 2 sentinel pointer
+static DWORD g_dword_20FD0B8 = 0;                   // 0x20FD0B8 -- collection 2 node count
+// The collection objects dispatched through (the `this` of the two tree-probe
+// stubs below): collection 1 at 0x20FD0F8, collection 2 at 0x20FD09C.  Opaque
+// here -- the stubs ignore them; sized to cover the +0x00..+0x1C tree header.
+static DWORD g_coll1_object[8] = {0};               // 0x20FD0F8 (32-byte tree object)
+static DWORD g_coll2_object[8] = {0};               // 0x20FD09C
+
+// The three callee stubs of EngineTimeReset (0x57xxxx collection machinery,
+// not yet ported -- remaining stubs):
+//  sub_5711E0 (0x5711E0)  thiscall (obj = the collection object, one stack arg
+//               = the sentinel's +0x04 link) -- collection 1's tree-clear probe
+//               (thunk -> sub_572740 / sub_1_572670, the lower-bound / insert).
+//  sub_570640 (0x570640)  thiscall (same shape) -- collection 2's tree-clear
+//               probe (thunk -> sub_5721B0 / sub_1_5721A0).
+//  sub_570DA0  (0x570DB0)  __stdcall, five stack args (`retn 14h`) -- the
+//               collection-range append over g_dword_20FD164 / g_dword_20FD168.
+// (VS2008 disallows __thiscall on free-function definitions, so the two thiscall
+//  stubs are naked -- `this` in ECX is ignored, the single stack arg is cleaned
+//  with `retn 4` -- and are invoked through a __thiscall pointer cast below.)
+static __declspec(naked) int sub_5711E0(void *obj, void *arg)
+{
+    __asm
+    {
+        xor eax, eax
+        retn 4
+    }
+}
+static __declspec(naked) int sub_570640(void *obj, void *arg)
+{
+    __asm
+    {
+        xor eax, eax
+        retn 4
+    }
+}
+static int __stdcall sub_570DA0(void *out, int a2, int a3, int a4, int a5)
+{ (void)out; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+
+//  EngineTimeReset  (0x18EC3E0 - 0x18EC47D)  -- engine-cleanup collection reset
+//  [NOT byte-identical] placement-dependent (the three E8 calls to the tree
+//  probes / range append + the MSVC stack-realign `and esp, -8` prologue).
+//
+//  void EngineTimeReset(void)
+//
+//  Clears the two global _Rb_tree collections and re-arms the one-shot
+//  global-init flag.  For each collection: dispatch the collection object's
+//  tree-clear probe on the sentinel's +0x04 link (sub_5711E0 / sub_570640),
+//  then re-point the sentinel's three links at itself and zero the node count.
+//  Then runs the collection-range append (sub_570DA0; the result is discarded
+//  by the caller) and clears g_byte_2075F28 so the global zero-init can run
+//  again.  The sole caller (CGameEngineCleanup) discards the return value.
+static void EngineTimeReset(void)
+{
+    void **h1 = (void **)g_dword_20FD110;
+    ((int (__thiscall *)(void *, void *))sub_5711E0)(g_coll1_object, h1[1]);   // collection 1 tree-clear probe
+    h1[1] = g_dword_20FD110;
+    g_dword_20FD114 = 0;
+    h1[0] = g_dword_20FD110;
+    h1[2] = g_dword_20FD110;
+
+    void **h2 = (void **)g_dword_20FD0B4;
+    ((int (__thiscall *)(void *, void *))sub_570640)(g_coll2_object, h2[1]);   // collection 2 tree-clear probe
+    h2[1] = g_dword_20FD0B4;
+    g_dword_20FD0B8 = 0;
+    h2[0] = g_dword_20FD0B4;
+    h2[2] = g_dword_20FD0B4;
+
+    BYTE rangeOut[8];
+    sub_570DA0(rangeOut, 0, (int)g_dword_20FD164, 0, (int)g_dword_20FD168);
+
+    g_byte_2075F28 = 0;   // re-arm the one-shot global-init flag
+}
 static void  EngineTimeWaitIdle(void) { }                                 // sub_18E7710
 static void  EngineQueueDrain(void) { }                                   // sub_18E7830
 static void  EngineServiceStop(void) { }                                  // sub_18E8B70
-// sub_718C50 (ReleaseLipCultures (sub_718140) + sub_17CA260) and the sub_1926120 -> sub_1922420
-// thunk: engine-subsystem stops (remaining stubs).
-static void  sub_718C50(void) { }
+//  ReleaseLipSystem  (sub_718C50, 0x718C50 - 0x718C5A)  -- lip-subsystem stop
+//  [NOT byte-identical] placement-dependent: the original's 10-byte body is
+//  the relative E8 call to ReleaseLipCultures (sub_718140) followed by the
+//  E9 tail-jump into ReleaseLipRuntime (sub_17CA260), both of which relocate
+//  in this build.
+//
+//  void ReleaseLipSystem(void)   -- original: cdecl, plain `retn` (tail jmp)
+//
+//  Stops the lip subsystems: releases the leftover "lip%u" culture file
+//  entries (ReleaseLipCultures, sub_718140, XLip.cpp), then releases the lip
+//  culture runtime (ReleaseLipRuntime, sub_17CA260, XLip.cpp -- the
+//  counterpart of InitLipRuntime).  Sole caller: CGameEngineCleanup.
+static void ReleaseLipSystem(void)
+{
+    ReleaseLipCultures();      // sub_718140 (XLip.cpp)
+    ReleaseLipRuntime();       // sub_17CA260 (XLip.cpp; tail-jumped in the original)
+}
+// sub_1926120 -> sub_1922420 thunk: engine-subsystem stop (remaining stub).
 static int   sub_1926120(void) { return 0; }
 // The +0xBC release chain: CNetLuaEventManagerListReset (0x6AA2C0,
 // implemented in netinit.cpp) clears the net manager's +0x1C sub-object's
@@ -784,7 +1215,8 @@ static void *CNetManagerSlot1C(void *obj) { return *(void **)((char *)obj + 0x1C
 //  engine-time / queue teardowns (sub_18EC3E0 / sub_18E7710 / sub_18E7830),
 //  dispatches the manager's vtable slot 2 (sub_18F6F80 in the original: the
 //  stop-worker step -- KillTimer 0x1000 on the worker window + pump state 3
-//  under the worker CS), stops the engine services (sub_18E8B70 / sub_718C50 / sub_1926120), and
+//  under the worker CS), stops the engine services (sub_18E8B70 /
+//  ReleaseLipSystem (sub_718C50) / sub_1926120), and
 //  sleeps 10 ms. It then releases the +0xC0 object through its deleting
 //  destructor (vtable[0](slot, 1), zeroed) and, when the +0xBC handle is
 //  set, clears the net manager's +0x1C sub-object list (sub_6A66C0 /
@@ -819,7 +1251,7 @@ void CGameEngineCleanup(CGameEngine *obj)
     }
 
     EngineServiceStop();        // sub_18E8B70
-    sub_718C50();
+    ReleaseLipSystem();         // sub_718C50
     (void)sub_1926120();
     Sleep(10);
 
@@ -967,14 +1399,59 @@ static void NetRegisterPacketCallback(void *pm, int id, void *lock,
     (void)pm; (void)id; (void)lock; (void)cb; (void)recv; (void)ser;
 }
 
+// ============================================================
+//  NetFakeLoadScreenOnReceive  (sub_755FD0, 0x755FD0 - 0x755FF2, 34 B)
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  NetClientSideActive, whose target is this module's own static rather than
+//  the original's 0x6A8760) and the original copies the double through the
+//  x87 stack (`fld qword ptr [ecx+8]` / `fstp qword ptr [eax+2D0h]`) while
+//  this build emits an SSE `movsd`.
+//
+//  void *NetFakeLoadScreenOnReceive(void *pkt, void *obj)
+//
+//  The CNetFakeLoadScreenPacket (id 518) receive handler that CNetSaveGameCtor
+//  (0x754DE0) registers on the net manager's packet manager.  cdecl, two stack
+//  args, plain `retn`:
+//    a1 = the CNetFakeLoadScreenPacket -- the 0x1AF5AF8
+//         `CNetFakeLoadScreenPacket'::`vftable' at +0x00 and the duration
+//         double at +0x08 (the sender sub_1_74A800, 0x74A810, builds it with
+//         `cvtps2pd` out of its float argument before NetManagerSendPacket);
+//    a2 = the 0x2E0-byte CNetSaveGame -- the +0x2C0 CNetPacketCallback's +0x08
+//         back-pointer, the value CNetSaveGameCtor re-stores with
+//         `mov [this+0x2C8], this` before each registration, so the offsets
+//         below are CNetSaveGame offsets (+0x2CC = callback +0x0C,
+//         +0x2D0 = callback +0x10), not callback offsets.
+//  Client-side only (the whole body is behind the NetClientSideActive
+//  sub_6A8760 gate): on the client side, latch the +0x2CC "fake load screen
+//  pending" byte of the +0x2C0 callback to 1 and copy the packet's +0x08
+//  double into the callback's +0x10 double (+0x2D0).
+//  The CNetSaveGame per-frame update sub_1_753EB0 (0x753EC0) consumes the
+//  pair: while +0x2CC is set it runs the fake-load-screen pause/send
+//  sub_1_74A800 over +0x2D0 and clears the byte again.
+//  Returns the object on the taken path and the gate result otherwise (the
+//  registration table's `void (*)(void *, void *)` slot discards it, hence the
+//  cast at the table below).
+static void *NetFakeLoadScreenOnReceive(void *pkt, void *obj)
+{
+    char *b = (char *)obj;
+    int   active = NetClientSideActive();
+
+    if (active == 0)
+        return (void *)active;
+
+    b[0x2CC] = 1;                                           // the pending byte
+    *(double *)(b + 0x2D0) = *(double *)((char *)pkt + 8);   // the duration
+    return obj;
+}
+
 // The six co-op packet receive handlers (sub_755FD0 / sub_7578A0 / sub_760CA0
 // / sub_756000 / sub_756020 / sub_756030) and serializers (sub_75D130 /
 // sub_75D210 / sub_75D300 / sub_75D3F0 / sub_75D4D0 / sub_75D5B0) that
 // CNetSaveGameCtor registers.
 // [STUB] Each body is out of scope; in this build the packet manager is 0 and
 // no packets are ever delivered, so the handlers are never called (only their
-// addresses are registered).
-static void NetFakeLoadScreenOnReceive(void *pkt, void *obj)       { (void)pkt; (void)obj; }
+// addresses are registered).  NetFakeLoadScreenOnReceive (sub_755FD0) above is
+// implemented.
 static void NetACSLoadScreenOnReceive(void *pkt, void *obj)        { (void)pkt; (void)obj; }
 static void NetSaveGameOnReceive(void *pkt, void *obj)             { (void)pkt; (void)obj; }
 static void NetReceivedSaveGameOnReceive(void *pkt, void *obj)     { (void)pkt; (void)obj; }
@@ -998,7 +1475,8 @@ typedef struct F3CNetSaveGameReg
 
 static const F3CNetSaveGameReg kCNetSaveGameRegs[6] =
 {
-    { 518, NetFakeLoadScreenOnReceive,          NetFakeLoadScreenSerialize },
+    { 518, (void (*)(void *, void *))NetFakeLoadScreenOnReceive,
+           NetFakeLoadScreenSerialize },
     { 557, NetACSLoadScreenOnReceive,           NetACSLoadScreenSerialize },
     { 538, NetSaveGameOnReceive,                NetSaveGameSerialize },
     { 539, NetReceivedSaveGameOnReceive,        NetReceivedSaveGameSerialize },

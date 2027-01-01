@@ -49,20 +49,6 @@
 static void *SoundByteCtor(void *obj) { return obj; }
 
 
-// CreateMusicManager  (0x18F93E0 - 0x18F94F7)  -- the 552-byte (0x228)
-//  NSound music manager ctor (usercall EDI): +0x1C count 7, the 72-byte
-//  7-entry controller table (ElementDtorLoop, sub_401620), the CFMVMusicController /
-//  CGuideMusicController slots, and the five 116-byte music controllers.
-//  Remaining stub: the NSound controller objects are not implemented in
-//  this build, so the record is zeroed and obj is returned (the original
-//  returns the ctor result stored at +0x20 by CreateHeapManager).
-static void *CreateMusicManager(void *obj)
-{
-    memset(obj, 0, 0x228);
-    return obj;
-}
-
-
 // Vec4Set  (0x415350 - 0x41537C)  -- store one SSE vector: the SSE thiscall
 //  `*this = {x, y, z, 0.0f}` for the 16-byte vector slot in ECX.
 static void Vec4Set(void *out, float x, float y, float z)
@@ -180,6 +166,352 @@ static int __stdcall QuerySoundSystem(int soundObj)
 {
     BindSoundSlot((void *)(DWORD)soundObj);
     return soundObj;
+}
+
+
+//  nullsub_122  (0x145D510 - 0x145D511)  -- the empty 1-byte destructor
+//  (thiscall): the SoundByteCtor local's teardown -- writes nothing (the
+//  shared no-op the CSimpleMusicControllerCtor / 0xB6B3xx / 0x18FB880
+//  sites call).
+static void nullsub_122(void *obj) { (void)obj; }
+
+
+//  StageAddEmitter  (sub_1_14616C0, 0x14616D0 - 0x14616FF)  -- the audio-comms
+//  emitter stager: stage a 1-slot allocation in the main audio-comms cache
+//  (g_unk_1DDC830, 0x1DDC830) via VfsAllocCacheAlloc (wait = 1) -- returns 0
+//  pre-VFS-init (the cache object is zero BSS in this build, so the stage is a
+//  no-op); on success the staged object's +0x04 word = the entity node, its
+//  +0x00 slot = the CAddEmitter vftable (0 until the NFramework vftables land)
+//  and its +0x08 word = the emitter node, then VfsAllocCacheFinalize commits
+//  the stage.  The two-payload-word emitter counterpart of StageAddEntity.
+//  [NOT byte-identical] placement-dependent (relative calls to
+//  VfsAllocCacheAlloc / VfsAllocCacheFinalize).
+static void StageAddEmitter(void *entityNode, void *emitterNode)
+{
+    DWORD *v1 = (DWORD *)VfsAllocCacheAlloc(g_unk_1DDC830, 1);
+    if (v1 != 0)
+    {
+        v1[1] = (DWORD)entityNode;
+        v1[0] = 0;   // &CAddEmitter vftable (0 until the NFramework vftables land)
+        v1[2] = (DWORD)emitterNode;
+        VfsAllocCacheFinalize(g_unk_1DDC830);
+    }
+}
+
+
+//  SoundEmitterCtor  (sub_1_146E860, 0x146E860 - 0x146E8AE, 78 B)  -- the 20-byte
+//  CAPIEmitter-like object constructor (thiscall-in-ECX, the entity node on
+//  the stack): install the CAPIEmitter vftable (+0x00, 0 until the NFramework
+//  vftables land), the CAutoDeleteMeManagement vftable (+0x04, 0 likewise), 0
+//  at +0x0C, the self-link at +0x08, then the 16-byte node (LHAlloc(16),
+//  zeroed, +0x10 = the node, 0 on failure), then StageAddEmitter(entityNode,
+//  node).  Returns this.  The emitter counterpart of SoundEntityCtor.
+//  [NOT byte-identical] placement-dependent (relative calls to LHAlloc /
+//  StageAddEmitter).
+static void *SoundEmitterCtor(void *obj, void *entityNode)
+{
+    DWORD *t = (DWORD *)obj;
+    t[0x00 / 4] = 0;   // &CAPIEmitter vftable (0 until the NFramework vftables land)
+    t[0x04 / 4] = 0;   // &CAutoDeleteMeManagement vftable (0 likewise)
+    t[0x0C / 4] = 0;
+    t[0x08 / 4] = (DWORD)obj;   // the self-link
+    void *v3 = LHAlloc(16);
+    if (v3 != 0)
+    {
+        *(DWORD *)v3 = 0;
+        *(DWORD *)((char *)v3 + 4) = 0;
+        *(DWORD *)((char *)v3 + 8) = 0;
+        *(BYTE *)((char *)v3 + 12) = 0;
+    }
+    else
+        v3 = 0;
+    t[0x10 / 4] = (DWORD)v3;
+    StageAddEmitter(entityNode, v3);
+    return obj;
+}
+
+
+//  BindSoundEmitter  (sub_1_146E9F0, 0x146EA00 - 0x146EA6F)  -- the emitter
+//  counterpart of BindSoundSlot (cdecl, the out pair + the entity node on the
+//  stack): LHAlloc(20) a 20-byte block, construct the CAPIEmitter-like object
+//  in it (SoundEmitterCtor), then bind the pair (a1): a1[0] = 0, a1[1] = 0,
+//  the CAutoDeleteMeManagement vftable slot 0 call on the +0x04 slot is a
+//  [STUB] no-op while the audio subsystem is stubbed, then a1[1] = the +0x04
+//  slot address and a1[0] = the constructed object.  Returns the pair.
+//  [NOT byte-identical] placement-dependent (relative calls to LHAlloc /
+//  SoundEmitterCtor).
+static void *BindSoundEmitter(void **a1, void *entityNode)
+{
+    void *p = LHAlloc(20);
+    if (p != 0)
+    {
+        void *v2 = SoundEmitterCtor(p, entityNode);
+        if (v2 != 0)
+        {
+            void **slot = (void **)((char *)v2 + 4);   // the +0x04 auto-delete slot
+            a1[0] = 0;
+            a1[1] = 0;
+            if ((DWORD)v2 + 4 != 0)                    // v2 != -4
+                (void)0;   // (**v5)(v2 + 4) -- CAutoDeleteMeManagement vftable
+                           // slot 0 on (v2 + 4).  [STUB] the audio subsystem is
+                           // not implemented -- no-op.
+            if (a1[1] != 0)
+                (void)0;   // the old +0x04 slot's vftable slot 1 release.
+                           // [STUB] -- no-op.
+            a1[1] = slot;
+            a1[0] = v2;
+            return a1;
+        }
+    }
+    a1[0] = 0;
+    a1[1] = 0;
+    return a1;
+}
+
+
+//  CAPIEntityGetEmitterPair  (sub_1_146EB00, 0x146EB10 - 0x146EB28, 24 B)  -- the
+//  CAPIEntity vftable slot 0 (the getPair method; the original dispatches it
+//  through the entity's vftable, which is 0 in this build): build the fresh
+//  emitter pair into the out param via BindSoundEmitter -- the entity's +0x10
+//  node is the AddEmitter payload -- and return the out param.
+//  [NOT byte-identical] placement-dependent (the relative call to
+//  BindSoundEmitter).
+static void *CAPIEntityGetEmitterPair(void *entity, void **outPair)
+{
+    BindSoundEmitter(outPair, *(void **)((char *)entity + 0x10));
+    return outPair;
+}
+
+
+// ============================================================
+//  CSimpleMusicControllerCtor  (sub_1_55CA30, 0x55CA40 - 0x55CB20)  -- the
+//  116-byte (0x74) NSound::CSimpleMusicController constructor (usercall:
+//  the object in ESI, the result in EAX -- the __security_cookie frame)
+//
+//  void *CSimpleMusicControllerCtor(void *obj)
+//
+//  +0x00 the CSimpleMusicController vftable (0x1BE72A4 -- 0 in this build
+//  until NSound lands); PauseDebugRecordInit(obj+4) initialises the 72-byte
+//  record; the +0x4C..+0x5C words are 0, +0x60 = 1, the +0x64 / +0x70 bytes
+//  0, +0x68 = 0.  Then the sound-system query: QuerySoundSystem binds the
+//  20-byte CAPIEntity-like object into the v9/v10 local pair (v9 = the
+//  entity, v10 = its +0x04 auto-delete slot).  The CAPIEntity vftable slot 0
+//  getPair call (CAPIEntityGetEmitterPair) builds the fresh 20-byte
+//  CAPIEmitter (SoundEmitterCtor + the StageAddEmitter comm stage) and
+//  returns the {emitter, emitter+4} pair, which is adopted into +0x4C/+0x50
+//  (the old +0x50 released), the getter's own reference is released, +0x6C
+//  = 5, the entity's +0x04 slot is released, the local pair is nulled, and
+//  the 1-byte SoundByteCtor local is destroyed (nullsub_122, empty).  The
+//  NFramework vftables are 0 in this build, so the AddRef / Release vtable
+//  dispatches are [STUB] no-ops; the emitter itself is built exactly as the
+//  original does.
+//  [NOT byte-identical] placement-dependent (the relative calls + the
+//  __security_cookie frame).
+static void *CSimpleMusicControllerCtor(void *obj)
+{
+    char *o = (char *)obj;
+    *(void **)o = 0;   // &NSound::CSimpleMusicController::`vftable' (0 until NSound lands)
+    PauseDebugRecordInit((PauseDebugStatusRecord *)(o + 4));
+    *(DWORD *)(o + 0x4C) = 0;
+    *(DWORD *)(o + 0x50) = 0;
+    *(DWORD *)(o + 0x54) = 0;
+    *(DWORD *)(o + 0x58) = 0;
+    *(DWORD *)(o + 0x5C) = 0;
+    *(DWORD *)(o + 0x60) = 1;
+    o[0x64] = 0;
+    *(DWORD *)(o + 0x68) = 0;
+    o[0x70] = 0;
+    BYTE byteObj;                        // the 1-byte sound-system local (v8)
+    SoundByteCtor(&byteObj);
+    void *pair[2];                       // v9/v10 -- the QuerySoundSystem entity pair
+    pair[0] = 0;
+    pair[1] = 0;
+    QuerySoundSystem((int)&pair[0]);
+    void *outPair[2];                    // v6/v7 -- the getPair emitter pair
+    outPair[0] = 0;
+    outPair[1] = 0;
+    void *v1 = CAPIEntityGetEmitterPair(pair[0], outPair);
+    if (v1 != o + 0x4C)                  // the stack out param vs the heap slot
+    {                                    // -- always true; adopt the pair:
+        if (outPair[1] != 0)
+            (void)0;   // vtable slot 0 AddRef on the new emitter handle.
+                       // [STUB] the audio subsystem is not implemented -- no-op.
+        if (*(void **)(o + 0x50) != 0)
+            (void)0;   // vtable slot 1 release on the old +0x50.  [STUB] -- no-op.
+        *(void **)(o + 0x50) = outPair[1];
+        *(void **)(o + 0x4C) = outPair[0];
+    }
+    if (outPair[1] != 0)
+        (void)0;   // vtable slot 1 release on the getter's own reference.
+                   // [STUB] -- no-op.
+    *(DWORD *)(o + 0x6C) = 5;
+    if (pair[1] != 0)
+        (void)0;   // vtable slot 1 release on the entity's +0x04 slot.  [STUB]
+                   // -- no-op.
+    pair[1] = 0;
+    pair[0] = 0;
+    nullsub_122(&byteObj);               // the empty byte-object destructor
+    return obj;
+}
+
+
+// ============================================================
+//  CreateMusicManager  (0x18F93E0 - 0x18F94F7)  -- the 552-byte (0x228)
+//  NSound music-manager constructor (usercall: the object in EDI, the
+//  result in EAX)
+//
+//  void *CreateMusicManager(void *obj)
+//
+//  +0x1C = 7 (the record count); the seven 72-byte pause-debug records at
+//  +0x24 are initialised through PauseDebugRecordInit (see the deviation
+//  note); the +0x21C..+0x222 per-record flag bytes and the +0x223 / +0x224
+//  manager flag bytes are cleared; +0x00 = the 8-byte
+//  NSound::CFMVMusicController (vftable 0x1BE72D8 -- 0 in this build until
+//  NSound lands -- with the +0x04 byte 0), +0x04 = the 4-byte
+//  NSound::CGuideMusicController (vftable 0x1BE730C, 0 likewise), and
+//  +0x08..+0x18 the five 116-byte NSound::CSimpleMusicController objects
+//  (CSimpleMusicControllerCtor; 0 on allocation failure).  +0x20 = 0.
+//  Returns obj -- the ctor result InitManagerFields stores at the manager's
+//  +0x20.
+//  [NOT byte-identical] placement-dependent (the relative calls to
+//  LHAlloc / PauseDebugRecordInit / CSimpleMusicControllerCtor).
+static void *CreateMusicManager(void *obj)
+{
+    char *o = (char *)obj;
+    *(DWORD *)(o + 0x1C) = 7;
+    //  [DEVIATION] the original initialises the seven +0x24 records through
+    //  ElementDtorLoop(o + 0x24, 72, 7, PauseDebugRecordInit) -- the thiscall
+    //  dispatch passes the element pointer in ECX, but the rebuilt
+    //  PauseDebugRecordInit is a plain cdecl function that reads its argument
+    //  from the stack (under the dispatch it would read the loop's saved-ESI
+    //  slot instead of the element -- the ReqBucketInit deviation documented
+    //  in engine/gamemain_filesys.cpp), so a plain loop initialises every
+    //  record, which is what the dispatch meant.
+    for (int i = 0; i < 7; ++i)
+        PauseDebugRecordInit((PauseDebugStatusRecord *)(o + 0x24 + 72 * i));
+    o[0x223] = 0;
+    o[0x224] = 0;
+    for (int i = 0; i < 7; ++i)
+    {
+        *(DWORD *)(o + 4 * i) = 0;       // the controller-pointer slots
+        o[0x21C + i] = 0;                // the per-record flag bytes
+    }
+    void *cfmv = LHAlloc(8);
+    if (cfmv != 0)
+    {
+        *(void **)cfmv = 0;              // &NSound::CFMVMusicController::`vftable'
+                                         // (0 until NSound lands)
+        *(BYTE *)((char *)cfmv + 4) = 0;
+    }
+    *(void **)o = cfmv;
+    void *guide = LHAlloc(4);
+    if (guide != 0)
+        *(void **)guide = 0;             // &NSound::CGuideMusicController::`vftable'
+                                         // (0 likewise)
+    *(void **)(o + 4) = guide;
+    for (int i = 0; i < 5; ++i)
+    {
+        void *ctrl = LHAlloc(0x74);
+        *(void **)(o + 8 + 4 * i) =
+            (ctrl != 0) ? CSimpleMusicControllerCtor(ctrl) : 0;
+    }
+    *(DWORD *)(o + 0x20) = 0;
+    return obj;
+}
+
+
+// ============================================================
+//  SoundListClear  (sub_1_55C280, 0x55C290 - 0x55C2E2, 82 B)  -- drain the
+//  sentinel-linked node list of an NSound::CSoundPlayer (__stdcall, the list
+//  object on the stack)
+//
+//  void SoundListClear(void *list)
+//
+//  The list object's +0x14 word points at the 24-byte sentinel block and
+//  +0x18 holds the node count -- for the CSoundPlayer that is exactly the
+//  +0x44 / +0x48 pair its ctor builds (the +0x30 head word being the block's
+//  back-reference).  Re-self-link the sentinel (sent[0] = sent[1] = sent) and
+//  zero the count, then walk the *old* ring from the saved sent[0]: release
+//  each node's +0x0C handle through its vftable slot 1, zero the node's
+//  +0x08 / +0x0C words, free the node through the heap table's +0x10 free
+//  slot (LHFreeCore) and follow node[0] until it wraps back to the
+//  sentinel.  An empty list (sent[0] == sent) skips the walk entirely.
+//  The NFramework vftables are 0 in this build, so the handle release is a
+//  [STUB] no-op; the nodes themselves are always built and freed.
+//  [NOT byte-identical] placement-dependent (the relative call to
+//  LHFreeCore) and the free is dispatched through the high-VA heap-table
+//  slot dword_4_2075AE4 + 0x10 instead of a direct call.
+static void SoundListClear(void *list)
+{
+    char *l = (char *)list;
+    void *sent = *(void **)(l + 0x14);   // the +0x14 sentinel block (obj+0x44)
+    void *node = *(void **)sent;         // sent[0] -- the first node / the sentinel
+    *(void **)sent = sent;
+    *(void **)((char *)sent + 4) = sent;
+    *(DWORD *)(l + 0x18) = 0;            // the node count
+    while (node != sent)
+    {
+        void *handle = *(void **)((char *)node + 0x0C);
+        void *next = *(void **)node;
+        if (handle != 0)
+            (void)0;   // the +0x0C handle's vftable slot 1 release.
+                       // [STUB] the audio subsystem is not implemented -- no-op.
+        *(void **)((char *)node + 0x0C) = 0;
+        *(void **)((char *)node + 8) = 0;
+        LHFreeCore(node);                // the [dword_4_2075AE4 + 0x10] free slot
+        node = next;
+    }
+}
+
+
+// ============================================================
+//  CSoundPlayerDtor  (sub_1_18F9F80, 0x18F9F90 - 0x18FA015, 133 B)  -- the
+//  80-byte NSound::CSoundPlayer destructor (thiscall: the object in ECX)
+//
+//  void CSoundPlayerDtor(void *obj)
+//
+//  This is the target of ??_7CSoundPlayer@NSound@@6B@ (0x1BE7228) slot 0 --
+//  the 0x55BF30 conditional-deleting-destructor thunk calls it with the
+//  object in ECX and then frees the object itself when its flag bit is set,
+//  so the object memory is *not* released here.  Sequence: re-stamp the
+//  CSoundPlayer vftable at +0x00; clear the +0x30 node list
+//  (SoundListClear); release the +0x2C slot through its vftable slot 1 and
+//  zero +0x2C / +0x28; clear the list again (draining whatever the release
+//  left behind); free the +0x44 sentinel block, zero +0x44, then free the
+//  +0x30 head block (the +0x30 word itself is left dangling, as the
+//  original does); repeat the +0x2C / +0x28 clear; release the +0x24 slot
+//  the same way, zeroing +0x24 / +0x20; finally re-stamp +0x00 with the
+//  NTools::CBaseClass vftable (0x1AF6E74).  Both vftables and the
+//  NFramework handle vftables are 0 in this build, so the three handle
+//  releases are [STUB] no-ops.  Returns nothing: the original leaves an
+//  indeterminate EAX and the 0x55BF30 thunk overwrites it with the object,
+//  so every call path drops it.
+//  [NOT byte-identical] placement-dependent (the relative calls to
+//  SoundListClear / LHFreeCore) and the two vftable stores plus the heap-table
+//  free slot are high-VA refs.
+void CSoundPlayerDtor(void *obj)
+{
+    DWORD *o = (DWORD *)obj;
+    o[0x00 / 4] = 0;   // &NSound::CSoundPlayer::`vftable' (0 until NSound lands)
+    SoundListClear((char *)obj + 0x30);
+    if (o[0x2C / 4] != 0)
+        (void)0;   // the +0x2C slot's vftable slot 1 release.  [STUB] the audio
+                   // subsystem is not implemented -- no-op.
+    o[0x2C / 4] = 0;
+    o[0x28 / 4] = 0;
+    SoundListClear((char *)obj + 0x30);
+    LHFreeCore((void *)o[0x44 / 4]);   // the +0x44 sentinel block
+    o[0x44 / 4] = 0;
+    LHFreeCore((void *)o[0x30 / 4]);   // the +0x30 head block
+    if (o[0x2C / 4] != 0)
+        (void)0;   // the second +0x2C slot release.  [STUB] -- no-op.
+    o[0x2C / 4] = 0;
+    o[0x28 / 4] = 0;
+    if (o[0x24 / 4] != 0)
+        (void)0;   // the +0x24 slot's vftable slot 1 release.  [STUB] -- no-op.
+    o[0x24 / 4] = 0;
+    o[0x20 / 4] = 0;
+    o[0x00 / 4] = 0;   // &NTools::CBaseClass::`vftable' (0 until NTools lands)
 }
 
 
@@ -717,15 +1049,115 @@ static __declspec(naked) int CSetGameMixerSize(void)
 }
 
 
-//  CSetGameMixerExec  (0x14604B0 - 0x14604CB)  -- the ICommand command-exec
-//  slot (slot 2 of the CSetGameMixer vftable, thiscall): the original loads the
-//  object's three stored fields (a1 at +0x04, a2 float at +0x08, a3 at +0x0C)
-//  and delegates to sub_146E0F0 -> sub_147F8D0 -> sub_150E250 (the process-
-//  delegate invoke -- a deep unimplementable chain here).  [STUB] the delegate
-//  invoke is unimplemented here, treated as its 0 return value (same
-//  convention as CLoadMasteringProfilesExec / CApplyMasteringProfileExec).
+// ============================================================
+//  The CSetGameMixer exec chain (sub_146E0F0 -> sub_147F8D0 ->
+//  sub_150E250 -> sub_1486C50): the process-delegate ramp invoke.
+//
+//  AudioFaderRampUpdate is the only shared helper of the four (the original
+//  has 18 call sites for it); the three thunks above it each have exactly one
+//  caller -- the previous link of this chain -- so they are folded here as
+//  this family's private helpers.
+// ============================================================
+
+
+//  AudioFaderRampUpdate  (0x1486C50 - 0x1486CC7, 119 B)  -- the 16-byte fader
+//  ramp-slot update (thiscall, retn 0x0C).  The slot layout is
+//  {+0x00 int stamp, +0x04 int span, +0x08 float from, +0x0C float to}; with
+//  the new stamp, the new target (a float * -- the callers pass the address of
+//  a stack temp) and the new span:
+//    delta = stamp - slot->stamp, taken UNSIGNED against the old span: when
+//    delta < span the stored value is lerped --
+//        from + (double)delta / (double)span * (to - from)
+//    (double arithmetic, rounded to float on store) -- otherwise it snaps to
+//    `to`.  The slot is then rewritten: from = the (lerped) value, span = the
+//    new span, to = *target, and -- when the new span is 0 -- from = *target
+//    too (the instant-snap case); finally stamp = the new stamp.  Returns the
+//    new span.
+//  [NOT byte-identical] placement-dependent (the x87 sequence + the relative
+//  E8).  The original's `fild` + `test/jge` + `fadd FLT_MAX (0x01BF93A0)`
+//  sign fix-up on each operand is folded away: near 3.4e38 a double ULP is
+//  ~4e22, so the fix-up rounds back to the operand itself.
+static int AudioFaderRampUpdate(void *obj, int stamp, const float *target, int span)
+{
+    int *o = (int *)obj;
+    float *f = (float *)obj;
+    int from_stamp = o[0];
+    int from_span = o[1];
+    float from_value = f[2];
+    float to_value = f[3];
+    int delta = stamp - from_stamp;
+
+    if ((unsigned)delta < (unsigned)from_span)
+        f[2] = (float)((double)from_value
+                       + (double)delta / (double)from_span
+                         * ((double)to_value - (double)from_value));
+    else
+        f[2] = to_value;
+
+    o[1] = span;
+    f[3] = *target;
+    if (span == 0)
+        f[2] = *target;
+    o[0] = stamp;
+    return span;
+}
+
+
+//  AudioFaderRampChannelSet  (0x150E250 - 0x150E277, 39 B)  -- the bounded
+//  channel dispatch over a fader-ramp array (thiscall, retn 0x10: the array
+//  base in ECX plus four stack args -- the stamp, the channel, the target
+//  float * and the span).  Channels 0..2 are live: the slot is at
+//  base + 0x1C + channel * 16 and is handed to AudioFaderRampUpdate with the
+//  stamp / target / span; any other channel just returns the channel index.
+//  [NOT byte-identical] placement-dependent (the relative E8 call).
+static int AudioFaderRampChannelSet(void *obj, int stamp, int channel, const float *target, int span)
+{
+    if (channel >= 3)
+        return channel;
+    return AudioFaderRampUpdate((char *)obj + 0x1C + channel * 16, stamp, target, span);
+}
+
+
+//  AudioFaderRampChannelInvoke  (0x147F8D0 - 0x147F8F7, 39 B)  -- the fader
+//  owner's channel-level setter (thiscall, retn 0x0C: the owner in ECX plus
+//  the channel int / level float / span int).  The owner carries the ramp
+//  array holder at +0x118 and the current stamp counter at +0x338: it reads
+//  the stamp, addresses the ramp holder and forwards
+//  (stamp, channel, &level, span) to AudioFaderRampChannelSet.
+//  [NOT byte-identical] placement-dependent (the relative E8 call).
+static int AudioFaderRampChannelInvoke(void *obj, int channel, float level, int span)
+{
+    int stamp = *(int *)((char *)obj + 0x338);
+    return AudioFaderRampChannelSet((char *)obj + 0x118, stamp, channel, &level, span);
+}
+
+
+//  AudioProcessRampChannelSet  (0x146E0F0 - 0x146E10C, 29 B)  -- the process
+//  delegate's ramp invoke (thiscall, retn 0x0C: the CProcessDelegate in ECX
+//  plus the channel int / level float / span int): forwards to the delegate's
+//  +0xC fader-owner node (the same node holder AudioDelegateFaderGate and
+//  AudioDelegateInvoke use) with the arguments unchanged.
+//  [NOT byte-identical] placement-dependent (the relative E8 call).
+static int AudioProcessRampChannelSet(void *obj, int channel, float level, int span)
+{
+    return AudioFaderRampChannelInvoke(*(void **)((char *)obj + 0xC), channel, level, span);
+}
+
+
+//  CSetGameMixerExec  (0x14604B0 - 0x14604CB, 27 B)  -- the ICommand command-
+//  exec slot (slot 2 of the CSetGameMixer vftable, thiscall): reads the
+//  command's three staged fields -- the channel at +0x04, the level float at
+//  +0x08 and the span at +0x0C -- and drives the process delegate
+//  (g_dword_1DDC820) through the ramp chain, returning the chain's result.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  AudioProcessRampChannelSet) and refs the high-VA global g_dword_1DDC820
+//  (0x01DDC820).
 static int CSetGameMixerExec(void *obj)
-{ (void)obj; return 0; }
+{
+    DWORD *cmd = (DWORD *)obj;
+    return AudioProcessRampChannelSet((void *)g_dword_1DDC820,
+                                      (int)cmd[1], *(float *)(cmd + 2), (int)cmd[3]);
+}
 
 
 static const void *kCSetGameMixerVftable[] = {

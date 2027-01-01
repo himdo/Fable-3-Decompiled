@@ -87,8 +87,8 @@ int  CNetVoiceManagerInit(void *obj);
 // ---------------------------------------------------------------------------
 // void *CNetManagerGetSlot24(void *obj)   (sub_6A6940 - 0x6A6944, thiscall)
 //
-// The CNetManager's +0x24 sub-object getter (the voice route/state object that
-// CNetVoiceManagerInit hands to CNetVoiceRouteInit). Byte-identical naked
+// The CNetManager's +0x24 sub-object getter (the CNetConnectionManager whose
+// voice route list CNetVoiceManagerInit's CNetVoiceRouteInit searches). Byte-identical naked
 // thiscall: `mov eax, [ecx+24h]; retn`.
 // ---------------------------------------------------------------------------
 void *CNetManagerGetSlot24(void *obj);

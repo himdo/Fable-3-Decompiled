@@ -444,24 +444,6 @@
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_57B160@@YAXPAX@Z",
-"rva": 1552736,
-"size": 245,
-"source": "gamemain_net"
-},
-{
-"name": "?sub_731490@@YAHPAXH0HPBX@Z",
-"rva": 3347600,
-"size": 420,
-"source": "gamemain_net"
-},
-{
-"name": "?sub_7306A0@@YAXPAX@Z",
-"rva": 3344032,
-"size": 102,
-"source": "gamemain_net"
-},
-{
 "name": "?sub_1926130@@YAHPAX00HMH@Z",
 "rva": 22176048,
 "size": 34,
@@ -472,12 +454,6 @@
 "rva": 22176096,
 "size": 52,
 "source": "gamemain"
-},
-{
-"name": "?sub_718C50@@YAXXZ",
-"rva": 3247184,
-"size": 10,
-"source": "gamethread"
 },
 {
 "name": "?sub_1926120@@YAHXZ",
@@ -520,5 +496,137 @@
 "rva": 22897648,
 "size": 7592,
 "source": "luavm"
+},
+{
+"name": "?sub_17C7050@@YAPAXPAX0@Z",
+"rva": 20738128,
+"size": 35,
+"source": "XLip"
+},
+{
+"name": "?sub_17C7080@@YAPAXPAX0@Z",
+"rva": 20738176,
+"size": 35,
+"source": "XLip"
+},
+{
+"name": "?sub_17C7EA0@@YAHPAX0@Z",
+"rva": 20741792,
+"size": 35,
+"source": "XLip"
+},
+{
+"name": "?sub_17C9510@@YAPAXPAX@Z",
+"rva": 20747536,
+"size": 19,
+"source": "XLip"
+},
+{
+"name": "?sub_17CA780@@YAPAXPAX@Z",
+"rva": 20752256,
+"size": 22,
+"source": "XLip"
+},
+{
+"name": "?sub_17B63B0@@YAPAXPAX0@Z",
+"rva": 20669360,
+"size": 39,
+"source": "XLip"
+},
+{
+"name": "?sub_17B4C10@@YAPAXPAX0@Z",
+"rva": 20663312,
+"size": 35,
+"source": "XLip"
+},
+{
+"name": "?sub_17BD1F0@@YAHPAX0@Z",
+"rva": 20697584,
+"size": 35,
+"source": "XLip"
+},
+{
+"name": "?sub_17B5CA0@@YAPAXPAX@Z",
+"rva": 20667552,
+"size": 19,
+"source": "XLip"
+},
+{
+"name": "?sub_17B8730@@YAHPAX@Z",
+"rva": 20678448,
+"size": 27,
+"source": "XLip"
+},
+{
+"name": "?sub_17CA7A0@@YAPAXPAX@Z",
+"rva": 20752288,
+"size": 22,
+"source": "XLip"
+},
+{
+"name": "?sub_17CB800@@YAXPAX@Z",
+"rva": 20756480,
+"size": 106,
+"source": "XLip"
+},
+{
+"name": "?sub_17C9D50@@YAXPAX@Z",
+"rva": 20749648,
+"size": 106,
+"source": "XLip"
+},
+{
+"name": "?sub_17C9890@@YAXPAX@Z",
+"rva": 20748432,
+"size": 106,
+"source": "XLip"
+},
+{
+"name": "?sub_17BB470@@YAXPAX@Z",
+"rva": 20690032,
+"size": 106,
+"source": "XLip"
+},
+{
+"name": "?sub_17C9C90@@YAHPAXH@Z",
+"rva": 20749456,
+"size": 188,
+"source": "XLip"
+},
+{
+"name": "?sub_17B9760@@YAHPAXH@Z",
+"rva": 20682592,
+"size": 188,
+"source": "XLip"
+},
+{
+"name": "?sub_17C9370@@YAHPAXH@Z",
+"rva": 20747120,
+"size": 163,
+"source": "XLip"
+},
+{
+"name": "?sub_17C92D0@@YAHPAX@Z",
+"rva": 20746960,
+"size": 32,
+"source": "XLip"
+},
+{
+"name": "?sub_17BD150@@YAPAXPAX@Z",
+"rva": 20697424,
+"size": 88,
+"source": "XLip"
+},
+{
+"name": "?sub_17BDD20@@YAPAXPAX@Z",
+"rva": 20700448,
+"size": 88,
+"source": "XLip"
+},
+{
+"name": "?sub_17CA720@@YAPAXPAX@Z",
+"rva": 20752160,
+"size": 87,
+"source": "XLip"
 }
 ]

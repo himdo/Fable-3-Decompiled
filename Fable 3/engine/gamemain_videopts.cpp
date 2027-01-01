@@ -240,6 +240,113 @@ extern void DestroyOptionMaps(void *obj)
 }
 
 
+// sub_411D90 (0x411D90 - 0x411DC3, IDA sub_1_411D80) -- release the two
+// shared slots at +0 / +4 of an 8-byte pair (a detail map node's +0x0C key
+// pair): for each non-null block, drop the block refcount (free the block via
+// SharedBufferFree at 0, zero the slot) and drop the live-slot counter
+// g_Addend -- +4 first, then +0.  Local copy of the gamethread.cpp
+// F3ReleaseSlotPair helper (the same sub_411D90 body).
+static void F3ReleaseDetailKeyPair(void *p)
+{
+    F3SharedBuffer **s = (F3SharedBuffer **)p;
+    int i;
+    for (i = 1; i >= 0; --i)
+    {
+        if (s[i] != 0)
+        {
+            if (InterlockedDecrement(&s[i]->refcount) <= 0 && s[i] != 0)
+                SharedBufferFree(s[i]);
+            s[i] = 0;
+            InterlockedDecrement(&g_Addend);
+        }
+    }
+}
+
+
+// sub_410ED0 (0x410ED0 - 0x410F33, IDA DestroyDetailOptionSubtree) -- the
+// Detail variant of the recursive subtree destruction: the same post-order
+// walk as DestroyOptionSubtree (sub_410AB0) but the node's 8-byte key pair
+// (+0x0C) is released through F3ReleaseDetailKeyPair (sub_411D90) instead of
+// the single-key release, and the node is freed through the game heap
+// ([dword_2075AE4 + 0x10] slot -- modelled as LHFree).
+static void DestroyDetailOptionSubtree(F3OptionNode *node)
+{
+    for (F3OptionNode *n = node; n->leaf == 0; )
+    {
+        DestroyDetailOptionSubtree(n->link2);
+        F3OptionNode *next = n->link0;
+        F3ReleaseDetailKeyPair((char *)n + 0x0C);
+        LHFree(n);
+        n = next;
+    }
+}
+
+
+// ClearOptionMapInt / ClearOptionMapFloat / ClearOptionMapDetail
+// (sub_40ECC0 0x40ECC0 / sub_40EED0 0x40EEE0 / sub_40F0F0 0x40F100) -- the
+// three option-map CLEAR steps (the Int / Float / Detail variants are 226-byte
+// clones differing only in the subtree destruction: the Float variant
+// sub_40EED0 calls the byte-identical DestroyFloatOptionSubtree (sub_410CC0),
+// so it shares the Int body; the Detail variant uses
+// DestroyDetailOptionSubtree).  Each: destroy the sentinel's left subtree,
+// reset the sentinel's links and the count, and write the discarded 8-byte
+// {wrapper, root} result (every caller ignores it).  The slow "erase by
+// iteration" branch (the a4 != root->link0 path with its
+// __invalid_parameter_noinfo checks) is unreachable: every caller
+// (CopyOptionMaps below and the DestroyOptionMaps family) derives all six
+// arguments from the map itself, so the identity fast path always runs.
+static void ClearOptionMapInt(F3OptionMap *obj)
+{
+    DestroyOptionSubtree(obj->root->link1);
+    obj->root->link1 = obj->root;
+    obj->count = 0;
+    obj->root->link0 = obj->root;
+    obj->root->link2 = obj->root;
+}
+
+static void ClearOptionMapFloat(F3OptionMap *obj)  { ClearOptionMapInt(obj); }   // sub_40EED0
+
+static void ClearOptionMapDetail(F3OptionMap *obj)
+{
+    DestroyDetailOptionSubtree(obj->root->link1);
+    obj->root->link1 = obj->root;
+    obj->count = 0;
+    obj->root->link0 = obj->root;
+    obj->root->link2 = obj->root;
+}
+
+
+// CopyOptionMaps  (sub_1_487040, 0x487050 - 0x4870E4)  -- copy the source
+// option-map triple into the destination triple: for each of the three maps
+// (Int / Float / Detail), when the destination map differs from the source
+// map, clear the destination tree (the ClearOptionMapInt / Float / Detail
+// steps above) and deep-copy the source tree (CopyOptionTree, sub_487270 /
+// sub_4872F0 / sub_487370).  Returns the destination in the original (unused
+// at both CGameRendererApplySavedOptionsImpl call sites).
+// [NOT byte-identical] placement-dependent (the relative E8 calls).
+//
+//  void CopyOptionMaps(F3OptionMap *dst, const F3OptionMap *src)
+//
+extern void CopyOptionMaps(F3OptionMap *dst, const F3OptionMap *src)
+{
+    if (dst != src)
+    {
+        ClearOptionMapInt(dst);
+        CopyOptionTree(dst, src);
+    }
+    if (dst + 1 != src + 1)
+    {
+        ClearOptionMapFloat(dst + 1);
+        CopyOptionTree(dst + 1, src + 1);
+    }
+    if (dst + 2 != src + 2)
+    {
+        ClearOptionMapDetail(dst + 2);
+        CopyOptionTree(dst + 2, src + 2);
+    }
+}
+
+
 // sub_1A00C20 (0x1A00C20 - 0x1A00C2F): the C string of a shared slot
 const char *GetSlotString(F3SharedBuffer **slot)
 {

@@ -516,38 +516,199 @@ static void *XmlManagerSetFlagFalse(void *obj)
 }
 
 
-// sub_17E52F0 (0x17E52F0 - 0x17E5366) -- the manager's element-insert hook.
-// [remaining stub] the original resolves the pending element name, skips the
-// all-whitespace text (sub_17E4F30) and emplaces the text record into the
-// 28-byte vector through sub_17DD900 / sub_150ACF0.  The LHXML core (the
-// vector's emplace path) is out of scope here, and nothing calls the hook while
-// the chunk tokenizer is a stub.
-static int XmlManagerInsertElement(int manager, int arg2, int arg3)
+// sub_17E4F40 (0x17E4F40 - 0x17E4F70) -- the LHXML "is this text all
+// whitespace?" predicate the element-insert hook uses to collapse a
+// whitespace-only text node: returns 1 when every byte of [text, text + len)
+// is a space / newline / carriage-return / tab (or len <= 0), else 0.  The
+// original takes the length as a signed int (the `test / jle` empty check and
+// the `cmp / jl` bound are both signed).  [NOT byte-identical]
+// placement-dependent (the loop is a plain C for here).
+static char XmlTextAllSpace(char *text, int len)
 {
-    (void)manager; (void)arg2; (void)arg3;
-    return 0;
+    int i;
+    if (len <= 0)
+        return 1;
+    for (i = 0; i < len; i++)
+    {
+        char c = text[i];
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t')
+            return 0;
+    }
+    return 1;
 }
 
 
-// sub_17E53E0 (0x17E53E0 - 0x17E54D0) -- the manager's element-pop hook.
-// [remaining stub] the original pops the last 28-byte record, hands its text to
-// the manager's vt[2] (+0x08) callback, shrinks the vector through VecFree28A,
-// and re-interns the enclosing element's name (or dispatches vt[1]).
-static int XmlManagerPopElement(int manager)
+// sub_17DD910 (0x17DD910 - 0x17DD94E) -- the 28-byte record vector's
+// bounds-checked element accessor (the at[] twin of the Vec*28A family):
+// returns &vec[index] (= vec[3] + 28 * index), firing F3InvalidParam (the CRT's
+// __invalid_parameter_noinfo) when index >= (vec[4] - vec[3]) / 28.  thiscall
+// in the original (the vector in ECX, the index on the stack, `retn 4`);
+// declared object-first here.  [NOT byte-identical] placement-dependent (the
+// relative E8 call to F3InvalidParam + the signed /28 magic).
+static DWORD *VecAt28A(DWORD *vec, unsigned int index)
 {
-    (void)manager;
-    return 0;
+    unsigned int count = (vec[4] - vec[3]) / 28;
+    if (index >= count)
+        F3InvalidParam();
+    return (DWORD *)(vec[3] + 28 * index);
 }
 
 
-// sub_17E54D0 (0x17E54D0 - 0x17E5552) -- the manager's element-push hook.
-// [remaining stub] the original pushes a fresh empty 28-byte record onto the
-// +0x70 vector (F3AStringAssign + VecPush28A) and, when the pending element
-// name resolves empty, dispatches the manager's vt[0].
-static int XmlManagerPushElement(int manager, int arg2, int arg3)
+// sub_17E52F0 (0x17E52F0 - 0x17E5366) -- the manager's element-insert hook:
+// append the pending text run to the current (last) 28-byte record of the
+// manager's +0x1C text vector.  cdecl (manager, Source, SourceSize): resolves
+// the current element name (manager+0x0C) and, when it is non-empty, is a
+// no-op that returns the name's length.  Otherwise (an anonymous / root text
+// node) with a non-null Source it appends the text to the vector's back record
+// -- collapsing an all-whitespace run to a single " " unless the manager's
+// +0x10 cdata / quote flag is set -- and returns the appended string.  The
+// back record is reached through VecAt28A (bounds-checked, so an empty vector
+// fires F3InvalidParam) and the text is appended through F3AStringAppend.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// ResolveXmlString / XmlTextAllSpace / VecAt28A / F3AStringAppend + the inline
+// strlen).
+static DWORD *XmlManagerInsertElement(char *manager, char *Source, unsigned int SourceSize)
 {
-    (void)manager; (void)arg2; (void)arg3;
-    return 0;
+    const char *name = ResolveXmlString((DWORD *)(manager + 12));
+    unsigned int nameLen = (unsigned int)strlen(name);
+    if (nameLen != 0 || Source == 0)
+        return (DWORD *)nameLen;
+    {
+        const char *src;
+        unsigned int len;
+        if (XmlTextAllSpace(Source, (int)SourceSize) && ((BYTE *)manager)[16] == 0)
+        {
+            src = " ";
+            len = 1;
+        }
+        else
+        {
+            src = Source;
+            len = SourceSize;
+        }
+        DWORD *vec = (DWORD *)(manager + 28);
+        unsigned int count = (vec[4] - vec[3]) / 28;
+        F3AString *rec = (F3AString *)VecAt28A(vec, count - 1);
+        return (DWORD *)F3AStringAppend(rec, src, len);
+    }
+}
+
+
+// sub_17E53E0 (0x17E53E0 - 0x17E54D0) -- the manager's element-pop hook, the
+// counterpart of XmlManagerPushElement: deliver the completed text record to the
+// owner object, pop it off the +0x1C record vector and settle the enclosing
+// element's name.  The manager's parse state handlers (sub_17F37E0 / sub_17F4B90
+// / sub_17F4C90 / XmlParseChunkFeed) call the installed +0x34 hook as a plain cdecl
+// with FOUR arguments -- (obj = manager->[0x90], the manager's +0x128 cursor,
+// another bound / in-out pointer and &manager->[0x198]) -- and only the first two
+// are read here: the third and fourth show up solely as the two dead stack args
+// at the VecFree28A call site (the same pattern as VecBlockFree28A in
+// gamemain_filesys.cpp), so they are dropped.  arg_0 carries the layout the rest
+// of this hook family already addresses -- a +0x00 vtable, the +0x0C element-name
+// handle, the +0x10 cdata / quote flag and the +0x1C 28-byte element-record
+// vector (+0x28 data / +0x2C end) -- i.e. the block CXMLParserCtor builds.
+//
+// Body: reach the vector's back record through VecAt28A (the original inlines
+// the same bounds check, so an empty vector fires __invalid_parameter_noinfo)
+// and dispatch the object's vt[2] (+0x08) thiscall with the record's text
+// pointer -- the +0x04 SSO buffer while cap < 16, the +0x04 heap pointer
+// otherwise -- and its +0x14 length.  When the vector is non-empty, VecFree28A
+// resets the popped record over [end - 28, end) and the vector's +0x2C end
+// shrinks by one record.  Then: when the current element name (obj+0x0C)
+// resolves non-empty, re-intern the cursor string and reset the name through
+// XmlSetCurrentName ("") when the handle that produces is the one the name
+// already holds; an empty current name instead dispatches the object's vt[1]
+// (+0x04) thiscall with the cursor.  The hook has no explicit return -- the
+// original just falls out of the last dispatched call (no caller reads it).
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// ResolveXmlString / VecAt28A / VecFree28A / InternXmlString / XmlSetCurrentName
+// + the inlined strlen).
+static int XmlManagerPopElement(char *manager, char *Source, char *Bound, char *OutPos)
+{
+    DWORD *vec = (DWORD *)(manager + 28);
+    unsigned int count = (unsigned int)((vec[4] - vec[3]) / 28);
+    typedef int (__thiscall *XmlPopTextFn)(void *, const char *, unsigned int);
+    typedef int (__thiscall *XmlPopNameFn)(void *, char *);
+    (void)Bound;
+    (void)OutPos;
+    {
+        F3AString *rec = (F3AString *)VecAt28A(vec, count - 1);
+        const char *text = (rec->cap >= 16) ? (const char *)rec->u.ptr : (const char *)rec->u.buf;
+        ((XmlPopTextFn)F3_VT(manager)[2])(manager, text, rec->len);
+    }
+    if (count != 0)
+    {
+        VecFree28A((void *)(vec[4] - 28), (void *)vec[4]);   // the two dead args dropped
+        vec[4] -= 28;
+    }
+    {
+        DWORD *name = (DWORD *)(manager + 12);
+        if (strlen(ResolveXmlString(name)) != 0)
+        {
+            DWORD handle;                     // the original keeps this in the arg_0 slot
+            InternXmlString(&handle, Source);
+            if (name[0] == handle)
+                XmlSetCurrentName(name, "");
+            return 0;
+        }
+        return ((XmlPopNameFn)F3_VT(manager)[1])(manager, Source);
+    }
+}
+
+
+//  VecPush28A  (sub_17E2110) -- the 28-byte record vector's push_back.  The
+//  primary definition is gamemain_filesys.cpp's per-module helper, now with
+//  external linkage; this module declares it extern (shared rather than
+//  duplicated like the VecFree28A / VecAt28A copies above) so
+//  XmlManagerPushElement can push the fresh empty element record it opens each
+//  element with.  The grow / fast paths and the VecGrow28A / AStringAssignRange
+//  deps stay file-local in gamemain_filesys.cpp.
+extern unsigned int VecPush28A(DWORD *vec, F3AString *rec);
+
+
+// sub_17E54D0 (0x17E54D0 - 0x17E5552) -- the manager's element-push hook, the
+// open-side counterpart of XmlManagerPopElement: start a new element by pushing
+// a fresh empty 28-byte record onto the object's +0x1C element-record vector,
+// then -- when the current element name (obj+0x0C) resolves empty (an anonymous
+// / root element) -- dispatch the object's vt[0].  The manager's parse state
+// handlers (sub_17F37E0 / sub_17F4B90 / sub_17F4C90 / XmlParseChunkFeed) call the
+// installed +0x38 hook as a plain cdecl with THREE args -- (obj, the manager's
+// +0x128 cursor, an out position) -- and the last two are forwarded straight to
+// vt[0].  arg_0 carries the layout the rest of this hook family already
+// addresses -- a +0x00 vtable, the +0x0C element-name handle, the +0x10 cdata /
+// quote flag and the +0x1C 28-byte element-record vector (+0x28 data / +0x2C
+// end) -- i.e. the block CXMLParserCtor builds.
+//
+// Body: reset a stack F3AString to the empty SSO layout (the original inlines
+// the default ctor: cap 15 / len 0 / buf[0] 0, d0 untouched) and assign the
+// empty string, then VecPush28A the record onto the vector -- the vector starts
+// empty, so this grows the record buffer through VecGrow28A.  The record's
+// scope-exit dtor idiom (if cap >= 16, LHFree the heap buffer) is a no-op here
+// (the record is SSO).  Then resolve the current element name through
+// ResolveXmlString: when it is non-empty the original's inlined strlen leaves
+// the length in eax and the non-zero path tail-jumps the epilogue returning it;
+// an empty name instead dispatches vt[0] (obj, cursor, outpos) and returns its
+// result.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// F3AStringAssign / VecPush28A / LHFree / ResolveXmlString + the inlined
+// strlen).
+static int XmlManagerPushElement(char *manager, char *arg2, char *arg3)
+{
+    typedef int (__thiscall *XmlPushNextFn)(void *, char *, char *);
+    F3AString rec;
+    unsigned int nameLen;
+
+    rec.cap = 15;                       // the inlined default SSO ctor
+    rec.len = 0;                        //   (F3AStringReset: cap 15 / len 0 /
+    rec.u.buf[0] = 0;                   //    buf[0] 0, d0 untouched)
+    F3AStringAssign(&rec, "", 0);
+    VecPush28A((DWORD *)(manager + 28), &rec);
+    F3AStringFree(&rec);                // the scope-exit dtor idiom (no-op: SSO)
+
+    nameLen = (unsigned int)strlen(ResolveXmlString((DWORD *)(manager + 12)));
+    if (nameLen != 0)
+        return (int)nameLen;
+    return ((XmlPushNextFn)F3_VT(manager)[0])(manager, arg2, arg3);
 }
 
 
@@ -599,6 +760,160 @@ static void *XmlManagerSetFlagHooks(void *manager, void *clearFlag, void *setFla
 }
 
 
+// The manager's release hook -- the third slot of the { alloc, realloc, free }
+// triple the manager ctor installs at +0x0C / +0x10 / +0x14 (sub_17FCAC0).
+// Every block the manager owns goes back through it.
+typedef void (*XmlManagerFreeFn)(void *);
+
+
+// Release `block` through the manager's +0x14 hook.
+static void XmlManagerRelease(void *manager, void *block)
+{
+    ((XmlManagerFreeFn)((DWORD *)manager)[5])(block);
+}
+
+
+// The free slot ([2] = +0x08) of an allocator triple -- the { alloc, realloc,
+// free } block the table sub-object's groups and chains hang off.  `triple` is
+// the block's own address: manager+0x0C for the manager itself (the inline
+// triple), and for the table sub-object's groups / the two block pairs the
+// value stored in the +0x10 / +0x64 / +0x7C / +0x14 slot.
+static XmlManagerFreeFn XmlManagerFreeSlot(void *triple)
+{
+    return (XmlManagerFreeFn)((DWORD *)triple)[2];
+}
+
+
+//  XmlManagerReleaseGroup  -- release one { array, count, allocator-triple }
+//  group of the manager's table sub-object: free every element, then the array
+//  itself, all through the group's own triple.  One of the five identical loops
+//  sub_1_17F5810 opens at +0x00 / +0x84 / +0x14 / +0x28 / +0x3C.
+static void XmlManagerReleaseGroup(char *table, unsigned int dataSlot,
+                                   unsigned int countSlot, unsigned int hookSlot)
+{
+    DWORD **items = (DWORD **)*(DWORD **)(table + dataSlot);
+    unsigned int count = *(DWORD *)(table + countSlot);
+    XmlManagerFreeFn release = XmlManagerFreeSlot((void *)(*(DWORD *)(table + hookSlot)));
+    unsigned int i;
+
+    for (i = 0; i < count; ++i)
+        release((void *)items[i]);
+    release((void *)*(DWORD **)(table + dataSlot));
+}
+
+
+//  XmlManagerReleaseChain -- walk + release one singly-linked chain of the
+//  table sub-object through the triple at `hookSlot` (node+0x00 = next).
+static void XmlManagerReleaseChain(char *table, unsigned int headSlot, unsigned int hookSlot)
+{
+    void *node = *(void **)(table + headSlot);
+
+    while (node != 0)
+    {
+        void *next = *(void **)node;
+        XmlManagerFreeSlot((void *)(*(DWORD *)(table + hookSlot)))(node);
+        node = next;
+    }
+}
+
+
+// sub_1_17F5800 (0x17F5810 - 0x17F59FE, 494 B) -- release the manager's
+// interned-string table sub-object (the block published at manager+0x164).
+// __usercall in the original: the table in ESI, the "release the two trailing
+// strings" flag (manager->[0x1DC] == 0) and the manager's own allocator triple
+// (manager+0x0C) on the stack.  Releases the +0x14 / +0x1C node array's
+// payloads, then five { array, count, triple } groups, then four chains, then
+// (gated) the +0xB8 / +0xA4 trailing strings, and finally the table itself --
+// every release through the group's / the manager's triple free slot.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to the two
+// group / chain helpers below over the original's five inlined loops) + the
+// indirect calls through each group's own allocator triple.
+static void XmlManagerReleaseStringTable(char *table, int releaseTrailing, char *triple)
+{
+    //  `triple` is the manager's own +0x0C allocator triple; its free slot is
+    //  the +0x14 hook the rest of the manager releases through.
+    XmlManagerFreeFn release = XmlManagerFreeSlot(triple);
+    DWORD **nodes;
+    DWORD **nodeEnd;
+    DWORD **cursor;
+
+    // The +0x14 / +0x1C node array: every non-null node whose +0x10 flag is
+    // set releases its +0x14 payload through the manager's triple.
+    nodes = (DWORD **)*(DWORD **)(table + 0x14);
+    nodeEnd = nodes + *(DWORD *)(table + 0x1C);
+    for (cursor = nodes; cursor != nodeEnd; ++cursor)
+    {
+        DWORD *node = *cursor;
+        if (node != 0 && node[4] != 0)
+            release((void *)node[5]);
+    }
+
+    XmlManagerReleaseGroup(table, 0x00, 0x08, 0x10);
+    XmlManagerReleaseGroup(table, 0x84, 0x8C, 0x94);
+    XmlManagerReleaseGroup(table, 0x14, 0x1C, 0x24);
+    XmlManagerReleaseGroup(table, 0x28, 0x30, 0x38);
+    XmlManagerReleaseGroup(table, 0x3C, 0x44, 0x4C);
+
+    XmlManagerReleaseChain(table, 0x50, 0x64);
+    XmlManagerReleaseChain(table, 0x54, 0x64);
+    XmlManagerReleaseChain(table, 0x68, 0x7C);
+    XmlManagerReleaseChain(table, 0x6C, 0x7C);
+
+    if (releaseTrailing != 0)
+    {
+        release(*(void **)(table + 0xB8));
+        release(*(void **)(table + 0xA4));
+    }
+    release(table);
+}
+
+
+// sub_1_17F3200 (0x17F3210 - 0x17F323E, 46 B) -- drain one pending-node chain:
+// every node carries its next link at +0x04 and a payload at +0x10, and both go
+// back through the manager's +0x14 hook.  A register helper in the original
+// (the chain head in EAX, the manager left in the caller's EBX) that re-reads
+// the hook on every step.
+static void XmlManagerFreePendingChain(void *manager, void *head)
+{
+    void *node = head;
+
+    while (node != 0)
+    {
+        void *next = *(void **)((char *)node + 0x04);
+        XmlManagerRelease(manager, *(void **)((char *)node + 0x10));
+        XmlManagerRelease(manager, node);
+        node = next;
+    }
+}
+
+
+// sub_1_17F43E0 (0x17F43F0 - 0x17F4428, 56 B) -- release the two chains hung
+// off a manager block pair.  The block is { chainA, chainB, ..., allocator
+// triple } with the triple pointer at +0x14 and each chain's next link at
+// +0x00.  The hook is re-read per element in the original, and a NULL chain
+// head never touches it.
+static void XmlManagerFreeBlockChains(void *block)
+{
+    char *cells = (char *)block;
+    void *node;
+
+    node = *(void **)(cells + 0x00);
+    while (node != 0)
+    {
+        void *next = *(void **)node;
+        XmlManagerFreeSlot((void *)(*(DWORD *)(cells + 0x14)))(node);
+        node = next;
+    }
+    node = *(void **)(cells + 0x04);
+    while (node != 0)
+    {
+        void *next = *(void **)node;
+        XmlManagerFreeSlot((void *)(*(DWORD *)(cells + 0x14)))(node);
+        node = next;
+    }
+}
+
+
 // sub_17FCFA0 (0x17FCFA0 - 0x17FCFE6) -- create the LHXML string manager.
 // [remaining stub] sub_17FCAC0 (0x17FCAC0 - 0x17FCCD1, 529 B) is the 496-byte
 // manager ctor: it installs the { alloc, realloc, free } triple (the plain
@@ -609,25 +924,129 @@ static void *XmlManagerSetFlagHooks(void *manager, void *clearFlag, void *setFla
 // writes are writable), its +0xEC "ready" byte stays 0 so the original's
 // sub_17F7140 re-init / re-destroy path is skipped exactly as it is for a
 // manager whose table build failed, and XmlParseManagerDestroy releases it.
-static void *XmlParseManagerCreate(void *alloc, void *typeName, void *parent)
+// The one part the ctor does here too is the triple install -- XmlParse-
+// ManagerDestroy releases every block through the +0x14 free slot.
+static void *XmlParseManagerCreate(void *owner, void *memoryHooks, void *parent)
 {
-    (void)alloc; (void)typeName; (void)parent;
+    (void)owner; (void)parent;
     char *manager = (char *)XmlHeapAlloc(0x1F0);
+
     if (manager != 0)
+    {
+        DWORD *hooks = (DWORD *)memoryHooks;
         memset(manager, 0, 0x1F0);
+        if (hooks != 0)
+        {
+            ((DWORD *)(manager + 0x0C))[0] = hooks[0];   // alloc
+            ((DWORD *)(manager + 0x10))[0] = hooks[1];   // realloc
+            ((DWORD *)(manager + 0x14))[0] = hooks[2];   // free
+            // The two block pairs the destroy walks (+0x1A0 / +0x1B8) reach the
+            // same triple through the +0x1B4 / +0x1CCh back-pointers the ctor
+            // installs (sub_1_17FCAB0 stores manager+0x0C into both).
+            ((DWORD *)(manager + 0x1B4))[0] = (DWORD)(manager + 0x0C);
+            ((DWORD *)(manager + 0x1CC))[0] = (DWORD)(manager + 0x0C);
+        }
+    }
     return manager;
 }
 
 
-// sub_17F5EA0 (0x17F5EA0 - 0x17F6008) -- destroy the manager.
-// [remaining stub] the original drains the pending-node / pending-record free
-// lists through the manager's allocator hook (+0x14), runs the sub_17F3200 /
-// sub_17F43E0 pool teardowns, and releases the manager's own buffers; here the
-// block created by XmlParseManagerCreate is simply released.
+// sub_17F5EA0 (0x17F5EA0 - 0x17F6008, 360 B) -- destroy the manager.  Drains
+// the two pending-node free lists (+0x16C / +0x170, each node { next +0x00,
+// payload +0x24, record chain +0x2C } whose records are { next +0x04, payload
+// +0x10 }) and the two pending-record free lists (+0x12C / +0x130, next at
+// +0x08), releases the +0x178 / +0x174 pending chains and the +0x1A0 / +0x1B8
+// block pairs, releases the +0x164 string table (gated on the +0x1E8 flag /
+// the +0x1DC "keep" flag), then the manager's own six buffers (+0x188 / +0x1D0
+// / +0x08 / +0x2C / +0x18C / +0xF0), the +0xFC release delegate over the
+// +0xF4 block and finally the manager block itself.  Every release goes
+// through the +0x14 hook.
+// [NOT byte-identical] placement-dependent (the relative E8 calls to
+// XmlManagerFreePendingChain / XmlManagerFreeBlockChains /
+// XmlManagerReleaseStringTable over the original's inlined loops) + the 6-byte
+// `jz` null guard at the top.
 static void XmlParseManagerDestroy(void *manager)
 {
-    if (manager != 0)
-        XmlHeapFree(manager);
+    char *mgr = (char *)manager;
+    void *node;
+    void (*releaseFn)(void *);
+
+    if (mgr == 0)
+        return;
+
+    // The +0x16C / +0x170 pending-node free lists.  +0x170 is the overflow
+    // list and is cleared before it is drained; when the +0x16C chain runs out
+    // it is picked up the same way.
+    node = *(void **)(mgr + 0x16C);
+    for (;;)
+    {
+        void *next;
+
+        if (node == 0)
+        {
+            node = *(void **)(mgr + 0x170);
+            if (node == 0)
+                break;
+            *(DWORD *)(mgr + 0x170) = 0;
+        }
+        next = *(void **)node;
+        XmlManagerRelease(mgr, *(void **)((char *)node + 0x24));
+        for (;;)   // the node's +0x2C record chain
+        {
+            void *record = *(void **)((char *)node + 0x2C);
+            void *nextRecord;
+
+            if (record == 0)
+                break;
+            nextRecord = *(void **)((char *)record + 0x04);
+            XmlManagerRelease(mgr, *(void **)((char *)record + 0x10));
+            XmlManagerRelease(mgr, record);
+            record = nextRecord;
+        }
+        XmlManagerRelease(mgr, node);
+        node = next;
+    }
+
+    // The +0x12C / +0x130 pending-record free lists (+0x08 = next).
+    node = *(void **)(mgr + 0x12C);
+    for (;;)
+    {
+        void *next;
+
+        if (node == 0)
+        {
+            node = *(void **)(mgr + 0x130);
+            if (node == 0)
+                break;
+            *(DWORD *)(mgr + 0x130) = 0;
+        }
+        next = *(void **)((char *)node + 0x08);
+        XmlManagerRelease(mgr, node);
+        node = next;
+    }
+
+    XmlManagerFreePendingChain(mgr, *(void **)(mgr + 0x178));
+    XmlManagerFreePendingChain(mgr, *(void **)(mgr + 0x174));
+    XmlManagerFreeBlockChains(mgr + 0x1A0);
+    XmlManagerFreeBlockChains(mgr + 0x1B8);
+
+    if (((BYTE *)mgr)[0x1E8] == 0 && *(DWORD *)(mgr + 0x164) != 0)
+        XmlManagerReleaseStringTable((char *)*(DWORD *)(mgr + 0x164),
+                                     *(DWORD *)(mgr + 0x1DC) == 0,
+                                     mgr + 0x0C);
+
+    XmlManagerRelease(mgr, *(void **)(mgr + 0x188));
+    XmlManagerRelease(mgr, *(void **)(mgr + 0x1D0));
+    XmlManagerRelease(mgr, *(void **)(mgr + 0x008));
+    XmlManagerRelease(mgr, *(void **)(mgr + 0x02C));
+    XmlManagerRelease(mgr, *(void **)(mgr + 0x18C));
+    XmlManagerRelease(mgr, *(void **)(mgr + 0x0F0));
+
+    releaseFn = (void (*)(void *))*(DWORD *)((char *)mgr + 0x0FC);
+    if (releaseFn != 0)
+        releaseFn(*(void **)((char *)mgr + 0x0F4));
+
+    XmlManagerRelease(mgr, mgr);
 }
 
 
@@ -646,16 +1065,285 @@ extern void XmlParserInitManager(F3XmlParser *parser)
 }
 
 
-// sub_17E51C0 (0x17E51C0 - 0x17E52E1) -- feed one read chunk to the parser.
-// [remaining stub] sub_17F6050 (the LHXML core tokenizer) does the parsing and
-// the sub_17F3750 / sub_17F38D0 / sub_17F3760 line-position helpers back the
-// error context the original prints (the source line plus a "^" marker under the
-// offending column) when the chunk fails.  Nothing is parsed and no context is
-// reported here.
+// 0x1D94E68: the Expat error-code -> message table the LHXML manager reports
+// through.  38 entries; index 0 is unused (NULL) and codes outside 1..37 have no
+// message, which is what sub_17F38E0 tests for.
+static const char *g_xmlErrorTexts[38] =
+{
+    0,                                                 //  0: (unused)
+    "out of memory",                                   //  1 (0x1BC61BC)
+    "syntax error",                                    //  2 (0x1BC61AC)
+    "no element found",                                //  3 (0x1BC6198)
+    "not well-formed (invalid token)",                 //  4 (0x1BC6178)
+    "unclosed token",                                  //  5 (0x1BC6168)
+    "partial character",                               //  6 (0x1BC6154)
+    "mismatched tag",                                  //  7 (0x1BC6144)
+    "duplicate attribute",                             //  8 (0x1BC6130)
+    "junk after document element",                     //  9 (0x1BC6114)
+    "illegal parameter entity reference",              // 10 (0x1BC60F0)
+    "undefined entity",                                // 11 (0x1BC60DC)
+    "recursive entity reference",                      // 12 (0x1BC60C0)
+    "asynchronous entity",                             // 13 (0x1BC60AC)
+    "reference to invalid character number",           // 14 (0x1BC6084)
+    "reference to binary entity",                      // 15 (0x1BC6068)
+    "reference to external entity in attribute",       // 16 (0x1BC603C)
+    "xml declaration not at start of external entity", // 17 (0x1BC600C)
+    "unknown encoding",                                // 18 (0x1BC5FF8)
+    "encoding specified in XML declaration is incorrect", // 19 (0x1BC5FC4)
+    "unclosed CDATA section",                          // 20 (0x1BC5FAC)
+    "error in processing external entity reference",   // 21 (0x1BC5F7C)
+    "document is not standalone",                      // 22 (0x1BC5F60)
+    "unexpected parser state - please send a bug report", // 23 (0x1BC5F2C)
+    "entity declared in parameter entity",             // 24 (0x1BC5F08)
+    "requested feature requires XML_DTD support in Expat", // 25 (0x1BC5ED4)
+    "cannot change setting once parsing has begun",    // 26 (0x1BC5EA4)
+    "unbound prefix",                                  // 27 (0x1BC5E94)
+    "must not undeclare prefix",                       // 28 (0x1BC5E78)
+    "incomplete markup in parameter entity",           // 29 (0x1BC5E50)
+    "XML declaration not well-formed",                 // 30 (0x1BC5E30)
+    "text declaration not well-formed",                // 31 (0x1BC5DE8)
+    "illegal character(s) in public id",               // 32 (0x1BC5DD4)
+    "parser suspended",                                // 33 (0x1BC5DBC)
+    "parser not suspended",                            // 34 (0x1BC5DAC)
+    "parsing aborted",                                 // 35 (0x1BC5D98)
+    "parsing finished",                                // 36 (0x1BC5D6C)
+    "cannot suspend in external parameter entity"      // 37 (0x1BC5D58)
+};
+
+
+// sub_17F38D0 (0x17F38E0 - 0x17F38F8): the Expat message for an error code.
+// cdecl: the code in arg_0; codes outside 1..37 have no entry and give NULL.
+static const char *XmlErrorText(int code)
+{
+    if (code <= 0 || (unsigned int)code >= 38)
+        return 0;
+    return g_xmlErrorTexts[code];
+}
+
+
+// sub_17F3750 (0x17F3760 - 0x17F376B): the manager's last error code --
+// `[manager+0x11C]`, the slot every parse-state handler writes (XmlParseChunkFeed
+// stores 36 / 33 for the suspended / finished states, the token handlers store the
+// Expat code).  cdecl: the manager in arg_0.
+static int XmlManagerErrorCode(char *manager)
+{
+    return *(int *)(manager + 284);   // +0x11C
+}
+
+
+// sub_17F3760 (0x17F3770 - 0x17F378A): the manager's absolute byte offset for the
+// current parse position.  cdecl: the manager in arg_0.  The +0x120 line base is
+// the accumulated offset of every line already consumed (0 before the first line,
+// which reports -1); the live offset is `base + [manager+0x24] - [manager+0x28]`,
+// the two word pair the buffer / cursor bookkeeping keeps.
+static int XmlManagerParseOffset(char *manager)
+{
+    int base = *(int *)(manager + 288);   // +0x120
+    if (base == 0)
+        return -1;
+    return *(int *)(manager + 36)         // +0x24
+         - *(int *)(manager + 40)         // +0x28
+         + base;
+}
+
+
+// sub_17F37D0 (0x17F37E0 - 0x17F3827): the manager's 1-based line number.  cdecl:
+// the manager in arg_0.  When the +0x120 line base is set and has caught up with
+// the +0x128 reported cursor, it asks the +0x90 owner object's vt[13] (+0x34) to
+// recount the lines consumed between the two -- (obj, cursor, lineBase,
+// &manager->[0x198]) -- and then publishes the line base as the new cursor.  The
+// owner writes the line count into the +0x198 slot; the return value is that count
+// plus one.  The manager this build creates is a zeroed block, so the +0x120 gate
+// fails, the recount is skipped and the count stays 0 -> 1.
+static int XmlManagerLineNumber(char *manager)
+{
+    typedef void (__thiscall *XmlLineNumberFn)(void *, int, int, int *);
+    DWORD *lineBase = (DWORD *)(manager + 288);   // +0x120
+    DWORD *reported = (DWORD *)(manager + 296);   // +0x128
+    int   *lineSlot = (int *)(manager + 408);     // +0x198
+
+    if (*lineBase != 0 && *lineBase >= *reported)
+    {
+        void *obj = *(void **)(manager + 144);    // +0x90
+        ((XmlLineNumberFn)F3_VT(obj)[13])(obj, (int)*reported, (int)*lineBase, lineSlot);
+    }
+    *reported = *lineBase;
+    return *lineSlot + 1;
+}
+
+
+//  XmlReportError  (sub_17E5030, 0x17E5040 - 0x17E50F0)  -- the parser error
+//  report.  cdecl (varargs): the parser in arg_0 and the message format on the
+//  stack.  Formats `format` into the same 0x1E2C750 report-builder scratch buffer
+//  XmlReportFormat owns (growing it through LHFree / LHAlloc, the one-shot atexit
+//  registration included), then hands that text to XmlReportFormat as
+//  "%s line_number(%d) %s\n" together with the current element name
+//  (ResolveXmlString(parser->name)) and XmlManagerLineNumber, and bumps the
+//  parser's +0x14 error counter.  Note the original passes its own scratch buffer
+//  as the third argument of the nested XmlReportFormat call -- so the nested
+//  format reads (and the outer one may reallocate) the very buffer it writes
+//  into; that aliasing is part of the original's behavior and is kept here.
+//  [NOT byte-identical] placement-dependent (the relative calls to _vscprintf /
+//  _vsnprintf_s / LHFree / LHAlloc / atexit / XmlManagerLineNumber /
+//  ResolveXmlString / XmlReportFormat) + refs the high-VA 0x1E2C750 globals.
+static int XmlReportError(F3XmlParser *parser, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    unsigned int size = (unsigned int)_vscprintf(format, args) + 1u;
+
+    if ((g_xmlReportInitFlag & 1u) == 0)
+    {
+        g_xmlReportInitFlag |= 1u;
+        g_xmlReportBuffer   = 0;
+        g_xmlReportCapacity = 0;
+        atexit(XmlReportTeardown);
+    }
+    if (size > g_xmlReportCapacity)
+    {
+        LHFree((void *)g_xmlReportBuffer);
+        g_xmlReportBuffer   = (char *)LHAlloc(size);
+        g_xmlReportCapacity = size;
+    }
+
+    _vsnprintf_s(g_xmlReportBuffer, size, _TRUNCATE, format, args);
+    va_end(args);
+
+    int line   = XmlManagerLineNumber((char *)parser->manager);
+    int result = XmlReportFormat("%s line_number(%d) %s\n",
+                                 ResolveXmlString(&parser->name), line, g_xmlReportBuffer);
+    parser->errors++;
+    return result;
+}
+
+
+// 0x1E2C778: the caret-marker scratch buffer -- a fixed 0x1000-byte .data block
+// (it runs right up to the 0x1E2D778 scratch CRITICAL_SECTION) that XmlParseChunk
+// copies the offending source line into.  The original indexes it with at most
+// 4096 characters and then NUL-terminates at that count, so a full 4096-character
+// line writes its terminator into the first byte of the following 0x1E2D778
+// object; the extra element here keeps that write inside the array.
+static char g_xmlCaretLine[4097] = { 0 };
+
+
+//  XmlParseChunkFeed  (sub_1_17F6050, 0x17F6060 - 0x17F6187)  -- hand one read
+//  chunk to the LHXML core.  cdecl: the manager, the chunk, its size and the
+//  "last chunk" flag.
+//  The state gate is kept: a manager parked in the state-2 (suspended) / state-3
+//  (finished) token state answers with the "parsing finished" / "parser suspended"
+//  error codes (36 / 33) without touching the data, and any other chunk first
+//  stamps state 1 (parsing).
+//  [remaining stub] the parse itself: the zero-length / final-chunk path drives the
+//  manager's installed step function (+0x118, seeded with 0x17FBF10 by the manager
+//  ctor sub_1_17FC7F0) over the manager's +0x18..+0x20 line buffer, and the
+//  data-carrying path grows that buffer through sub_17F3560 (the 0x400-granule
+//  doubling realloc) before feeding it through sub_17F4B80.  Both need the manager
+//  the ctor really builds -- the block XmlParseManagerCreate zeroes has a NULL step
+//  pointer and a NULL realloc hook -- so the chunk is dropped here and the caller
+//  sees the state-1 "nothing parsed" outcome.
+static int XmlParseChunkFeed(char *manager, char *data, unsigned int size, char final)
+{
+    (void)data;
+    (void)size;
+    (void)final;
+
+    int state = *(int *)(manager + 480);   // +0x1E0: the token state
+    if (state == 2)
+    {
+        *(int *)(manager + 284) = 36;      // +0x11C = "parsing finished"
+        return 0;
+    }
+    if (state == 3)
+    {
+        *(int *)(manager + 284) = 33;      // +0x11C = "parser suspended"
+        return 0;
+    }
+    *(int *)(manager + 480) = 1;           // state 1: parsing
+    return 0;
+}
+
+
+//  XmlParseChunk  (0x17E51C0 - 0x17E52E1)  -- feed one read chunk to the parser
+//  and, when the chunk fails, report the Expat error against the offending source
+//  line.  thiscall + `retn 0Ch`: the parser in ECX, the chunk / its size / the
+//  "last chunk" flag on the stack.
+//  The chunk goes to XmlParseChunkFeed over the manager (parser+0x04).  A non-zero
+//  answer is a success and is returned as-is.  On failure (0) the manager's error
+//  code is looked up (XmlManagerErrorCode -> XmlErrorText) and reported against the
+//  current element name (XmlReportError, which also bumps the parser's +0x14 error
+//  counter), and then -- when XmlManagerParseOffset lands inside the chunk -- the
+//  caret context is printed:
+//    * walk backwards from the failure offset to the preceding line break ('\n' /
+//      '\r') or the chunk start, counting the steps, then step over the break so the
+//      cursor sits on the first character of the failing line;
+//    * copy that line into the 0x1E2C778 scratch buffer (stopping at the next break,
+//      a NUL, or 4096 characters), NUL-terminate it and report it;
+//    * clamp the column count to 4094, overwrite the line's tabs with spaces up to
+//      that column (a tab stays a tab), then stamp '^' at column count - 1 (0 when
+//      the count is 0) with its NUL, and report the marker line.
+//  The return value is XmlReportFormat's result on the caret path, otherwise the
+//  failure offset XmlManagerParseOffset produced (the original returns it in EAX).
+//  [NOT byte-identical] placement-dependent (the relative calls to
+//  XmlParseChunkFeed / XmlManagerErrorCode / XmlErrorText / XmlReportError /
+//  XmlManagerParseOffset / XmlReportFormat) + refs the high-VA 0x1E2C778 buffer.
 static unsigned int XmlParseChunk(F3XmlParser *parser, char *data, unsigned int len, char final)
 {
-    (void)parser; (void)data; (void)len; (void)final;
-    return 0;
+    int result = XmlParseChunkFeed((char *)parser->manager, data, len, final);
+    if (result != 0)
+        return (unsigned int)result;
+
+    XmlReportError(parser, ResolveXmlString(&parser->name),
+                   XmlErrorText(XmlManagerErrorCode((char *)parser->manager)));
+
+    result = XmlManagerParseOffset((char *)parser->manager);
+    if ((unsigned int)result < len)
+    {
+        char *cursor = data + result;
+        unsigned int column = 0;
+
+        // back up to the line break that opens the failing line
+        while (cursor != data)
+        {
+            char c = *cursor;
+            if (c == '\n' || c == '\r')
+                break;
+            --cursor;
+            ++column;
+        }
+        if (*cursor != 0)
+            ++cursor;                              // step over the break
+
+        // copy the failing line into the caret scratch buffer and report it
+        unsigned int count = 0;
+        char c = *cursor;
+        while (c != 0 && c != '\n' && c != '\r' && count < 4096)
+        {
+            g_xmlCaretLine[count] = c;
+            c = *++cursor;
+            ++count;
+        }
+        g_xmlCaretLine[count] = 0;
+        XmlReportFormat("%s\n", g_xmlCaretLine);
+
+        // overwrite the leading columns with spaces and stamp the caret
+        if (column > 4094)
+            column = 4094;
+        unsigned int i = 0;
+        while (i < column)
+        {
+            if (g_xmlCaretLine[i] != '\t')
+                g_xmlCaretLine[i] = ' ';
+            ++i;
+        }
+        if (i != 0)
+            --i;
+        g_xmlCaretLine[i]     = '^';
+        g_xmlCaretLine[i + 1] = 0;
+        result = XmlReportFormat("%s\n", g_xmlCaretLine);
+    }
+
+    parser->errors++;
+    return (unsigned int)result;
 }
 
 
@@ -854,8 +1542,9 @@ extern int XmlFileBlockAdopt(DWORD *holder, DWORD *block)
 //  write stream and the parser's record vector block are torn down on the way
 //  out (CXMLWriteStreamDtor sub_17DB830 / VecBlockFree28A sub_17E1260).
 //  [remaining stub] the LHXML parse engine itself -- the string manager's table
-//  build (sub_17FCAC0 / sub_17F7140), the chunk tokenizer (sub_17F6050 behind
-//  XmlParseChunk) and the manager teardown (sub_17F5EA0) -- produces no tree,
+//  build (sub_17FCAC0 / sub_17F7140), the chunk-feed core (XmlParseChunkFeed
+//  sub_17F6050 behind XmlParseChunk) and the manager teardown (sub_17F5EA0) --
+//  produces no tree,
 //  so GetXmlWriteStreamBlock stays NULL and this reports no tree (0) for every
 //  entry, exactly like OpenXmlFile's stubbed parse: the stream's section search
 //  consequently finds nothing (see SearchXmlSection).
@@ -1094,11 +1783,26 @@ extern char FindXmlSection(F3XmlStream *obj, const char *name)
 }
 
 
-// sub_17DC680 (0x17DC680 - 0x17DC693): check the stream's current element for
-// the named root (SearchXmlSection with wrap = 0, i.e. no wrap-around). The
-// VFS-config root reader (VfsLoadConfigRoot) uses this as vtable[2] to test
-// whether the current element is "VFSConfig". [remaining stub] the LHXML parse
-// never populates the tree, so the root is never matched (returns 0).
+//  XmlCheckRootSection  (0x17DC680 - 0x17DC693, 19 B)  -- check the stream's
+//  current element for the named root: forward to SearchXmlSection with
+//  step = obj->sectionInfo (+0x10) and wrap = 0 (no wrap-around). The
+//  VFS-config root reader (VfsLoadConfigRoot) uses this as the CXMLReadStream
+//  vtable[2] slot to test whether the current element is "VFSConfig",
+//  CPackageDataParsePackageInfoXml reaches the same slot for its "package"
+//  root, and CPackageDataLoadOfferData calls it directly for the
+//  "marketplace" root.
+//  [convention] the original is a thiscall + `retn 4` hybrid (the stream in ECX,
+//  the name pushed on the stack, the callee pops 4); it is implemented here as a
+//  plain cdecl free function -- the object is the first STACK argument -- so
+//  every call site passes the stream explicitly: the vtable[2] install in
+//  CXMLReadStreamCtor, VfsLoadConfigRoot's plain (NOT __thiscall) slot-2 cast
+//  (see the convention note there -- a thiscall cast makes the callee read the
+//  NAME slot as its object), and the two direct package-data calls.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  SearchXmlSection (sub_17DC2E0), whose target moves with the emitted body)
+//  plus the ECX-vs-stack object convention above.
+//  [remaining stub] the LHXML parse never populates the tree, so no root is ever
+//  matched and this returns 0.
 extern char XmlCheckRootSection(F3XmlStream *obj, const char *name)
 {
     return SearchXmlSection(obj, name, obj->sectionInfo, 0);

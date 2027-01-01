@@ -200,14 +200,192 @@ static void SetInputManagerPair(F3ObjReg *pair, void *inputManager)
     }
 }
 
+// Placeholder for the NTools::CBaseClass vftable (0x01AF6E74) -- the vtable
+// the input-manager dtor body resets the object to when the derived state is
+// torn down (the base-class "dtor" idiom used across the engine).
+static void *g_NToolsCBaseClassVtable[1] = { 0 };
+
+// ============================================================
+//  F3ReleaseSehPairRange  (0x5CB9F0 - 0x5CBA43)  -- release a range of
+//  8-byte {object, SEH block} pairs
+//  [NOT byte-identical] placement-dependent (relative calls to
+//  InterlockedDecrement, the block destructor and the heap free) and refs
+//  the high-VA heap table (dword_2075B24 + 0x10 = LHFree).
+//
+//  __usercall in the original (EAX = from, EDI = to).
+//
+//  void F3ReleaseSehPairRange(void *from, void *to)
+//
+//  Shared NTools list helper (also driven by the sub_5CA320 list-erase and
+//  the device-list teardown paths). For each 8-byte pair in [from, to):
+//  decrement the SEH block's refcount (at zero invoke handler(arg) and free
+//  the block via the heap), then zero both words.
+// ============================================================
+static void F3ReleaseSehPairRange(void *from, void *to)
+{
+    F3ObjReg *i = (F3ObjReg *)from;
+    while (i != (F3ObjReg *)to)
+    {
+        F3SehBlock *sb = (F3SehBlock *)i->sehBlock;
+        if (sb != 0 && InterlockedDecrement(&sb->refcount) == 0)
+        {
+            sb->handler(sb->arg);
+            LHFree(sb);
+        }
+        i->object = 0;
+        i->sehBlock = 0;
+        i++;
+    }
+}
+
+// ============================================================
+//  CInputManager_DtorBody  (0x5C9CC0 - 0x5C9D42)  -- NInput::CInputManager
+//  destructor body
+//  [NOT byte-identical] placement-dependent (relative calls to
+//  DeleteCriticalSection, F3ReleaseSehPairRange and the heap free) and refs
+//  the high-VA heap table (dword_2075B24 + 0x10 = LHFree) + the NTools::
+//  CBaseClass vftable (0x01AF6E74).
+//
+//  __usercall in the original (this in ESI). Reimplemented as a plain
+//  free function.
+//
+//  void CInputManager_DtorBody(void *obj)
+//
+//  Deletes the critical section at +0x4C; frees the +0x34 block-list header
+//  (zeroing +0x34/+0x38/+0x3C) and the +0x20 block header (zeroing
+//  +0x20/+0x24/+0x28); releases the device-list SEH pairs in [+0x0C, +0x10)
+//  (F3ReleaseSehPairRange), frees the list buffer and zeroes
+//  +0x0C/+0x10/+0x14; resets the vtable to NTools::CBaseClass.
+// ============================================================
+static void CInputManager_DtorBody(void *obj)
+{
+    char *c = (char *)obj;
+
+    DeleteCriticalSection((LPCRITICAL_SECTION)(c + 0x4C));
+
+    void *block = *(void **)(c + 0x34);
+    if (block != 0)
+        LHFree(block);
+    *(int *)(c + 0x34) = 0;
+    *(int *)(c + 0x38) = 0;
+    *(int *)(c + 0x3C) = 0;
+
+    block = *(void **)(c + 0x20);
+    if (block != 0)
+        LHFree(block);
+    *(int *)(c + 0x20) = 0;
+    *(int *)(c + 0x24) = 0;
+    *(int *)(c + 0x28) = 0;
+
+    void *head = *(void **)(c + 0x0C);
+    if (head != 0)
+    {
+        F3ReleaseSehPairRange(head, *(void **)(c + 0x10));
+        LHFree(head);
+    }
+    *(int *)(c + 0x0C) = 0;
+    *(int *)(c + 0x10) = 0;
+    *(int *)(c + 0x14) = 0;
+
+    *(void **)c = g_NToolsCBaseClassVtable;   // NTools::CBaseClass vftable
+}
+
+// ============================================================
+//  CInputManager_Dtor  (0x5C9BF0 - 0x5C9C13)  -- NInput::CInputManager
+//  scalar deleting destructor (base vtable slot 0)
+//  [NOT byte-identical] placement-dependent (relative calls).
+//
+//  __thiscall + retn 4 in the original (obj in ECX, the free flag on the
+//  stack). Reimplemented as a plain free function.
+//
+//  void *CInputManager_Dtor(void *obj, int freeIt)
+//
+//  Runs the dtor body, then frees the object via the heap when the flag's
+//  bit 0 is set, and returns obj.
+// ============================================================
+static void *CInputManager_Dtor(void *obj, int freeIt)
+{
+    CInputManager_DtorBody(obj);
+    if (freeIt & 1)
+        LHFree(obj);
+    return obj;
+}
+
+static void *CInputManagerDX_Dtor(void *obj, int freeIt);
+
 // Placeholder vtables for the 108-byte NInput::CInputManagerDX object: the
 // base ??_7CInputManager (0x01BF915C) and the derived
-// ??_7CInputManagerDX (0x01BF9198). Only the deleting-destructor slot (0) is
-// live in this build (reached only if the input-manager SEH pair is released);
-// the remaining slots stay zero. The dtor body is a [remaining stub].
-static int CInputManagerDtorStub(void *obj, int freeIt) { (void)freeIt; return (int)obj; }
-static void *g_CInputManagerVtable[12]  = { (void *)CInputManagerDtorStub, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-static void *g_CInputManagerDxVtable[12] = { (void *)CInputManagerDtorStub, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+// ??_7CInputManagerDX (0x01BF9198). The deleting-destructor slot (0) is now
+// the real scalar deleting destructor (reached when the input-manager SEH
+// pair is released); the remaining slots stay zero.
+static void *g_CInputManagerVtable[12]  = { (void *)CInputManager_Dtor, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static void *g_CInputManagerDxVtable[12] = { (void *)CInputManagerDX_Dtor, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+// ============================================================
+//  CInputManagerDX_DtorBody  (0x188DE10 - 0x188DE5D)  --
+//  NInput::CInputManagerDX destructor body
+//  [NOT byte-identical] placement-dependent (relative calls to sub_5CA320,
+//  the base dtor body and the DirectInput vtable slot 2) and refs the
+//  high-VA CInputManagerDX vftable (0x01BF9198).
+//
+//  __thiscall in the original (obj in ECX). Reimplemented as a plain free
+//  function.
+//
+//  void CInputManagerDX_DtorBody(void *obj)
+//
+//  Resets the vtable to the derived CInputManagerDX vftable (as the original
+//  stores 0x01BF9198 here), empties the device list -- the sub_5CA320
+//  list-erase call (a1 = this+4, first = +0x0C, last = +0x10) reduces, since
+//  the list's current end == last, to releasing every device SEH pair
+//  (F3ReleaseSehPairRange) and setting +0x10 = +0x0C -- releases the
+//  LPDIRECTINPUT8 at +0x64 through its vtable slot 2 (Release) and zeroes
+//  the slot, and finally runs the CInputManager base dtor body.
+// ============================================================
+static void CInputManagerDX_DtorBody(void *obj)
+{
+    char *c = (char *)obj;
+
+    *(void **)c = g_CInputManagerDxVtable;   // the derived vftable (as original)
+
+    void *head = *(void **)(c + 0x0C);
+    void *tail = *(void **)(c + 0x10);
+    if (head != tail)
+    {
+        F3ReleaseSehPairRange(head, tail);
+        *(void **)(c + 0x10) = head;
+    }
+
+    void *dinput = *(void **)(c + 0x64);
+    if (dinput != 0)
+    {
+        void **vt = *(void ***)dinput;
+        ((void (*)(void *))vt[2])(dinput);   // LPDIRECTINPUT8::Release
+        *(void **)(c + 0x64) = 0;
+    }
+
+    CInputManager_DtorBody(obj);
+}
+
+// ============================================================
+//  CInputManagerDX_Dtor  (0x5CC870 - 0x5CC893)  --
+//  NInput::CInputManagerDX scalar deleting destructor (derived vtable slot 0)
+//  [NOT byte-identical] placement-dependent (relative calls).
+//
+//  __thiscall + retn 4 in the original (obj in ECX, the free flag on the
+//  stack). Reimplemented as a plain free function.
+//
+//  void *CInputManagerDX_Dtor(void *obj, int freeIt)
+//
+//  Runs the derived dtor body, then frees the object via the heap when the
+//  flag's bit 0 is set, and returns obj.
+// ============================================================
+static void *CInputManagerDX_Dtor(void *obj, int freeIt)
+{
+    CInputManagerDX_DtorBody(obj);
+    if (freeIt & 1)
+        LHFree(obj);
+    return obj;
+}
 
 // ============================================================
 //  CInputManagerDxCtor  (0x188DE60 - 0x188DF82)  -- NInput::CInputManagerDX

@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <wchar.h>
+#include <string.h>
 #include "engine/engine.h"
 #include "engine/gamemain_internal.h"
 
@@ -499,6 +500,75 @@ static void OptionInsertProbe(void)
 }
 
 
+// ---- CGameRendererApplySavedOptionsImpl (sub_731490) probe ----
+// The renderer-apply worker behind the CGameRendererApplySavedOptions thunk
+// (0x72FB10).  GameThread never reaches RunFrontEnd's device-created block
+// (GetWorker() is null without RunGame's worker install, so the manager's
+// run-the-game slot answers 0), so this is the only coverage: build the
+// renderer the way RunFrontEnd does (LHAlloc(8) + CGameRendererCtor), a
+// zeroed 356-byte engine block (the null +0x7C model-headers / +0x98 proxy
+// slots), an empty video-options map triple and a 52-byte record, run the
+// apply, and verify the +0x24C renderer-object store, the +0x84 proxy store
+// and the +0x2D4 record copy on the inner state.
+static void RendererApplyProbe(void)
+{
+    void *engine = LHAlloc(356);
+    memset(engine, 0, 356);
+
+    F3OptionMap maps[3];
+    InitIntOptionMap(&maps[0], 0, 0);
+    InitFloatOptionMap(&maps[1], 0, 0);
+    InitDetailOptionMap(&maps[2], 0, 0);
+
+    F3VideoOptions rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.adapterOrdinal     = 3;
+    rec.screenResolutionX  = 1024;
+    rec.screenResolutionY  = 768;
+    rec.fullscreen         = 1;
+    rec.detail[0]          = 5;
+
+    void *p8       = LHAlloc(8);
+    void *renderer = (p8 != 0) ? CGameRendererCtor(p8) : 0;
+    char *inner    = (renderer != 0) ? *(char **)((char *)renderer + 4) : 0;
+
+    int r = (renderer != 0)
+                ? CGameRendererApplySavedOptions(renderer, engine, maps, &rec)
+                : -1;
+
+    printf("RENAPP probe: renderer=%p inner=%p r=%d\n",
+           renderer, (void *)inner, r);
+    if (inner != 0)
+    {
+        printf("RENAPP inner+0x24C=%p +0x84=%p record=(%d,%d,%d,%d) detail0=%d\n",
+               *(void **)(inner + 0x24C), *(void **)(inner + 0x84),
+               *(DWORD *)(inner + 0x2D4), *(DWORD *)(inner + 0x2D8),
+               *(DWORD *)(inner + 0x2DC), (int)(unsigned char)inner[0x2E0],
+               *(DWORD *)(inner + 0x2E4));
+        printf("RENAPP +0x24C ok=%d +0x84 ok=%d record ok=%d\n",
+               *(void **)(inner + 0x24C) == renderer,
+               *(void **)(inner + 0x84) == *(void **)((char *)engine + 0x98),
+               memcmp(inner + 0x2D4, &rec, sizeof(F3VideoOptions)) == 0);
+    }
+
+    // Teardown: destroy the inner option maps, free the inner state and its
+    // self-referencing +0x25C block, free the renderer block (the placeholder
+    // vtable's slot-0 release is a no-op, so free directly), then the map
+    // triple and the engine block.
+    if (inner != 0)
+    {
+        DestroyOptionMaps(inner + 0x274);
+        LHFree(*(void **)(inner + 0x25C));
+        LHFree(inner);
+    }
+    if (renderer != 0)
+        LHFree(renderer);
+    DestroyOptionMaps(maps);
+    LHFree(engine);
+    printf("RENAPP probe done\n");
+}
+
+
 // ---- PauseDebugRecordPairBlockCtor (sub_1_10D6480) record-pair probe ----
 // The pause-debug sub's +0x3C block: two 20-byte NUI record-array holders side
 // by side, each seeded with two default 48-byte records by the family's
@@ -793,6 +863,58 @@ static void CMapProbeBalanced(void)
 }
 
 
+// ---- AkStringAssign (sub_19EAA10) probe ----
+// The AK::String assign over the 8-byte { char *data; unsigned short length;
+// unsigned short capacity; } record.  GameThread never spawns a mini-game-bar
+// pip button, so MiniGameBarButtonStringSet (its only in-engine caller) never
+// runs: drive the four lanes directly -- the size == -1 strlen grow of a fresh
+// (all-zero) record, an explicit-length grow over the same record (the
+// AkStringRelease old-block return + the AkPoolAlloc re-alloc), a shorter
+// assign that must reuse the live block (the capacity gate) and the empty
+// source.  The blocks leak by design: AkMemoryManagerFree (sub_19EAF40) is a
+// [remaining stub], so the release lane only zeroes the record.
+#define AKSTR_DATA(r)   (*(char **)(r))
+#define AKSTR_LEN(r)    (*(unsigned short *)((char *)(r) + 4))
+#define AKSTR_CAP(r)    (*(unsigned short *)((char *)(r) + 6))
+static void AkStringReport(const char *tag, int *rec)
+{
+    printf("AKSTR %s: data=%p len=%u cap=%u str=<%s>\n", tag,
+           (void *)AKSTR_DATA(rec), AKSTR_LEN(rec), AKSTR_CAP(rec),
+           AKSTR_DATA(rec) != 0 ? AKSTR_DATA(rec) : "(null)");
+}
+static void AkStringProbe(void)
+{
+    int rec[2] = { 0, 0 };
+
+    AkStringReport("fresh", rec);
+
+    // size == -1 -> strlen("Bl") == 2: the fresh record's 0 capacity is short,
+    // so this takes the release + one-time-pool-init + AkPoolAlloc grow lane.
+    AkStringAssign(rec, "Bl", -1);
+    AkStringReport("strlen", rec);
+
+    // A longer explicit length over the same record: capacity 2 < 7, so the
+    // old block goes back through AkStringRelease and a new one is allocated.
+    AkStringAssign(rec, "RedBlue", 7);
+    AkStringReport("grow", rec);
+    printf("AKSTR grow realloc=%d\n", AKSTR_DATA(rec) != 0);
+
+    // A shorter assign: the capacity gate holds, so the live block is reused
+    // (no release, no re-alloc) and only the length + the terminator move.
+    void *before = AKSTR_DATA(rec);
+    AkStringAssign(rec, "G", 1);
+    AkStringReport("shrink", rec);
+    printf("AKSTR shrink reused=%d\n", AKSTR_DATA(rec) == before);
+
+    // The empty source (MiniGameBarButtonStringSet's null letter slot passes
+    // ""): length 0, capacity 0, so no grow, and the terminator alone lands.
+    AkStringAssign(rec, "", 0);
+    AkStringReport("empty", rec);
+
+    printf("AKSTR probe done\n");
+}
+
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   // unbuffered (see output on crash)
@@ -820,9 +942,11 @@ int main(void)
     FrontendErrorProbe();
     MenuIndexProbe();
     OptionInsertProbe();
+    RendererApplyProbe();
     RecordPairProbe();
     CMapProbe();
     CMapProbeBalanced();
+    AkStringProbe();
     printf("GAME_THREAD_OK\n");
     if (hMap) CloseHandle(hMap);
     return 0;

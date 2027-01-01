@@ -1902,9 +1902,11 @@ void CNetUserManagerRefreshSignin(void *obj)
 //
 //  The success-path callees CNetVoiceRouteInit (sub_C1AC70),
 //  CNetVoiceEnableUsers (sub_741DD0) and CNetVoiceResetUsers (sub_741440)
-//  are faithful ports of the original control flow; their deep callees (the
-//  route-list / sign-in / mute-list cluster) are the remaining no-op stubs
-//  below.
+//  are faithful ports of the original control flow; CNetVoiceRouteInit's
+//  route-list find (CNetVoiceRouteListFind, sub_C1D950) and push-front
+//  (CNetVoiceRouteListPushFront, sub_C1DDD0 + its count step
+//  CNetVoiceRouteListCountAdd, sub_C1DB80) are implemented -- their remaining
+//  deep callees (the sign-in / mute-list cluster) are the no-op stubs below.
 // ============================================================
 
 __declspec(naked) void *CNetManagerGetSlot24(void *obj)
@@ -1915,25 +1917,134 @@ __declspec(naked) void *CNetManagerGetSlot24(void *obj)
     }
 }
 
-// --- the deep callees (remaining no-op stubs; the voice route-list / sign-in
-//     / mute-list cluster is out of scope). Signatures match the original
+// --- the deep callees (remaining no-op stubs; the push-front / sign-in /
+//     mute-list cluster is out of scope). Signatures match the original
 //     thiscall + retn-N conventions so the faithful ports above compile. ---
 
-// sub_C1D950 (6 args): the voice route-list tree lookup. Fills *out =
-// { input, found-node } and returns out. The stub reports "not found"
-// (found == 0) so the caller's insert branch is skipped.
-static DWORD *C1D950Lookup(DWORD *out, DWORD input, DWORD a3, DWORD a4, DWORD a5, int a6)
+//  CNetVoiceRouteListFind  (0xC1D950 - 0xC1D99C)  -- the route-list find
+//
+//  DWORD *CNetVoiceRouteListFind(DWORD *out, DWORD *wrapper, DWORD *cursor,
+//                                DWORD unusedArg, DWORD *sentinel,
+//                                DWORD *keyPtr)
+//
+//  The CNetConnectionManager (the CNetManager's +0x24 sub-object, vtable
+//  CNetConnectionManager) route-list lookup -- CNetVoiceRouteInit is the sole
+//  caller. The route list is a circular doubly-linked list of 12-byte nodes
+//  { prev +0x00, next +0x04, value +0x08 } with a self-linked sentinel head
+//  (the sub_C1D8F0 twin is the same walk with its value word at +0x10 over
+//  the manager's 192-byte connection-node list; the list template also owns
+//  the push-front CNetVoiceRouteListPushFront (sub_C1DDD0) and the size bump
+//  CNetVoiceRouteListCountAdd (sub_C1DB70)). `wrapper` is the
+//  list's 4-byte heap owner block: wrapper[0] points at the manager's +0x24
+//  wrapper slot, whose content is wrapper itself.
+//
+//  1. Compute v9 = *(*wrapper) (the original dereferences the dword at
+//     address 0 when wrapper == 0 -- the null-page read).
+//  2. Walk cursor = cursor->prev (the [0] links) from the caller-supplied
+//     start (the sentinel's prev = the tail node) towards the head, stopping
+//     at the sentinel (not found) or when cursor->value == *keyPtr.
+//  3. Trap (F3InvalidParam) when wrapper != v9 -- the owner-wrapper
+//     round-trip check (the original's __invalid_parameter_noinfo).
+//  4. *out = { wrapper, cursor-or-sentinel }; return out.
+//
+//  [NOT byte-identical] placement-dependent (the relative call to the
+//  F3InvalidParam stand-in for __invalid_parameter_noinfo).
+//  IDA renamed C1D950Lookup -> CNetVoiceRouteListFind.
+static DWORD *CNetVoiceRouteListFind(DWORD *out, DWORD *wrapper, DWORD *cursor,
+                                     DWORD unusedArg, DWORD *sentinel,
+                                     DWORD *keyPtr)
 {
-    (void)a3; (void)a4; (void)a5; (void)a6;
-    out[0] = input;   // a2 (the input key)
-    out[1] = 0;       // not found
+    (void)unusedArg;
+    DWORD **slot = (wrapper != 0) ? (DWORD **)*(DWORD **)wrapper : 0;
+    DWORD *v9 = *slot;   // the original reads the dword at [0] when wrapper == 0
+    while (cursor != sentinel && cursor[2] != *keyPtr)
+        cursor = (DWORD *)*cursor;
+    if (wrapper != v9)
+        F3InvalidParam();   // the original: __invalid_parameter_noinfo (no return)
+    out[0] = (DWORD)wrapper;
+    out[1] = (DWORD)cursor;
     return out;
 }
 
-// sub_C1DDD0 (stdcall, 3 args): inserts a route into the user's packet list.
-static void C1DDD0List(DWORD a1, DWORD a2, int *a3)
+//  CNetVoiceRouteListCountAdd  (0xC1DB80 - 0xC1DC92, 274 B)  -- the route-list
+//  element-count guard / bump.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  F3AStringAssign / AStringAssignRange and the std::length_error vftable +
+//  `_Throw` path the throw record is built through; the guard idiom itself is
+//  the original's).
+//
+//  unsigned CNetVoiceRouteListCountAdd(char *list, unsigned delta)
+//  -- usercall: the list object in ECX, the delta pushed (the original's
+//  second register argument only feeds the throw's context word), returning
+//  `delta` in EAX; every caller drops it.  The MSVC std::list capacity check:
+//  when 0x3FFFFFFF - list[+0x18] < delta throw std::length_error("list<T> too
+//  long"), else add delta to the +0x18 element count.
+//
+//  A byte-for-byte duplicate instantiation of engine/gamethread.cpp's
+//  ListCountInc (0x624360) -- the same bytes as gamemain_gui.cpp's
+//  ListCountInc (0xB71180) -- kept as this module's own copy, the same idiom
+//  as `OwnerListCountAdd` (0xC85BB0) / `EventListCountAdd` (0x9FD3D0) /
+//  `AttrChainListCountAdd` (0x6B3530).  Sole caller:
+//  CNetVoiceRouteListPushFront below.  IDA renamed sub_1_C1DB70 ->
+//  CNetVoiceRouteListCountAdd.
+static unsigned CNetVoiceRouteListCountAdd(char *list, unsigned delta)
 {
-    (void)a1; (void)a2; (void)a3;
+    if (0x3FFFFFFFu - *(unsigned *)(list + 0x18) < delta)
+        throw std::length_error("list<T> too long");
+    *(unsigned *)(list + 0x18) += delta;
+    return delta;
+}
+
+//  CNetVoiceRouteListPushFront  (0xC1DDD0 - 0xC1DE28, 88 B)  -- push a value in
+//  front of the CNetConnectionManager's route list.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+//  CNetVoiceRouteListCountAdd).
+//
+//  void *CNetVoiceRouteListPushFront(void *container, int unused, void *head,
+//                                    void *value)
+//  -- thiscall (the list container in ECX) + `retn 0Ch` (three stack args,
+//  callee cleanup).  CNetVoiceRouteInit calls it as
+//  `ECX = obj + 0x24`, `a1 = *(obj + 0x24)` (container[0], the list's owner
+//  wrapper -- dead, never read), `a2 = *(obj + 0x38)` (the container's +0x14
+//  head block / sentinel) and `a3 = &valueWord`.
+//
+//  `head` is the container's +0x14 sentinel: head[0] = the last node, head[1]
+//  = the first node (the sentinel itself when the list is empty) -- the same
+//  circular list CNetVoiceRouteListFind walks.  Reads the old first node
+//  (head[1]) *before* the allocation, LHAlloc(12)s the node and fills it
+//  {node[0] = the sentinel, node[1] = the old first, node[2] = *value}, bumps
+//  the container's +0x18 count through CNetVoiceRouteListCountAdd, then
+//  splices the node in as the new first (head[1] := node and the old first's
+//  prev := node -- when the list is empty the old first is the sentinel
+//  itself, so head[0] picks up the new node) and returns the old first node
+//  (every caller drops it).  The original's three MSVC null-offset guards
+//  (`test node` / `node+4` / `node+8` before each word store) are kept as the
+//  pointer-arithmetic tests.
+//
+//  The 88-byte twin of engine/gamethread.cpp's ListPushFront (0x624BF0) and of
+//  gamemain_gui.cpp's ListPushFront (0xB714B0) over the same {head, first,
+//  value} node shape, this instantiation's count step being
+//  CNetVoiceRouteListCountAdd above (0xC1DB80).  The other caller is the
+//  un-analysed 0xC1DF80 thunk (`container[0]`, `container[+0x14]`, the value
+//  -- no xrefs).  IDA renamed C1DDD0List -> CNetVoiceRouteListPushFront.
+static void *CNetVoiceRouteListPushFront(void *container, int unused,
+                                         void *head, void *value)
+{
+    (void)unused;
+    void *first = *(void **)((char *)head + 4);          // head[1] -- old first
+    void *node  = LHAlloc(12);
+    if (node != 0)
+        *(void **)node = head;                           // node[0] = sentinel
+    if ((char *)node + 4 != 0)
+        *(void **)((char *)node + 4) = first;            // node[1] = old first
+    if ((char *)node + 8 != 0)
+        *(void **)((char *)node + 8) = *(void **)value;  // node[2] = *value
+
+    CNetVoiceRouteListCountAdd((char *)container, 1);
+
+    *(void **)((char *)head + 4) = node;                 // head[1] = the node
+    *(void **)first = node;              // old first's prev = the node
+    return first;                       // the old first (callers drop it)
 }
 
 // sub_771DB0 (thiscall + retn 4): is the user present and unmuted? The
@@ -1992,11 +2103,101 @@ static int CNetVoiceListAppend(void *obj, void *val)
     return 0;
 }
 
-// sub_742BE0 (thiscall): advance the voice route-list iterator (the node
-// sentinel at +0x2D).
-static void *CNetVoiceListNext(void *list)
+// ---------------------------------------------------------------------------
+// F3VoiceRouteIter  --  the two-word route-list iterator that CNetVoiceListNext
+// (sub_742BE0) advances in place.  Both callers build it on the stack as two
+// adjacent words and pass its address in ECX (CNetVoiceResetUsers sub_741440
+// at 0x741667, CNetVoiceSyncRoutes sub_740DB0 at 0x740F6C):
+//   [+0x00]  the route-list anchor (obj+0x28) -- null-checked only
+//   [+0x04]  the current route node
+// ---------------------------------------------------------------------------
+typedef struct F3VoiceRouteIter
 {
-    return list;
+    void *anchor;   // +0x00  the route-list anchor (obj+0x28)
+    void *node;     // +0x04  the current route node
+} F3VoiceRouteIter;
+
+// The node's +0x2D byte is the leaf / sentinel flag every step of the route
+// walk tests (a null node reads as a leaf so the walks below stay safe).
+static int F3VoiceNodeIsLeaf(void *node)
+{
+    return (node != 0 && *(unsigned char *)((char *)node + 0x2D) != 0) ? 0 : 1;
+}
+
+// The repeated `hdr = *node[0x10]; if (elem >= *(hdr+0x10))
+// __invalid_parameter_noinfo` element-capacity check the two route walks run
+// before and after each 40-byte element.
+static void F3VoiceElemCapCheck(void *base, char *elem)
+{
+    void *hdr = (base != 0) ? *(void **)base : 0;
+    if (hdr == 0)
+    {
+        F3InvalidParam();
+        return;
+    }
+    if ((unsigned)elem >= *(unsigned *)((char *)hdr + 0x10))
+        F3InvalidParam();
+}
+
+// ---------------------------------------------------------------------------
+// void CNetVoiceListNext(F3VoiceRouteIter *iter)   (sub_742BE0 - 0x742C41,
+// 99 B, thiscall over the iterator pair): step iter->node to the next route
+// node of the voice route tree.
+//
+// iter->anchor is only null-checked (the original's first guard).  Then, over
+// the current node (whose +0x2D byte must be clear -- a leaf/sentinel node
+// traps) and its +0x08 child:
+//   * the child is a leaf -> walk *up* the +0x04 parent chain to the first
+//     parent that is not the current node's own parent link, and land on it;
+//   * otherwise -> descend to the last node of the child subtree
+//     (j = child[0]; while leaf(j) == 0 { last = j; j = j[0] }) and land on the
+//     node above it.
+// The original's redundant in-loop `this[1] = i` store in the parent walk is
+// kept (the post-loop store makes it unobservable).
+// [NOT byte-identical] C++ reimplementation (relative calls to the
+// F3InvalidParam stand-in).  A null-node guard is added: the original reads
+// node+0x2D unconditionally.
+// ---------------------------------------------------------------------------
+static void CNetVoiceListNext(F3VoiceRouteIter *iter)
+{
+    void *node = iter->node;
+    if (node == 0)
+        return;                             // added null guard
+    if (iter->anchor == 0)
+        F3InvalidParam();                   // the original: __invalid_parameter_noinfo
+
+    if (!F3VoiceNodeIsLeaf(node))
+    {
+        void *child = *(void **)((char *)node + 8);
+        if (!F3VoiceNodeIsLeaf(child))
+        {
+            // Live child: descend to the bottom of its subtree.
+            void *j    = *(void **)child;
+            void *last = child;
+            while (!F3VoiceNodeIsLeaf(j))
+            {
+                last = j;
+                j    = *(void **)j;
+            }
+            iter->node = last;
+        }
+        else
+        {
+            // Leaf child: walk up the parent chain.
+            void *p = *(void **)((char *)node + 4);
+            while (!F3VoiceNodeIsLeaf(p))
+            {
+                if (iter->node != *(void **)((char *)p + 8))
+                    break;
+                iter->node = p;
+            }
+            iter->node = p;
+        }
+    }
+    else
+    {
+        F3InvalidParam();                   // a leaf node traps
+    }
 }
 
 // sub_741160 (thiscall + retn 4): send the CNetVoiceMuteListPacket for user
@@ -2007,12 +2208,127 @@ static int CNetVoiceSendMuteList(void *obj, int idx)
     return 0;
 }
 
-// sub_740DB0 (thiscall): the main per-user voice packet processor (iterates
-// the 4 user slots + the voice packet list, XHV engine vtable[18] per
-// packet).
+// sub_740A60 (stdcall @8, 140 B): the per-route staleness check -- it runs the
+// route-position resolver (sub_744360, out = {child, child1} over the element's
+// +0x0C / +0x18 fields and the user slot's +0x08) and returns
+// `out[1] != elem[+0x1C]`.  CNetVoiceSyncRoutes turns a true result into the
+// -1 "no route" marker.  [remaining stub] returns 0 (the element's stored
+// result word is then passed through untouched).
+static int CNetVoiceRouteStaleCheck(void *userSlot, void *elem)
+{
+    (void)userSlot; (void)elem;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// void CNetVoiceSyncRoutes(void *obj)   (sub_740DB0 - 0x740FB8, 520 B, thiscall,
+// no stack args): the per-user voice route *report* pass -- the call
+// CNetVoiceResetUsers (sub_741440 at 0x7416B0) makes after its own add/erase
+// pass over the same 4 user slots.
+//
+// Same 4-user walk as CNetVoiceResetUsers (48-byte slots at obj+0x1C, each
+// gated on the slot's +4 flag, off = 0 / 48 / 96 / 144), but instead of
+// editing the user's packet list it reports every route to the Havoc voice
+// engine (obj+0x08, the XHVCreateEngine output record) through its API-table
+// slot 18 (offset 0x48):
+//
+//   walk the route nodes with the iterator pair {anchor = obj+0x28, node =
+//   *(*(obj+0x40))}; every step re-checks anchor == obj+0x28 (the original's
+//   structural assertion) and node != *(anchor+0x18), stops when
+//   node == *(obj+0x40) (the list end marker), advances anchor through
+//   `anchor = *anchor` and node through CNetVoiceListNext;
+//
+//   for each node, walk its element range [node+0x1C, node+0x20) in 40-byte
+//   steps (node+0x10 = the element array base, dereferenced for the
+//   capacity word the F3VoiceElemCapCheck bounds check reads):
+//       result = *(elem+0x24);
+//       if (CNetVoiceRouteStaleCheck(slot, elem))            result = -1;
+//       if (CNetVoiceFindRoute(obj, *slot, *elem, elem[1]))  result = -1;
+//       engine->api[18](engine, *elem, elem[1], *slot, result);
+//
+// The API dispatch is `mov ecx, [engine]` (the table into ECX) with the engine
+// pointer pushed as argument 1 and the callee cleaning the 20 bytes of args --
+// a C-style function-table call, not a thiscall.
+// [NOT byte-identical] C++ reimplementation (relative calls to the
+// F3InvalidParam stand-in / CNetVoiceFindRoute / CNetVoiceListNext /
+// CNetVoiceRouteStaleCheck and the engine API-table dispatch, plus the
+// __security_cookie prologue).  Three null guards are added (obj == 0, the
+// route-list container and the engine pointer) that the original leaves
+// unchecked -- unreachable in this build because CNetVoiceManagerInit returns
+// early while the CNetVoiceManager is absent.
+// ---------------------------------------------------------------------------
 static void CNetVoiceSyncRoutes(void *obj)
 {
-    (void)obj;
+    if (obj == 0) return;
+    DWORD *dw = (DWORD *)obj;
+
+    for (int i = 0, off = 0; off < 0xC0; off += 48, ++i)
+    {
+        if ((unsigned)i >= (dw[8] - dw[7]) / 48)
+            F3InvalidParam();               // the original: __invalid_parameter_noinfo
+        if (*(unsigned char *)(dw[7] + off + 4) == 0)
+            continue;                       // the user slot is not flagged
+        if ((unsigned)i >= (dw[8] - dw[7]) / 48)
+            F3InvalidParam();
+
+        char *slot = (char *)dw[7] + off;   // the 48-byte user slot
+
+        // The route-node walk: anchor = obj+0x28, node = *(*(obj+0x40)).
+        F3VoiceRouteIter it;
+        void *listEnd = (void *)dw[16];     // obj+0x40: the list end marker
+        it.anchor = (void *)dw[10];         // obj+0x28
+        it.node   = (listEnd != 0) ? *(void **)listEnd : 0;
+
+        for (;;)
+        {
+            if (it.anchor == 0 || it.anchor != (void *)dw[10])
+                F3InvalidParam();
+            if (it.node == listEnd)
+                break;                      // walked past the last route node
+            if (it.anchor != 0) it.anchor = *(void **)it.anchor;
+            else                F3InvalidParam();
+            if (it.node == *(void **)((char *)it.anchor + 0x18))
+                F3InvalidParam();
+
+            char  *node = (char *)it.node;
+            char  *elem = (char *)*(void **)(node + 0x1C);
+            void  *base = *(void **)(node + 0x10);
+            if ((unsigned)elem > (unsigned)*(void **)(node + 0x20))
+                F3InvalidParam();
+
+            for (;;)
+            {
+                void *end = *(void **)(node + 0x20);
+                if (*(void **)(node + 0x1C) > end)      // unsigned
+                    F3InvalidParam();
+                if (base == 0 || base != *(void **)(node + 0x10))
+                    F3InvalidParam();
+                if ((void *)elem == end)
+                    break;                      // node done -> next route node
+                F3VoiceElemCapCheck(base, elem);
+
+                int result = *(int *)(elem + 0x24);
+                if (CNetVoiceRouteStaleCheck((void *)slot, (void *)elem))
+                    result = -1;
+                if (CNetVoiceFindRoute(obj, (unsigned)*(int *)slot,
+                                       (unsigned)*(int *)elem, ((int *)elem)[1]))
+                    result = -1;
+
+                void *engine = (void *)dw[2];  // obj+0x08: the XHV engine record
+                if (engine != 0)
+                {
+                    void **api = (void **)*(void **)engine;
+                    ((void (__stdcall *)(void *, int, int, int, int))api[18])(
+                        engine, *(int *)elem, ((int *)elem)[1],
+                        *(int *)slot, result);
+                }
+
+                elem += 40;                    // the next 40-byte route element
+            }
+
+            CNetVoiceListNext(&it);
+        }
+    }
 }
 
 static void CNetVoiceRouteInit(void *obj, int a2);
@@ -2020,27 +2336,40 @@ static int  CNetVoiceEnableUsers(void *obj);
 static int  CNetVoiceResetUsers(void *obj);
 
 // ---------------------------------------------------------------------------
-// void CNetVoiceRouteInit(void *obj, int a2)   (sub_C1AC70 - 0xC1AD05,
+// void CNetVoiceRouteInit(void *obj, int a2)   (sub_C1AC70 - 0xC1ACE8,
 // thiscall + retn 4): the voice route-init lookup.
 //
-// obj = the CNetManager's +0x24 voice route/state sub-object. Reads
-// v7 = *(obj+0x24) and v8 = *(obj+0x38), runs the route-list tree lookup
-// (C1D950Lookup), and on a match inserts the route into the user's list
-// (C1DDD0List). Faithful port of the original control flow; the two deep
-// callees are remaining no-op stubs.
+// obj = the CNetManager's +0x24 CNetConnectionManager sub-object. Reads
+// v7 = *(obj+0x24) (the route-list owner wrapper == the container's +0x00
+// word) and v8 = *(obj+0x38) (the container's +0x14 route-list sentinel), runs
+// the route-list find (CNetVoiceRouteListFind, starting at the sentinel's
+// prev = the tail node), and -- only when the walk ran off the end at the
+// sentinel (not found) -- pushes a fresh route node carrying a2 (the
+// CNetVoiceManager's +0x04 sub-object pointer) through
+// CNetVoiceRouteListPushFront (ECX = obj + 0x24, the list container). The
+// value word lives in a2's own stack slot and is passed by address to both
+// callees, exactly as the original does. Faithful port of the original control
+// flow (the __invalid_parameter_noinfo guard fires and then continues, as in
+// the original); a null guard (obj == 0) is added.
 // ---------------------------------------------------------------------------
 static void CNetVoiceRouteInit(void *obj, int a2)
 {
     if (obj == 0) return;
     DWORD *dw = (DWORD *)obj;
-    DWORD v7 = dw[9];       // *(obj+0x24)
-    DWORD v8 = dw[14];      // *(obj+0x38)
+    DWORD v7 = dw[9];       // *(obj+0x24): the route-list owner wrapper
+    DWORD v8 = dw[14];      // *(obj+0x38): the route-list sentinel
     DWORD v9[8];
-    DWORD *v4 = C1D950Lookup(v9, v7, v8, v7, v8, a2);
-    if (v4 == 0 || *v4 == 0 || *v4 != v7)
-        return;   // __invalid_parameter_noinfo in the original
+    DWORD *v4 = CNetVoiceRouteListFind(v9, (DWORD *)v7, *(DWORD **)v8, v7,
+                                       (DWORD *)v8, (DWORD *)&a2);
+    if (*v4 == 0 || *v4 != v7)
+        F3InvalidParam();   // the original: __invalid_parameter_noinfo (then continues)
     if (v4[1] == v8)
-        C1DDD0List(v7, v8, &a2);   // sub_C1DDD0(*(obj+0x24), *(obj+0x38), &a2)
+    {
+        // sub_C1DDD0(thiscall ECX = obj + 0x24, *(obj+0x24) [dead],
+        //             *(obj+0x38) [the sentinel], &a2): front-push the route.
+        CNetVoiceRouteListPushFront((char *)obj + 0x24, (int)v7,
+                                    (void *)v8, &a2);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2080,20 +2409,22 @@ static int CNetVoiceEnableUsers(void *obj)
 // int CNetVoiceResetUsers(void *obj)   (sub_741440 - 0x74176F, thiscall):
 // the 4-user voice route sync/reset pass (the CNetVoiceEnableUsers tail call).
 //
-// For each of the 4 local users (48-byte slots): if the slot's +4 flag is
-// set, walk the voice route lists (obj+0x40 list A and obj+0x28 list B) in
-// lockstep; for each route pair, decide (CNetVoiceMutedCheck + CNetVoice-
-// FindRoute) whether to add (CNetVoiceListAppend) or remove (CNetVoice-
-// EraseRoute) the route from the user's +0x10 packet list, and mark the
-// changed flag. When the flag is set, send the mute list (CNetVoiceSendMute-
-// List, sub_741160). After the 4-user loop, run the per-user voice packet
-// processor (CNetVoiceSyncRoutes, sub_740DB0).
+// For each of the 4 local users (48-byte slots at obj+0x1C): if the slot's +4
+// flag is set, walk the voice route nodes with the iterator pair
+// {anchor = obj+0x28, node = *(*(obj+0x40))} -- the same walk CNetVoiceSync-
+// Routes runs -- and, for every 40-byte element of every node, decide
+// (CNetVoiceMutedCheck + CNetVoiceFindRoute) whether to add (CNetVoiceList-
+// Append, re-checked) or remove (CNetVoiceEraseRoute) the (child, child1)
+// route pair from the user's +0x10 packet list, and mark the changed flag.
+// When the flag is set, send the mute list (CNetVoiceSendMuteList, sub_741160).
+// After the 4-user loop, run the per-user voice route report pass
+// (CNetVoiceSyncRoutes, sub_740DB0).
 //
 // Faithful port of the original control flow; the deep callees are remaining
-// no-op stubs. The original's many __invalid_parameter_noinfo element bounds
-// checks are condensed to the outer count guard (the inner route-list
-// structural assertions are not replicated -- unreachable in this build
-// because the route lists are empty while the voice manager is absent).
+// no-op stubs. The route-node / element traversal and the structural
+// __invalid_parameter_noinfo assertions now mirror the original (unreachable
+// in this build because the route lists are empty while the voice manager is
+// absent).  The element-capacity checks run through F3VoiceElemCapCheck.
 // ---------------------------------------------------------------------------
 static int CNetVoiceResetUsers(void *obj)
 {
@@ -2108,33 +2439,70 @@ static int CNetVoiceResetUsers(void *obj)
         if (*(unsigned char *)(dw[7] + (DWORD)v2 + 4) != 0)
         {
             int  changed = 0;
-            void *slot  = (void *)(dw[7] + (DWORD)v2);   // user slot base
-            void *listA = (void *)dw[16];                // obj+0x40 (route list A)
-            void *listB = (void *)dw[10];                // obj+0x28 (route list B)
-            void *headA = (listA != 0) ? *(void **)listA : 0;
-            for (void *nodeA = headA; listA != 0 && nodeA != listA; nodeA = (char *)nodeA + 0x28)
+            char *slot   = (char *)dw[7] + (DWORD)v2;    // the 48-byte user slot
+            void *listEnd = (void *)dw[16];              // obj+0x40: the end marker
+
+            // The route-node walk (the same iterator pair CNetVoiceSyncRoutes
+            // uses): anchor = obj+0x28, node = *(*(obj+0x40)).
+            F3VoiceRouteIter it;
+            it.anchor = (void *)dw[10];                  // obj+0x28
+            it.node   = (listEnd != 0) ? *(void **)listEnd : 0;
+
+            for (;;)
             {
-                char *n = (char *)nodeA;
-                void *child = *(void **)(n + 0x1C);
-                void *next  = *(void **)(n + 0x20);
-                if (child == next)
+                if (it.anchor == 0 || it.anchor != (void *)dw[10])
+                    F3InvalidParam();
+                if (it.node == listEnd)
+                    break;                              // past the last route node
+                if (it.anchor != 0) it.anchor = *(void **)it.anchor;
+                else                F3InvalidParam();
+                if (it.node == *(void **)((char *)it.anchor + 0x18))
+                    F3InvalidParam();
+
+                char  *node = (char *)it.node;
+                char  *elem = (char *)*(void **)(node + 0x1C);
+                void  *base = *(void **)(node + 0x10);
+                if ((unsigned)elem > (unsigned)*(void **)(node + 0x20))
+                    F3InvalidParam();
+
+                for (;;)
                 {
-                    listB = CNetVoiceListNext(listB);   // sub_742BE0
-                }
-                else
-                {
-                    unsigned child1 = (unsigned)(DWORD)*(void **)((char *)child + 4);
-                    if (CNetVoiceMutedCheck(obj, (int)(DWORD)slot, (int)(DWORD)child))   // sub_740430
+                    void *end = *(void **)(node + 0x20);
+                    if (*(void **)(node + 0x1C) > end)      // unsigned
+                        F3InvalidParam();
+                    if (base == 0 || base != *(void **)(node + 0x10))
+                        F3InvalidParam();
+                    if ((void *)elem == end)
+                        break;                             // node done
+                    F3VoiceElemCapCheck(base, elem);
+
+                    unsigned child  = *(unsigned *)elem;
+                    unsigned child1 = *(unsigned *)(elem + 4);
+                    if (CNetVoiceMutedCheck(obj, (int)(DWORD)slot, (int)(DWORD)elem))   // sub_740430
                     {
-                        if (!CNetVoiceFindRoute(obj, (unsigned)i, (unsigned)(DWORD)child, child1))   // sub_740790
-                            CNetVoiceListAppend((void *)((char *)slot + 0x10), (void *)&child);   // sub_745970
+                        if (!CNetVoiceFindRoute(obj, (unsigned)i, child, child1))        // sub_740790
+                        {
+                            unsigned pair[2];
+                            pair[0] = child;
+                            pair[1] = child1;
+                            if ((unsigned)i >= (dw[8] - dw[7]) / 48)
+                                F3InvalidParam();
+                            if (!CNetVoiceFindRoute(obj, (unsigned)i, child, child1))    // re-check
+                                CNetVoiceListAppend((void *)(slot + 0x10), (void *)pair);   // sub_745970
+                            changed = 1;
+                        }
                     }
-                    else if (CNetVoiceFindRoute(obj, (unsigned)i, (unsigned)(DWORD)child, child1))   // sub_740790
+                    else if (CNetVoiceFindRoute(obj, (unsigned)i, child, child1))        // sub_740790
                     {
-                        CNetVoiceEraseRoute(obj, (unsigned)i, (int)(DWORD)child, (int)child1);   // sub_740CE0
+                        CNetVoiceEraseRoute(obj, (unsigned)i, (int)child, (int)child1);  // sub_740CE0
+                        changed = 1;
                     }
-                    changed = 1;
+
+                    F3VoiceElemCapCheck(base, elem);
+                    elem += 40;                            // the next route element
                 }
+
+                CNetVoiceListNext(&it);                    // sub_742BE0
             }
             if (changed != 0)
                 CNetVoiceSendMuteList(obj, i);   // sub_741160

@@ -1044,7 +1044,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `VMStateByte` | `sub_674320` | `0x674320 – 0x674336` | `Fable 3/engine/gamemain.cpp:17676` |
 
-| `VMPauseCoreStep` | `sub_674660` | `0x674660 – 0x674764` | `Fable 3/engine/gamemain.cpp:19305` |
+| `VMPauseCoreStep` | `VMPauseCoreStep` | `0x674660 – 0x674765` | `Fable 3/engine/gamemain_gui.cpp:73277` |
 
 | `KoreBuiltinValueNewBlock` | `sub_67B9E0` | `0x67B9E0 – 0x67BA19` | `Fable 3/engine/luavm.cpp:11719` |
 | `EngineLuaRegisterPersistFunctions` | `sub_67BF50` | `0x67BF50 – 0x67C073` | `Fable 3/engine/luavm.cpp:11151` |
@@ -1098,11 +1098,57 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `NetOtherPlayerUIPause` | `sub_684710` | `0x684710 – 0x68499E` | `Fable 3/engine/gamemain.cpp:19030` |
 
-| `SendPausedState` | `sub_685520` | `0x685520 – 0x685534` | `Fable 3/engine/gamemain.cpp:18659` |
+| `SendPausedState` | `sub_685520` | `0x685520 – 0x685534` | `Fable 3/engine/gamemain.cpp:18659`<br>`Fable 3/engine/gamemain_net.cpp:2224` (the implementation) |
+
+| `SendPausedStateSendA` | `sub_6850A0` | `0x6850A0 – 0x685235` | `Fable 3/engine/gamemain_net.cpp:2204` |
+
+| `SendPausedStateSendB` | `sub_684F10` | `0x684F10 – 0x685093` | `Fable 3/engine/gamemain_net.cpp:2318` |
 
 | `SendPauseGamePacket` | `sub_687D90` | `0x687D90 – 0x687DD5` | `Fable 3/engine/gamemain.cpp:18654` |
 
-| `NetCoopFailedScreen` | `sub_6904F0` | `0x6904F0 – 0x690817` | `Fable 3/engine/gamemain.cpp:19382` |
+| `NetCoopFailedScreen` | `sub_6904F0` | `0x6904F0 – 0x690819` | `Fable 3/engine/gamemain_net.cpp:4135` |
+
+| `FieldCountPairSum` | `sub_86BDB0` | `0x86BDC0 – 0x86BDCC` | `Fable 3/engine/gamemain_net.cpp:3643` |
+
+| `FieldMirrorCountSum` | `sub_687040` | `0x687050 – 0x687148` | `Fable 3/engine/gamemain_net.cpp:3660` |
+
+| `CNetLiveSystemGet` | `sub_675C90` | `0x675CA0 – 0x675CCF` | `Fable 3/engine/gamemain_net.cpp:3692` |
+
+| `CNetLiveSystemStatusText` | `sub_1_B73350` | `0xB73360 – 0xB73390` | `Fable 3/engine/gamemain_net.cpp:3704` |
+
+| `OnlineNatTypeMapped` | `sub_1_C1A140` | `0xC1A150 – 0xC1A172` | `Fable 3/engine/gamemain_net.cpp:3720` |
+
+| `ColorRampEntityGate` | `sub_1_ABCB80` | `0xABCB90 – 0xABCBA4` | `Fable 3/engine/gamemain_net.cpp:3741` |
+
+| `ColorRampStep` | `sub_1_B80570` | `0xB80580 – 0xB806C0` | `Fable 3/engine/gamemain_net.cpp:3760` |
+
+| `CNetFadeScreenSend` | `sub_1_B80340` | `0xB80350 – 0xB8040E` | `Fable 3/engine/gamemain_net.cpp:3799` |
+
+| `FadeRampScreenStep` | `sub_1_B809F0` | `0xB80A00 – 0xB80A53` | `Fable 3/engine/gamemain_net.cpp:3836` |
+
+| `VMCoreQuitStep` | `sub_1_674390` | `0x6743A0 – 0x6743A3` | `Fable 3/engine/gamemain_net.cpp:3854` |
+
+| `VersionTableCopyLocalFrom` | `sub_1_761100` | `0x761110 – 0x761113` | `Fable 3/engine/gamemain_net.cpp:3864` |
+
+| `NetCoreFullResume` | `sub_1_68EF60` | `0x68EF70 – 0x68F524` | `Fable 3/engine/gamemain_net.cpp:3893` |
+
+| `NetStateResumeWithCount` | `sub_1_68F6A0` | `0x68F6B0 – 0x68F6F1` | `Fable 3/engine/gamemain_net.cpp:3904` |
+
+| `CGameVersionSectionsFree` | `sub_1_623270` | `0x623280 – 0x6232C5` | `Fable 3/engine/gamemain_net.cpp:3926` |
+
+| `NetCoreResumeCheck` | `sub_1_683E00` | `0x683E10 – 0x683E48` | `Fable 3/engine/gamemain_net.cpp:3943` |
+
+| `ScriptHandleManagerReset` | `sub_1_753790` | `0x7537A0 – 0x7539DC` | `Fable 3/engine/gamemain_net.cpp:3961` |
+
+| `ScriptManagerDetailFlagSet` | `sub_1_ED0D00` | `0xED0D10 – 0xED0D59` | `Fable 3/engine/gamemain_net.cpp:3973` |
+
+| `StartupComponentScriptReset` | `sub_1_71C480` | `0x71C490 – 0x71C4B8` | `Fable 3/engine/gamemain_net.cpp:3990` |
+
+| `NetSessionScreenBody` | `sub_1_68F6F0` | `0x68F700 – 0x68F942` | `Fable 3/engine/gamemain_net.cpp:4024` |
+
+| `NetSendQueueEraseEntry` | `sub_1_69CCC0` | `0x69CCD0 – 0x69CD59` | `Fable 3/engine/gamemain_net.cpp:2096` |
+
+| `NetSendQueueClear` | `sub_1_69BBB0` | `0x69BBC0 – 0x69BBFD` | `Fable 3/engine/gamemain_net.cpp:2140` |
 
 | `NetManagerTeardown` | `sub_6A66D0` | `0x6A66D0 – 0x6A67B2` | `Fable 3/engine/gamemain.cpp:18936` |
 
@@ -1144,7 +1190,7 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `NetLuaEventNodeDtor` | not stated — likely `sub_6AB810` | `0x6AB810 – 0x6AB87A` | `Fable 3/engine/netinit.cpp:327` |
 
-| `NetClientWaitForPause` | `sub_6AEE30` | `0x6AEE30 – 0x6AF266` | `Fable 3/engine/gamemain.cpp:19059` |
+| `NetClientWaitForPause` | `sub_6AEE30` | `0x6AEE30 – 0x6AF266` | `Fable 3/engine/gamemain.cpp:19059`<br>`Fable 3/engine/gamemain_gui.cpp:107715` (the implementation) |
 
 | `InitGuiObject` | `InitGuiObject` | `0x6AFD50 – 0x6AFFD0` | `Fable 3/engine/gamemain.cpp:8065`<br>`Fable 3/engine/gamemain.cpp:8179` |
 
@@ -1245,6 +1291,8 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 | `ResolveLipComponentSlotPath` | `sub_717D60` | `0x717D60 – 0x717DF2` | `Fable 3/engine/XLip.cpp:3034` |
 
 | `ReleaseLipCultures` | `sub_718140` | `0x718140 – 0x7181EC` | `Fable 3/engine/XLip.cpp:288` |
+
+| `ReleaseLipSystem` | `sub_718C50` | `0x718C50 – 0x718C5A` | `Fable 3/engine/gamethread.cpp:1182` |
 
 | `RegisterStandardAssets` | not stated — likely `sub_718690` | `0x718690 – 0x718BCC` | `Fable 3/engine/XLip.cpp:3357`<br>`Fable 3/engine/gamemain.cpp:20757` |
 
@@ -1752,6 +1800,10 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `InitLipRuntime` | `sub_17CA130` | `0x17CA130 – 0x17CA256` | `Fable 3/engine/XLip.cpp:498` |
 
+| `ReleaseLipRuntime` | `sub_17CA260` | `0x17CA260 – 0x17CA3FB` | `Fable 3/engine/XLip.cpp:4039` |
+
+| `XLipIsFSRoot` | `sub_17D1800` | `0x17D1800 – 0x17D1832` | `Fable 3/engine/XLip.cpp:3857` |
+
 | `XLipCultureParamsDtor` | `sub_17CA610` | `0x17CA610 – 0x17CA63C` | `Fable 3/engine/XLip.cpp:1289` |
 
 | `LipDwordVecResize` | `sub_17CA660` | `0x17CA660 – 0x17CA71D` | `Fable 3/engine/XLip.cpp:425` |
@@ -1926,9 +1978,17 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `GetVfsArchiveCollection` | `sub_180D9B0` | `0x180D9B0 – 0x180DA37` | `Fable 3/engine/gamemain.cpp:21681` |
 
+| `VfsTreeRightmost` | `sub_180DD60` | `0x180DD60 – 0x180DD7C` | `Fable 3/engine/gamemain_filesys.cpp:14343` |
+
+| `VfsTreeLeftmost` | `sub_180DD80` | `0x180DD80 – 0x180DD9B` | `Fable 3/engine/gamemain_filesys.cpp:14361` |
+
+| `VfsTreeRotateRight` | `sub_180DDB0` | `0x180DDB0 – 0x180DE00` | `Fable 3/engine/gamemain_filesys.cpp:14416` |
+
 | `VfsCollectionVecIterAdvance` | `sub_180DF70` | `0x180DF70 – 0x180DFD3` | `Fable 3/engine/gamemain.cpp:21432` |
 
 | `VfsCollectionTreeIterAdvance` | `sub_180E070` | `0x180E070 – 0x180E0D3` | `Fable 3/engine/gamemain.cpp:21474` |
+
+| `VfsTreeRotateLeft` | `sub_180E5A0` | `0x180E5A0 – 0x180E5EB` | `Fable 3/engine/gamemain_filesys.cpp:14382` |
 
 | `VfsCollectionVecNodeDtor` | `sub_180F060` | `0x180F060 – 0x180F0A4` | `Fable 3/engine/gamemain.cpp:21383` |
 
@@ -2540,7 +2600,7 @@ Stubs still implemented as raw `sub_*`/`nullsub_*`/`unknown_libname_*` names. So
 
 | --- | --- | --- | --- |
 
-| `—` | `sub_57B160` | `0x57B160 – 0x57B255` | `Fable 3/engine/gamemain.cpp:19643` |
+| `RecordArrayInsertAbsent` | `sub_57B160` | `0x57B160 – 0x57B255` | `Fable 3/engine/gamemain_gui.cpp` |
 
 | `—` | `sub_5BC1C0` | `0x5BC1C0 – 0x5BC1D4` | `Fable 3/engine/gamemain.cpp:12989` |
 

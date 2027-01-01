@@ -4479,13 +4479,13 @@ static void *CDocumentDtor(void *obj)
 //  (LHCompression::CZlibCompressor, sub_18A4xxx / sub_189xxxx) and the
 //  serialisation error-reporting CCharString helpers (sub_1463xxx).
 //
-//  Left as documented [STUB]s per the project's stub-leaf pattern: the four
-//  tag-tokenizer internals (sub_150CC00 / sub_150CBB0 / sub_150CC80 -- the
-//  fourth, sub_150C960, is TagCtxExpectChar), the eleven big section readers
-//  + the five final checks
-//  behind sub_149B750, and the 4774-byte deflate core sub_189DB70.  The tag
-//  tree is therefore never built and the XML parse chain reports failure --
-//  exactly the dead-path behaviour of the original in this build.
+//  Left as documented [STUB]s per the project's stub-leaf pattern: the eleven
+//  big section readers + the five final checks behind sub_149B750.  The four
+//  tag-tokenizer internals (sub_150CC00 / sub_150CBB0 / sub_150CC80 /
+//  sub_150C960) and the deflate core sub_189DB70 are now implemented -- the
+//  tag tree is built by TagCtxParseCore and the deflate core is the
+//  ZlibDeflateCore + seven-helper zlib family -- leaving the section readers +
+//  checks as this family's remaining dead paths in this build.
 // =============================================================
 
 //  SerialisationTopBitIndex / SerialisationEnsureBufferCapacity /
@@ -5515,14 +5515,2143 @@ int ZlibCompressorReset(void *comp)
     return state - 2;
 }
 
-//  ZlibDeflateCore  (sub_1_189DB70, 0x189DB80 - 0x18EE5E6) -- the 4774-byte
-//  deflate core over the {src, srcLen, pad, dst, dstLen} stream block.
-//  [STUB] -- out of scope: the largest leaf of the family; the nested-entry
-//  copy path that consumes its progress words is dead in this build.
+// ---- the zlib inflate core + its helper family (0x189Bxxx / 0x1898xxx) ----
+
+// The CRC-32 slice-by-4 table quad (the original 0x1BCF558 -- four contiguous
+// 256-entry tables, the sub_1_189B110 crc32 lookup block; the IDA item names
+// dword_3_1BCF528 / 3_1BCF928 / 3_1BCFD28 / 3_1BD0128 sit 0x30 below their
+// byte-verified addresses).
+static const DWORD g_ZlibCrc32Tables[1024] =
+{
+    0x00000000, 0x77073096, 0xEE0E612C, 0x990951BA, 0x076DC419, 0x706AF48F,
+    0xE963A535, 0x9E6495A3, 0x0EDB8832, 0x79DCB8A4, 0xE0D5E91E, 0x97D2D988,
+    0x09B64C2B, 0x7EB17CBD, 0xE7B82D07, 0x90BF1D91, 0x1DB71064, 0x6AB020F2,
+    0xF3B97148, 0x84BE41DE, 0x1ADAD47D, 0x6DDDE4EB, 0xF4D4B551, 0x83D385C7,
+    0x136C9856, 0x646BA8C0, 0xFD62F97A, 0x8A65C9EC, 0x14015C4F, 0x63066CD9,
+    0xFA0F3D63, 0x8D080DF5, 0x3B6E20C8, 0x4C69105E, 0xD56041E4, 0xA2677172,
+    0x3C03E4D1, 0x4B04D447, 0xD20D85FD, 0xA50AB56B, 0x35B5A8FA, 0x42B2986C,
+    0xDBBBC9D6, 0xACBCF940, 0x32D86CE3, 0x45DF5C75, 0xDCD60DCF, 0xABD13D59,
+    0x26D930AC, 0x51DE003A, 0xC8D75180, 0xBFD06116, 0x21B4F4B5, 0x56B3C423,
+    0xCFBA9599, 0xB8BDA50F, 0x2802B89E, 0x5F058808, 0xC60CD9B2, 0xB10BE924,
+    0x2F6F7C87, 0x58684C11, 0xC1611DAB, 0xB6662D3D, 0x76DC4190, 0x01DB7106,
+    0x98D220BC, 0xEFD5102A, 0x71B18589, 0x06B6B51F, 0x9FBFE4A5, 0xE8B8D433,
+    0x7807C9A2, 0x0F00F934, 0x9609A88E, 0xE10E9818, 0x7F6A0DBB, 0x086D3D2D,
+    0x91646C97, 0xE6635C01, 0x6B6B51F4, 0x1C6C6162, 0x856530D8, 0xF262004E,
+    0x6C0695ED, 0x1B01A57B, 0x8208F4C1, 0xF50FC457, 0x65B0D9C6, 0x12B7E950,
+    0x8BBEB8EA, 0xFCB9887C, 0x62DD1DDF, 0x15DA2D49, 0x8CD37CF3, 0xFBD44C65,
+    0x4DB26158, 0x3AB551CE, 0xA3BC0074, 0xD4BB30E2, 0x4ADFA541, 0x3DD895D7,
+    0xA4D1C46D, 0xD3D6F4FB, 0x4369E96A, 0x346ED9FC, 0xAD678846, 0xDA60B8D0,
+    0x44042D73, 0x33031DE5, 0xAA0A4C5F, 0xDD0D7CC9, 0x5005713C, 0x270241AA,
+    0xBE0B1010, 0xC90C2086, 0x5768B525, 0x206F85B3, 0xB966D409, 0xCE61E49F,
+    0x5EDEF90E, 0x29D9C998, 0xB0D09822, 0xC7D7A8B4, 0x59B33D17, 0x2EB40D81,
+    0xB7BD5C3B, 0xC0BA6CAD, 0xEDB88320, 0x9ABFB3B6, 0x03B6E20C, 0x74B1D29A,
+    0xEAD54739, 0x9DD277AF, 0x04DB2615, 0x73DC1683, 0xE3630B12, 0x94643B84,
+    0x0D6D6A3E, 0x7A6A5AA8, 0xE40ECF0B, 0x9309FF9D, 0x0A00AE27, 0x7D079EB1,
+    0xF00F9344, 0x8708A3D2, 0x1E01F268, 0x6906C2FE, 0xF762575D, 0x806567CB,
+    0x196C3671, 0x6E6B06E7, 0xFED41B76, 0x89D32BE0, 0x10DA7A5A, 0x67DD4ACC,
+    0xF9B9DF6F, 0x8EBEEFF9, 0x17B7BE43, 0x60B08ED5, 0xD6D6A3E8, 0xA1D1937E,
+    0x38D8C2C4, 0x4FDFF252, 0xD1BB67F1, 0xA6BC5767, 0x3FB506DD, 0x48B2364B,
+    0xD80D2BDA, 0xAF0A1B4C, 0x36034AF6, 0x41047A60, 0xDF60EFC3, 0xA867DF55,
+    0x316E8EEF, 0x4669BE79, 0xCB61B38C, 0xBC66831A, 0x256FD2A0, 0x5268E236,
+    0xCC0C7795, 0xBB0B4703, 0x220216B9, 0x5505262F, 0xC5BA3BBE, 0xB2BD0B28,
+    0x2BB45A92, 0x5CB36A04, 0xC2D7FFA7, 0xB5D0CF31, 0x2CD99E8B, 0x5BDEAE1D,
+    0x9B64C2B0, 0xEC63F226, 0x756AA39C, 0x026D930A, 0x9C0906A9, 0xEB0E363F,
+    0x72076785, 0x05005713, 0x95BF4A82, 0xE2B87A14, 0x7BB12BAE, 0x0CB61B38,
+    0x92D28E9B, 0xE5D5BE0D, 0x7CDCEFB7, 0x0BDBDF21, 0x86D3D2D4, 0xF1D4E242,
+    0x68DDB3F8, 0x1FDA836E, 0x81BE16CD, 0xF6B9265B, 0x6FB077E1, 0x18B74777,
+    0x88085AE6, 0xFF0F6A70, 0x66063BCA, 0x11010B5C, 0x8F659EFF, 0xF862AE69,
+    0x616BFFD3, 0x166CCF45, 0xA00AE278, 0xD70DD2EE, 0x4E048354, 0x3903B3C2,
+    0xA7672661, 0xD06016F7, 0x4969474D, 0x3E6E77DB, 0xAED16A4A, 0xD9D65ADC,
+    0x40DF0B66, 0x37D83BF0, 0xA9BCAE53, 0xDEBB9EC5, 0x47B2CF7F, 0x30B5FFE9,
+    0xBDBDF21C, 0xCABAC28A, 0x53B39330, 0x24B4A3A6, 0xBAD03605, 0xCDD70693,
+    0x54DE5729, 0x23D967BF, 0xB3667A2E, 0xC4614AB8, 0x5D681B02, 0x2A6F2B94,
+    0xB40BBE37, 0xC30C8EA1, 0x5A05DF1B, 0x2D02EF8D, 0x00000000, 0x191B3141,
+    0x32366282, 0x2B2D53C3, 0x646CC504, 0x7D77F445, 0x565AA786, 0x4F4196C7,
+    0xC8D98A08, 0xD1C2BB49, 0xFAEFE88A, 0xE3F4D9CB, 0xACB54F0C, 0xB5AE7E4D,
+    0x9E832D8E, 0x87981CCF, 0x4AC21251, 0x53D92310, 0x78F470D3, 0x61EF4192,
+    0x2EAED755, 0x37B5E614, 0x1C98B5D7, 0x05838496, 0x821B9859, 0x9B00A918,
+    0xB02DFADB, 0xA936CB9A, 0xE6775D5D, 0xFF6C6C1C, 0xD4413FDF, 0xCD5A0E9E,
+    0x958424A2, 0x8C9F15E3, 0xA7B24620, 0xBEA97761, 0xF1E8E1A6, 0xE8F3D0E7,
+    0xC3DE8324, 0xDAC5B265, 0x5D5DAEAA, 0x44469FEB, 0x6F6BCC28, 0x7670FD69,
+    0x39316BAE, 0x202A5AEF, 0x0B07092C, 0x121C386D, 0xDF4636F3, 0xC65D07B2,
+    0xED705471, 0xF46B6530, 0xBB2AF3F7, 0xA231C2B6, 0x891C9175, 0x9007A034,
+    0x179FBCFB, 0x0E848DBA, 0x25A9DE79, 0x3CB2EF38, 0x73F379FF, 0x6AE848BE,
+    0x41C51B7D, 0x58DE2A3C, 0xF0794F05, 0xE9627E44, 0xC24F2D87, 0xDB541CC6,
+    0x94158A01, 0x8D0EBB40, 0xA623E883, 0xBF38D9C2, 0x38A0C50D, 0x21BBF44C,
+    0x0A96A78F, 0x138D96CE, 0x5CCC0009, 0x45D73148, 0x6EFA628B, 0x77E153CA,
+    0xBABB5D54, 0xA3A06C15, 0x888D3FD6, 0x91960E97, 0xDED79850, 0xC7CCA911,
+    0xECE1FAD2, 0xF5FACB93, 0x7262D75C, 0x6B79E61D, 0x4054B5DE, 0x594F849F,
+    0x160E1258, 0x0F152319, 0x243870DA, 0x3D23419B, 0x65FD6BA7, 0x7CE65AE6,
+    0x57CB0925, 0x4ED03864, 0x0191AEA3, 0x188A9FE2, 0x33A7CC21, 0x2ABCFD60,
+    0xAD24E1AF, 0xB43FD0EE, 0x9F12832D, 0x8609B26C, 0xC94824AB, 0xD05315EA,
+    0xFB7E4629, 0xE2657768, 0x2F3F79F6, 0x362448B7, 0x1D091B74, 0x04122A35,
+    0x4B53BCF2, 0x52488DB3, 0x7965DE70, 0x607EEF31, 0xE7E6F3FE, 0xFEFDC2BF,
+    0xD5D0917C, 0xCCCBA03D, 0x838A36FA, 0x9A9107BB, 0xB1BC5478, 0xA8A76539,
+    0x3B83984B, 0x2298A90A, 0x09B5FAC9, 0x10AECB88, 0x5FEF5D4F, 0x46F46C0E,
+    0x6DD93FCD, 0x74C20E8C, 0xF35A1243, 0xEA412302, 0xC16C70C1, 0xD8774180,
+    0x9736D747, 0x8E2DE606, 0xA500B5C5, 0xBC1B8484, 0x71418A1A, 0x685ABB5B,
+    0x4377E898, 0x5A6CD9D9, 0x152D4F1E, 0x0C367E5F, 0x271B2D9C, 0x3E001CDD,
+    0xB9980012, 0xA0833153, 0x8BAE6290, 0x92B553D1, 0xDDF4C516, 0xC4EFF457,
+    0xEFC2A794, 0xF6D996D5, 0xAE07BCE9, 0xB71C8DA8, 0x9C31DE6B, 0x852AEF2A,
+    0xCA6B79ED, 0xD37048AC, 0xF85D1B6F, 0xE1462A2E, 0x66DE36E1, 0x7FC507A0,
+    0x54E85463, 0x4DF36522, 0x02B2F3E5, 0x1BA9C2A4, 0x30849167, 0x299FA026,
+    0xE4C5AEB8, 0xFDDE9FF9, 0xD6F3CC3A, 0xCFE8FD7B, 0x80A96BBC, 0x99B25AFD,
+    0xB29F093E, 0xAB84387F, 0x2C1C24B0, 0x350715F1, 0x1E2A4632, 0x07317773,
+    0x4870E1B4, 0x516BD0F5, 0x7A468336, 0x635DB277, 0xCBFAD74E, 0xD2E1E60F,
+    0xF9CCB5CC, 0xE0D7848D, 0xAF96124A, 0xB68D230B, 0x9DA070C8, 0x84BB4189,
+    0x03235D46, 0x1A386C07, 0x31153FC4, 0x280E0E85, 0x674F9842, 0x7E54A903,
+    0x5579FAC0, 0x4C62CB81, 0x8138C51F, 0x9823F45E, 0xB30EA79D, 0xAA1596DC,
+    0xE554001B, 0xFC4F315A, 0xD7626299, 0xCE7953D8, 0x49E14F17, 0x50FA7E56,
+    0x7BD72D95, 0x62CC1CD4, 0x2D8D8A13, 0x3496BB52, 0x1FBBE891, 0x06A0D9D0,
+    0x5E7EF3EC, 0x4765C2AD, 0x6C48916E, 0x7553A02F, 0x3A1236E8, 0x230907A9,
+    0x0824546A, 0x113F652B, 0x96A779E4, 0x8FBC48A5, 0xA4911B66, 0xBD8A2A27,
+    0xF2CBBCE0, 0xEBD08DA1, 0xC0FDDE62, 0xD9E6EF23, 0x14BCE1BD, 0x0DA7D0FC,
+    0x268A833F, 0x3F91B27E, 0x70D024B9, 0x69CB15F8, 0x42E6463B, 0x5BFD777A,
+    0xDC656BB5, 0xC57E5AF4, 0xEE530937, 0xF7483876, 0xB809AEB1, 0xA1129FF0,
+    0x8A3FCC33, 0x9324FD72, 0x00000000, 0x01C26A37, 0x0384D46E, 0x0246BE59,
+    0x0709A8DC, 0x06CBC2EB, 0x048D7CB2, 0x054F1685, 0x0E1351B8, 0x0FD13B8F,
+    0x0D9785D6, 0x0C55EFE1, 0x091AF964, 0x08D89353, 0x0A9E2D0A, 0x0B5C473D,
+    0x1C26A370, 0x1DE4C947, 0x1FA2771E, 0x1E601D29, 0x1B2F0BAC, 0x1AED619B,
+    0x18ABDFC2, 0x1969B5F5, 0x1235F2C8, 0x13F798FF, 0x11B126A6, 0x10734C91,
+    0x153C5A14, 0x14FE3023, 0x16B88E7A, 0x177AE44D, 0x384D46E0, 0x398F2CD7,
+    0x3BC9928E, 0x3A0BF8B9, 0x3F44EE3C, 0x3E86840B, 0x3CC03A52, 0x3D025065,
+    0x365E1758, 0x379C7D6F, 0x35DAC336, 0x3418A901, 0x3157BF84, 0x3095D5B3,
+    0x32D36BEA, 0x331101DD, 0x246BE590, 0x25A98FA7, 0x27EF31FE, 0x262D5BC9,
+    0x23624D4C, 0x22A0277B, 0x20E69922, 0x2124F315, 0x2A78B428, 0x2BBADE1F,
+    0x29FC6046, 0x283E0A71, 0x2D711CF4, 0x2CB376C3, 0x2EF5C89A, 0x2F37A2AD,
+    0x709A8DC0, 0x7158E7F7, 0x731E59AE, 0x72DC3399, 0x7793251C, 0x76514F2B,
+    0x7417F172, 0x75D59B45, 0x7E89DC78, 0x7F4BB64F, 0x7D0D0816, 0x7CCF6221,
+    0x798074A4, 0x78421E93, 0x7A04A0CA, 0x7BC6CAFD, 0x6CBC2EB0, 0x6D7E4487,
+    0x6F38FADE, 0x6EFA90E9, 0x6BB5866C, 0x6A77EC5B, 0x68315202, 0x69F33835,
+    0x62AF7F08, 0x636D153F, 0x612BAB66, 0x60E9C151, 0x65A6D7D4, 0x6464BDE3,
+    0x662203BA, 0x67E0698D, 0x48D7CB20, 0x4915A117, 0x4B531F4E, 0x4A917579,
+    0x4FDE63FC, 0x4E1C09CB, 0x4C5AB792, 0x4D98DDA5, 0x46C49A98, 0x4706F0AF,
+    0x45404EF6, 0x448224C1, 0x41CD3244, 0x400F5873, 0x4249E62A, 0x438B8C1D,
+    0x54F16850, 0x55330267, 0x5775BC3E, 0x56B7D609, 0x53F8C08C, 0x523AAABB,
+    0x507C14E2, 0x51BE7ED5, 0x5AE239E8, 0x5B2053DF, 0x5966ED86, 0x58A487B1,
+    0x5DEB9134, 0x5C29FB03, 0x5E6F455A, 0x5FAD2F6D, 0xE1351B80, 0xE0F771B7,
+    0xE2B1CFEE, 0xE373A5D9, 0xE63CB35C, 0xE7FED96B, 0xE5B86732, 0xE47A0D05,
+    0xEF264A38, 0xEEE4200F, 0xECA29E56, 0xED60F461, 0xE82FE2E4, 0xE9ED88D3,
+    0xEBAB368A, 0xEA695CBD, 0xFD13B8F0, 0xFCD1D2C7, 0xFE976C9E, 0xFF5506A9,
+    0xFA1A102C, 0xFBD87A1B, 0xF99EC442, 0xF85CAE75, 0xF300E948, 0xF2C2837F,
+    0xF0843D26, 0xF1465711, 0xF4094194, 0xF5CB2BA3, 0xF78D95FA, 0xF64FFFCD,
+    0xD9785D60, 0xD8BA3757, 0xDAFC890E, 0xDB3EE339, 0xDE71F5BC, 0xDFB39F8B,
+    0xDDF521D2, 0xDC374BE5, 0xD76B0CD8, 0xD6A966EF, 0xD4EFD8B6, 0xD52DB281,
+    0xD062A404, 0xD1A0CE33, 0xD3E6706A, 0xD2241A5D, 0xC55EFE10, 0xC49C9427,
+    0xC6DA2A7E, 0xC7184049, 0xC25756CC, 0xC3953CFB, 0xC1D382A2, 0xC011E895,
+    0xCB4DAFA8, 0xCA8FC59F, 0xC8C97BC6, 0xC90B11F1, 0xCC440774, 0xCD866D43,
+    0xCFC0D31A, 0xCE02B92D, 0x91AF9640, 0x906DFC77, 0x922B422E, 0x93E92819,
+    0x96A63E9C, 0x976454AB, 0x9522EAF2, 0x94E080C5, 0x9FBCC7F8, 0x9E7EADCF,
+    0x9C381396, 0x9DFA79A1, 0x98B56F24, 0x99770513, 0x9B31BB4A, 0x9AF3D17D,
+    0x8D893530, 0x8C4B5F07, 0x8E0DE15E, 0x8FCF8B69, 0x8A809DEC, 0x8B42F7DB,
+    0x89044982, 0x88C623B5, 0x839A6488, 0x82580EBF, 0x801EB0E6, 0x81DCDAD1,
+    0x8493CC54, 0x8551A663, 0x8717183A, 0x86D5720D, 0xA9E2D0A0, 0xA820BA97,
+    0xAA6604CE, 0xABA46EF9, 0xAEEB787C, 0xAF29124B, 0xAD6FAC12, 0xACADC625,
+    0xA7F18118, 0xA633EB2F, 0xA4755576, 0xA5B73F41, 0xA0F829C4, 0xA13A43F3,
+    0xA37CFDAA, 0xA2BE979D, 0xB5C473D0, 0xB40619E7, 0xB640A7BE, 0xB782CD89,
+    0xB2CDDB0C, 0xB30FB13B, 0xB1490F62, 0xB08B6555, 0xBBD72268, 0xBA15485F,
+    0xB853F606, 0xB9919C31, 0xBCDE8AB4, 0xBD1CE083, 0xBF5A5EDA, 0xBE9834ED,
+    0x00000000, 0xB8BC6765, 0xAA09C88B, 0x12B5AFEE, 0x8F629757, 0x37DEF032,
+    0x256B5FDC, 0x9DD738B9, 0xC5B428EF, 0x7D084F8A, 0x6FBDE064, 0xD7018701,
+    0x4AD6BFB8, 0xF26AD8DD, 0xE0DF7733, 0x58631056, 0x5019579F, 0xE8A530FA,
+    0xFA109F14, 0x42ACF871, 0xDF7BC0C8, 0x67C7A7AD, 0x75720843, 0xCDCE6F26,
+    0x95AD7F70, 0x2D111815, 0x3FA4B7FB, 0x8718D09E, 0x1ACFE827, 0xA2738F42,
+    0xB0C620AC, 0x087A47C9, 0xA032AF3E, 0x188EC85B, 0x0A3B67B5, 0xB28700D0,
+    0x2F503869, 0x97EC5F0C, 0x8559F0E2, 0x3DE59787, 0x658687D1, 0xDD3AE0B4,
+    0xCF8F4F5A, 0x7733283F, 0xEAE41086, 0x525877E3, 0x40EDD80D, 0xF851BF68,
+    0xF02BF8A1, 0x48979FC4, 0x5A22302A, 0xE29E574F, 0x7F496FF6, 0xC7F50893,
+    0xD540A77D, 0x6DFCC018, 0x359FD04E, 0x8D23B72B, 0x9F9618C5, 0x272A7FA0,
+    0xBAFD4719, 0x0241207C, 0x10F48F92, 0xA848E8F7, 0x9B14583D, 0x23A83F58,
+    0x311D90B6, 0x89A1F7D3, 0x1476CF6A, 0xACCAA80F, 0xBE7F07E1, 0x06C36084,
+    0x5EA070D2, 0xE61C17B7, 0xF4A9B859, 0x4C15DF3C, 0xD1C2E785, 0x697E80E0,
+    0x7BCB2F0E, 0xC377486B, 0xCB0D0FA2, 0x73B168C7, 0x6104C729, 0xD9B8A04C,
+    0x446F98F5, 0xFCD3FF90, 0xEE66507E, 0x56DA371B, 0x0EB9274D, 0xB6054028,
+    0xA4B0EFC6, 0x1C0C88A3, 0x81DBB01A, 0x3967D77F, 0x2BD27891, 0x936E1FF4,
+    0x3B26F703, 0x839A9066, 0x912F3F88, 0x299358ED, 0xB4446054, 0x0CF80731,
+    0x1E4DA8DF, 0xA6F1CFBA, 0xFE92DFEC, 0x462EB889, 0x549B1767, 0xEC277002,
+    0x71F048BB, 0xC94C2FDE, 0xDBF98030, 0x6345E755, 0x6B3FA09C, 0xD383C7F9,
+    0xC1366817, 0x798A0F72, 0xE45D37CB, 0x5CE150AE, 0x4E54FF40, 0xF6E89825,
+    0xAE8B8873, 0x1637EF16, 0x048240F8, 0xBC3E279D, 0x21E91F24, 0x99557841,
+    0x8BE0D7AF, 0x335CB0CA, 0xED59B63B, 0x55E5D15E, 0x47507EB0, 0xFFEC19D5,
+    0x623B216C, 0xDA874609, 0xC832E9E7, 0x708E8E82, 0x28ED9ED4, 0x9051F9B1,
+    0x82E4565F, 0x3A58313A, 0xA78F0983, 0x1F336EE6, 0x0D86C108, 0xB53AA66D,
+    0xBD40E1A4, 0x05FC86C1, 0x1749292F, 0xAFF54E4A, 0x322276F3, 0x8A9E1196,
+    0x982BBE78, 0x2097D91D, 0x78F4C94B, 0xC048AE2E, 0xD2FD01C0, 0x6A4166A5,
+    0xF7965E1C, 0x4F2A3979, 0x5D9F9697, 0xE523F1F2, 0x4D6B1905, 0xF5D77E60,
+    0xE762D18E, 0x5FDEB6EB, 0xC2098E52, 0x7AB5E937, 0x680046D9, 0xD0BC21BC,
+    0x88DF31EA, 0x3063568F, 0x22D6F961, 0x9A6A9E04, 0x07BDA6BD, 0xBF01C1D8,
+    0xADB46E36, 0x15080953, 0x1D724E9A, 0xA5CE29FF, 0xB77B8611, 0x0FC7E174,
+    0x9210D9CD, 0x2AACBEA8, 0x38191146, 0x80A57623, 0xD8C66675, 0x607A0110,
+    0x72CFAEFE, 0xCA73C99B, 0x57A4F122, 0xEF189647, 0xFDAD39A9, 0x45115ECC,
+    0x764DEE06, 0xCEF18963, 0xDC44268D, 0x64F841E8, 0xF92F7951, 0x41931E34,
+    0x5326B1DA, 0xEB9AD6BF, 0xB3F9C6E9, 0x0B45A18C, 0x19F00E62, 0xA14C6907,
+    0x3C9B51BE, 0x842736DB, 0x96929935, 0x2E2EFE50, 0x2654B999, 0x9EE8DEFC,
+    0x8C5D7112, 0x34E11677, 0xA9362ECE, 0x118A49AB, 0x033FE645, 0xBB838120,
+    0xE3E09176, 0x5B5CF613, 0x49E959FD, 0xF1553E98, 0x6C820621, 0xD43E6144,
+    0xC68BCEAA, 0x7E37A9CF, 0xD67F4138, 0x6EC3265D, 0x7C7689B3, 0xC4CAEED6,
+    0x591DD66F, 0xE1A1B10A, 0xF3141EE4, 0x4BA87981, 0x13CB69D7, 0xAB770EB2,
+    0xB9C2A15C, 0x017EC639, 0x9CA9FE80, 0x241599E5, 0x36A0360B, 0x8E1C516E,
+    0x866616A7, 0x3EDA71C2, 0x2C6FDE2C, 0x94D3B949, 0x090481F0, 0xB1B8E695,
+    0xA30D497B, 0x1BB12E1E, 0x43D23E48, 0xFB6E592D, 0xE9DBF6C3, 0x516791A6,
+    0xCCB0A91F, 0x740CCE7A, 0x66B96194, 0xDE0506F1
+};
+
+// The fixed literal/length Huffman tree (the original 0x1BF8130 -- 512 entries,
+// installed by ZlibSetFixedTrees for the BTYPE 1 blocks).
+static const DWORD g_ZlibFixedLenCodes[512] =
+{
+    0x00000760, 0x00500800, 0x00100800, 0x00730814, 0x001F0712, 0x00700800,
+    0x00300800, 0x00C00900, 0x000A0710, 0x00600800, 0x00200800, 0x00A00900,
+    0x00000800, 0x00800800, 0x00400800, 0x00E00900, 0x00060710, 0x00580800,
+    0x00180800, 0x00900900, 0x003B0713, 0x00780800, 0x00380800, 0x00D00900,
+    0x00110711, 0x00680800, 0x00280800, 0x00B00900, 0x00080800, 0x00880800,
+    0x00480800, 0x00F00900, 0x00040710, 0x00540800, 0x00140800, 0x00E30815,
+    0x002B0713, 0x00740800, 0x00340800, 0x00C80900, 0x000D0711, 0x00640800,
+    0x00240800, 0x00A80900, 0x00040800, 0x00840800, 0x00440800, 0x00E80900,
+    0x00080710, 0x005C0800, 0x001C0800, 0x00980900, 0x00530714, 0x007C0800,
+    0x003C0800, 0x00D80900, 0x00170712, 0x006C0800, 0x002C0800, 0x00B80900,
+    0x000C0800, 0x008C0800, 0x004C0800, 0x00F80900, 0x00030710, 0x00520800,
+    0x00120800, 0x00A30815, 0x00230713, 0x00720800, 0x00320800, 0x00C40900,
+    0x000B0711, 0x00620800, 0x00220800, 0x00A40900, 0x00020800, 0x00820800,
+    0x00420800, 0x00E40900, 0x00070710, 0x005A0800, 0x001A0800, 0x00940900,
+    0x00430714, 0x007A0800, 0x003A0800, 0x00D40900, 0x00130712, 0x006A0800,
+    0x002A0800, 0x00B40900, 0x000A0800, 0x008A0800, 0x004A0800, 0x00F40900,
+    0x00050710, 0x00560800, 0x00160800, 0x00000840, 0x00330713, 0x00760800,
+    0x00360800, 0x00CC0900, 0x000F0711, 0x00660800, 0x00260800, 0x00AC0900,
+    0x00060800, 0x00860800, 0x00460800, 0x00EC0900, 0x00090710, 0x005E0800,
+    0x001E0800, 0x009C0900, 0x00630714, 0x007E0800, 0x003E0800, 0x00DC0900,
+    0x001B0712, 0x006E0800, 0x002E0800, 0x00BC0900, 0x000E0800, 0x008E0800,
+    0x004E0800, 0x00FC0900, 0x00000760, 0x00510800, 0x00110800, 0x00830815,
+    0x001F0712, 0x00710800, 0x00310800, 0x00C20900, 0x000A0710, 0x00610800,
+    0x00210800, 0x00A20900, 0x00010800, 0x00810800, 0x00410800, 0x00E20900,
+    0x00060710, 0x00590800, 0x00190800, 0x00920900, 0x003B0713, 0x00790800,
+    0x00390800, 0x00D20900, 0x00110711, 0x00690800, 0x00290800, 0x00B20900,
+    0x00090800, 0x00890800, 0x00490800, 0x00F20900, 0x00040710, 0x00550800,
+    0x00150800, 0x01020810, 0x002B0713, 0x00750800, 0x00350800, 0x00CA0900,
+    0x000D0711, 0x00650800, 0x00250800, 0x00AA0900, 0x00050800, 0x00850800,
+    0x00450800, 0x00EA0900, 0x00080710, 0x005D0800, 0x001D0800, 0x009A0900,
+    0x00530714, 0x007D0800, 0x003D0800, 0x00DA0900, 0x00170712, 0x006D0800,
+    0x002D0800, 0x00BA0900, 0x000D0800, 0x008D0800, 0x004D0800, 0x00FA0900,
+    0x00030710, 0x00530800, 0x00130800, 0x00C30815, 0x00230713, 0x00730800,
+    0x00330800, 0x00C60900, 0x000B0711, 0x00630800, 0x00230800, 0x00A60900,
+    0x00030800, 0x00830800, 0x00430800, 0x00E60900, 0x00070710, 0x005B0800,
+    0x001B0800, 0x00960900, 0x00430714, 0x007B0800, 0x003B0800, 0x00D60900,
+    0x00130712, 0x006B0800, 0x002B0800, 0x00B60900, 0x000B0800, 0x008B0800,
+    0x004B0800, 0x00F60900, 0x00050710, 0x00570800, 0x00170800, 0x00000840,
+    0x00330713, 0x00770800, 0x00370800, 0x00CE0900, 0x000F0711, 0x00670800,
+    0x00270800, 0x00AE0900, 0x00070800, 0x00870800, 0x00470800, 0x00EE0900,
+    0x00090710, 0x005F0800, 0x001F0800, 0x009E0900, 0x00630714, 0x007F0800,
+    0x003F0800, 0x00DE0900, 0x001B0712, 0x006F0800, 0x002F0800, 0x00BE0900,
+    0x000F0800, 0x008F0800, 0x004F0800, 0x00FE0900, 0x00000760, 0x00500800,
+    0x00100800, 0x00730814, 0x001F0712, 0x00700800, 0x00300800, 0x00C10900,
+    0x000A0710, 0x00600800, 0x00200800, 0x00A10900, 0x00000800, 0x00800800,
+    0x00400800, 0x00E10900, 0x00060710, 0x00580800, 0x00180800, 0x00910900,
+    0x003B0713, 0x00780800, 0x00380800, 0x00D10900, 0x00110711, 0x00680800,
+    0x00280800, 0x00B10900, 0x00080800, 0x00880800, 0x00480800, 0x00F10900,
+    0x00040710, 0x00540800, 0x00140800, 0x00E30815, 0x002B0713, 0x00740800,
+    0x00340800, 0x00C90900, 0x000D0711, 0x00640800, 0x00240800, 0x00A90900,
+    0x00040800, 0x00840800, 0x00440800, 0x00E90900, 0x00080710, 0x005C0800,
+    0x001C0800, 0x00990900, 0x00530714, 0x007C0800, 0x003C0800, 0x00D90900,
+    0x00170712, 0x006C0800, 0x002C0800, 0x00B90900, 0x000C0800, 0x008C0800,
+    0x004C0800, 0x00F90900, 0x00030710, 0x00520800, 0x00120800, 0x00A30815,
+    0x00230713, 0x00720800, 0x00320800, 0x00C50900, 0x000B0711, 0x00620800,
+    0x00220800, 0x00A50900, 0x00020800, 0x00820800, 0x00420800, 0x00E50900,
+    0x00070710, 0x005A0800, 0x001A0800, 0x00950900, 0x00430714, 0x007A0800,
+    0x003A0800, 0x00D50900, 0x00130712, 0x006A0800, 0x002A0800, 0x00B50900,
+    0x000A0800, 0x008A0800, 0x004A0800, 0x00F50900, 0x00050710, 0x00560800,
+    0x00160800, 0x00000840, 0x00330713, 0x00760800, 0x00360800, 0x00CD0900,
+    0x000F0711, 0x00660800, 0x00260800, 0x00AD0900, 0x00060800, 0x00860800,
+    0x00460800, 0x00ED0900, 0x00090710, 0x005E0800, 0x001E0800, 0x009D0900,
+    0x00630714, 0x007E0800, 0x003E0800, 0x00DD0900, 0x001B0712, 0x006E0800,
+    0x002E0800, 0x00BD0900, 0x000E0800, 0x008E0800, 0x004E0800, 0x00FD0900,
+    0x00000760, 0x00510800, 0x00110800, 0x00830815, 0x001F0712, 0x00710800,
+    0x00310800, 0x00C30900, 0x000A0710, 0x00610800, 0x00210800, 0x00A30900,
+    0x00010800, 0x00810800, 0x00410800, 0x00E30900, 0x00060710, 0x00590800,
+    0x00190800, 0x00930900, 0x003B0713, 0x00790800, 0x00390800, 0x00D30900,
+    0x00110711, 0x00690800, 0x00290800, 0x00B30900, 0x00090800, 0x00890800,
+    0x00490800, 0x00F30900, 0x00040710, 0x00550800, 0x00150800, 0x01020810,
+    0x002B0713, 0x00750800, 0x00350800, 0x00CB0900, 0x000D0711, 0x00650800,
+    0x00250800, 0x00AB0900, 0x00050800, 0x00850800, 0x00450800, 0x00EB0900,
+    0x00080710, 0x005D0800, 0x001D0800, 0x009B0900, 0x00530714, 0x007D0800,
+    0x003D0800, 0x00DB0900, 0x00170712, 0x006D0800, 0x002D0800, 0x00BB0900,
+    0x000D0800, 0x008D0800, 0x004D0800, 0x00FB0900, 0x00030710, 0x00530800,
+    0x00130800, 0x00C30815, 0x00230713, 0x00730800, 0x00330800, 0x00C70900,
+    0x000B0711, 0x00630800, 0x00230800, 0x00A70900, 0x00030800, 0x00830800,
+    0x00430800, 0x00E70900, 0x00070710, 0x005B0800, 0x001B0800, 0x00970900,
+    0x00430714, 0x007B0800, 0x003B0800, 0x00D70900, 0x00130712, 0x006B0800,
+    0x002B0800, 0x00B70900, 0x000B0800, 0x008B0800, 0x004B0800, 0x00F70900,
+    0x00050710, 0x00570800, 0x00170800, 0x00000840, 0x00330713, 0x00770800,
+    0x00370800, 0x00CF0900, 0x000F0711, 0x00670800, 0x00270800, 0x00AF0900,
+    0x00070800, 0x00870800, 0x00470800, 0x00EF0900, 0x00090710, 0x005F0800,
+    0x001F0800, 0x009F0900, 0x00630714, 0x007F0800, 0x003F0800, 0x00DF0900,
+    0x001B0712, 0x006F0800, 0x002F0800, 0x00BF0900, 0x000F0800, 0x008F0800,
+    0x004F0800, 0x00FF0900
+};
+
+// The fixed distance Huffman tree (the original 0x1BF8930 -- 32 entries).
+static const DWORD g_ZlibFixedDistCodes[32] =
+{
+    0x00010510, 0x01010517, 0x00110513, 0x1001051B, 0x00050511, 0x04010519,
+    0x00410515, 0x4001051D, 0x00030510, 0x02010518, 0x00210514, 0x2001051C,
+    0x00090512, 0x0801051A, 0x00810516, 0x00000540, 0x00020510, 0x01810517,
+    0x00190513, 0x1801051B, 0x00070511, 0x06010519, 0x00610515, 0x6001051D,
+    0x00040510, 0x03010518, 0x00310514, 0x3001051C, 0x000D0512, 0x0C01051A,
+    0x00C10516, 0x00000540
+};
+
+// The HCLEN code-length order table (the original 0x1BF89B0 -- the IDA item
+// word_3_1BF8980 sits at the byte-verified 0x1BF89B0).
+static const unsigned short g_ZlibHCLenOrder[19] =
+{
+    0x0010, 0x0011, 0x0012, 0x0000, 0x0008, 0x0007, 0x0009, 0x0006, 0x000A, 0x0005, 0x000B, 0x0004, 0x000C, 0x0003, 0x000D, 0x0002,
+    0x000E, 0x0001, 0x000F
+};
+
+// The huft_build length base / flags tables (the original 0x1BF8F0C / 0x1BF8F4C,
+// indexed from length symbol 257 -- the original forms v44 = table - 0x202).
+static const unsigned short g_ZlibLenBase[32] =
+{
+    0x0003, 0x0004, 0x0005, 0x0006, 0x0007, 0x0008, 0x0009, 0x000A, 0x000B, 0x000D, 0x000F, 0x0011, 0x0013, 0x0017, 0x001B, 0x001F,
+    0x0023, 0x002B, 0x0033, 0x003B, 0x0043, 0x0053, 0x0063, 0x0073, 0x0083, 0x00A3, 0x00C3, 0x00E3, 0x0102, 0x0000, 0x0000, 0x0000
+};
+
+static const unsigned short g_ZlibLenFlags[32] =
+{
+    0x0010, 0x0010, 0x0010, 0x0010, 0x0010, 0x0010, 0x0010, 0x0010, 0x0011, 0x0011, 0x0011, 0x0011, 0x0012, 0x0012, 0x0012, 0x0012,
+    0x0013, 0x0013, 0x0013, 0x0013, 0x0014, 0x0014, 0x0014, 0x0014, 0x0015, 0x0015, 0x0015, 0x0015, 0x0010, 0x00C9, 0x00C4, 0x0000
+};
+
+// The huft_build distance base / flags tables (the original 0x1BF8F90 / 0x1BF8FD0,
+// indexed from distance symbol 0; the flags carry the 0x10 extra-bits marker).
+static const unsigned short g_ZlibDistBase[32] =
+{
+    0x0001, 0x0002, 0x0003, 0x0004, 0x0005, 0x0007, 0x0009, 0x000D, 0x0011, 0x0019, 0x0021, 0x0031, 0x0041, 0x0061, 0x0081, 0x00C1,
+    0x0101, 0x0181, 0x0201, 0x0301, 0x0401, 0x0601, 0x0801, 0x0C01, 0x1001, 0x1801, 0x2001, 0x3001, 0x4001, 0x6001, 0x0000, 0x0000
+};
+
+static const unsigned short g_ZlibDistFlags[32] =
+{
+    0x0010, 0x0010, 0x0010, 0x0010, 0x0011, 0x0011, 0x0012, 0x0012, 0x0013, 0x0013, 0x0014, 0x0014, 0x0015, 0x0015, 0x0016, 0x0016,
+    0x0017, 0x0017, 0x0018, 0x0018, 0x0019, 0x0019, 0x001A, 0x001A, 0x001B, 0x001B, 0x001C, 0x001C, 0x001D, 0x001D, 0x0040, 0x0040
+};
+//  ZlibCrc32  (sub_1_189B110, 0x189B120 - 0x189B3FF) -- the slice-by-4 CRC-32
+//  (usercall: the running crc in EAX, the buffer in ECX, the length on the
+//  stack): the unaligned prologue, the 32-byte octet loop, the 4-byte word
+//  loop and the byte tail over the four g_ZlibCrc32Tables tables (the step
+//  order is T3 / T0 / T2 / T1), returning ~crc.  Non-static in the original
+//  sense only via ZlibCrcUpdate / the 0x189Fxxx deflate-side callers.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  high-VA table addresses).
+static unsigned int ZlibCrc32(unsigned int crc, const unsigned char *buf,
+                              unsigned int len)
+{
+    const DWORD *t0 = &g_ZlibCrc32Tables[0];
+    const DWORD *t1 = &g_ZlibCrc32Tables[256];
+    const DWORD *t2 = &g_ZlibCrc32Tables[512];
+    const DWORD *t3 = &g_ZlibCrc32Tables[768];
+    unsigned int i;
+
+    i = ~crc;
+    while (len != 0)
+    {
+        if (((DWORD)buf & 3) == 0)
+            break;
+        i = t0[(unsigned char)(i ^ *buf)] ^ (i >> 8);
+        ++buf;
+        --len;
+    }
+    if (len >= 0x20)
+    {
+        unsigned int n = len >> 5;
+        do
+        {
+            unsigned int x = *(const DWORD *)buf ^ i;
+            unsigned int y;
+            y = *(const DWORD *)(buf + 4)
+                ^ t3[x & 0xFF] ^ t2[(x >> 8) & 0xFF] ^ t1[(x >> 16) & 0xFF]
+                ^ t0[x >> 24];
+            x = y;
+            y = *(const DWORD *)(buf + 8)
+                ^ t3[x & 0xFF] ^ t2[(x >> 8) & 0xFF] ^ t1[(x >> 16) & 0xFF]
+                ^ t0[x >> 24];
+            x = y;
+            y = *(const DWORD *)(buf + 12)
+                ^ t3[x & 0xFF] ^ t2[(x >> 8) & 0xFF] ^ t1[(x >> 16) & 0xFF]
+                ^ t0[x >> 24];
+            x = y;
+            y = *(const DWORD *)(buf + 16)
+                ^ t3[x & 0xFF] ^ t2[(x >> 8) & 0xFF] ^ t1[(x >> 16) & 0xFF]
+                ^ t0[x >> 24];
+            x = y;
+            y = *(const DWORD *)(buf + 20)
+                ^ t3[x & 0xFF] ^ t2[(x >> 8) & 0xFF] ^ t1[(x >> 16) & 0xFF]
+                ^ t0[x >> 24];
+            x = y;
+            y = *(const DWORD *)(buf + 24)
+                ^ t3[x & 0xFF] ^ t2[(x >> 8) & 0xFF] ^ t1[(x >> 16) & 0xFF]
+                ^ t0[x >> 24];
+            x = y;
+            y = *(const DWORD *)(buf + 28)
+                ^ t3[x & 0xFF] ^ t2[(x >> 8) & 0xFF] ^ t1[(x >> 16) & 0xFF]
+                ^ t0[x >> 24];
+            i = t3[y & 0xFF] ^ t2[(y >> 8) & 0xFF] ^ t1[(y >> 16) & 0xFF]
+                ^ t0[y >> 24];
+            buf += 32;
+            len -= 32;
+        } while (--n != 0);
+    }
+    if (len >= 4)
+    {
+        unsigned int n = len >> 2;
+        do
+        {
+            unsigned int x = *(const DWORD *)buf ^ i;
+            buf += 4;
+            len -= 4;
+            i = t3[x & 0xFF] ^ t2[(x >> 8) & 0xFF] ^ t1[(x >> 16) & 0xFF]
+                ^ t0[x >> 24];
+        } while (--n != 0);
+    }
+    while (len != 0)
+    {
+        i = t0[(unsigned char)(i ^ *buf)] ^ (i >> 8);
+        ++buf;
+        --len;
+    }
+    return ~i;
+}
+
+//  ZlibCrcUpdate  (sub_1_189B3F0, 0x189B400 - 0x189B419) -- the null-guarded
+//  CRC-32 wrapper the inflate core folds into its copy paths (the running crc
+//  and the length on the stack, the buffer in ECX): 0 for a null buffer, else
+//  ZlibCrc32(crc, buf, len).
+//  [NOT byte-identical] placement-dependent (the relative E8 tail call).
+static unsigned int ZlibCrcUpdate(unsigned int crc, unsigned int len,
+                                  const unsigned char *buf)
+{
+    if (buf == 0)
+        return 0;
+    return ZlibCrc32(crc, buf, len);
+}
+
+//  ZlibAdler32  (sub_1_189B5F0, 0x189B600 - 0x189B85E) -- the adler32
+//  (usercall: the buffer in EAX, the running adler in ECX, the length on the
+//  stack): the single-byte fast path, the 5552-byte block loop and the
+//  16-byte unrolled remainder over the 65521 modulus, returning the packed
+//  sum1 | sum2 << 16 (1 for a null buffer).
+//  [NOT byte-identical] placement-dependent (the relative E8/E9 jumps + the
+//  high-VA loop structure).
+static unsigned int ZlibAdler32(const unsigned char *buf, unsigned int adler,
+                                unsigned int len)
+{
+    unsigned int lo;
+    unsigned int hi;
+
+    hi = adler >> 16;
+    lo = adler & 0xFFFF;
+    if (len == 1)
+    {
+        lo = *buf + (unsigned short)lo;
+        if (lo >= 0xFFF1)
+            lo -= 65521;
+        hi += lo;
+        if (hi >= 0xFFF1)
+            return lo | ((hi - 65521) << 16);
+        return lo | (hi << 16);
+    }
+    if (buf == 0)
+        return 1;
+    if (len >= 0x10)
+    {
+        if (len >= 0x15B0)
+        {
+            unsigned int blocks = len / 0x15B0;
+            do
+            {
+                unsigned int i;
+                len -= 5552;
+                for (i = 347; i != 0; --i)
+                {
+                    unsigned int s;
+                    s = *buf + lo;        hi += s;  lo = s;
+                    s = buf[1] + lo;      hi += s;  lo = s;
+                    s = buf[2] + lo;      hi += s;  lo = s;
+                    s = buf[3] + lo;      hi += s;  lo = s;
+                    s = buf[4] + lo;      hi += s;  lo = s;
+                    s = buf[5] + lo;      hi += s;  lo = s;
+                    s = buf[6] + lo;      hi += s;  lo = s;
+                    s = buf[7] + lo;      hi += s;  lo = s;
+                    s = buf[8] + lo;      hi += s;  lo = s;
+                    s = buf[9] + lo;      hi += s;  lo = s;
+                    s = buf[10] + lo;     hi += s;  lo = s;
+                    s = buf[11] + lo;     hi += s;  lo = s;
+                    s = buf[12] + lo;     hi += s;  lo = s;
+                    s = buf[13] + lo;     hi += s;  lo = s;
+                    s = buf[14] + lo;     hi += s;  lo = s;
+                    s = buf[15] + lo;     hi += s;  lo = s;
+                    buf += 16;
+                }
+                lo %= 0xFFF1u;
+                hi %= 0xFFF1u;
+            } while (--blocks != 0);
+        }
+        if (len != 0)
+        {
+            if (len >= 0x10)
+            {
+                unsigned int n = len >> 4;
+                do
+                {
+                    unsigned int s;
+                    s = *buf + lo;        hi += s;  lo = s;
+                    s = buf[1] + lo;      hi += s;  lo = s;
+                    s = buf[2] + lo;      hi += s;  lo = s;
+                    s = buf[3] + lo;      hi += s;  lo = s;
+                    s = buf[4] + lo;      hi += s;  lo = s;
+                    s = buf[5] + lo;      hi += s;  lo = s;
+                    s = buf[6] + lo;      hi += s;  lo = s;
+                    s = buf[7] + lo;      hi += s;  lo = s;
+                    s = buf[8] + lo;      hi += s;  lo = s;
+                    s = buf[9] + lo;      hi += s;  lo = s;
+                    s = buf[10] + lo;     hi += s;  lo = s;
+                    s = buf[11] + lo;     hi += s;  lo = s;
+                    s = buf[12] + lo;     hi += s;  lo = s;
+                    s = buf[13] + lo;     hi += s;  lo = s;
+                    s = buf[14] + lo;     hi += s;  lo = s;
+                    s = buf[15] + lo;     hi += s;  lo = s;
+                    len -= 16;
+                    buf += 16;
+                } while (--n != 0);
+            }
+            for (; len != 0; hi += lo)
+            {
+                lo += *buf;
+                --len;
+                ++buf;
+            }
+            lo %= 0xFFF1u;
+            hi %= 0xFFF1u;
+        }
+        return lo | (hi << 16);
+    }
+    while (len != 0)
+    {
+        lo += *buf;
+        --len;
+        ++buf;
+        hi += lo;
+    }
+    if (lo >= 0xFFF1)
+        lo -= 65521;
+    return lo | ((hi + 15 * (hi / 0xFFF1)) << 16);
+}
+//  ZlibHuftBuild  (sub_1_1898CF0, 0x1898D00 - 0x18991EA) -- the canonical
+//  Huffman table builder (fastcall: the heap-pointer slot in ECX, the bits
+//  slot in EDX, then the type / lens / count / order-table on the stack):
+//  counts the code lengths, finds the min/max lengths, runs the over-subscribed
+//  Kraft check, sorts the symbols into the order table, then builds the
+//  canonical tree in the heap -- growing an extra-bits sub-tree (the v17 / v46
+//  marker machinery) when an index collides past maxbits.  type 0 builds the
+//  code-lengths tree (maxSym 19, the base tables unused), type 1 the
+//  literal/lengths tree (the g_ZlibLenBase/Flags tables indexed from symbol
+//  257), type 2 the distances tree (the g_ZlibDistBase/Flags tables).  Returns
+//  0 / -1 (over-subscribed) / 1 (the type-1 0x5B0 entry cap).
+//  [NOT byte-identical] placement-dependent (the relative E8/E9 calls + the
+//  high-VA table addresses + the memset call).
+static int ZlibHuftBuild(unsigned int **heapSlot, unsigned int *bitsSlot,
+                         int type, const unsigned short *lens, int count,
+                         unsigned short *orderTable)
+{
+    unsigned short cnt[16];
+    unsigned short nxt[16];
+    unsigned int *tree;
+    const unsigned short *baseTab;
+    const unsigned short *flagsTab;
+    int maxSym;
+    unsigned int bitsIn, minLen, maxLen;
+    unsigned int v37, v41;
+    unsigned int i, k, m;
+    unsigned int v18, v17, v38, v42, v46, v43, v51, v49, v52;
+    unsigned int v21, v22, v23, v27, v28, v29, v30, v31;
+    unsigned int jj;
+    const unsigned short *ot;
+
+    memset(cnt, 0, sizeof(cnt));
+    for (i = 0; i < (unsigned int)count; ++i)
+        ++cnt[lens[i]];
+
+    bitsIn = *bitsSlot;
+    v37 = *bitsSlot;
+    maxLen = 15;
+    while (maxLen != 0)
+    {
+        if (cnt[maxLen] != 0)
+            break;
+        --maxLen;
+    }
+    v41 = maxLen;
+    if (bitsIn > maxLen)
+    {
+        v37 = maxLen;
+        bitsIn = maxLen;
+    }
+    if (maxLen == 0)
+    {
+        *(*heapSlot)++ = 320;
+        *(*heapSlot)++ = 320;
+        *bitsSlot = 1;
+        return 0;
+    }
+    minLen = 1;
+    while (cnt[minLen] == 0)
+    {
+        if (cnt[minLen + 1] != 0) { ++minLen; break; }
+        if (cnt[minLen + 2] != 0) { minLen += 2; break; }
+        if (cnt[minLen + 3] != 0) { minLen += 3; break; }
+        if (cnt[minLen + 4] != 0) { minLen += 4; break; }
+        minLen += 5;
+        if (minLen > 0xF)
+            break;
+    }
+    if (bitsIn < minLen)
+        v37 = minLen;
+    {
+        int kraft = 1;
+        for (k = 1; k <= 0xF; ++k)
+        {
+            kraft = 2 * kraft - (int)cnt[k];
+            if (kraft < 0)
+                return -1;
+        }
+        if (kraft > 0 && (type == 0 || v41 != 1))
+            return -1;
+    }
+    nxt[1] = 0;
+    for (m = 1; m < 15; )
+    {
+        nxt[m + 1] = (unsigned short)((unsigned int)cnt[m] + nxt[m]);
+        ++m;
+    }
+    for (i = 0; i < (unsigned int)count; ++i)
+        if (lens[i] != 0)
+            orderTable[nxt[lens[i]]++] = (unsigned short)i;
+    if (type != 0)
+    {
+        if (type == 1)
+        {
+            baseTab = g_ZlibLenBase - 257;
+            flagsTab = g_ZlibLenFlags - 257;
+            maxSym = 256;
+        }
+        else
+        {
+            baseTab = g_ZlibDistBase;
+            flagsTab = g_ZlibDistFlags;
+            maxSym = -1;
+        }
+    }
+    else
+    {
+        baseTab = orderTable;     // unused: sym <= 18 always takes the first branch
+        flagsTab = orderTable;
+        maxSym = 19;
+    }
+    tree = *heapSlot;
+    v17 = 0;
+    v42 = 0;
+    v18 = 1u << v37;
+    v38 = minLen;
+    v46 = (unsigned int)-1;
+    v51 = 1u << v37;
+    v43 = 1u << v37;
+    v49 = (1u << v37) - 1;
+    if (type == 1 && (1u << v37) >= 0x5B0)
+        return 1;
+    ot = orderTable;
+    for (;;)
+    {
+        unsigned int sym = *ot;
+        if ((int)sym < maxSym)
+        {
+            v21 = (sym << 16) | ((unsigned char)(v38 - v17) << 8);
+        }
+        else if ((int)sym <= maxSym)
+        {
+            v21 = ((unsigned char)(v38 - v17) << 8) | 0x60;
+        }
+        else
+        {
+            v21 = (baseTab[sym] << 16) |
+                  (((unsigned char)(v38 - v17) << 8) |
+                   (unsigned char)flagsTab[sym]);
+        }
+        v22 = v18;
+        v23 = 1u << (v38 - v17);
+        v52 = v18;
+        {
+            unsigned int *q = tree + v18 + (v42 >> v17);
+            do
+            {
+                v22 -= v23;
+                q -= v23;
+                *q = v21;
+            } while (v22 != 0);
+        }
+        for (jj = 1u << (v38 - 1); (jj & v42) != 0; jj >>= 1)
+            ;
+        if (jj != 0)
+            v27 = jj + (v42 & (jj - 1));
+        else
+            v27 = 0;
+        ++ot;
+        --cnt[v38];
+        v42 = v27;
+        if (cnt[v38] == 0)
+        {
+            if (v38 == v41)
+                break;
+            v38 = lens[ot[0]];
+        }
+        v28 = v27 & v49;
+        if (v38 <= v37 || v28 == v46)
+        {
+            v18 = v51;
+        }
+        else
+        {
+            if (v17 == 0)
+                v17 = v37;
+            tree += v52;
+            v29 = v38 - v37;
+            v30 = v38;
+            v31 = 1u << (v38 - v37);
+            if (v38 < v41)
+            {
+                const unsigned short *p = &cnt[v38];
+                do
+                {
+                    int v33 = (int)(v31 - *p);
+                    if (v33 <= 0)
+                        break;
+                    ++v30;
+                    ++v29;
+                    ++p;
+                    v31 = 2u * (unsigned int)v33;
+                } while (v30 < v41);
+            }
+            v18 = 1u << v29;
+            v43 += 1u << v29;
+            v51 = 1u << v29;
+            if (type == 1 && v43 >= 0x5B0)
+                return 1;
+            {
+                unsigned int *mk = *heapSlot;
+                mk[v28] = (v29 & 0xFF) | ((v37 & 0xFF) << 8) |
+                          ((tree - mk) << 16);
+            }
+            v46 = v28;
+        }
+    }
+    v21 = ((unsigned char)(v38 - v17) << 8) | 0x40;
+    if (v27 != 0)
+    {
+        unsigned int *p = tree;
+        do
+        {
+            if (v17 != 0 && (v27 & v49) != v46)
+            {
+                p = *heapSlot;
+                v17 = 0;
+                v38 = v37;
+                v21 = ((unsigned char)v37 << 8) | (v21 & 0xFFFF00FF);
+            }
+            p[v27 >> v17] = v21;
+            for (jj = 1u << (v38 - 1); (jj & v27) != 0; jj >>= 1)
+                ;
+            if (jj == 0)
+                break;
+            v27 = jj + (v27 & (jj - 1));
+        } while (v27 != 0);
+    }
+    *heapSlot += v43;
+    *bitsSlot = v37;
+    return 0;
+}
+
+//  ZlibInflateFast  (sub_1_1898880, 0x1898890 - 0x1898CF6) -- the inffast
+//  loop (cdecl: the stream block + the original avail_out): the 16-byte refills,
+//  the literal/length + distance tree walks with the extra-bits second stage,
+//  the window-wrap and direct match copies (3-byte unrolled), then the cursor
+//  write-back + the leftover bitbuf/bits.  The v4/v5 cursors point one before
+//  the live position (the original's `src - 1` / `dst - 1` convention).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  high-VA string addresses).
+static void ZlibInflateFast(void *stream, unsigned int origAvailOut)
+{
+    DWORD *st = (DWORD *)stream;
+    DWORD *v1 = (DWORD *)st[7];
+    unsigned int bits = v1[15];
+    unsigned char *src = (unsigned char *)st[0] - 1;
+    unsigned int srcLimit = (unsigned int)(src + st[1] - 5);
+    unsigned char *srcSave = src;
+    unsigned char *dst = (unsigned char *)st[3] - 1;
+    unsigned char *dstStart = dst + st[4] - origAvailOut;
+    unsigned int dstLimit = (unsigned int)(dst + st[4] - 257);
+    unsigned int wsize = v1[10];
+    unsigned int winHigh = v1[11];
+    unsigned int winLow = v1[12];
+    unsigned char *winBuf = (unsigned char *)v1[13];
+    unsigned int *lenTree = (unsigned int *)v1[19];
+    unsigned int *dstTree = (unsigned int *)v1[20];
+    unsigned int bitbuf = v1[14];
+    unsigned int lenMask = (1u << v1[21]) - 1;
+    unsigned int dstMask = (1u << v1[22]) - 1;
+
+    for (;;)
+    {
+        unsigned int entry;
+        unsigned int length;
+        unsigned int dist;
+        if (bits < 0xF)
+        {
+            unsigned int b1 = src[1];
+            src += 2;
+            srcSave = src;
+            bitbuf += ((unsigned int)src[0] << (bits + 8)) + (b1 << bits);
+            bits += 16;
+        }
+        entry = lenTree[bitbuf & lenMask];
+        bitbuf >>= (char)(entry >> 8);
+        bits -= (entry >> 8) & 0xFF;
+        if ((entry & 0xFF) == 0)
+        {
+            *++dst = (unsigned char)((entry >> 16) & 0xFF);
+            goto nextIter;
+        }
+        while ((entry & 0x10) == 0)
+        {
+            if ((entry & 0x40) != 0)
+            {
+                if ((entry & 0x20) != 0)
+                {
+                    v1[0] = 11;
+                    goto done;
+                }
+                st[6] = (DWORD)"invalid literal/length code";
+                v1[0] = 27;
+                goto done;
+            }
+            entry = lenTree[((entry >> 16) & 0xFFFF) +
+                            (bitbuf & ((1u << (entry & 0xFF)) - 1))];
+            bitbuf >>= (char)(entry >> 8);
+            bits -= (entry >> 8) & 0xFF;
+            if ((entry & 0xFF) == 0)
+            {
+                *++dst = (unsigned char)((entry >> 16) & 0xFF);
+                goto nextIter;
+            }
+        }
+        {
+            unsigned int extra = entry & 0xF;
+            length = (entry >> 16) & 0xFFFF;
+            if (extra != 0)
+            {
+                if (bits < extra)
+                {
+                    unsigned int b = *++src;
+                    srcSave = src;
+                    bitbuf += b << bits;
+                    bits += 8;
+                }
+                length += bitbuf & ((1u << extra) - 1);
+                bitbuf >>= extra;
+                bits -= extra;
+            }
+        }
+        if (bits < 0xF)
+        {
+            unsigned int b1 = src[1];
+            unsigned char *p1 = src + 1;
+            unsigned int b2 = p1[1];
+            src = p1 + 1;
+            srcSave = src;
+            bitbuf += (b2 << (bits + 8)) + (b1 << bits);
+            bits += 16;
+        }
+        entry = dstTree[bitbuf & dstMask];
+        bitbuf >>= (char)(entry >> 8);
+        bits -= (entry >> 8) & 0xFF;
+        if ((entry & 0x10) == 0)
+        {
+            while ((entry & 0x40) == 0)
+            {
+                entry = dstTree[((entry >> 16) & 0xFFFF) +
+                                (bitbuf & ((1u << (entry & 0xFF)) - 1))];
+                bitbuf >>= (char)(entry >> 8);
+                bits -= (entry >> 8) & 0xFF;
+                if ((entry & 0x10) != 0)
+                    break;
+            }
+            if ((entry & 0x10) == 0)
+            {
+                st[6] = (DWORD)"invalid distance code";
+                v1[0] = 27;
+                goto done;
+            }
+        }
+        {
+            unsigned int extra = entry & 0xF;
+            dist = (entry >> 16) & 0xFFFF;
+            if (bits < extra)
+            {
+                unsigned int b = *++src;
+                bitbuf += b << bits;
+                bits += 8;
+                srcSave = src;
+                if (bits < extra)
+                {
+                    b = *++src;
+                    bitbuf += b << bits;
+                    bits += 8;
+                    srcSave = src;
+                }
+            }
+            bits -= extra;
+            dist += bitbuf & ((1u << extra) - 1);
+            bitbuf >>= extra;
+        }
+        {
+            unsigned int written = (unsigned int)(dst - dstStart);
+            unsigned char *p;
+            if (dist > written)
+            {
+                unsigned int excess = dist - written;
+                if (excess > winHigh)
+                {
+                    src = srcSave;
+                    st[6] = (DWORD)"invalid distance too far back";
+                    v1[0] = 27;
+                    goto done;
+                }
+                if (winLow != 0)
+                {
+                    if (winLow < excess)
+                    {
+                        unsigned int off = wsize + winLow - excess;
+                        unsigned int cnt2 = excess - winLow;
+                        p = winBuf + off - 1;
+                        if (cnt2 < length)
+                        {
+                            length -= cnt2;
+                            do
+                            {
+                                unsigned int b = *++p;
+                                ++dst;
+                                --cnt2;
+                                *dst = (unsigned char)b;
+                            } while (cnt2 != 0);
+                            p = winBuf - 1;
+                            if (winLow < length)
+                            {
+                                length -= winLow;
+                                {
+                                    unsigned int ii = winLow;
+                                    for (; ii != 0; --ii)
+                                    {
+                                        unsigned int b = *++p;
+                                        *++dst = (unsigned char)b;
+                                    }
+                                }
+                                p = dst - dist;
+                            }
+                        }
+                        goto copyRest;
+                    }
+                    p = winBuf + winLow - excess - 1;
+                    if (excess < length)
+                    {
+                        length -= excess;
+                        do
+                        {
+                            unsigned int b = *++p;
+                            ++dst;
+                            --excess;
+                            *dst = (unsigned char)b;
+                        } while (excess != 0);
+                        p = dst - dist;
+                    }
+                }
+                else
+                {
+                    p = winBuf + wsize - excess - 1;
+                    if (excess < length)
+                    {
+                        length -= excess;
+                        do
+                        {
+                            unsigned int b = *++p;
+                            ++dst;
+                            --excess;
+                            *dst = (unsigned char)b;
+                        } while (excess != 0);
+                        p = dst - dist;
+                    }
+                }
+copyRest:
+                if (length > 2)
+                {
+                    unsigned int n = (length - 3) / 3 + 1;
+                    do
+                    {
+                        unsigned int b1 = p[1];
+                        unsigned int b3;
+                        unsigned char *p2;
+                        unsigned char *d2;
+                        length -= 3;
+                        p2 = p + 1;
+                        d2 = dst + 1;
+                        *d2 = (unsigned char)b1;
+                        b3 = *++p2;
+                        *++d2 = (unsigned char)b3;
+                        b3 = p2[1];
+                        p = p2 + 1;
+                        dst = d2 + 1;
+                        --n;
+                        *dst = (unsigned char)b3;
+                    } while (n != 0);
+                }
+                if (length != 0)
+                {
+                    unsigned int b1 = p[1];
+                    unsigned char *p2 = p + 1;
+                    *++dst = (unsigned char)b1;
+                    if (length > 1)
+                        *++dst = (unsigned char)p2[1];
+                }
+                src = srcSave;
+                goto nextIter;
+            }
+            p = dst - dist;
+            do
+            {
+                unsigned int b1 = p[1];
+                unsigned int b3;
+                unsigned char *p2;
+                unsigned char *d2;
+                p2 = p + 1;
+                dst[1] = (unsigned char)b1;
+                b3 = *++p2;
+                d2 = dst + 2;
+                *d2 = (unsigned char)b3;
+                b3 = p2[1];
+                p = p2 + 1;
+                dst = d2 + 1;
+                *dst = (unsigned char)b3;
+                length -= 3;
+            } while (length > 2);
+            if (length != 0)
+            {
+                unsigned int b1 = p[1];
+                unsigned char *p2 = p + 1;
+                *++dst = (unsigned char)b1;
+                if (length > 1)
+                    *++dst = (unsigned char)p2[1];
+            }
+        }
+nextIter:
+        if ((unsigned int)src >= srcLimit || (unsigned int)dst >= dstLimit)
+            break;
+    }
+done:
+    {
+        unsigned char *srcEnd = src - (bits >> 3);
+        unsigned int leftover = bits - 8 * (bits >> 3);
+        st[0] = (DWORD)(srcEnd + 1);
+        st[3] = (DWORD)(dst + 1);
+        st[4] = dstLimit - (unsigned int)dst + 257;
+        st[1] = srcLimit - (unsigned int)srcEnd + 5;
+        v1[14] = ((1u << leftover) - 1) & bitbuf;
+        v1[15] = leftover;
+    }
+}
+//  ZlibWindowUpdate  (sub_1_189D810, 0x189D820 - 0x189D90C) -- the inflate
+//  window sync (usercall: the written count in EAX, the stream block on the
+//  stack): lazily allocates the 1 << wbits window through the stream's z_alloc
+//  callback (returning 1 when the allocation fails), initialises the window
+//  water marks, then memcpy_s's the last `written - avail_out` output bytes
+//  into the circular window (the split tail+head copy when it wraps).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  _memcpy_s call).
+static int ZlibWindowUpdate(unsigned int written, void *stream)
+{
+    DWORD *st = (DWORD *)stream;
+    DWORD *v2 = (DWORD *)st[7];
+    unsigned int pos;
+
+    if (v2[13] == 0)
+    {
+        void *(*allocCb)(void *, unsigned int, unsigned int) =
+            (void *(*)(void *, unsigned int, unsigned int))st[8];
+        v2[13] = (DWORD)allocCb((void *)st[10], 1u << v2[9], 1);
+        if (v2[13] == 0)
+            return 1;
+    }
+    if (v2[10] == 0)
+    {
+        v2[12] = 0;
+        v2[11] = 0;
+        v2[10] = 1u << v2[9];
+    }
+    pos = written - st[4];
+    if (pos < v2[10])
+    {
+        unsigned int wsize = v2[10];
+        unsigned int freeTail = wsize - v2[12];
+        unsigned int n = freeTail < pos ? freeTail : pos;
+        memcpy_s((char *)v2[13] + v2[12], n, (char *)st[3] - pos, n);
+        pos -= n;
+        if (pos == 0)
+        {
+            v2[12] += n;
+            if (v2[12] == wsize)
+                v2[12] = 0;
+            if (v2[11] < wsize)
+                v2[11] += n;
+        }
+        else
+        {
+            memcpy_s((char *)v2[13], pos, (char *)st[3] - pos, pos);
+            v2[12] = pos;
+            v2[11] = wsize;
+        }
+        return 0;
+    }
+    memcpy_s((char *)v2[13], v2[10], (char *)st[3] - v2[10], v2[10]);
+    v2[12] = 0;
+    v2[11] = v2[10];
+    return 0;
+}
+
+//  ZlibSetFixedTrees  (sub_1_189D900, 0x189D910 - 0x189D92D) -- install the
+//  fixed literal/length + distance Huffman trees (g_ZlibFixedLenCodes at 9
+//  bits / g_ZlibFixedDistCodes at 5 bits) for the BTYPE 1 blocks.
+static void ZlibSetFixedTrees(DWORD *state)
+{
+    state[19] = (DWORD)g_ZlibFixedLenCodes;
+    state[21] = 9;
+    state[20] = (DWORD)g_ZlibFixedDistCodes;
+    state[22] = 5;
+}
+//  ZlibDeflateCore  (sub_1_189DB70, 0x189DB80 - 0x189EE66, 4838 bytes) --
+//  the zlib inflate() state machine over the {next_in, avail_in, total_in,
+//  next_out, avail_out, total_out, msg, state} stream block (despite the
+//  established name: the body is inflate, not deflate -- a 29-state switch
+//  over state[0] inside the while(1), the zlib/gzip header parsing, the
+//  stored/fixed/dynamic block types, the LEN/DIST decoding with the inffast
+//  re-entry, and the trailer checks).  Returns the zlib flush code.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  high-VA string/table addresses).
+#define F3_NEEDBITS(n) \
+    while (bits < (n)) \
+    { \
+        unsigned int _f3t; \
+        if (availIn == 0) \
+            goto f3_need_more; \
+        _f3t = *src << bits; \
+        --availIn; \
+        bits += 8; \
+        ++src; \
+        bitbuf += _f3t; \
+    }
+
 static int ZlibDeflateCore(void *stream)
 {
-    (void)stream;
-    return 0;
+    DWORD *st = (DWORD *)stream;
+    DWORD *v1;
+    unsigned int availIn;
+    unsigned int availOut;
+    unsigned int origAvailOut;
+    unsigned int initialAvailIn;
+    unsigned int bitbuf;
+    unsigned int bits;
+    unsigned char *src;
+    unsigned char *dst;
+    int result;
+
+    if (st == 0)
+        return -2;
+    v1 = (DWORD *)st[7];
+    if (v1 == 0 || st[3] == 0 || (*st == 0 && st[1] != 0))
+        return -2;
+    if (*v1 == 11)
+        *v1 = 12;
+    availIn = st[1];
+    bitbuf = v1[14];
+    src = (unsigned char *)*st;
+    dst = (unsigned char *)st[3];
+    initialAvailIn = availIn;
+    availOut = st[4];
+    origAvailOut = availOut;
+    result = 0;
+
+    for (;;)
+    {
+        switch (*v1)
+        {
+        // ---- state 0: the zlib/gzip header ----
+        case 0:
+            if (v1[2] == 0)
+            {
+                *v1 = 12;
+                goto f3_reenter;
+            }
+            F3_NEEDBITS(0x10);
+            if ((v1[2] & 2) != 0 && bitbuf == 35615)
+            {
+                // gzip: reset the crc, mode 1
+                v1[6] = ZlibCrcUpdate(0, 0, 0);
+                bitbuf = 0;
+                bits = 0;
+                *v1 = 1;
+                goto f3_reenter;
+            }
+            v1[4] = 0;
+            {
+                DWORD *sub = (DWORD *)v1[8];
+                if (sub != 0)
+                    sub[12] = (DWORD)-1;      // v1[8]+0x30
+            }
+            if ((v1[2] & 1) == 0 ||
+                (((bitbuf >> 8) + ((unsigned char)bitbuf << 8)) % 0x1F) != 0)
+            {
+                st[6] = (DWORD)"incorrect header check";
+                goto f3_err27;
+            }
+            if ((bitbuf & 0xF) != 8)
+            {
+                st[6] = (DWORD)"unknown compression method";
+                goto f3_err27;
+            }
+            {
+                unsigned int windowBits;
+                bitbuf >>= 4;
+                windowBits = (bitbuf & 0xF) + 8;
+                bits -= 4;
+                if (windowBits > v1[9])
+                {
+                    st[6] = (DWORD)"invalid window size";
+                    goto f3_err27;
+                }
+                v1[5] = 1u << windowBits;
+                v1[6] = ZlibAdler32(0, 0, 0);
+                st[12] = v1[6];
+                *v1 = (~((bitbuf >> 8) & 0xFF) & 2u) | 9u;
+                bitbuf = 0;
+                bits = 0;
+                goto f3_reenter;
+            }
+
+        // ---- state 1: the gzip header ----
+        case 1:
+            F3_NEEDBITS(0x10);
+            v1[4] = bitbuf;
+            if ((unsigned char)bitbuf != 8)
+            {
+                st[6] = (DWORD)"unknown compression method";
+                goto f3_err27;
+            }
+            if ((bitbuf & 0xE000) != 0)
+            {
+                st[6] = (DWORD)"unknown header flags set";
+                goto f3_err27;
+            }
+            {
+                DWORD *sub = (DWORD *)v1[8];
+                if (sub != 0)
+                    *sub = (bitbuf & 0x100) != 0;
+            }
+            bitbuf = 0;
+            bits = 0;
+            *v1 = 2;
+            // fall through
+
+        // ---- state 2: the gzip header time ----
+        case 2:
+            F3_NEEDBITS(0x20);
+            {
+                DWORD *sub = (DWORD *)v1[8];
+                if (sub != 0)
+                    sub[1] = bitbuf;          // v1[8]+0x04
+            }
+            bitbuf = 0;
+            bits = 0;
+            *v1 = 3;
+            // fall through
+
+        // ---- state 3: the gzip extra flags / os ----
+        case 3:
+            F3_NEEDBITS(0x10);
+            {
+                DWORD *sub = (DWORD *)v1[8];
+                if (sub != 0)
+                {
+                    sub[2] = (unsigned char)bitbuf;       // v1[8]+0x08
+                    sub[3] = (bitbuf >> 8) & 0xFF;        // v1[8]+0x0C
+                }
+            }
+            bitbuf = 0;
+            bits = 0;
+            *v1 = 4;
+            // fall through
+
+        // ---- state 4: the gzip name length ----
+        case 4:
+            if ((v1[4] & 0x400) != 0)
+            {
+                F3_NEEDBITS(0x10);
+                v1[16] = bitbuf;
+                {
+                    DWORD *sub = (DWORD *)v1[8];
+                    if (sub != 0)
+                        sub[5] = bitbuf;      // v1[8]+0x14
+                }
+                bitbuf = 0;
+                bits = 0;
+            }
+            else
+            {
+                DWORD *sub = (DWORD *)v1[8];
+                if (sub != 0)
+                    sub[4] = 0;               // v1[8]+0x10
+            }
+            *v1 = 5;
+            // fall through
+
+        // ---- state 5: the 0x400 comment / extra copy ----
+        case 5:
+            if ((v1[4] & 0x400) != 0)
+            {
+                unsigned int n = v1[16];
+                unsigned int destSize = n;
+                if (n > availIn)
+                {
+                    n = availIn;
+                    destSize = availIn;
+                }
+                if (n != 0)
+                {
+                    DWORD *sub = (DWORD *)v1[8];
+                    if (sub != 0)
+                    {
+                        char *buf = (char *)sub[4];       // v1[8]+0x10
+                        if (buf != 0)
+                        {
+                            unsigned int cap = sub[6];    // v1[8]+0x18
+                            unsigned int off = sub[5] - v1[16];
+                            if (n + off > cap)
+                                n = cap - off;
+                            memcpy_s(buf + off, n, src, n);
+                            n = destSize;
+                        }
+                    }
+                    if ((v1[4] & 0x200) != 0)
+                    {
+                        v1[6] = ZlibCrcUpdate(v1[6], destSize, src);
+                        n = destSize;
+                    }
+                    availIn -= n;
+                    src += n;
+                    v1[16] -= n;
+                }
+                if (v1[16] != 0)
+                    goto f3_need_more;
+            }
+            v1[16] = 0;
+            *v1 = 6;
+            // fall through
+
+        // ---- state 6: the 0x800 extra field string ----
+        case 6:
+            if ((v1[4] & 0x800) != 0)
+            {
+                if (availIn == 0)
+                    goto f3_need_more;
+                {
+                    unsigned int idx = 0;
+                    unsigned int consumed;
+                    unsigned char lastByte;
+                    for (;;)
+                    {
+                        unsigned char ch = src[idx];
+                        consumed = idx + 1;
+                        lastByte = ch;
+                        {
+                            DWORD *sub = (DWORD *)v1[8];
+                            if (sub != 0)
+                            {
+                                char *buf = (char *)sub[7];    // v1[8]+0x1C
+                                if (buf != 0)
+                                {
+                                    unsigned int len = v1[16];
+                                    if (len < sub[8])          // v1[8]+0x20
+                                    {
+                                        buf[len] = (char)ch;
+                                        ++v1[16];
+                                    }
+                                }
+                            }
+                        }
+                        if (lastByte == 0)
+                            break;
+                        idx = consumed;
+                        if (!(consumed < availIn))
+                            break;
+                    }
+                    if ((v1[4] & 0x200) != 0)
+                        v1[6] = ZlibCrcUpdate(v1[6], consumed, src);
+                    availIn -= consumed;
+                    src += consumed;
+                    if (lastByte != 0)
+                        goto f3_need_more;
+                }
+            }
+            else
+            {
+                DWORD *sub = (DWORD *)v1[8];
+                if (sub != 0)
+                    sub[7] = 0;               // v1[8]+0x1C
+            }
+            v1[16] = 0;
+            *v1 = 7;
+            // fall through
+
+        // ---- state 7: the 0x1000 file-name string ----
+        case 7:
+            if ((v1[4] & 0x1000) != 0)
+            {
+                if (availIn == 0)
+                    goto f3_need_more;
+                {
+                    unsigned int idx = 0;
+                    unsigned int consumed;
+                    unsigned char lastByte;
+                    for (;;)
+                    {
+                        unsigned char ch = src[idx];
+                        consumed = idx + 1;
+                        lastByte = ch;
+                        {
+                            DWORD *sub = (DWORD *)v1[8];
+                            if (sub != 0)
+                            {
+                                char *buf = (char *)sub[9];    // v1[8]+0x24
+                                if (buf != 0)
+                                {
+                                    unsigned int len = v1[16];
+                                    if (len < sub[10])         // v1[8]+0x28
+                                    {
+                                        buf[len] = (char)ch;
+                                        ++v1[16];
+                                    }
+                                }
+                            }
+                        }
+                        if (lastByte == 0)
+                            break;
+                        idx = consumed;
+                        if (!(consumed < availIn))
+                            break;
+                    }
+                    if ((v1[4] & 0x200) != 0)
+                        v1[6] = ZlibCrcUpdate(v1[6], consumed, src);
+                    availIn -= consumed;
+                    src += consumed;
+                    if (lastByte != 0)
+                        goto f3_need_more;
+                }
+            }
+            else
+            {
+                DWORD *sub = (DWORD *)v1[8];
+                if (sub != 0)
+                    sub[9] = 0;               // v1[8]+0x24
+            }
+            *v1 = 8;
+            // fall through
+
+        // ---- state 8: the gzip header crc ----
+        case 8:
+            if ((v1[4] & 0x200) != 0)
+            {
+                F3_NEEDBITS(0x10);
+                if (bitbuf != (unsigned short)v1[6])
+                {
+                    st[6] = (DWORD)"header crc mismatch";
+                    goto f3_err27;
+                }
+                bitbuf = 0;
+                bits = 0;
+            }
+            {
+                DWORD *sub = (DWORD *)v1[8];
+                if (sub != 0)
+                {
+                    sub[11] = (v1[4] >> 9) & 1;   // v1[8]+0x2C
+                    sub[12] = 1;                  // v1[8]+0x30
+                }
+            }
+            v1[6] = ZlibCrcUpdate(0, 0, 0);
+            st[12] = v1[6];
+            *v1 = 11;
+            goto f3_reenter;
+
+        // ---- state 9: the gzip dictionary check word ----
+        case 9:
+            F3_NEEDBITS(0x20);
+            {
+                unsigned int check = ((bitbuf >> 8) & 0xFF00) +
+                    (((bitbuf << 16) + (bitbuf & 0xFF00)) << 8) +
+                    ((bitbuf >> 24) & 0xFF);
+                v1[6] = check;
+                st[12] = check;
+                bitbuf = 0;
+                bits = 0;
+                *v1 = 10;
+            }
+            // fall through
+
+        // ---- state 10: the dictionary-check tail ----
+        case 10:
+            if (v1[3] == 0)
+            {
+                st[3] = (DWORD)dst;
+                st[0] = (DWORD)src;
+                st[4] = availOut;
+                st[1] = availIn;
+                v1[15] = bits;
+                v1[14] = bitbuf;
+                return 2;
+            }
+            v1[6] = ZlibAdler32(0, 0, 0);
+            st[12] = v1[6];
+            *v1 = 11;
+            // fall through
+
+        // ---- states 11/12: the block header ----
+        case 11:
+        case 12:
+            if (v1[1] != 0)
+            {
+                unsigned int drop = bits & 7;
+                bitbuf >>= drop;
+                bits -= drop;
+                *v1 = 24;
+                goto f3_reenter;
+            }
+            F3_NEEDBITS(3);
+            {
+                unsigned int b = bitbuf;
+                unsigned int b1 = bitbuf >> 1;
+                unsigned int nb = bits - 1;
+                v1[1] = b & 1;
+                switch (b1 & 3)
+                {
+                case 0:
+                    bitbuf = b1 >> 2; *v1 = 13; bits = nb - 2;
+                    break;
+                case 1:
+                    ZlibSetFixedTrees(v1);
+                    bitbuf = b1 >> 2; *v1 = 18; bits = nb - 2;
+                    break;
+                case 2:
+                    bitbuf = b1 >> 2; *v1 = 15; bits = nb - 2;
+                    break;
+                default:
+                    st[6] = (DWORD)"invalid block type";
+                    *v1 = 27; bitbuf = b1 >> 2; bits = nb - 2;
+                    break;
+                }
+            }
+            goto f3_reenter;
+
+        // ---- state 13: the stored block lengths ----
+        case 13:
+            {
+                unsigned int drop = bits & 7;
+                bits -= drop;
+                bitbuf >>= drop;
+                F3_NEEDBITS(0x20);
+                {
+                    unsigned int nlen = bitbuf & 0xFFFF;
+                    if (nlen != ((~bitbuf) >> 16))
+                    {
+                        st[6] = (DWORD)"invalid stored block lengths";
+                        goto f3_err27;
+                    }
+                    bitbuf = 0;
+                    v1[16] = nlen;
+                    bits = 0;
+                    *v1 = 14;
+                }
+            }
+            // fall through
+
+        // ---- state 14: the stored block copy ----
+        case 14:
+            {
+                unsigned int n = v1[16];
+                if (n == 0)
+                {
+                    *v1 = 11;
+                    goto f3_reenter;
+                }
+                if (n > availIn)
+                    n = availIn;
+                if (n > availOut)
+                    n = availOut;
+                if (n == 0)
+                    goto f3_need_more;
+                memcpy_s(dst, n, src, n);
+                availIn -= n;
+                availOut -= n;
+                dst += n;
+                src += n;
+                v1[16] -= n;
+                goto f3_reenter;
+            }
+
+        // ---- state 15: the dynamic block header ----
+        case 15:
+            F3_NEEDBITS(0xE);
+            {
+                unsigned int hlit = (bitbuf & 0x1F) + 257;
+                unsigned int hdist = ((bitbuf >> 5) & 0x1F) + 1;
+                unsigned int hclen = ((bitbuf >> 10) & 0xF) + 4;
+                v1[24] = hlit;
+                v1[25] = hdist;
+                v1[23] = hclen;
+                bitbuf >>= 14;
+                bits -= 14;
+                if (hlit > 0x11E || hdist > 0x1E)
+                {
+                    st[6] = (DWORD)"too many length or distance symbols";
+                    goto f3_err27;
+                }
+                v1[26] = 0;
+                *v1 = 16;
+            }
+            // fall through
+
+        // ---- state 16: the code-lengths tree ----
+        case 16:
+            {
+                const unsigned short *order = g_ZlibHCLenOrder;
+                unsigned short *lens = (unsigned short *)(v1 + 28);  // v1+0x70
+                if (v1[26] < (unsigned int)v1[23])
+                {
+                    while (bits >= 3)
+                    {
+                    f3_lbl155:
+                        lens[order[v1[26]++]] = (unsigned short)(bitbuf & 7);
+                        bitbuf >>= 3;
+                        bits -= 3;
+                        if (v1[26] >= (unsigned int)v1[23])
+                            goto f3_lbl156;
+                    }
+                    while (availIn != 0)
+                    {
+                        unsigned int t = *src << bits;
+                        --availIn;
+                        bits += 8;
+                        ++src;
+                        bitbuf += t;
+                        if (bits >= 3)
+                            goto f3_lbl155;
+                    }
+                    goto f3_need_more;
+                }
+            f3_lbl156:
+                while ((unsigned int)v1[26] < 0x13)
+                    lens[order[v1[26]++]] = 0;
+                v1[27] = (DWORD)(v1 + 332);    // heap slot = v1+0x530
+                v1[19] = (DWORD)(v1 + 332);    // lencode
+                v1[21] = 7;                    // lenbits
+                result = ZlibHuftBuild((unsigned int **)&v1[27], (unsigned int *)&v1[21], 0, lens, 19,
+                                       (unsigned short *)(v1 + 188));
+                if (result != 0)
+                {
+                    st[6] = (DWORD)"invalid code lengths set";
+                    goto f3_err27;
+                }
+                v1[26] = 0;
+                *v1 = 17;
+            }
+            // fall through
+
+        // ---- state 17: the literal/lengths + distances trees ----
+        case 17:
+            if (v1[26] < (unsigned int)(v1[24] + v1[25]))
+            {
+                unsigned short *lens = (unsigned short *)(v1 + 28);  // v1+0x70
+                for (;;)
+                {
+                    unsigned int entry =
+                        *(const unsigned int *)((char *)v1[19] +
+                            4 * (bitbuf & ((1u << v1[21]) - 1)));
+                    while (((entry >> 8) & 0xFF) > bits)
+                    {
+                        if (availIn == 0)
+                            goto f3_need_more;
+                        {
+                            unsigned int t = *src << bits;
+                            --availIn;
+                            bits += 8;
+                            ++src;
+                            bitbuf += t;
+                        }
+                        entry = *(const unsigned int *)((char *)v1[19] +
+                            4 * (bitbuf & ((1u << v1[21]) - 1)));
+                    }
+                    {
+                        unsigned int symbol = (entry >> 16) & 0xFFFF;
+                        unsigned int opBits = (entry >> 8) & 0xFF;
+                        if (symbol >= 0x10)
+                        {
+                            unsigned int repeat;
+                            unsigned int fill;
+                            if (symbol == 16)
+                            {
+                                unsigned int prevIdx;
+                                F3_NEEDBITS(opBits + 2);
+                                prevIdx = v1[26];
+                                bitbuf >>= opBits;
+                                bits -= opBits;
+                                if (prevIdx == 0)
+                                {
+                                    st[6] = (DWORD)"invalid bit length repeat";
+                                    goto f3_err27;
+                                }
+                                fill = lens[prevIdx - 1];
+                                repeat = (bitbuf & 3) + 3;
+                                bitbuf >>= 2;
+                                bits -= 2;
+                            }
+                            else
+                            {
+                                unsigned int shifted;
+                                unsigned int consume;
+                                if (symbol == 17)
+                                    consume = 3;
+                                else
+                                    consume = 7;
+                                F3_NEEDBITS(opBits + consume);
+                                shifted = bitbuf >> opBits;
+                                if (symbol == 17)
+                                {
+                                    repeat = (shifted & 7) + 3;
+                                    bitbuf = shifted >> 3;
+                                }
+                                else
+                                {
+                                    repeat = (shifted & 0x7F) + 11;
+                                    bitbuf = shifted >> 7;
+                                }
+                                bits -= opBits + consume;
+                                fill = 0;
+                            }
+                            if (repeat + v1[26] > (unsigned int)(v1[24] + v1[25]))
+                            {
+                                st[6] = (DWORD)"invalid bit length repeat";
+                                goto f3_err27;
+                            }
+                            for (; repeat != 0; ++v1[26])
+                            {
+                                --repeat;
+                                lens[v1[26]] = (unsigned short)fill;
+                            }
+                        }
+                        else
+                        {
+                            F3_NEEDBITS(opBits);
+                            bitbuf >>= opBits;
+                            bits -= opBits;
+                            lens[v1[26]++] = (unsigned short)symbol;
+                        }
+                    }
+                    if (v1[26] >= (unsigned int)(v1[24] + v1[25]))
+                        break;
+                }
+            }
+            if (*v1 == 27)
+                goto f3_reenter;
+            v1[27] = (DWORD)(v1 + 332);    // heap slot = v1+0x530
+            v1[19] = (DWORD)(v1 + 332);    // lencode
+            {
+                unsigned int hlit = v1[24];
+                v1[21] = 9;                // lenbits
+                result = ZlibHuftBuild((unsigned int **)&v1[27], (unsigned int *)&v1[21], 1,
+                                       (unsigned short *)(v1 + 28), (int)hlit,
+                                       (unsigned short *)(v1 + 188));
+                if (result != 0)
+                {
+                    st[6] = (DWORD)"invalid literal/lengths set";
+                    goto f3_err27;
+                }
+            }
+            {
+                unsigned int hdist = v1[25];
+                const unsigned short *distLens =
+                    (const unsigned short *)((char *)v1 + 2 * v1[24] + 112);
+                v1[20] = v1[27];           // distcode = the heap slot
+                v1[22] = 6;                // distbits
+                result = ZlibHuftBuild((unsigned int **)&v1[27], (unsigned int *)&v1[22], 2, distLens,
+                                       (int)hdist, (unsigned short *)(v1 + 188));
+                if (result != 0)
+                {
+                    st[6] = (DWORD)"invalid distances set";
+                    goto f3_err27;
+                }
+            }
+            *v1 = 18;
+            // fall through
+
+        // ---- state 18: the LEN/DIST decode (the inffast re-entry) ----
+        case 18:
+            if (availIn >= 6 && availOut >= 0x102)
+            {
+                st[4] = availOut;
+                st[3] = (DWORD)dst;
+                st[0] = (DWORD)src;
+                st[1] = availIn;
+                v1[14] = bitbuf;
+                v1[15] = bits;
+                ZlibInflateFast(st, origAvailOut);
+                src = (unsigned char *)st[0];
+                bitbuf = v1[14];
+                bits = v1[15];
+                dst = (unsigned char *)st[3];
+                availIn = st[1];
+                availOut = st[4];
+                goto f3_reenter;
+            }
+            {
+                unsigned int entry =
+                    *(const unsigned int *)((char *)v1[19] +
+                        4 * (bitbuf & ((1u << v1[21]) - 1)));
+                while (((entry >> 8) & 0xFF) > bits)
+                {
+                    if (availIn == 0)
+                        goto f3_need_more;
+                    {
+                        unsigned int t = *src << bits;
+                        --availIn;
+                        bits += 8;
+                        ++src;
+                        bitbuf += t;
+                    }
+                    entry = *(const unsigned int *)((char *)v1[19] +
+                        4 * (bitbuf & ((1u << v1[21]) - 1)));
+                }
+                if ((entry & 0xFF) != 0 && (entry & 0xF0) == 0)
+                {
+                    unsigned int flagsOld = entry & 0xFF;
+                    unsigned int opBitsOld = (entry >> 8) & 0xFF;
+                    unsigned int val = (entry >> 16) & 0xFFFF;
+                    unsigned int entry2 =
+                        *(const unsigned int *)((char *)v1[19] +
+                            4 * (val + ((bitbuf &
+                                ((1u << (flagsOld + opBitsOld)) - 1))
+                                >> opBitsOld)));
+                    while (opBitsOld + ((entry2 >> 8) & 0xFF) > bits)
+                    {
+                        if (availIn == 0)
+                            goto f3_need_more;
+                        {
+                            unsigned int t = *src << bits;
+                            --availIn;
+                            bits += 8;
+                            ++src;
+                            bitbuf += t;
+                        }
+                        entry2 = *(const unsigned int *)((char *)v1[19] +
+                            4 * (val + ((bitbuf &
+                                ((1u << (flagsOld + opBitsOld)) - 1))
+                                >> opBitsOld)));
+                    }
+                    entry = entry2;
+                    bitbuf >>= opBitsOld;
+                    bits -= opBitsOld;
+                }
+                bitbuf >>= (char)(entry >> 8);
+                bits -= (entry >> 8) & 0xFF;
+                v1[16] = (entry >> 16) & 0xFFFF;
+                if ((entry & 0xFF) == 0)
+                {
+                    *v1 = 23;
+                    goto f3_reenter;
+                }
+                if ((entry & 0x20) != 0)
+                {
+                    *v1 = 11;
+                    goto f3_reenter;
+                }
+                if ((entry & 0x40) != 0)
+                {
+                    st[6] = (DWORD)"invalid literal/length code";
+                    goto f3_err27;
+                }
+                v1[18] = entry & 0xF;
+                *v1 = 19;
+            }
+            goto f3_reenter;
+
+        // ---- state 19: the length extra bits ----
+        case 19:
+            {
+                unsigned int extra = v1[18];
+                if (extra != 0)
+                {
+                    F3_NEEDBITS(extra);
+                    v1[16] += bitbuf & ((1u << extra) - 1);
+                    bitbuf >>= extra;
+                    bits -= extra;
+                }
+                *v1 = 20;
+            }
+            goto f3_reenter;
+
+        // ---- state 20: the distance tree ----
+        case 20:
+            {
+                unsigned int entry =
+                    *(const unsigned int *)((char *)v1[20] +
+                        4 * (bitbuf & ((1u << v1[22]) - 1)));
+                while (((entry >> 8) & 0xFF) > bits)
+                {
+                    if (availIn == 0)
+                        goto f3_need_more;
+                    {
+                        unsigned int t = *src << bits;
+                        --availIn;
+                        bits += 8;
+                        ++src;
+                        bitbuf += t;
+                    }
+                    entry = *(const unsigned int *)((char *)v1[20] +
+                        4 * (bitbuf & ((1u << v1[22]) - 1)));
+                }
+                if ((entry & 0xF0) == 0)
+                {
+                    unsigned int flagsOld = entry & 0xFF;
+                    unsigned int opBitsOld = (entry >> 8) & 0xFF;
+                    unsigned int val = (entry >> 16) & 0xFFFF;
+                    unsigned int entry2 =
+                        *(const unsigned int *)((char *)v1[20] +
+                            4 * (val + ((bitbuf &
+                                ((1u << (flagsOld + opBitsOld)) - 1))
+                                >> opBitsOld)));
+                    while (opBitsOld + ((entry2 >> 8) & 0xFF) > bits)
+                    {
+                        if (availIn == 0)
+                            goto f3_need_more;
+                        {
+                            unsigned int t = *src << bits;
+                            --availIn;
+                            bits += 8;
+                            ++src;
+                            bitbuf += t;
+                        }
+                        entry2 = *(const unsigned int *)((char *)v1[20] +
+                            4 * (val + ((bitbuf &
+                                ((1u << (flagsOld + opBitsOld)) - 1))
+                                >> opBitsOld)));
+                    }
+                    entry = entry2;
+                    bitbuf >>= opBitsOld;
+                    bits -= opBitsOld;
+                }
+                bitbuf >>= (char)(entry >> 8);
+                bits -= (entry >> 8) & 0xFF;
+                if ((entry & 0x40) != 0)
+                {
+                    st[6] = (DWORD)"invalid distance code";
+                    goto f3_err27;
+                }
+                v1[17] = (entry >> 16) & 0xFFFF;
+                v1[18] = entry & 0xF;
+                *v1 = 21;
+            }
+            goto f3_reenter;
+
+        // ---- state 21: the distance extra bits ----
+        case 21:
+            {
+                unsigned int extra = v1[18];
+                if (extra != 0)
+                {
+                    F3_NEEDBITS(extra);
+                    v1[17] += bitbuf & ((1u << extra) - 1);
+                    bitbuf >>= extra;
+                    bits -= extra;
+                }
+                if (v1[17] > origAvailOut + v1[11] - availOut)
+                {
+                    st[6] = (DWORD)"invalid distance too far back";
+                    goto f3_err27;
+                }
+                *v1 = 22;
+            }
+            goto f3_reenter;
+
+        // ---- state 22: the match copy ----
+        case 22:
+            if (availOut == 0)
+                goto f3_need_more;
+            {
+                unsigned int dist = v1[17];
+                unsigned int written = origAvailOut - availOut;
+                unsigned char *p;
+                unsigned int copyLen;
+                unsigned int lenField;
+                if (dist <= written)
+                {
+                    p = dst - dist;
+                    copyLen = v1[16];
+                    lenField = v1[16];
+                }
+                else
+                {
+                    unsigned int excess = dist - written;
+                    unsigned int winLow = v1[12];
+                    if (excess <= winLow)
+                        p = (unsigned char *)(winLow + v1[13]) - excess;
+                    else
+                    {
+                        excess -= winLow;
+                        p = (unsigned char *)(v1[10] + v1[13]) - excess;
+                    }
+                    lenField = v1[16];
+                    copyLen = excess;
+                    if (copyLen > lenField)
+                        copyLen = lenField;
+                }
+                if (copyLen > availOut)
+                    copyLen = availOut;
+                availOut -= copyLen;
+                {
+                    unsigned int remaining = lenField - copyLen;
+                    unsigned char *q = dst;
+                    v1[16] = remaining;
+                    do
+                    {
+                        *q++ = *p++;
+                    } while (--copyLen != 0);
+                    dst = q;
+                }
+                if (v1[16] == 0)
+                    *v1 = 18;
+                goto f3_reenter;
+            }
+
+        // ---- state 23: the literal output ----
+        case 23:
+            if (availOut == 0)
+                goto f3_need_more;
+            *dst = (unsigned char)(v1[16] & 0xFF);
+            --availOut;
+            ++dst;
+            *v1 = 18;
+            goto f3_reenter;
+
+        // ---- state 24: the trailer accumulate ----
+        case 24:
+            if (v1[2] != 0)
+            {
+                F3_NEEDBITS(0x20);
+                st[5] += origAvailOut - availOut;
+                v1[7] += origAvailOut - availOut;
+                bitbuf = 0;
+                if (origAvailOut != availOut)
+                {
+                    v1[6] = 0;
+                    st[12] = 0;
+                }
+                origAvailOut = availOut;
+                bits = 0;
+            }
+            *v1 = 25;
+            // fall through
+
+        // ---- state 25: the length check ----
+        case 25:
+            if (v1[2] == 0 || v1[4] == 0)
+                goto f3_lbl282;
+            F3_NEEDBITS(0x20);
+            if (bitbuf != v1[7])
+            {
+                st[6] = (DWORD)"incorrect length check";
+                goto f3_err27;
+            }
+            bitbuf = 0;
+            bits = 0;
+        f3_lbl282:
+            *v1 = 26;
+            // fall through
+
+        // ---- state 26: the stream end ----
+        case 26:
+            result = 1;
+            goto f3_need_more;
+
+        // ---- state 27: the error ----
+        case 27:
+            result = -3;
+            goto f3_need_more;
+
+        // ---- state 28: the window-alloc failure ----
+        case 28:
+            return -4;
+
+        default:
+            return -2;
+        }
+    f3_err27:
+        *v1 = 27;
+    f3_reenter:
+        if ((unsigned int)*v1 > 0x1C)
+            return -2;
+    }
+
+f3_need_more:
+    st[3] = (DWORD)dst;
+    st[4] = availOut;
+    st[0] = (DWORD)src;
+    st[1] = availIn;
+    v1[14] = bitbuf;
+    v1[15] = bits;
+    if ((v1[10] == 0 && (*v1 >= 24 || origAvailOut == st[4])) ||
+        ZlibWindowUpdate(origAvailOut, st) == 0)
+    {
+        unsigned int dIn = initialAvailIn - st[1];
+        unsigned int dOut = origAvailOut - st[4];
+        st[2] += dIn;
+        st[5] += dOut;
+        v1[7] += dOut;
+        if (v1[2] != 0 && dOut != 0)
+        {
+            v1[6] = 0;
+            st[12] = 0;
+        }
+        st[11] = v1[15] + (DWORD)(*v1 != 11 ? 0 : 0x80) +
+                 (DWORD)(v1[1] != 0 ? 0x40 : 0);
+        if (dIn != 0 || dOut != 0)
+            return result;
+        if (result == 0)
+            return -5;
+        return result;
+    }
+    *v1 = 28;
+    return -4;
 }
 
 //  ZlibCompressorCopy  (sub_1_18A4D60, 0x18A4D70 - 0x18A4E0F) -- the
@@ -6020,15 +8149,11 @@ static void TagNodeRelease(void *objArg)
 
 // ---- the tag tokenizer ----
 
-//  TagCtxScanA / TagCtxScanB / TagCtxParseCore  (sub_150CC00 / sub_150CBB0 /
-//  sub_150CC80) -- three of the four tokenizer internals.  [STUB]s -- out of
-//  scope: they build the tag tree (119 / 71 / 1053 bytes); with them inert the
-//  tree stays empty and the XML chain reports failure, matching the dead paths
-//  of the original in this build.  The fourth, the 165-byte sub_150C960, is
-//  TagCtxExpectChar below.
-static void TagCtxScanA(void *ctx)  { (void)ctx; }
-static void TagCtxScanB(void *ctx)  { (void)ctx; }
-static void TagCtxParseCore(void *ctx) { (void)ctx; }
+//  The four tokenizer internals all live together below `TagCtxExpectChar`:
+//  `TagCtxSkipProlog` (sub_150CC00), `TagCtxSkipSpace` (sub_150CBB0),
+//  `TagCtxReadChar` / `TagCtxReadName` / `TagCtxReadQuoted` (sub_150C940 /
+//  sub_150CA50 / sub_150CB20) and the 1053-byte `TagCtxParseCore`
+//  (sub_150CC80), which need the two functions defined here first.
 
 //  TagCtxSkipComments  (sub_1_150C740, 0x150C750 - 0x150C7B3) -- step the
 //  parse cursor over every "<!-- ... -->" comment it sits on (thiscall, no
@@ -6100,6 +8225,17 @@ static __declspec(naked) void TagCtxSkipComments(void)
     }
 }
 
+//  TagCtxSkipCommentsAt -- the thiscall entry point over the naked body above.
+//  A naked `void f(void)` gets no argument set up, so calling it directly leaves
+//  ECX holding whatever the preceding CRT call left (the char being consumed, in
+//  most of the tokenizer internals) instead of the parse context; dispatching
+//  through a __thiscall pointer makes the compiler load the context into ECX at
+//  every call site, which is what the original's thiscall body expects.
+static void TagCtxSkipCommentsAt(void *obj)
+{
+    ((void (__thiscall *)(void *))TagCtxSkipComments)(obj);
+}
+
 //  TagCtxExpectChar  (sub_1_150C960, 0x150C970 - 0x150CA15) -- consume the
 //  character the parse cursor sits on and require it to be `c` (thiscall +
 //  retn 4; the parse context in ECX, the expected char on the stack).
@@ -6129,7 +8265,7 @@ static char TagCtxExpectChar(void *obj, char c)
         return 0;
     }
     ctx[2] = (DWORD)(p + 1);
-    TagCtxSkipComments();
+    TagCtxSkipCommentsAt(obj);
     if (got == c)
         return 1;
     {
@@ -6145,11 +8281,478 @@ static char TagCtxExpectChar(void *obj, char c)
     return 0;
 }
 
+//  SlotSubstringIndex  (sub_1A00D20, 0x1A00D20 - 0x1A00D5F) -- local static
+//  copy of the file-static helper in engine/gamemain_gui.cpp: the slot string's
+//  first occurrence index of `sub` (thiscall: the slot in ECX, strstr semantics,
+//  -1 when absent).  The tag prolog skipper needs it.
+//  [NOT byte-identical] placement-dependent (the relative strstr E8 call).
+static int SlotSubstringIndex(F3SharedBuffer **slot, const char *sub)
+{
+    const char *s = GetSlotString(slot);
+    const char *p = (s != NULL) ? strstr(s, sub) : NULL;
+    return (p != NULL) ? (int)(p - s) : -1;
+}
+
+//  TagCtxSkipSpace  (sub_1_150CBB0, 0x150CBC0 - 0x150CC07) -- step the parse
+//  cursor over a run of blanks (thiscall, no stack args).  Inert once an error
+//  position (ctx word 3) has been recorded -- the original tests that word
+//  before the ebx push.  Otherwise, while the cursor sits on a CRT isspace()
+//  blank or an explicit '\n' / '\r', step over the char and skip any comments
+//  it uncovers (`TagCtxSkipComments`); the NUL re-test in front of the step is
+//  dead (a blank is never NUL) and merely re-enters the loop head, which then
+//  falls out.  [NOT byte-identical] placement-dependent -- the relative E8 calls
+//  to _isspace and TagCtxSkipComments are rebased.
+static void TagCtxSkipSpace(void *obj)
+{
+    DWORD *ctx = (DWORD *)obj;
+    while (ctx[3] == 0)
+    {
+        char c = *(const char *)ctx[2];
+        if (isspace(c) == 0 && c != 10 && c != 13)
+            break;
+        ctx[2] = (DWORD)((const char *)ctx[2] + 1);
+        TagCtxSkipCommentsAt(obj);
+    }
+}
+
+//  TagCtxSkipProlog  (sub_1_150CC00, 0x150CC10 - 0x150CC87) -- step the parse
+//  cursor over the document prolog / processing instruction (thiscall, no
+//  stack args; the former `TagCtxScanA` stub).  Runs the inlined strlen first:
+//  with at least two chars of text left and either the first char a '<' or the
+//  second a '?', the text from the third char on is copied into a scratch slot
+//  (SetSharedSlot, size -1) and searched for "?>" -- on a hit the cursor jumps
+//  past the terminator (the hit index + 4).  The original's five exits are NOT
+//  uniform: the three no-prolog exits (null text, fewer than two chars, neither
+//  marker) and the hit exit all fall into the shared 0x150CC74 tail block that
+//  runs `TagCtxSkipSpace` then releases the scratch slot, whereas the
+//  "?>"-miss exit returns early at 0x150CC6B having only recorded the cursor in
+//  the position word -- no blank step there.  The scratch slot is released on
+//  every path (uninitialised on the no-prolog ones, modelled null here).
+//  [NOT byte-identical] placement-dependent -- the relative E8 calls to
+//  SetSharedSlot / SlotSubstringIndex / TagCtxSkipSpace / ReleaseSharedSlot and
+//  the 0x1B744A4 "?>" literal.
+static void TagCtxSkipProlog(void *obj)
+{
+    DWORD *ctx = (DWORD *)obj;
+    const char *text = (const char *)ctx[2];
+    F3SharedBuffer *scratchVar = 0;
+    F3SharedBuffer **scratch = &scratchVar;
+
+    if (text == NULL || (int)strlen(text) < 2 || (text[0] != '<' && text[1] != '?'))
+    {
+        TagCtxSkipSpace(obj);                   // the shared no-prolog tail
+        ReleaseSharedSlot(scratch);
+        return;
+    }
+
+    SetSharedSlot(scratch, text + 2, -1);
+    int idx = SlotSubstringIndex(scratch, "?>");
+    if (idx < 0)
+    {
+        ctx[3] = ctx[2];                        // record the miss, no blank step
+        ReleaseSharedSlot(scratch);
+        return;
+    }
+
+    ctx[2] = (DWORD)(text + idx + 4);           // step past the "?>" terminator
+    TagCtxSkipSpace(obj);
+    ReleaseSharedSlot(scratch);
+}
+
+//  TagCtxReadChar  (sub_1_150C940, 0x150C950 - 0x150C967) -- consume the
+//  character the parse cursor sits on and return it (thiscall).  At end of
+//  text nothing is consumed and 0 comes back; otherwise the cursor advances
+//  and any comments the char uncovers are skipped.
+//  [NOT byte-identical] placement-dependent -- the relative E8 call to
+//  TagCtxSkipComments plus the ebx save.
+static char TagCtxReadChar(void *obj)
+{
+    DWORD *ctx = (DWORD *)obj;
+    const char *p = (const char *)ctx[2];
+    char c = *p;
+    if (c != 0)
+    {
+        ctx[2] = (DWORD)(p + 1);
+        TagCtxSkipCommentsAt(obj);
+    }
+    return c;
+}
+
+//  TagCtxReadName  (sub_1_150CA50, 0x150CA60 - 0x150CAF2) -- read an
+//  identifier (thiscall + retn 4: the parse context in ECX, the destination
+//  slot on the stack).  Clears the slot, then appends every [A-Za-z0-9_] char
+//  the cursor sits on -- stepping over the comments each char uncovers -- and
+//  returns 1 when at least one char was taken (the slot's buffer length is the
+//  test).  An empty result resets the error object to "Zero length alphanumeric
+//  symbol name", records the cursor in the position word and returns 0.
+//  [NOT byte-identical] placement-dependent -- the relative E8 calls to
+//  SetSaveGamePath / _isalpha / _isdigit / TagCtxSkipComments / SlotAppendChar /
+//  CCharStringAssignAnsi plus the 0x1B7446C literal and the ebx / esi / edi
+//  saves.
+static char TagCtxReadName(void *obj, F3SharedBuffer **outSlot)
+{
+    DWORD *ctx = (DWORD *)obj;
+    SetSaveGamePath(outSlot, "");
+    for (;;)
+    {
+        char c = *(const char *)ctx[2];
+        if (isalpha(c) == 0 && isdigit(c) == 0 && c != '_')
+            break;
+        const char *p = (const char *)ctx[2];
+        if (p != NULL)
+        {
+            ctx[2] = (DWORD)(p + 1);
+            TagCtxSkipCommentsAt(obj);
+        }
+        SlotAppendChar(outSlot, c);
+    }
+    if (*outSlot != NULL && (*outSlot)->length != 0)
+        return 1;
+    CCharStringAssignAnsi((void *)ctx[4], "Zero length alphanumeric symbol name");
+    ctx[3] = ctx[2];
+    return 0;
+}
+
+//  TagCtxReadQuoted  (sub_1_150CB20, 0x150CB30 - 0x150CBA0) -- read a quoted
+//  run (thiscall + retn 8: the parse context in ECX, the destination slot and
+//  the quote char on the stack).  Clears the slot, consumes the opening quote
+//  through `TagCtxExpectChar` (0 straight back on a mismatch), then appends
+//  every char up to the next occurrence of the quote char (or end of text)
+//  before consuming the closing quote the same way -- the return value is
+//  whether both quotes were there.  The inner NUL test is the tokenizer's usual
+//  dead guard (the loop already stops on the quote).
+//  [NOT byte-identical] placement-dependent -- the relative E8 calls to
+//  SetSaveGamePath / TagCtxExpectChar x2 / TagCtxSkipComments / SlotAppendChar
+//  plus the ebx / esi / edi saves and the setnz tail.
+static char TagCtxReadQuoted(void *obj, F3SharedBuffer **outSlot, char quote)
+{
+    DWORD *ctx = (DWORD *)obj;
+    SetSaveGamePath(outSlot, "");
+    if (TagCtxExpectChar(obj, quote) == 0)
+        return 0;
+    while (*(const char *)ctx[2] != quote)
+    {
+        const char *p = (const char *)ctx[2];
+        char c = *p;
+        if (c == 0)
+            break;
+        ctx[2] = (DWORD)(p + 1);
+        TagCtxSkipCommentsAt(obj);
+        SlotAppendChar(outSlot, c);
+    }
+    return TagCtxExpectChar(obj, quote) != 0 ? 1 : 0;
+}
+
+//  SlotTrimRight  (sub_1_1A02290, 0x1A022A0 - 0x1A02344) -- strip the
+//  trailing blanks off a shared slot in place (thiscall).  A null slot or a
+//  zero-length block returns untouched; a run that is entirely blanks
+//  (' ', '\t', '\r', '\n') is replaced by the empty string; anything else is cut
+//  back through SubstringSharedSlot over [0, trimmed) with the usual
+//  release-old / keep-new assign dance.  `TagCtxParseCore` runs it over the
+//  element text before publishing it, so the tag text carries no trailing
+//  whitespace.  [NOT byte-identical] placement-dependent -- the relative E8
+//  calls to SetSaveGamePath / SubstringSharedSlot / SharedBufferFree /
+//  ReleaseSharedSlot, the InterlockedDecrement / InterlockedIncrement IAT slots
+//  and the 0x1BCE523 empty-string literal.
+static void SlotTrimRight(F3SharedBuffer **slot)
+{
+    F3SharedBuffer *buf = *slot;
+    unsigned int len;
+    int end;
+
+    if (buf == NULL)
+        return;
+    len = buf->length;
+    if (len == 0)
+        return;
+
+    end = (int)len;
+    while (end > 0)
+    {
+        char c = buf->data[end - 1];
+        if (c != ' ' && c != 9 && c != 13 && c != 10)
+            break;
+        --end;
+    }
+    if (end <= 0)
+    {
+        SetSaveGamePath(slot, "");
+        return;
+    }
+    if (end >= (int)len)
+        return;
+
+    {
+        F3SharedBuffer *tmpVar = 0;
+        F3SharedBuffer **tmp = SubstringSharedSlot(slot, &tmpVar, 0, end);
+        if (buf != NULL)
+        {
+            if (InterlockedDecrement(&buf->refcount) <= 0 && buf != NULL)
+                SharedBufferFree(buf);
+            *slot = NULL;
+        }
+        if (tmpVar != NULL)
+        {
+            *slot = tmpVar;
+            InterlockedIncrement(&tmpVar->refcount);
+        }
+        ReleaseSharedSlot(tmp);
+    }
+}
+
+//  TagCtxParseCore  (sub_1_150CC80, 0x150CC90 - 0x150D0AD, 1053 B) -- the tag
+//  tree builder (thiscall over the 20-byte parse context; ctx = {tagCreator,
+//  textBase, cursor, errorPos, errorObject}).  Builds one start tag and its
+//  whole element body, recursing over nested elements:
+//    (1) skip the blanks, measure the tag name's offset from the text base and
+//        read the name (`TagCtxReadName`) into a fresh slot -- 0 back on a
+//        zero-length name; then CTagCreator vt[0](creator, name, offset) pushes
+//        the new tag node (0x14726A0: a 36-byte CTag with the name slot and the
+//        +0x10 offset word, the lazily built child map, parented onto the
+//        current node).
+//    (2) the attribute loop: skip the blanks, then a NUL is "Unexpected EOF",
+//        a '/' closes the start tag (consume two chars -- the second must be
+//        '>', else `Expecting '\>'` -- and pop through vt[2]), a '>' ends the
+//        list, and anything else is one attribute: read the name, skip blanks,
+//        expect '=', skip blanks, then read the value as a `'` / `"` quoted run
+//        (`TagCtxReadQuoted`) or a bare word (`TagCtxReadName`) before
+//        CTagCreator vt[1](creator, name, value, offset) attaches it (0x146FA10:
+//        the +4 value slot, plus the +8 type slot when the name is "Type") and
+//        `TagCtxSkipSpace` runs before the two slots are released.
+//    (3) the element body: consume the '>' (bailing out on a recorded error),
+//        then loop while no error position is set -- skip the blanks, and on
+//        '<' step over it and any comments: a '/' reads the close tag's name and
+//        checks it against the open one (case-insensitively; `Expecting tag
+//        close (` / `Open/Close tag name mismatch (` on a failure, then
+//        TagCtxSkipSpace + TagCtxExpectChar('>') + the vt[2] pop), any other
+//        '<' recurses into this function for the nested element, and a text run
+//        accumulates every char up to the next '<' into a scratch slot which
+//        `SlotTrimRight` cuts back before CTagCreator vt[3](creator, text)
+//        (0x146F2D0) stores it in the current node's +4 slot.  Leaving the loop
+//        with an error position rewrites the error as "Unexpected EOF" at the
+//        cursor, exactly as the original's shared tail block does.
+//  [NOT byte-identical] placement-dependent -- the relative E8 calls to
+//  TagCtxSkipSpace x4 / TagCtxReadName x3 / InitSharedSlot x4 /
+//  TagCtxReadChar x3 / TagCtxExpectChar x2 / CCharStringAssignAnsi x4 /
+//  ErrorAppendAnsi / ErrorAppendSlot / SlotTrimRight / SlotAppendChar /
+//  TagCtxSkipComments / ReleaseSharedSlot / GetSlotString / _stricmp, the three
+//  stdcall vtable dispatches, the recursion at 0x150CEA6 and the high-VA error
+//  literals (0x1B74494 / 0x1B744A8 / 0x1B744C8 / 0x1B744E0 / 0x1BE77B4 /
+//  0x1BCE523).  The original's three stack slots are modelled as three zeroed
+//  locals; the two paths that release a slot the original never initialised
+//  (0x150CD4C's value slot, the 0x150CD4C EOF tail) therefore release null here.
+static void TagCtxParseCore(void *obj)
+{
+    DWORD *ctx = (DWORD *)obj;
+    void *creator = (void *)ctx[0];
+    void **vt = F3_VT(creator);
+    F3SharedBuffer *nameVar = 0;
+    F3SharedBuffer *attrNameVar = 0;
+    F3SharedBuffer *attrValVar = 0;
+    F3SharedBuffer *closeNameVar = 0;
+
+    TagCtxSkipSpace(obj);
+    {
+        int nameOffset = (int)(DWORD)ctx[2] - (int)(DWORD)ctx[1];
+        F3SharedBuffer **nameSlot = InitSharedSlot(&nameVar);
+        char c;
+
+        if (TagCtxReadName(obj, nameSlot) == 0)
+        {
+            ReleaseSharedSlot(nameSlot);
+            return;
+        }
+        ((void (__thiscall *)(void *, const char *, int))vt[0])(creator, GetSlotString(nameSlot), nameOffset);
+
+        // ---- (2) the attribute list ----
+        for (;;)
+        {
+            F3SharedBuffer **attrName;
+            F3SharedBuffer **attrVal;
+            int attrOffset;
+            char quote;
+            char have;
+
+            TagCtxSkipSpace(obj);
+            c = *(const char *)ctx[2];
+            if (c == 0)
+            {
+                CCharStringAssignAnsi((void *)ctx[4], "Unexpected EOF");
+                ctx[3] = ctx[2];
+                ReleaseSharedSlot(nameSlot);
+                return;
+            }
+            if (c == '/')
+            {
+                TagCtxReadChar(obj);
+                if (TagCtxReadChar(obj) == '>')
+                    ((void (__thiscall *)(void *))vt[2])(creator);
+                else
+                {
+                    CCharStringAssignAnsi((void *)ctx[4], "Expecting '\\>'");
+                    ctx[3] = ctx[2];
+                }
+                ReleaseSharedSlot(nameSlot);
+                return;
+            }
+            if (c == '>')
+                break;
+
+            attrName = InitSharedSlot(&attrNameVar);
+            attrOffset = (int)(DWORD)ctx[2] - (int)(DWORD)ctx[1];
+            if (TagCtxReadName(obj, attrName) == 0)
+            {
+                ReleaseSharedSlot(attrName);
+                ReleaseSharedSlot(nameSlot);
+                return;
+            }
+            TagCtxSkipSpace(obj);
+            if (TagCtxExpectChar(obj, '=') == 0)
+            {
+                ReleaseSharedSlot(attrName);
+                ReleaseSharedSlot(nameSlot);
+                return;
+            }
+            TagCtxSkipSpace(obj);
+            if (*(const char *)ctx[2] == 0)
+            {
+                CCharStringAssignAnsi((void *)ctx[4], "Unexpected EOF");
+                ctx[3] = ctx[2];
+                ReleaseSharedSlot(&attrValVar);
+                ReleaseSharedSlot(attrName);
+                ReleaseSharedSlot(nameSlot);
+                return;
+            }
+            attrVal = InitSharedSlot(&attrValVar);
+            quote = *(const char *)ctx[2];
+            if (quote == '\'')
+                have = TagCtxReadQuoted(obj, attrVal, '\'');
+            else if (quote == '"')
+                have = TagCtxReadQuoted(obj, attrVal, '"');
+            else
+                have = TagCtxReadName(obj, attrVal);
+            if (have == 0)
+            {
+                ReleaseSharedSlot(attrVal);
+                ReleaseSharedSlot(attrName);
+                ReleaseSharedSlot(nameSlot);
+                return;
+            }
+            ((void (__thiscall *)(void *, const char *, const char *, int))vt[1])(
+                creator, GetSlotString(attrName), GetSlotString(attrVal), attrOffset);
+            TagCtxSkipSpace(obj);
+            ReleaseSharedSlot(attrVal);
+            ReleaseSharedSlot(attrName);
+        }
+
+        // ---- (3) the element body ----
+        TagCtxReadChar(obj);                    // consume the '>'
+        if (ctx[3] == 0)
+        {
+            for (;;)
+            {
+                const char *p;
+
+                TagCtxSkipSpace(obj);
+                p = (const char *)ctx[2];
+                if (*p == 0)
+                {
+                    CCharStringAssignAnsi((void *)ctx[4], "Unexpected EOF");
+                    ctx[3] = ctx[2];
+                    ReleaseSharedSlot(nameSlot);
+                    return;
+                }
+                if (*p != '<')
+                {
+                    F3SharedBuffer **text = InitSharedSlot(&attrValVar);
+
+                    while (*(const char *)ctx[2] != 0)
+                    {
+                        const char *q = (const char *)ctx[2];
+                        char ch = *q;
+                        if (ch == '<')
+                            break;
+                        if (ch != 0)
+                        {
+                            ctx[2] = (DWORD)(q + 1);
+                            TagCtxSkipCommentsAt(obj);
+                        }
+                        SlotAppendChar(text, ch);
+                    }
+                    if (*(const char *)ctx[2] == 0)
+                    {
+                        CCharStringAssignAnsi((void *)ctx[4], "Unexpected EOF");
+                        ctx[3] = ctx[2];
+                        ReleaseSharedSlot(text);
+                        ReleaseSharedSlot(nameSlot);
+                        return;
+                    }
+                    SlotTrimRight(text);
+                    ((void (__thiscall *)(void *, const char *))vt[3])(creator, GetSlotString(text));
+                    ReleaseSharedSlot(text);
+                }
+                else
+                {
+                    F3SharedBuffer **closeName;
+                    void *err;
+
+                    ctx[2] = (DWORD)(p + 1);
+                    TagCtxSkipCommentsAt(obj);
+                    if (*(const char *)ctx[2] != '/')
+                    {
+                        TagCtxParseCore(obj);       // the nested element
+                    }
+                    else
+                    {
+                        TagCtxReadChar(obj);        // consume the '/'
+                        closeName = InitSharedSlot(&closeNameVar);
+                        if (TagCtxReadName(obj, closeName) == 0)
+                        {
+                            err = CCharStringAssignAnsi((void *)ctx[4], "");
+                            err = ErrorAppendAnsi(err, "Expecting tag close (");
+                            err = ErrorAppendSlot(err, nameSlot);
+                            ErrorAppendAnsi(err, ")");
+                            ctx[3] = ctx[2];
+                        }
+                        else if (_stricmp(GetSlotString(nameSlot), GetSlotString(closeName)) == 0)
+                        {
+                            TagCtxSkipSpace(obj);
+                            if (TagCtxExpectChar(obj, '>') != 0)
+                                ((void (__thiscall *)(void *))vt[2])(creator);
+                        }
+                        else
+                        {
+                            err = CCharStringAssignAnsi((void *)ctx[4], "");
+                            err = ErrorAppendAnsi(err, "Open/Close tag name mismatch (");
+                            err = ErrorAppendSlot(err, nameSlot);
+                            err = ErrorAppendAnsi(err, ", ");
+                            err = ErrorAppendSlot(err, closeName);
+                            ErrorAppendAnsi(err, ")");
+                            ctx[3] = ctx[2];
+                        }
+                        ReleaseSharedSlot(closeName);
+                        ReleaseSharedSlot(nameSlot);
+                        return;
+                    }
+                }
+                if (ctx[3] != 0)
+                {
+                    CCharStringAssignAnsi((void *)ctx[4], "Unexpected EOF");
+                    ctx[3] = ctx[2];
+                    ReleaseSharedSlot(nameSlot);
+                    return;
+                }
+            }
+        }
+        ReleaseSharedSlot(nameSlot);
+    }
+}
+
 //  TagCtxInit  (sub_1_150D0C0, 0x150D0D0 - 0x150D129) -- the parse-context
 //  init (thiscall + retn 0Ch): store {tagCreator, text, text, 0, stream},
-//  reset the stream, run the first scan pass and -- while no error position
-//  (ctx word 3) was recorded -- the second pass plus the '<' expect-char check
-//  and the 1053-byte core.
+//  reset the stream, run the prolog scan pass and -- while no error position
+//  (ctx word 3) was recorded -- the blank scan plus the '<' expect-char check
+//  and the 1053-byte TagCtxParseCore.
 static void *TagCtxInit(void *ctx, const char *text, void *tagCreator, void *stream)
 {
     DWORD *c = (DWORD *)ctx;
@@ -6159,10 +8762,10 @@ static void *TagCtxInit(void *ctx, const char *text, void *tagCreator, void *str
     c[3] = 0;
     c[4] = (DWORD)stream;
     CCharStringAssignAnsi(stream, "");
-    TagCtxScanA(ctx);
+    TagCtxSkipProlog(ctx);
     if (c[3] == 0)
     {
-        TagCtxScanB(ctx);
+        TagCtxSkipSpace(ctx);
         if (TagCtxExpectChar(ctx, 0x3C) != 0)
             TagCtxParseCore(ctx);
     }

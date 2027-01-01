@@ -2109,7 +2109,9 @@ signedIn:
 
         SetEngineService();
         void *e = GetEngineService();
-        ForwardEngineServiceImpl(e);
+        //  0x61D55F-0x61D560: `push edi; push edi` (edi = 0 since the 0x61D427
+        //  xor) -- the worker's key / listener args are both 0 here.
+        ForwardEngineServiceImpl(e, 0, 0);
         SetEngineStartedFlag();   // 0x61D56D
         StartTextureStreamer();
 

@@ -2327,7 +2327,7 @@ extern char ReopenXmlFileBlock(F3XmlStream *stream, void *entry);  // sub_17DBD5
 // sub_61A310 (0x61A310 - 0x61A316): the 6-byte version-table getter.
 // IDA labels it with an unrelated Concurrency mangled name; it simply
 // returns *(this+0xB0) -- the CVersionTable pointer off the game engine.
-static void *GetGameEngineVersionTable(void *obj)
+void *GetGameEngineVersionTable(void *obj)
 {
     return *(void **)((char *)obj + 0xB0);
 }
@@ -4278,7 +4278,9 @@ static void *F3ListTreeInsertHinted(void *obj, void *out, void *tag,
         char *pred = (char *)it[1];
         if (*(unsigned *)(pred + 0x0C) < key)
         {
-            if (*(const BYTE *)(pred + 8 + 0x19) == 0)   // pred->right is real
+            // The original loads pred->right and tests *that* node's +0x19
+            // sentinel byte (`mov edx,[eax+8]` / `cmp byte ptr [edx+19h],0`).
+            if (*(const BYTE *)(*(char **)(pred + 8) + 0x19) == 0)   // pred->right is real
             {
                 F3ListTreeInsertNode(obj, out, 0, pred, value);
                 return out;
@@ -4305,7 +4307,7 @@ static void *F3ListTreeInsertHinted(void *obj, void *out, void *tag,
         if (!F3ListTreeIterEq(it, cmpPair)
             && key >= *(unsigned *)((char *)it[1] + 0x0C))
             goto locate;                      // the successor covers the key
-        if (*(const BYTE *)((char *)hint + 8 + 0x19) == 0)   // hint->right is real
+        if (*(const BYTE *)(*(char **)((char *)hint + 8) + 0x19) == 0)   // hint->right is real
             F3ListTreeInsertNode(obj, out, 0, hint, value);
         else
             F3ListTreeInsertNode(obj, out, 1, (char *)it[1], value);
@@ -4566,9 +4568,9 @@ static int CPackageDataImportCollections(void *obj, void *buffer, int count,
 //  Dormant in this build: CPackageManagerLoadPackageCollections gates the
 //  enumeration on g_byte_1DBD03D == 0 (it is 0xFF), so count is always 0 and
 //  CPackageDataImportCollections's loop -- the only caller -- never runs.
-//  The helpers below are implemented per IDA so the body is faithful; the
-//  deepest cross-subsystem leaf (sub_76F1D0's rebalance chain) stays a
-//  documented [remaining stub], matching this file's convention.
+//  The helpers below are implemented per IDA so the body is faithful,
+//  including the deepest leaf -- the 0x76F1E0 rebalance chain (see the
+//  F3ListTreeRebalance cluster further down this file).
 //  [NOT byte-identical] placement-dependent (the relative E8 chain, the
 //  __security_cookie prologue, and the vtable dispatches).
 // ============================================================
@@ -4791,24 +4793,619 @@ static void *F3ListTreeLowerBoundPair(void *obj, void *a2, void *a3)
     return a2;
 }
 
-//  F3ListTreeRebalance  (sub_76F1D0, 0x76F1E0 - 0x76F375) -- the deep tree
-//  rebalance / hinted-insert behind F3ListTreeFindOrInsert (sub_76D560 /
-//  sub_76EA60 / sub_767ED0 / sub_767960 / sub_768220).  [remaining stub] out
-//  of scope -- unreachable in this build (the whole collection-import path is
-//  dormant).  Degrades to echoing the inputs back through the out pair so the
-//  caller's post-conditions stay well-formed.
-static void *F3ListTreeRebalance(void *out, void *head0, void *node, void **keyPtr)
+// ============================================================
+//  The CPackageData +0x40 F3ListTree28 hinted-insert cluster --
+//  F3ListTreeRebalance (0x76F1E0) and the seven helpers it drives.
+//
+//  This is the **24-byte node** compilation of the MSVC _Rb_tree insert
+//  template, distinct from the 28-byte ref-block nodes that
+//  F3ListTreeInsertNode / F3ListTreeRotateLeft / F3ListTreeIterPrev /
+//  F3ListTreeInsertKeyValue above are compiled for.  Node layout
+//  (24 bytes, LHAlloc(24)):
+//    {left +0x00, parent +0x04, right +0x08, key +0x0C, value +0x10,
+//     color +0x14 (0 red / 1 black), sentinel flag +0x15}
+//  and the tree object is the F3ListTree28 {tag +0x00, sentinel head
+//  +0x18, size +0x1C}.  Ordering: `key < node->key` descends the LEFT
+//  child.  Each helper is its own compiler-emitted copy for this one
+//  caller, so the `_1` suffix continues the file's existing
+//  per-compilation numbering (the `_0` twins share the 28-byte shape).
+// ============================================================
+
+
+// ============================================================
+//  F3ListTreeRotateLeft_1  (sub_1_769190, 0x7691A0 - 0x7691EE, 78 B) --
+//  red-black rotate-left over the 24-byte nodes
+//  [NOT byte-identical] placement-dependent (the relative E8 / self-branch
+//  layout).
+//
+//  void F3ListTreeRotateLeft_1(void *obj, void *x)   -- thiscall + retn 4
+//
+//  Standard MSVC _Rb_tree rotate-left of node `x` (y = x->right): y takes
+//  x's place, x becomes y's left child, the sentinel's root word is
+//  refreshed when x was the root.  Body twin of F3ListTreeRotateLeft
+//  (0x7698B0) over the +0x15 sentinel byte.
+// ============================================================
+static void F3ListTreeRotateLeft_1(void *obj, void *x)
 {
-    (void)keyPtr;
-    ((DWORD *)out)[0] = (DWORD)head0;
-    ((DWORD *)out)[1] = (DWORD)node;
+    char *X  = (char *)x;
+    char *Y  = *(char **)(X + 8);                       // y = x->right
+    char *yl = *(char **)Y;                             // y->left
+
+    *(void **)(X + 8) = yl;                             // x->right = y->left
+    if (*(BYTE *)(yl + 0x15) == 0)
+        *(void **)(yl + 4) = X;                         // y->left->parent = x
+
+    char *xp = *(char **)(X + 4);                       // x->parent
+    *(void **)(Y + 4) = xp;                             // y->parent = x->parent
+
+    char *sent = *(char **)((char *)obj + 0x18);
+    if (X == *(void **)(sent + 4))                      // x was the root
+    {
+        *(void **)(sent + 4) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    }
+    else if (X == *(void **)xp)                         // x was the left child
+    {
+        *(void **)xp = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    }
+    else                                                // x was the right child
+    {
+        *(void **)(xp + 8) = Y;
+        *(void **)Y = X;
+        *(void **)(X + 4) = Y;
+    }
+}
+
+
+// ============================================================
+//  F3ListTreeRotateRight_1  (sub_1_767840, 0x767850 - 0x7678A2, 82 B) --
+//  red-black rotate-right over the 24-byte nodes
+//  [NOT byte-identical] placement-dependent.
+//
+//  void F3ListTreeRotateRight_1(void *obj, void *x)   -- thiscall + retn 4
+//
+//  Mirror of F3ListTreeRotateLeft_1 (y = x->left).  Body twin of
+//  F3ListTreeRotateRight (0x7680B0) over the +0x15 sentinel byte.
+// ============================================================
+static void F3ListTreeRotateRight_1(void *obj, void *x)
+{
+    char *X  = (char *)x;
+    char *Y  = *(char **)X;                             // y = x->left
+    char *yr = *(char **)(Y + 8);                       // y->right
+
+    *(void **)X = yr;                                   // x->left = y->right
+    if (*(BYTE *)(yr + 0x15) == 0)
+        *(void **)(yr + 4) = X;                         // y->right->parent = x
+
+    char *xp = *(char **)(X + 4);                       // x->parent
+    *(void **)(Y + 4) = xp;                             // y->parent = x->parent
+
+    char *sent = *(char **)((char *)obj + 0x18);
+    if (X == *(void **)(sent + 4))                      // x was the root
+    {
+        *(void **)(sent + 4) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    }
+    else if (X == *(void **)(xp + 8))                   // x was the right child
+    {
+        *(void **)(xp + 8) = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    }
+    else                                                // x was the left child
+    {
+        *(void **)xp = Y;
+        *(void **)(Y + 8) = X;
+        *(void **)(X + 4) = Y;
+    }
+}
+
+
+// ============================================================
+//  F3ListTreeInsertNode_1  (sub_1_76D560, 0x76D570 - 0x76D7D5, 613 B) --
+//  build + link a 24-byte tree node and run the red-black insert fix-up
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  LHAlloc / F3ListTreeRotateLeft_1 / F3ListTreeRotateRight_1 / the
+//  std::length_error machinery + the __security_cookie prologue; the
+//  original inlines one rotate-right, this ports it as a call).
+//
+//  void *F3ListTreeInsertNode_1(void *obj, void *out, int leftHint,
+//                               void *parent, void *value)
+//  -- thiscall + `retn 0x10` in the original (the tree object in ECX, four
+//  stack args), declared object-first per the project convention.
+//
+//  Refuses the insert with std::length_error("map/set<T> too long") when
+//  the size reaches 0x1FFFFFFE (the original routes it through
+//  F3AStringAssign / AStringAssignRange / dword_1DDCF88 / std::_Throw; the
+//  count never approaches it in this build, so the plain throw stands --
+//  the BankTreeThrowOutOfRange precedent).  Otherwise LHAlloc(24)s a RED
+//  node with the sentinel as both children, copies the 8-byte value
+//  {key +0x0C, word +0x10} (the word is AddRef'd through its vtable[1]),
+//  bumps the size, links the node (as the root / leftmost / rightmost when
+//  `parent` is the sentinel, else as `parent`'s left child when `leftHint`
+//  is nonzero or right child otherwise, keeping the sentinel's leftmost /
+//  rightmost words in sync), runs the MSVC insert fix-up (all-red uncle
+//  recolor + climb, else the inner-nephew rotation and the grandparent
+//  rotation), recolours the root black, and writes {obj->tag, node} to
+//  `out` (returned).
+// ============================================================
+static void *F3ListTreeInsertNode_1(void *obj, void *out, int leftHint,
+                                    void *parent, void *value)
+{
+    char *m    = (char *)obj;
+    char *sent = *(char **)(m + 0x18);      // the sentinel head node
+    char *par  = (char *)parent;
+
+    if (*(DWORD *)(m + 0x1C) >= 0x1FFFFFFEu)
+        throw std::length_error("map/set<T> too long");
+
+    char *node = (char *)LHAlloc(24);
+    if (node != 0)
+    {
+        *(void **)node = sent;                          // node->left
+        *(void **)(node + 4) = par;                     // node->parent
+        *(void **)(node + 8) = sent;                    // node->right
+        *(DWORD *)(node + 0x0C) = *(DWORD *)value;      // the key
+        DWORD val = *(DWORD *)((char *)value + 4);      // the value word
+        *(DWORD *)(node + 0x10) = val;
+        if (val != 0)
+            ((void (__stdcall *)(void *))F3_VT((void *)val)[1])((void *)val);
+        *(BYTE *)(node + 0x14) = 0;                     // red
+        *(BYTE *)(node + 0x15) = 0;                     // not the sentinel
+    }
+    *(DWORD *)(m + 0x1C) = *(DWORD *)(m + 0x1C) + 1;    // ++size
+
+    if (par == sent)
+    {
+        *(void **)(sent + 4) = node;                    // the new root
+        *(void **)sent      = node;                     // the new leftmost
+        *(void **)(sent + 8) = node;                    // the new rightmost
+    }
+    else if (leftHint != 0)
+    {
+        *(void **)par = node;                           // parent->left
+        if (par == *(void **)sent)
+            *(void **)sent = node;                      // the new leftmost
+    }
+    else
+    {
+        *(void **)(par + 8) = node;                     // parent->right
+        if (par == *(void **)(sent + 8))
+            *(void **)(sent + 8) = node;                // the new rightmost
+    }
+
+    // The MSVC red-black insert fix-up (the original keeps the parent link
+    // in a slot pointer and re-reads it through i+4 after each rotation).
+    char *X = node;
+    for (;;)
+    {
+        char *p = *(char **)(X + 4);                    // the parent
+        if (*(BYTE *)(p + 0x14) != 0)                   // the parent is black
+            break;
+        char *gp = *(char **)(p + 4);                   // the grandparent
+        char *uncle;
+        if (*(void **)gp == p)                          // p is gp's left child
+            uncle = *(char **)(gp + 8);
+        else
+            uncle = *(char **)gp;
+
+        if (*(BYTE *)(uncle + 0x14) != 0)               // the uncle is black
+        {
+            if (*(void **)gp == p)
+            {
+                if (X == *(void **)(p + 8))             // an inner nephew
+                {
+                    X = p;
+                    F3ListTreeRotateLeft_1(obj, p);
+                }
+                p  = *(char **)(X + 4);                 // re-read after the rotation
+                gp = *(char **)(p + 4);
+                *(BYTE *)(p  + 0x14) = 1;               // the parent black
+                *(BYTE *)(gp + 0x14) = 0;               // the grandparent red
+                F3ListTreeRotateRight_1(obj, gp);
+            }
+            else
+            {
+                if (X == *(void **)p)                   // an inner nephew
+                {
+                    X = p;
+                    F3ListTreeRotateRight_1(obj, p);
+                }
+                p  = *(char **)(X + 4);
+                gp = *(char **)(p + 4);
+                *(BYTE *)(p  + 0x14) = 1;
+                *(BYTE *)(gp + 0x14) = 0;
+                F3ListTreeRotateLeft_1(obj, gp);
+            }
+            continue;
+        }
+        // The all-red-uncle case: recolor and climb to the grandparent.
+        *(BYTE *)(p     + 0x14) = 1;
+        *(BYTE *)(uncle + 0x14) = 1;
+        *(BYTE *)(gp    + 0x14) = 0;
+        X = gp;
+    }
+    *(BYTE *)(*(char **)(*(char **)(m + 0x18) + 4) + 0x14) = 1;   // the root is black
+
+    *(void **)((char *)out + 4) = node;
+    *(void **)(out) = *(void **)m;
+    return out;
+}
+
+
+// ============================================================
+//  F3ListTreeIterPrev_1  (sub_1_768220, 0x768230 - 0x7682B9, 137 B) --
+//  the in-order predecessor of a {tag, node} iterator (24-byte nodes)
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot calls).
+//
+//  void F3ListTreeIterPrev_1(void *iter)   -- thiscall, plain retn
+//
+//  The tag (iter+0) must be non-zero.  Decrementing the sentinel yields the
+//  tree's rightmost; a node with a real left child steps to the rightmost
+//  node of its left subtree; otherwise the walk climbs the parent chain
+//  (+0x04) while the current node is its ancestor's LEFT child, and traps
+//  when that climb lands back on the sentinel.  Body twin of MapIterPrev
+//  (engine/banktree.cpp, 0x64C7E0) over the +0x15 sentinel byte.
+// ============================================================
+static void F3ListTreeIterPrev_1(void *iter)
+{
+    char *it = (char *)iter;
+    if (*(void **)it == 0)
+        F3InvalidParam();
+    char *node = *(char **)(it + 4);
+
+    if (*(BYTE *)(node + 0x15) != 0)                    // the sentinel: --end()
+    {
+        node = *(char **)(node + 8);                    // the tree's rightmost
+        *(void **)(it + 4) = node;
+        if (*(BYTE *)(node + 0x15) != 0)
+            F3InvalidParam();                           // the empty tree
+        return;
+    }
+
+    char *left = *(char **)node;
+    if (*(BYTE *)(left + 0x15) != 0)                    // no left child: climb
+    {
+        char *anc = *(char **)(node + 4);
+        while (*(BYTE *)(anc + 0x15) == 0)
+        {
+            if (*(void **)(it + 4) != *(void **)anc)    // not a left child
+                break;
+            *(void **)(it + 4) = anc;
+            anc = *(char **)(anc + 4);
+        }
+        if (*(BYTE *)(*(char **)(it + 4) + 0x15) != 0)
+        {
+            F3InvalidParam();
+            return;                                     // no store on this path
+        }
+        *(void **)(it + 4) = anc;
+    }
+    else                                                // the left subtree's rightmost
+    {
+        char *cur = left;
+        char *j   = *(char **)(cur + 8);
+        while (*(BYTE *)(j + 0x15) == 0)
+        {
+            cur = j;
+            j   = *(char **)(cur + 8);
+        }
+        *(void **)(it + 4) = cur;
+    }
+}
+
+
+// ============================================================
+//  F3ListTreeIterNext_1  (sub_1_767ED0, 0x767EE0 - 0x767F43, 99 B) --
+//  the in-order successor of a {tag, node} iterator (24-byte nodes)
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot calls).
+//
+//  void F3ListTreeIterNext_1(void *iter)   -- thiscall, plain retn
+//
+//  The tag (iter+0) must be non-zero and the node (iter+4) must not be the
+//  sentinel.  A real right child (+0x08) makes the successor the leftmost
+//  node of that subtree; otherwise the walk climbs the parent chain until
+//  the first ancestor the node is not the RIGHT child of (the sentinel when
+//  the node was the rightmost).  Body twin of BankTreeIterNext
+//  (engine/banktree.cpp) over the +0x15 sentinel byte.
+// ============================================================
+static void F3ListTreeIterNext_1(void *iter)
+{
+    char *it   = (char *)iter;
+    char *node;
+
+    if (*(void **)it == 0)
+        F3InvalidParam();
+    node = *(char **)(it + 4);
+    if (*(BYTE *)(node + 0x15) != 0)                    // the sentinel
+    {
+        F3InvalidParam();
+        return;
+    }
+
+    char *right = *(char **)(node + 8);
+    if (*(BYTE *)(right + 0x15) == 0)                   // a real right child
+    {
+        char *cur = right;
+        char *nxt = *(char **)cur;
+        while (*(BYTE *)(nxt + 0x15) == 0)
+        {
+            cur = nxt;
+            nxt = *(char **)cur;
+        }
+        *(void **)(it + 4) = cur;                       // leftmost(right)
+    }
+    else                                                // climb the ancestors
+    {
+        char *anc = *(char **)(node + 4);
+        while (*(BYTE *)(anc + 0x15) == 0)
+        {
+            if (*(void **)(it + 4) != *(void **)(anc + 8))
+                break;                                  // not a right child
+            *(void **)(it + 4) = anc;
+            anc = *(char **)(anc + 4);
+        }
+        *(void **)(it + 4) = anc;
+    }
+}
+
+
+// ============================================================
+//  F3ListTreeIterEq_1  (sub_1_767960, 0x767970 - 0x767999, 41 B) --
+//  compare two {tag, node} iterators for node equality (24-byte nodes)
+//  [NOT byte-identical] placement-dependent (the __invalid_parameter_noinfo
+//  IAT-slot call).
+//
+//  int F3ListTreeIterEq_1(void *it0, void *it1)   -- thiscall + retn 4
+//
+//  Both tags (+0x00) must be non-null and equal (the tree's tag word) or
+//  the original traps; the result is whether the two node words (+0x04)
+//  match.  Twin of F3ListTreeIterEq (0x7678E0) / MapIterEqual (0x61E780).
+// ============================================================
+static int F3ListTreeIterEq_1(void *it0, void *it1)
+{
+    if (*(void **)it0 == 0 || *(void **)it0 != *(void **)it1)
+        F3InvalidParam();                               // original: call, falls through
+    return *(void **)((char *)it0 + 4) == *(void **)((char *)it1 + 4);
+}
+
+
+// ============================================================
+//  F3ListTreeInsertKeyValue_1  (sub_1_76EA60, 0x76EA70 - 0x76EB48,
+//  216 B) -- the full find-or-insert at the descent's landing node
+//  (24-byte nodes)
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  F3ListTreeInsertNode_1 / F3ListTreeIterPrev_1 + the __security_cookie
+//  prologue).
+//
+//  void *F3ListTreeInsertKeyValue_1(void *obj, void *out, void *value)
+//  -- thiscall + `retn 8` in the original (the tree object in ECX, the
+//  out triple and the value on the stack), declared object-first.
+//
+//  `out` is the 12-byte {tag +0, node +4, inserted +8} pair.  Descends
+//  from the root while the current node is real, tracking the last real
+//  node (the insert parent, `last`) and the side the key belongs on
+//  (left while key < node->key at +0x0C); an empty tree lands on the
+//  sentinel.  When the key sorts left of `last` and `last` is the tree's
+//  leftmost the node links in as its left child (inserted = 1); otherwise
+//  the iterator steps back through F3ListTreeIterPrev_1 and, when
+//  `last`'s own key already covers the key, the insert is refused
+//  (inserted = 0, the iterator left at {tag, last}).  A key sorting right
+//  of `last` is refused on the same test and otherwise linked as
+//  `last`'s right child.  Every accepted insert goes through
+//  F3ListTreeInsertNode_1 (inserted = 1).
+// ============================================================
+static void *F3ListTreeInsertKeyValue_1(void *obj, void *out, void *value)
+{
+    char  *m    = (char *)obj;
+    char  *sent = *(char **)(m + 0x18);
+    char  *node = *(char **)(sent + 4);                 // the root
+    char  *last = node;
+    void  *head = *(void **)m;
+    void  *it[2];
+    DWORD *op   = (DWORD *)out;
+    unsigned int key = *(unsigned int *)value;
+    int wentLeft = 1;
+
+    if (*(BYTE *)(node + 0x15) == 0)                    // a non-empty tree
+    {
+        for (;;)
+        {
+            last     = node;
+            wentLeft = (key < *(unsigned int *)(node + 0x0C)) ? 1 : 0;
+            node     = *(char **)(wentLeft ? node : node + 8);
+            if (*(BYTE *)(node + 0x15) != 0)            // the sentinel: done
+                break;
+        }
+    }
+
+    if (wentLeft)                                       // key < last->key
+    {
+        if (head == 0)
+            F3InvalidParam();
+        if (last == *(char **)sent)                     // the parent is the leftmost
+        {
+            F3ListTreeInsertNode_1(obj, it, 1, last, value);
+            op[0] = (DWORD)it[0];
+            op[1] = (DWORD)it[1];
+            op[2] = 1;
+            return out;
+        }
+        it[0] = head;
+        it[1] = last;
+        F3ListTreeIterPrev_1(it);                       // step back (the result is unused)
+        if (*(unsigned int *)(last + 0x0C) >= key)      // the parent already covers the key
+        {
+            op[0] = (DWORD)head;
+            op[1] = (DWORD)last;
+            op[2] = 0;
+            return out;
+        }
+        F3ListTreeInsertNode_1(obj, it, wentLeft, last, value);
+        op[0] = (DWORD)it[0];
+        op[1] = (DWORD)it[1];
+        op[2] = 1;
+        return out;
+    }
+
+    if (*(unsigned int *)(last + 0x0C) >= key)          // the parent already covers the key
+    {
+        op[0] = (DWORD)head;
+        op[1] = (DWORD)last;
+        op[2] = 0;
+        return out;
+    }
+    F3ListTreeInsertNode_1(obj, it, 0, last, value);
+    op[0] = (DWORD)it[0];
+    op[1] = (DWORD)it[1];
+    op[2] = 1;
+    return out;
+}
+
+
+// ============================================================
+//  F3ListTreeRebalance  (sub_1_76F1D0, 0x76F1E0 - 0x76F375, 405 B) --
+//  the hinted find-or-insert behind F3ListTreeFindOrInsert (a further
+//  compilation of the MSVC _Rb_tree insert template, over the 24-byte
+//  nodes -- see the cluster header above)
+//  [NOT byte-identical] placement-dependent -- the relative E8 calls to
+//  F3ListTreeInsertNode_1 / F3ListTreeInsertKeyValue_1 /
+//  F3ListTreeIterPrev_1 / F3ListTreeIterNext_1 / F3ListTreeIterEq_1, the
+//  __invalid_parameter_noinfo IAT slot and the __security_cookie
+//  prologue / `retn 0x10` tail.
+//
+//  void *F3ListTreeRebalance(void *obj, void *out, void *tag, void *hint,
+//                            void *value)
+//  -- thiscall + `retn 0x10` in the original (the tree object in ECX, four
+//  stack args), declared object-first per the project convention.  `out`
+//  receives the {tag, node} iterator pair and is returned; `hint` is the
+//  caller's tree-walk anchor (the sentinel included) and `value` is the
+//  8-byte {key +0x00, word +0x04} record the new node copies (the word is
+//  AddRef'd by F3ListTreeInsertNode_1).
+//
+//  An empty tree (the +0x1C size word == 0) inserts straight under the
+//  sentinel.  Otherwise the hint's position picks the outcome:
+//   - hint == the leftmost: a key sorting before it links as the new
+//     leftmost, anything else falls through to the lower-bound path.
+//   - hint == the sentinel: a key sorting after the rightmost links as the
+//     new rightmost, anything else falls through to the lower-bound path.
+//   - hint->key > key: step back to the predecessor (F3ListTreeIterPrev_1);
+//     when its key still covers the key the lower-bound path takes over,
+//     otherwise the node links as the predecessor's right child when that
+//     child is real, else as the hint's left child.
+//   - hint->key == key: the lower-bound path.
+//   - hint->key < key: step forward to the successor (F3ListTreeIterNext_1);
+//     unless that runs off the end (F3ListTreeIterEq_1 against the
+//     {tag, sentinel} pair) the successor already covers the key and the
+//     lower-bound path takes over, otherwise the node links as the hint's
+//     right child when the hint has one, else as the hint's left child.
+//  The lower-bound path runs the full root walk through
+//  F3ListTreeInsertKeyValue_1 and copies its {tag, node} pair into `out`.
+//  Dormant in this build (the XContent enumeration gate keeps the whole
+//  package-collection import at count 0).
+// ============================================================
+static void *F3ListTreeRebalance(void *obj, void *out, void *tag, void *hint,
+                                 void *value)
+{
+    char        *m    = (char *)obj;
+    char        *sent = *(char **)(m + 0x18);   // the sentinel head block
+    void        *head = *(void **)m;            // the tree's iterator tag word
+    char        *h    = (char *)hint;   // the hint node
+    char        *pred, *succ;
+    void        *it[2];
+    void        *endIt[2];
+    void        *scratch[3];
+    void        **r;
+    unsigned int key = *(unsigned int *)value;
+
+    if (*(DWORD *)(m + 0x1C) == 0)                       // the empty tree
+    {
+        F3ListTreeInsertNode_1(obj, out, 1, sent, value);
+        return out;
+    }
+
+    char *leftmost = *(char **)sent;                     // the tree's leftmost
+    if (tag == 0 || tag != head)
+        F3InvalidParam();                                // the iterator-tag guard
+
+    if (hint == (void *)leftmost)                        // the hint is the leftmost
+    {
+        if (key >= *(unsigned int *)(leftmost + 0x0C))
+            goto lower_bound;
+        F3ListTreeInsertNode_1(obj, out, 1, leftmost, value);
+        return out;
+    }
+
+    if (tag == 0 || tag != head)                         // the original repeats the guard
+        F3InvalidParam();
+
+    if (hint == (void *)sent)                            // the hint is past the end
+    {
+        char *rightmost = *(char **)(sent + 8);
+        if (*(unsigned int *)(rightmost + 0x0C) >= key)
+            goto lower_bound;
+        F3ListTreeInsertNode_1(obj, out, 0, rightmost, value);
+        return out;
+    }
+
+    if (*(unsigned int *)(h + 0x0C) > key)               // the predecessor side
+    {
+        it[0] = tag;
+        it[1] = hint;
+        F3ListTreeIterPrev_1(it);                        // it[1] = the predecessor
+        pred = (char *)it[1];
+        if (*(unsigned int *)(pred + 0x0C) >= key)
+            goto lower_bound;                            // it already covers the key
+        // The original loads pred->right and tests *that* node's +0x15
+        // sentinel byte (`mov edx,[eax+8]` / `cmp byte ptr [edx+15h],0`).
+        if (*(const BYTE *)(*(char **)(pred + 8) + 0x15) == 0)   // a real right child
+        {
+            F3ListTreeInsertNode_1(obj, out, 0, pred, value);
+            return out;
+        }
+        F3ListTreeInsertNode_1(obj, out, 1, hint, value);
+        return out;
+    }
+
+    if (*(unsigned int *)(h + 0x0C) >= key)              // an equal key
+        goto lower_bound;
+
+    // The successor side: the successor decides.
+    it[0] = tag;
+    it[1] = hint;
+    F3ListTreeIterNext_1(it);                            // it[1] = the successor
+    succ = (char *)it[1];
+    endIt[0] = head;
+    endIt[1] = sent;
+    if (!F3ListTreeIterEq_1(it, endIt)
+        && key >= *(unsigned int *)(succ + 0x0C))
+        goto lower_bound;                                // the successor covers the key
+    if (*(const BYTE *)(*(char **)(h + 8) + 0x15) == 0)  // a real right child
+    {
+        F3ListTreeInsertNode_1(obj, out, 0, hint, value);
+        return out;
+    }
+    F3ListTreeInsertNode_1(obj, out, 1, hint, value);
+    return out;
+
+lower_bound:
+    r = (void **)F3ListTreeInsertKeyValue_1(obj, scratch, value);
+    ((DWORD *)out)[0] = (DWORD)r[0];
+    ((DWORD *)out)[1] = (DWORD)r[1];
     return out;
 }
 
 //  F3ListTreeFindOrInsert  (sub_76F900, 0x76F910 - 0x76F9E0) -- descend the
 //  tree for *a2 (tracking the last real node), run the rebalance when the key
 //  sorts at/before the parent, and return the resulting node iterator (node+4).
-//  [NOT byte-identical] (depends on the stubbed F3ListTreeRebalance).
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  F3ListTreeRebalance + the __security_cookie prologue).
 static void *F3ListTreeFindOrInsert(void *obj, void *a2)
 {
     DWORD **header = (DWORD **)((DWORD *)obj)[6];
@@ -4836,10 +5433,14 @@ static void *F3ListTreeFindOrInsert(void *obj, void *a2)
     DWORD v12 = 0;
     if (parent == (DWORD *)headPtr || *(unsigned *)a2 < (unsigned)parent[3])
     {
-        DWORD keyVal = *(unsigned *)a2;
+        // The original passes a contiguous {key, 0} value record: the key
+        // word and the zero word that follows it on the stack.
+        DWORD value[2];
+        value[0] = *(unsigned *)a2;
+        value[1] = 0;
         DWORD outv[2];
-        DWORD *v9 = (DWORD *)F3ListTreeRebalance(outv, (void *)head0,
-                                                 (void *)parent, (void **)&keyVal);
+        DWORD *v9 = (DWORD *)F3ListTreeRebalance(obj, outv, (void *)head0,
+                                                 (void *)parent, (void *)value);
         head0 = v9[0];
         parent = (DWORD *)v9[1];
         if (v12 != 0)

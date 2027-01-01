@@ -497,6 +497,11 @@ extern F3SharedBuffer **MakeVideoOptionsPath(F3SharedBuffer **obj);
 
 extern void CopyOptionTree(F3OptionMap *dst, const F3OptionMap *src);
 
+// CopyOptionMaps (sub_1_487040, 0x487050) -- copy the source option-map
+// triple into the destination triple, clearing each destination tree first
+// (gamemain_videopts.cpp).
+extern void CopyOptionMaps(F3OptionMap *dst, const F3OptionMap *src);
+
 extern CRITICAL_SECTION g_stru_1E2C718;
 
 extern F3SharedBuffer **SharedSlotToWide(F3SharedBuffer **thisSlot, F3SharedBuffer **destSlot);
@@ -994,6 +999,13 @@ extern void *CreateBankStringElement(void *obj);
 extern int *BankEntryFindOrInsert(int *obj, int *a2);
 
 extern void *RegisterManagerPlayer(void *mgr, const float *vec);
+// The NSound::CSoundPlayer destructor (0x18F9F90) -- the target of
+// ??_7CSoundPlayer@NSound@@6B@ slot 0 (reached through the 0x55BF30
+// conditional-deleting-destructor thunk, which frees the object itself, so
+// this does not release the memory).  Paired with the CSoundPlayerCtor /
+// RegisterManagerPlayer registration above; no reconstruction caller yet.
+// engine/gamemain_manager.cpp.
+extern void CSoundPlayerDtor(void *obj);
 
 extern int RebuildGuiObject(void *obj);
 
@@ -1226,6 +1238,24 @@ extern char *MyVectorResize(void *buf, unsigned int pos, const BYTE *fillPtr);
 extern int VmCoreField1CWhenSlot6(int obj);
 extern int VmCoreField1CWhenNoSlot6(int obj);
 
+// VmCoreSwitchGuardInit (sub_9EDDA0) / VmCoreSwitchEnter (sub_9EDDB0) /
+// VmCoreSwitchLeave (sub_9EDE10) -- the three halves of the VM-core switch
+// guard (gamemain_gui.cpp): the init zeroes the saved-core out word, the
+// enter resolves + switches to the engine's sub-core and returns 1 on a
+// switch, the leave switches back.  Exported for gamemain_net.cpp's
+// NetOtherPlayerUIPause (0x684710), whose second teardown block runs under
+// the guard.
+extern void VmCoreSwitchGuardInit(int *saved);
+extern char VmCoreSwitchEnter(int *saved);
+extern int  VmCoreSwitchLeave(int *saved);
+
+// BankMessageWideResolve (sub_7D65B0, gamemain_gui.cpp) -- the message-key
+// wide resolver (the out wide slot + the key slot): the bank-localized
+// wide-string build.  Exported for gamemain_net.cpp's NetOtherPlayerUIPause
+// (0x684710), which publishes its paused-state text through it.
+extern F3SharedBuffer **BankMessageWideResolve(F3SharedBuffer **out,
+                                               F3SharedBuffer **key);
+
 extern int VMEntityOfCore(int core);
 
 extern int EntitySubObject(void *obj);
@@ -1322,10 +1352,11 @@ extern DWORD *PauseDebugThunk(DWORD *obj, int a2);
 extern int EntityInstanceTeardown(DWORD *obj, DWORD *local);
 
 //  sub_6E2F20 (0x6E2F20 - 0x6E2F28) -- the entity-instance release thunk
-//  (defined in gamemain_net.cpp): the +4 slot of the entity (the sub-object)
-//  plus the caller's flag arg, both a documented no-op in this build.  Needed
-//  by GuiInputManagerFlush (sub_BB15D0) in gamemain_gui.cpp, which releases
-//  the live VM entity with the force flag 1.
+//  (defined in gamemain_net.cpp): the +4 slot of the entity (the entity-instance
+//  record-list owner) plus the caller's id arg, tail-fed to the by-id release
+//  body (sub_6E2DE0, static in gamemain_net.cpp).  Needed by
+//  GuiInputManagerFlush (sub_BB15D0) in gamemain_gui.cpp, which releases the
+//  live VM entity with the force flag 1.
 extern void EntityInstanceRelease(void *obj, int a2);
 
 extern DWORD PauseDebugThunkRelease(DWORD *obj);
@@ -1361,6 +1392,26 @@ extern void *g_CApplicationPacketVtable[6];
 //  gamemain_gui.cpp can call it.
 extern void CApplicationPacketDtor(void *pkt);
 
+//  int NetClientWaitForPause(void *obj, int keyObject, int waiting)
+//  (sub_6AEE30, 0x6AEE30 - 0x6AF266, 1078 B) -- the multi-player pause wait
+//  handler (thiscall + `retn 8`: the CGui object in ECX, the entity key
+//  object and the "a wait is already posted" flag on the stack).  Defined in
+//  gamemain_gui.cpp, which owns the pause-box cluster the handler drives
+//  (NotifyBoxSweep / PausePairDropOrRegister / PairBoxKeySearchGate /
+//  PauseDebugPairHasEntry / CGuiPausePlayerGate / ListEntryFind_0 /
+//  GuiSlotByPlayer / BankStringForId) and the NetClientSideActive name
+//  family.  Its only caller in this build is MultiplayerPauseOnVMState
+//  (gamemain_net.cpp, 0x619FDC).
+extern int NetClientWaitForPause(void *obj, int keyObject, int waiting);
+
+//  void *PauseDebugCtor(void *obj)  (sub_6E4720, 0x6E4720 - 0x6E4739) -- the
+//  pause-debug instance ctor step (gamemain_net.cpp): the CGameModePause base
+//  ctor, the +0x40 / +0x41 zeroing and the CGameModePauseDebug vftable store.
+//  Exported for gamemain_gui.cpp's PauseDebugInstallInstance (sub_674440,
+//  NetClientWaitForPause's install step), which builds the 0x44-byte object
+//  it hands to the entity-instance teardown.
+extern void *PauseDebugCtor(void *obj);
+
 extern int NetHeldCoopFailed(void);
 
 extern void *FinalizeModelHeaders(void *obj, void *a, void *b);
@@ -1369,7 +1420,14 @@ extern int SetEngineService(void);
 
 extern void *GetEngineService(void);
 
-extern void ForwardEngineServiceImpl(void *obj);
+extern void ForwardEngineServiceImpl(void *obj, int key, void *listener);
+
+//  The engine-service impl worker (sub_57B160, 0x57B160 - 0x57B255): under the
+//  impl's +0x70 critical section, insert a fresh {key, key, listener, tid}
+//  record into the impl's +0x28 sorted record vector when the key has no
+//  record yet, then re-sort.  Implemented in engine/gamemain_gui.cpp beside
+//  the record-array family (RecordArrayLowerBound / RecordArraySort).
+extern void RecordArrayInsertAbsent(void *impl, int key, void *listener);
 
 extern void SetEngineStartedFlag(void);
 
@@ -1432,5 +1490,75 @@ struct CLegacyMemoryFile
         return (int)(DWORD)this;
     }
 };
+
+// ---------------------------------------------------------------------------
+//  NetCoopFailedScreen (0x6904F0, gamemain_net.cpp) exports -- the coop-failed
+//  screen body drives this cluster of already-implemented helpers that live
+//  (as file-locals) in gamemain_gui.cpp / gamemain_package.cpp / gamethread.cpp.
+//  The `static` was dropped from each definition when the coop-failed step
+//  started calling them across module lines.
+// ---------------------------------------------------------------------------
+
+// gamemain_gui.cpp (0x71C410):
+extern BYTE  StartupComponentGateByte(void);
+// gamemain_gui.cpp (0x7D4090):
+extern DWORD GetCGuiThisObject(void);
+// gamemain_gui.cpp (0x71C3F0):
+extern int   GetStartupComponent(void);
+// gamemain_gui.cpp (0x732230):
+extern int   LockGuardedFlag(int obj);
+// gamemain_gui.cpp (0x720310):
+extern F3SharedBuffer **BankStringLookupAssign(void *container, F3SharedBuffer **out, int *seed);
+// gamemain_gui.cpp (0x674030):
+extern int   VmCoreSlot58(int core);
+// gamemain_gui.cpp (0xBDA140):
+extern void  TutorialStoppedThunk(int x, int a2, int a3, int a4);
+// gamemain_gui.cpp (0x71F540):
+extern int  *SeedWordStore(int *out, int value);
+// gamemain_gui.cpp (0x673BB0):
+extern int   VmCorePauseManager_1(int core);
+// gamemain_gui.cpp (0x7D6E60):
+extern int   GuiMessageScreenFlush(int keySlot, int a2, int a3);
+// gamemain_gui.cpp (0x6743D0):
+extern int   VMCoreSlotCMenuCheck(int core);
+//  The armed-pause VM-state step (0x674660), defined in gamemain_gui.cpp
+//  next to the VMCoreSlotCMenuCheck / CoreMenuModeActive cluster it shares
+//  its helpers with; called (result discarded) by ArmedPauseOnVMState in
+//  gamemain_net.cpp.
+extern int   VMPauseCoreStep(int core);
+// gamemain_gui.cpp (0x640AC0):
+extern int  *FieldArray8LowerBoundTwin(int *arr, int *out, int key);
+// gamemain_gui.cpp (0x5C1740):
+extern F3SharedBuffer **WideSlotFormatInt(F3SharedBuffer **slot, int value);
+// gamemain_gui.cpp (0x1A00810):
+extern int   WideSlotReplaceAll(F3SharedBuffer **slot, F3SharedBuffer **needle,
+                                F3SharedBuffer **replacement);
+// gamemain_gui.cpp (0x673BD0):
+extern int   CoreNetSaveGame(int core);
+// gamemain_gui.cpp (0x61A240):
+extern int   EngineSlot28(int obj);
+// gamemain_gui.cpp (0x74A620):
+extern int   sub_74A620(int obj);
+// gamemain_gui.cpp (0x673F70):
+extern int   VmCoreField2C_1(int obj);
+// gamemain_gui.cpp (0x677320 / 0x674360):
+extern int   QuitToFrontEnd(int obj, F3SharedBuffer **nameSlot);
+extern int   CoreCloseStep(int core);
+//  The AK::String assign (0x19EAA10), defined in gamemain_gui.cpp next to
+//  AkStringRelease / the AkPoolAlloc cluster.  thiscall in the original (the
+//  8-byte { char *data; unsigned short length; unsigned short capacity; }
+//  record in ECX, Src + size on the stack, `retn 8`); the record is the
+//  first parameter here and size == -1 means strlen(Src).
+extern int  *AkStringAssign(int *str, const char *src, int size);
+// gamemain_gui.cpp packet/id primitives:
+extern int   CApplicationPacketCtor(int obj);
+extern void *NetEntityUniqueIDCtor(void *obj);
+extern void *NetEntityUniqueIDSetEntity(void *inner, int entity);
+extern void  NetManagerSendPacket(int pkt);
+// gamemain_package.cpp (0x61A310):
+extern void *GetGameEngineVersionTable(void *obj);
+// gamethread.cpp stubs (the script-handle-manager cluster):
+extern void *EngineScriptHandleManager_0(void *engine);
+extern void  NetSessionResumeStep(void *session);
 
 #endif // GAMEMAIN_INTERNAL_H

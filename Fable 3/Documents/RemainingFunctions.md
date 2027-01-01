@@ -1,3 +1,31 @@
+(sub_57B160 has left the list -- it is `RecordArrayInsertAbsent` 0x57B160
+(0x57B160 - 0x57B255, 245 bytes), the engine-service impl worker (the
+ForwardEngineServiceImpl tail-jump target plus the direct target of the
+inlined SetEngineService refresh in sub_1979610), now implemented in
+engine/gamemain_gui.cpp together with the record-vector append chain:
+`CountedRecordVectorAppend` 0x57CF60 (the capacity-vs-used gate, the
+copy-construct into the slot at `last` over `RecordSlotCopyConstruct`
+0x580E40 + the 36-byte advance, or the grow path `CountedRecordVectorInsert`
+0x57DF40 republishing the {index, slot} iterator around the
+`CountedRecordVectorInsertShift` 0x57EEB0 leaf -- the latter joins the list
+as a [remaining stub] with its sub_1_5803A0 / sub_1_5803F0 / sub_1_5804A0 /
+sub_1_581050 / sub_1_57BE00 / sub_1_582D60 / sub_1_57F9E0 / sub_1_57DFE0 /
+sub_1_580D90 chain unimplemented) and the pair-vector helpers
+`CountedPairVectorClone` 0x57EDF0 / `CountedPairVectorBufferAlloc` 0x5801B0 /
+`CountedPairRangeCopy` 0x581C30 + `CountedPairRangeRelease` 0x5807D0.  Under
+the impl's +0x70 critical section it lower_bound-searches the impl's +0x28
+sorted record vector and -- exactly when the key has no record -- appends a
+fresh {key, key, listener, thread-id, empty pair-vector} 36-byte record and
+re-sorts via `RecordArraySort`: the sibling of `EngineServiceInsertInner`
+(which publishes the listener under an EXISTING record).  See the README
+byte-identity table.  IDA renamed sub_1_57B150 -> RecordArrayInsertAbsent /
+sub_1_57CF50 -> CountedRecordVectorAppend / sub_1_57DF30 ->
+CountedRecordVectorInsert / sub_1_57EEA0 -> CountedRecordVectorInsertShift /
+sub_1_580E30 -> RecordSlotCopyConstruct / sub_1_57EDE0 ->
+CountedPairVectorClone / sub_1_5801A0 -> CountedPairVectorBufferAlloc /
+sub_1_581C20 -> CountedPairRangeCopy / sub_1_5807C0 ->
+CountedPairRangeRelease.)
+
 (sub_1_9694C0 has left the list -- it is `FieldElementChildNotifyAll`
 0x9694D0 (0x9694D0 - 0x969557, 136 bytes), the field element's per-child hook
 fan-out (thiscall, no stack args), now implemented in engine/gamemain_gui.cpp:
@@ -463,8 +491,9 @@ worker's +0x28 record-vector descriptor {first = +8, last = +0xC}, computes
 `RecordMergeSort` 0x580880 (the sub_1_580870 name; (last - first) in ECX plus
 the {count, temp, 0, first, 0, last} stack block -- `temp` being the
 original's read of the never-written [esp-8] stack slot, modelled as an
-uninitialized local).  Called from the sub_1_57B160 impl worker's teardown
-tail (0x57B231) and from the orphan 4-byte thunk at 0x57C020 (no references
+uninitialized local).  Called from the sub_1_57B160 impl worker's insert
+tail (0x57B231 -- the worker is now `RecordArrayInsertAbsent`, see the top
+of this list) and from the orphan 4-byte thunk at 0x57C020 (no references
 in the image).  `RecordMergeSort` itself joins the list as a new [remaining
 stub] -- its sub_1_5816F0 / sub_1_582260 / sub_1_5821E0 / sub_1_582F00 /
 sub_1_582B20 / sub_1_57BE00 / sub_1_5807C0 chain is unimplemented too.
@@ -1030,9 +1059,14 @@ sub_1_10ABB40 0x10ABB50) and tears the list down through the existing
 `SlotBlockSublistFree`. Three leaves left the list with it: sub_1327ED0 and
 sub_13A77E0 (the OwnerElementRelease kind-2 / kind-5 element steps, previously no-op stubs
 -- that owner element walk now really releases) and sub_10ABB40 (the deferred
-handle quad release). Only the AK::Memory pool pair behind the "CArray<T>"
-child array (`AkMemoryManagerGet` / `AkMemoryManagerFree`, sub_1_19EB570 0x19EB580
-/ sub_1_19EAF30 0x19EAF40) stays a documented no-op. Replaces the sub_1016720_stub
+handle quad release). Of the AK::Memory pool pair behind the "CArray<T>" child array,
+`AkMemoryManagerGet` (sub_1_19EB570 0x19EB580 - 0x19EB5AB) has left the list too --
+the 43-byte pool singleton accessor (the one-time AK-pool init +
+`atexit(AkPoolAtExit)` registration the `AkDebugAlloc` / `AkDebugFree` path shares
+through `g_dword_4_2127278`, then the manager object at 0x2124188 as the thiscall
+`this` of `AkPoolAlloc` / `AkMemoryManagerFree`), while its block-return sibling
+`AkMemoryManagerFree` (sub_1_19EAF30 0x19EAF40 - 0x19EB0C0, the 12-bucket free-list
+/ allocation-counter bookkeeping) stays a documented no-op. Replaces the sub_1016720_stub
 in `engine\gamemain_gui.cpp`; see the README byte-identity table.)
 
 (sub_1016850 0x1016850 has left the list -- it is implemented now as
@@ -1137,10 +1171,10 @@ method on the +0x18 GUI input-manager object (the one `GuiInputManagerUpdate`
 manager" step. Its +0x44 map-lookup head and its +0x24 pending-reset block are
 real now, and `MenuModeFieldSet` 0xD2F650 / `MenuSlotAllowed` 0xD2F6A0 /
 `MenuSlotElementRelease` 0xD2F8E0 / `SlotIdentityInstall` 0xC0F930 are
-implemented, but four of its callees are new [remaining stubs]:
-`AudioEmitterNotify` 0xBA9250, `HeapManagerNamedSlotAcquire` 0x18FAAE0 and
-`HeapManagerBucketRelease` 0x18FB5B0 (`GuiDeferredElementDetach` 0x6AFA50 and
-`MenuElementOwnerLookup` 0x851850 are implemented -- see the README). Its five call sites
+implemented, but two of its callees are new [remaining stubs]:
+`HeapManagerNamedSlotAcquire` 0x18FAAE0 and `HeapManagerBucketRelease`
+0x18FB5B0 (`AudioEmitterNotify` 0xBA9250, `GuiDeferredElementDetach` 0x6AFA50
+and `MenuElementOwnerLookup` 0x851850 are implemented -- see the README). Its five call sites
 (`sub_68A8F0` 0x68D54C / `sub_68EF70` 0x68F144 / `sub_1344D50` 0x1344DAF +
 0x1344E02 / `sub_1344E20` 0x1344FAD) are all still stubs, so it has no call
 site in this build. See the README byte-identity table.)
@@ -1321,11 +1355,17 @@ byte-identity table.)
 0x17E5560 + the manager hook family, and `XmlReportFormat` 0x17E4FA0 +
 `XmlReportStderr` 0x17E4E80 -- all in `engine/gamemain_xml.cpp`; see the README
 byte-identity table. It only appeared here because the sibling `OpenXmlFile` /
-`ReopenXmlFileBlock` stub markers cross-reference it. The LHXML parse core stays a
-remaining stub (`XmlParseChunk` 0x17E51C0 over sub_17F6050, the manager ctor
-sub_17FCAC0 / table build sub_17F7140, the manager teardown sub_17F5EA0 and the
-three element hooks sub_17E52F0 / sub_17E53E0 / sub_17E54D0), so no element tree is
-ever produced.)
+`ReopenXmlFileBlock` stub markers cross-reference it.
+
+(XmlParseChunk 0x17E51C0 is now implemented, with its error-context cluster:
+`XmlReportError` sub_17E5030, `XmlManagerErrorCode` sub_17F3750,
+`XmlManagerParseOffset` sub_17F3760, `XmlManagerLineNumber` sub_17F37D0 and
+`XmlErrorText` sub_17F38D0 over the 0x1D94E68 Expat error-text table -- the
+element-name / line_number / source-line + "^" caret report behind every failed
+chunk; see the README byte-identity table. Its `XmlParseChunkFeed` (sub_17F6050)
+plus the manager ctor sub_17FCAC0 / table build sub_17F7140 / manager teardown
+sub_17F5EA0 stay the remaining stubs -- the three element hooks sub_17E52F0 /
+sub_17E53E0 / sub_17E54D0 are implemented -- so no element tree is ever produced.)
 
 (BankStringLookupAssign 0x720310 and its whole lookup chain are now implemented --
 the bank-string lookup / assign behind `BankStringForId` in `engine/gamemain_gui.cpp`:

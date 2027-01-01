@@ -77,6 +77,14 @@ void *GetFileSubsystem(void *obj);
 // here for the package-import cluster.
 int ReleaseLipCultures(void);
 
+// sub_17CA260 (0x17CA260 - 0x17CA3FB): release the lip culture runtime --
+// the teardown counterpart of InitLipRuntime (sub_17CA130): releases the
+// tagged FS roots, the roots / component / language / task containers and
+// the culture maps, frees the default-params object and clears the
+// byte_1E2C6B4 init flag.  cdecl, plain retn.  (XLip.cpp; tail-jumped to by
+// ReleaseLipSystem, sub_718C50, in gamethread.cpp.)
+void ReleaseLipRuntime(void);
+
 // 0x718690 - 0x718BCC: register the game's standard asset packages into the
 // language / VFS resource table (called from InitLipCultures).
 int RegisterStandardAssets(void);
