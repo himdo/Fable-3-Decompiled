@@ -396,12 +396,6 @@
 "source": "gamemain_gui"
 },
 {
-"name": "?sub_9EFA20@@YAXH@Z",
-"rva": 6224416,
-"size": 8,
-"source": "gamemain_gui"
-},
-{
 "name": "?sub_908090@@YAHHH@Z",
 "rva": 5275792,
 "size": 150,
@@ -435,6 +429,12 @@
 "name": "?sub_1016AB0@@YAXHHHD@Z",
 "rva": 12675760,
 "size": 104,
+"source": "gamemain_gui"
+},
+{
+"name": "?sub_9EFA20@@YAXH@Z",
+"rva": 6224416,
+"size": 8,
 "source": "gamemain_gui"
 },
 {

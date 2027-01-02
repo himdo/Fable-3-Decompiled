@@ -215,6 +215,12 @@ int WINAPI CLegacyMemoryFileReleaseInnerStream(void *obj);
 // LogScriptError).
 int CLegacyMemoryFileGetLength(void *obj);
 
+// CLegacyMemoryFileGetCounter (sub_17FDD40) -- the CLegacyMemoryFile vtable
+// slot 7: when the +8 file handle is non-null return the +0xC extra counter,
+// else 0.  Exposed for the chapter-save check (engine/gamemain_gui.cpp --
+// ChapterSaveCheck).
+int CLegacyMemoryFileGetCounter(void *obj);
+
 // MemoryFileReleaseStreamMember (sub_18A8C30) -- the LHVFS::CMemoryFile's
 // +0x24 stream-member release: guard the +0x28 critical section, dispatch
 // the stream member's vtable slot 4 / slot 2 (or zero the +0x0C / +0x10

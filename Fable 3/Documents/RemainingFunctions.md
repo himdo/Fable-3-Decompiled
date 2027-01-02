@@ -1,3 +1,115 @@
+(sub_19E25B0 0x19E25C0 has left the list -- it is `GuiMistSpriteRefresh`
+0x19E25C0 (0x19E25C0 - 0x19E260D, 77 bytes), the mist-instance record refresh --
+the deferred / direct twin of `KoreFinishMistInstance` that `GuiMistSpriteCreate`
+pairs with -- now implemented in engine/luavm.cpp (exported through luavm.h) in
+place of the two-argument engine/gamemain_gui.cpp helper of the same name that
+only modelled its `a3 = 1` path.  49 call sites, cdecl (value, object, mode):
+`mode > 0` (32 sites push the literal 1) posts worker command 5 through
+`WorkerChannelPostUpdate` with value = a1 / channel = mode / the vt[3] dispatch
+object = a2 and returns the command-word pointer; `mode <= 0` (the seven
+sub_ED1280 sites pass 0) runs `WorkerWaitAndFlush()`, the retime and
+`WorkerCommit()`.  The retime is the new module-static `WorkerStepRetime`
+sub_19D5CF0 0x19D5D00 (0x19D5D00 - 0x19D5D82, 130 bytes) -- the opcode-5 /
+direct sibling of `WorkerStepApply` (sub_19D5C50), which it differs from in three
+kept ways: the step index rides in EAX rather than ECX with the step object
+handed over as the *stack* argument rather than in EAX, the element dispatch is
+vtable slot 5 (offset 0x14) rather than slot 4 (offset 0x10), and the owner chain
+(`sub_1959690(owner + 0x51C, element)` [remaining stub] /
+`WorkerOwnerTrackElement(owner + 0x52C, element)`) is gated by the element's
++0x3C flag alone instead of also asking `object->vt[1]` for its completion state.
+Its other caller is the channel executor's opcode-5 case at 0x19D6A43.
+`GuiPersistentTargetSpriteUpdate`'s live-handle branch now calls the real
+`GuiMistSpriteRefresh` with mode 1.  [NOT byte-identical] placement-dependent:
+the relative E8 calls plus the usercall-to-cdecl parameter reshuffle (the
+original keeps the object in EDI for the emitter and re-pushes it for the retime
+path).  IDA renamed sub_19E25B0 -> `GuiMistSpriteRefresh` and sub_19D5CF0 ->
+`WorkerStepRetime`; see the README byte-identity table row.)
+
+(sub_1_D89250 0xD89260 has left the list -- it is `GuiElementTick`
+0xD89260 (0xD89260 - 0xD893F8, 408 bytes), the per-tick GUI element step, now
+implemented in engine/gamemain_gui.cpp in place of its one-line no-op stub.
+The entity's `+0xA8` GUI-element descriptor rides in ECX but **the body never
+reads it** -- all five call sites (the `GuiInputManagerUpdate` `+0x44` slot-6
+latch at 0xBB196E, `sub_1_6AD080` 0x6AD0E2, `sub_1_119BF10`'s tail `jmp`
+0x119BFA8, `sub_1_135A230` 0x135A267 and `sub_1_D893F0` 0xD89459) load
+`entity->+0xA8` and, except the last two, discard the result.  The body:
+(1) republishes the GUI counter collection -- the `GetCGuiPauseDebugSub` `+0x24`
+vector's `+0x20` block chain with the single-pass `(end-begin)>>2 <= 9` range
+check (`F3InvalidParam` on the exit; the inlined single-pass sibling of
+`GuiCounterCollection(9, 0x24)`, which keeps walking instead), then
+`CounterEntryRepublish` over `*(*(p+0xC)+0x24)` with the new `0x1DD4754`
+"PCIconEnable" FNV tag word (the startup hash init sub_1_1A79950 / 0x1A79960
+stays a [remaining stub], so the .data `-1` seed holds -- the
+`g_dword_1DD37C8` convention) and `VmSideFlagByte() == 0`; (2) runs the CGUI
+`+0x44` element object's `GuiElementModePublish` sub_1_D73780 mode publish
+([remaining stub]); (3) latches that flag into
+`EngineSlotA0((int)GetGameEngine())+0xEC`; (4) rebuilds the input-callback
+element list over `GetCGuiPauseDebugSub()+0x4C` through
+`CGUIInputCallbackEntryRebuild` sub_1_C15A10 ([remaining stub]); (5) under the
+VM-side-clear / `VMStateByte` / `+0xAC` bit-1 / `+0x2C` bit-5 gates, re-resolves
+the VM-core entity twice exactly like the original and drains the input devices
+through `InputDeviceIdleWaitDrain(EntityFieldAt(entity, 37))`; (6) tails into
+the `+0x1C` mini-game bar's enabled publish through the new
+`MiniGameBarEnabledPublishGuarded` sub_1_B81930 (0xB81940, 20 bytes -- the
+`cmp byte[ecx+8],0` / `mov ecx,[ecx]` / `jmp sub_1_B81770` guard, now its only
+caller) and returns that result, else the element object.  `MiniGameBarEnabledPublish`
+sub_1_B81770 now returns `ReleaseSharedSlot`'s result instead of `void` so the
+guard can forward it.  [NOT byte-identical] placement-dependent: the ~14
+relative E8 calls, the `push esi` / `push ebx` prologue and the
+`__security_cookie` epilogue.  IDA renamed sub_1_D73780 / sub_1_C15A10 /
+sub_1_B81930 -> `GuiElementModePublish` / `CGUIInputCallbackEntryRebuild` /
+`MiniGameBarEnabledPublishGuarded` (and sub_1_B81770 ->
+`MiniGameBarEnabledPublish`, sub_1_B6CB20 -> `VmSideFlagByte`; `GuiElementTick`
+was already named).  See the README byte-identity table row.)
+
+(sub_1_BB1280 has left the message-screen leaf cluster's stub list -- it is
+`EntitySubModeNotify` 0xBB1290 (0xBB1290 - 0xBB12D4, 68 bytes), the
+entity-sub-object mode-switch notify (thiscall + `retn 4`: the sub-object in
+ECX, the mode word on the stack), now implemented in
+engine/gamemain_gui.cpp: on a match between the mode arg and the sub-object's
++0x28 word it latches +0x28 = 1 / +0x2C = 0, plays the new `g_slot_1DD8BBC`
+sound slot (IDA `dword_4_1DD8B7C`, image-initialised -1) over the CGui with the
+8-byte { record, dispatch handle } out-buffer through
+`PauseDebugPlaySoundOwn` / `GetCGuiThisObject`, and releases the returned
+handle through its own vt[1] (0x04) when non-null -- the `ManagerSubClose` /
+`RefPairClear` play-then-release idiom, except the buffer's first word is left
+alone.  The mismatch and null-handle paths leave EAX as the incoming mode word /
+`PauseDebugPlaySoundOwn`'s buffer return, which the implementation mirrors.
+Its only call site is the 0x7D5829 `MessageScreenDispatch` mode-1 arm (which
+passes the +0x28 word itself and discards the result).  [NOT byte-identical]
+placement-dependent: the relative E8 calls + the high-VA `g_slot_1DD8BBC` ref.
+(IDA already carried the name -- no rename was needed.)  See the README
+byte-identity table row for the message-screen cluster.)
+
+(sub_1_DA89B0 0xDA89C0 has left the list -- it is `CGuiUiPanelPauseDebugSer`
+0xDA89C0 (0xDA89C0 - 0xDA8AAA, 234 bytes), the packet-0x17B (379) SERIALISE
+half of the pair `CGuiUiPanelPauseDebugBind` 0xDA88B0 registers on the net
+packet manager beside `CGuiUiPanelPauseDebugSer`'s receive callback
+`CGuiUiPanelPauseDebugRecv` 0xDA89B0, now implemented in
+engine/gamemain_gui.cpp: build the 16-byte `CNetCrimeTimerPacket` on the stack
+(`sub_9EDBB0` / `CApplicationPacketCtor` installs the `CApplicationPacket`
+vftable, immediately overwritten with the 0x1B2C624 derived vftable through the
+zeroed `g_CNetCrimeTimerPacketVtable` placeholder, then the +0x04 / +0x08 words
+and the +0x0C flag byte are cleared in place), dispatch that vftable[0] --
+0xDA8590 `sub_1_DA8580`, the outer object's vftable slot 11 (0x2C) over
+packet+4 and packet+8 then slot 16 (0x40) over packet+12, the same three-
+dispatch fill shape `sub_6AC410` has, left a documented [STUB] exactly like the
+four sibling serialize handlers `CGuiPauseDebugSer1` / `CGuiPauseDebugSer2` /
+`CGuiPauseDebugSer3` / `PauseDebugSer519` -- then bracket the 379 id with the
+two `PauseDebugSer519LowerSearch` / `-UpperSearch` binary searches (sub_651F70 /
+sub_651F00) over the packet-state object's sorted 20-byte entry list and walk it
+from `upperSearch[1]` (the found entry) to `lowerSearch[1]` (the list end): each
+live entry's +0x10 serialise slot is thiscalled over the packet with
+`*(**holder + 8)`, a dead entry's node goes through
+`PauseDebugSharedNodeRelease`, and the a3 +0xAC flag byte's bit 1 gates the loop
+tail.  The scope ends with the `CApplicationPacketDtor` (0x9EDB40) vftable reset
+and NO shared-slot releases -- unlike the 541 handler, this packet owns no string
+slots.  The handler is never called in this build (the packet manager is 0, so
+only its address is registered).  [NOT byte-identical] placement-dependent: the
+relative E8 calls, the two indirect dispatches and the high-VA 0x1B2C624 vftable
+immediate.  (IDA had already named the function -- no rename was needed.)  See
+the README byte-identity table.)
+
 (sub_57B160 has left the list -- it is `RecordArrayInsertAbsent` 0x57B160
 (0x57B160 - 0x57B255, 245 bytes), the engine-service impl worker (the
 ForwardEngineServiceImpl tail-jump target plus the direct target of the
@@ -232,8 +344,10 @@ other-mode element sub-attribute step (CouchPlayerSubAttrApplyInit 0xD81FF0 /
 CouchPlayerSubAttrApplyReset 0xD821B0, both [remaining stubs] over their
 sub_1_BCB010 / sub_1_D81CC0 chains) plus the two AttributePublish republishes
 over the current AttributeCheck values.  The CGuiInputCallbackClose step-2 call
-site now runs the real publish (mode 1); the init sibling sub_D832C0 (mode 2)
-stays a [remaining stub].  See the README byte-identity table.)
+site now runs the real publish (mode 1); the init sibling sub_D832C0 is real
+now too -- `DpadInitPublish` 0xD832C0 (0xD832C0 - 0xD83358, 152 bytes), the
+"SE_CONTEXT_SENSITIVE_DPAD_INIT" publish CGuiInputCallbackInitStep's state-0
+closure runs with mode 2.  See the README byte-identity table.)
 
 (sub_D689E0 has left the list -- it is `OwnershipReleaseListErase`
 0xD689E0 (0xD689E0 - 0xD68A69, 137 bytes), the probe + erase step of the
@@ -734,13 +848,60 @@ cluster it fans out into (`PairCollectionDescend` 0x10A9490 / `PairTreeRotateLef
 `DescSpanReset` 0x10AAF70 / `DescSpanPushBack` 0x10AB0C0 / `CollTreeEqualRangeProbe`
 0x10A9AB0 / `CollTreeEqualRangeCount` 0x10A9BF0 / `CollEraseTagRange` 0x10AB1E0 /
 `CollTreeEntryBlock` 0x10AB770 / `DescSpanAssign` 0x10AAE80) left the list with it;
-`CollTreeEntryBlock` and `DescSpanAssign` rejoin as defined no-op stubs since they
-are only reachable from the purge's never-taken "span non-empty" branch. Not
+both first rejoin as defined no-op stubs since they are only reachable from the
+purge's never-taken "span non-empty" branch, and both are real now (the
+DescSpanAssign entry below). Not
 byte-identical: the relative E8 calls, the __security_cookie prologue and the
 high-VA exception machinery are placement-dependent. Replaces the sub_1019E40_stub
 in `engine\gamemain_gui.cpp`; IDA renamed sub_1_1019E30 ->
 PairCollectionEraseEntryThunk / sub_1_10AA590 -> PairCollectionEraseEntry plus the
 24 cluster helpers as listed. See the README byte-identity table.)
+
+(sub_10AB770 0x10AB770 has left the list -- `CollTreeEntryBlock` is real now:
+0x10AB770 - 0x10AB866 (246 B) is the collection tree's resolve-or-insert of an
+entry block for `*tag` -- the single-key lower-bound descent over the +0x25 nil
+marker, the `DescSpanReserve` cap-0 window plus the `CollTreeInsertEntry` insert
+on a miss, and the found node's +0x10 value block as the result (both debug
+asserts kept).  It drags in the ten-helper collection-tree insert chain it is
+built on: `CollTreeInsertEntry` sub_1_10AB5C0 0x10AB5D0 - 0x10AB765 (405 B --
+the hint-based attach-point resolver) / `CollTreeInsertSlot` sub_1_10AB4E0
+0x10AB4F0 - 0x10AB5C8 (216 B -- the 0x10AAB00 PairTreeInsertSlot twin) /
+`CollTreeAttachNode` sub_1_10AB290 0x10AB2A0 - 0x10AB4E4 (580 B -- the
+0x10AA7D0 PairTreeAttachNode twin over the 40-byte node, its count guard being
+the original's >= 0xAAAAAA9) / `CollTreeNodeInit` sub_1_10AB110 0x10AB170 -
+0x10AB1DB (107 B) / `CollTreeSlotNext` sub_1_10A8ED0 0x10A8EF0 - 0x10A8F79
+(137 B -- the 0x10A8FB0 PairTreeSlotNext twin) / `CollTreeSlotEqual`
+sub_1_852300 0x852310 - 0x852339 (41 B), and the span-window helpers
+`DescSpanReserve` sub_1_10AAC10 0x10AAC20 - 0x10AAC6F / `DescSpanCopyRange`
+sub_1_10A9E50 0x10A9E60 - 0x10A9E99 / `DescSpanAllocBuffer` sub_1_10A9140
+0x10A9150 - 0x10A91BE / `DescSpanTooLongThrow` sub_1_10AAA10 0x10AAA20 -
+0x10AAAAA.  Not byte-identical: the relative E8 calls and the
+__security_cookie prologues are placement-dependent.  Replaces the
+CollTreeEntryBlock no-op stub in `engine\gamemain_gui.cpp`; IDA renamed
+sub_1_10AB760 -> CollTreeEntryBlock and the ten chain helpers as listed.
+`DescSpanAssign` (0x10AAE80) was the other half of the same never-taken purge
+branch and has left the list too -- see the next entry.  See the README
+byte-identity table.)
+
+(sub_10AAE80 0x10AAE80 has left the list -- `DescSpanAssign` is real now:
+0x10AAE80 - 0x10AAF67 (231 B) is the 20-byte descriptor span's assign operator,
+thiscall + `retn 4` over the {begin +0x08, end +0x0C, cap-end +0x10} window --
+the self-assign no-op, the empty-source in-place clear, the in-place prefix
+overwrite, the capacity append and the free-and-regrow path over
+`DescSpanReserve`, returning the destination.  It drags in the three span-copy
+leaves it is built on: `DescSpanClear` sub_1_10A9DC0 0x10A9DD0 - 0x10A9E07
+(55 B -- the end word back to the begin word, the buffer kept; the original's
+`end - end` count makes its memmove_s dead code) / `DescSpanCopyBlock`
+sub_1_10A98D0 0x10A98E0 - 0x10A9912 (50 B -- the cdecl memmove_s block copy,
+the caller pops the three words, a signed non-positive count skips it) /
+`DescSpanCopyBlockEnd` sub_1_10A9910 0x10A9920 - 0x10A9954 (52 B -- the stdcall
+`retn 0Ch` twin whose returned lane the caller stores as the new end, skipping
+only a zero count).  Not byte-identical: the relative E8 calls and the
+ebx / ebp / edi push-pop frame are placement-dependent.  Replaces the
+DescSpanAssign no-op stub in `engine\gamemain_gui.cpp` -- the
+`PairCollectionDescPurge` "span non-empty" branch runs the real assign; IDA
+renamed sub_1_10A9DC0 -> DescSpanClear / sub_1_10A98D0 -> DescSpanCopyBlock /
+sub_1_10A9910 -> DescSpanCopyBlockEnd.  See the README byte-identity table.)
 
 (sub_10AA630 0x10AA630 has left the list -- the pair-map INSERT half of the
 same cluster is real now: `PairCollectionInsertEntryForOwner` 0x10AA630
@@ -1159,11 +1320,17 @@ under `engine\gamemain_gui.cpp`. See the README byte-identity table.)
  {index, record} iterator), `RecordListenerPublish` 0x57B720,
  `CountedPairVectorAppend` 0x57BF60, `CountedPairVectorInsert` 0x57CCE0 and
  `DisposeObjectWithFlagOne` 0x57D350 (the generic `obj->vt[0](obj, 1)` SEH
- handler). The one callee left without a body of its own is
- `CountedPairVectorInsertShift` 0x57DBC0 -- the 538-byte pair-vector
- splice/grow leaf under `CountedPairVectorInsert`, whose own sub_57DDD0 /
- sub_5801A0 / sub_5813F0 / sub_5807C0 / sub_580820 / sub_580100 / sub_580CB0
- chain is unimplemented too. See the README byte-identity table.)
+ handler). `CountedPairVectorInsertShift` 0x57DBC0 -- the 538-byte
+ pair-vector splice/grow leaf under `CountedPairVectorInsert` -- has left the
+ stub list together with its whole chain: sub_57DDD0 ->
+ `CountedPairVectorTooLongThrow` 0x57DDE0 (the 0x1FFFFFFF length guard) /
+ sub_5801A0 -> `CountedPairVectorBufferAlloc` 0x5801B0 and sub_5807C0 ->
+ `CountedPairRangeRelease` 0x5807D0 (already real) / sub_5813F0 ->
+ `CountedPairRangeConstruct` 0x581400 / sub_580820 -> `CountedPairRangeFill`
+ 0x580830 / sub_580100 -> `CountedPairRangeConstructTo` 0x580110 / sub_580CB0
+ -> `CountedPairRangeAssign` 0x580CC0, plus the splice shift worker sub_580150
+ -> `CountedPairShiftAssignUp` 0x580160 over sub_582770 ->
+ `CountedPairRangeShiftAssign` 0x582780. See the README byte-identity table.)
 
 (`GuiInputManagerFlush` 0xBB15D0 has joined the list -- it is the *second*
 method on the +0x18 GUI input-manager object (the one `GuiInputManagerUpdate`
@@ -1171,10 +1338,25 @@ method on the +0x18 GUI input-manager object (the one `GuiInputManagerUpdate`
 manager" step. Its +0x44 map-lookup head and its +0x24 pending-reset block are
 real now, and `MenuModeFieldSet` 0xD2F650 / `MenuSlotAllowed` 0xD2F6A0 /
 `MenuSlotElementRelease` 0xD2F8E0 / `SlotIdentityInstall` 0xC0F930 are
-implemented, but two of its callees are new [remaining stubs]:
-`HeapManagerNamedSlotAcquire` 0x18FAAE0 and `HeapManagerBucketRelease`
-0x18FB5B0 (`AudioEmitterNotify` 0xBA9250, `GuiDeferredElementDetach` 0x6AFA50
-and `MenuElementOwnerLookup` 0x851850 are implemented -- see the README). Its five call sites
+implemented, and its last two callees have since left the list too
+(`AudioEmitterNotify` 0xBA9250, `GuiDeferredElementDetach` 0x6AFA50,
+`MenuElementOwnerLookup` 0x851850, `HeapManagerBucketRelease` 0x18FB5B0 and
+`HeapManagerNamedSlotAcquire` 0x18FAAF0 are all implemented -- see the README).
+
+(`HeapManagerBucketRelease` 0x18FB5B0 has left the list -- the heap manager's
+single-bucket release is real now (thiscall + `retn 8` over the manager:
+under the stru_20FC8AC section, the +0x20 bucket block's per-bucket +0x21C
+pending-load clear or the entry's vt[4](a3, 2500) unload, then the +0x1C
+current-bucket park at 7 plus the rebuild), together with the rebuild it tails
+into: `HeapManagerBucketRepark` sub_1_18F9170 (0x18F9180 - 0x18F934F, 463 B --
+the +0x224 global-pending gate, the pending-load drain + the vt[2] unload sweep,
+the +0x223-remapped live/state target scan, the bucket-6 idle unload with its
+recursion, and the cached/forced release-down + the +0x1C write). The rebuild's
+other four call sites (`sub_1_18F9340` 0x18F9350 / `sub_1_18FA540` 0x18FA550 /
+`sub_1_18FB130` 0x18FB140 and the unanalysed 0x18F90A0 tail) are still
+[remaining stubs]. See the README byte-identity table.)
+
+Its five call sites
 (`sub_68A8F0` 0x68D54C / `sub_68EF70` 0x68F144 / `sub_1344D50` 0x1344DAF +
 0x1344E02 / `sub_1344E20` 0x1344FAD) are all still stubs, so it has no call
 site in this build. See the README byte-identity table.)
@@ -1264,11 +1446,44 @@ sub_1_B9F960, `GuiInputCallbackManagerRelease` sub_1_D78F20, `GuiNodeListDrain`
 sub_1_D79200, `GuiDeferredHandleRelease` sub_1_6B19F0, `GuiRootSlotTextRelease`
 sub_1_489540, `GuiBankBlockRelease` sub_1_6B4D30 and `GuiInnerSlotRelease`
 sub_1_79EFE0, over the two synthesised idioms `GuiRefBlockRelease` /
-`GuiVtableSlotRelease`. Its own leaves stay listed below: the `GuiSlotTreeClear`
-slot-tree clear family (sub_1_497790 / sub_1_43CCA0 / sub_1_BA7930 / sub_1_BA67E0 /
-sub_1_D7B4C0), `GuiInnerSlotStep` sub_1_80AF40, `GuiTextSlotProbe` sub_1_434050,
-`GuiQueueStep` sub_1_D7A2F0, `GuiQueueLoaderStep` sub_1_76AFF0, `GuiHubStep` /
-`GuiHubSubStep` sub_1_BA5190 / sub_1_BA5210 and `GuiHubNodeClear` sub_1_BA4DE0.
+`GuiVtableSlotRelease`. `GuiTextSlotProbe` sub_1_434050 has left the list too --
+it is the (ANSI) shared-slot range release, implemented as the `[slot, slotEnd)`
+walk (per element: InterlockedDecrement the block's +12 refcount,
+`SharedBufferFree` at zero, null the slot, drop `g_Addend`) in
+engine/gamemain_gui.cpp -- the range / vector twin of `ReleaseSharedSlot`
+(0x1A01320), used by `SharedSlotVecTruncate` / `GuiRootSlotTextRelease`.
+The `GuiSlotTreeClear` slot-tree clear family (sub_1_497790 /
+sub_1_43CCA0 / sub_1_BA7930 / sub_1_BA67E0 / sub_1_D7B4C0) has left it too: it
+is the exported `GuiSlotTreeClear` body in engine/gamemain_banks.cpp over the
+new `SlotTreeDestroySubtree` sub_1_499A40 (the dormant generic-path erase leaf
+`SlotTreeEraseNode` sub_1_498980 stays a [remaining stub]; see the README
+byte-identity row).
+`GuiQueueStep` sub_1_D7A2F0 has left the list too -- it is the pending-queue
+block reset, implemented as `GuiPendingQueueBlockReset` (the +0x5C request
+cancel, the +0x34 / +0x38 entry-list drain, the atlas-tree handle / header
+release walk and the tree destroy / sentinel-reset tail over the new
+`GuiTreeNodeChainDestroy` sub_1_D7ACF0; see the README byte-identity table).
+`GuiQueueLoaderStep` sub_1_76AFF0 has left the list too -- it is the loader's
+queue-entry list release (the head-sentinel drain plus the fused sentinel free /
+head clear), implemented as `GuiQueueLoaderListRelease` (see the README
+byte-identity table).  `GuiInnerSlotStep` sub_1_80AF40 has left the
+list too -- it is the inner-slot owner-list release step, implemented as a
+`ListEraseByKey` delegation over the owner's +0x38 pair block (see the README
+byte-identity row).  The hub
+node-list family is now complete: `GuiHubNodeClear` sub_1_BA4DE0, `GuiHubStep`
+sub_1_BA5190 and its byte-identical clone `GuiHubSubStep` sub_1_BA5210 all run
+over one shared `GuiHubNodeDrain` body (whole-list unlink + per-node
+PauseDebugSharedNodeFinalize / LHFree drain; `GuiHubNodeClear` is the 20-byte-node
+variant that adds the per-node ReleaseSharedSlot).  The family's four hub wrapper
+thunks have now left the list too: `GuiHubNodeListRelease` 0xBA5580 (29 B) and
+`GuiHubSubNodeListRelease` 0xBA5600 (29 B) -- `GuiHubStep` / `GuiHubSubStep` plus
+the free of the +0x14 list-head sentinel and its clear -- and
+`GuiHubBlockRelease` 0xBA59A0 / `GuiHubSubBlockRelease` 0xBA5AA0 (37 B each), the
+same plus the free of the block's +0x00 head allocation.  All four are plain
+thiscalls with no stack arguments and all four are dormant in this build (no code
+or data reference to any of them survives in the image; IDA had no function over
+them -- 16-byte-aligned orphan code between two recognised hub helpers -- until
+this pass created and named the four).
 See the README byte-identity table.)
 
 (XApiErrorReport 0x18C42C0 is implemented -- the whole `LHVFS` front-end error

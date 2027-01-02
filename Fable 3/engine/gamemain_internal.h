@@ -637,6 +637,15 @@ extern F3WString *SpeechBankWideAssign(F3WString *dst, const F3WString *src, uns
 // resolves the manager +0xA4 slot tree's key slots.
 extern F3SharedBuffer **SlotTreeFindOrAdd(void *obj, void *key);
 
+// GuiSlotTreeClear (sub_1_497790 -- 0x4977A0, defined in
+// engine/gamemain_banks.cpp) -- the slot-tree "clear the range" leaf (thiscall
+// + retn 0x10: the tree object in ECX, the 8-byte {tag, node} out scratch and
+// the two {tag, node} bound pairs on the stack).  Made non-static for the ten
+// engine/gamemain_gui.cpp release-cluster call sites (the five/six near-clone
+// compilations of the original all funnel through this one body).
+extern void *GuiSlotTreeClear(void *obj, void *out, int tag1, int node1,
+                              int tag2, int node2);
+
 // WordSwapWrite (sub_1_5B6310 -- 0x5B6320, defined in engine/gamemain_banks.cpp)
 // -- the flag-gated 4-byte reversal / stream vt[4] word write (the write-side
 // twin of ObjectFlagCodec sub_4C5CF0).  Made non-static for PayloadSyncSwap
@@ -1203,6 +1212,15 @@ extern void *CLoadMasteringProfilesDtor(void *obj, int free);
 extern int LoadAudioMasteringProfiles(void);
 
 extern int LoadApplyMasteringProfile(void);
+
+// ApplyMasteringProfile (sub_145D890, 0x145D890 - 0x145D8C9) -- the
+// NLHAudio::NFramework::NComms::ApplyMasteringProfile(char const*) stdcall
+// wrapper (gamemain_mastering.cpp; retn 0Ch: the destination slot, the source
+// path and the publish flag).  RefSharedSlots the global GAME-path slot
+// (dword_1DDC81C) into *dstSlot, stages the CApplyMasteringProfile command and
+// -- when a3 != 0 -- re-publishes source into the global slot.
+// Exported for gamemain_gui.cpp's HeapManagerNamedSlotAcquire (sub_18FAAF0).
+extern void ApplyMasteringProfile(F3SharedBuffer **dstSlot, const char *source, int a3);
 
 extern int __stdcall SetSoundHWND(int hwnd);
 

@@ -122,6 +122,30 @@ void WorkerChannelPostRelease(int index, int channel);
 // its a3 > 0 path.
 int WorkerChannelPostStep(int value, int channel, DWORD object);
 
+// int WorkerChannelPostUpdate(int value, int channel, DWORD object)   (sub_19D0D50,
+// 0x19D0D50 - 0x19D0DBC)
+// -- post the worker command 5 ("update an existing record") onto the worker
+// command channel at dword_20B6BB8[channel]: the ring-buffer word sequence
+// { opcode 5, command word, value } plus the +0x38/+0x3C cursor stamps, with
+// the vt[3] (offset 0x0C) thiscall dispatch on `object` run before the closing
+// stamps -- the opcode-6 emitter's byte-identical twin apart from the opcode
+// constant and that vtable slot.  Returns the command-word pointer the emitter
+// leaves in EAX (0 when the channel does not exist).  Called by
+// GuiMistSpriteRefresh (sub_19E25B0) below on its mode > 0 path.
+int WorkerChannelPostUpdate(int value, int channel, DWORD object);
+
+// int WorkerChannelPostPooledSlot(int poolIndex, int buffer, int value)
+// (sub_19D19C0, 0x19D19C0 - 0x19D1AB8)
+// -- take a record handle off the per-index handle pool (g_koreHandlePool at
+// 0x20B6A24) and post the worker command 3 onto the channel at
+// dword_20B6BB8[poolIndex]: the buffer's vt[4] query gates the pop, the ring
+// words are { opcode 3, command word, pooled handle, value } and the buffer's
+// vt[3] thiscall dispatch runs as the emitter's inline half.  Returns the
+// pooled handle (-1 when the pool is empty -- KoreHandlePoolRefill is a
+// [remaining stub] in this build).  Called by KoreFinishMistInstance on its
+// a3 > 0 path and, through it, by engine/gamemain_gui.cpp's GuiMistSpriteCreate.
+int WorkerChannelPostPooledSlot(int poolIndex, int buffer, int value);
+
 // void WorkerStepApply(int index, DWORD object, double time)   (sub_19D5C50,
 // 0x19D5C50 - 0x19D5CFA)
 // -- run a worker step inline against the worker-step table (the
@@ -136,6 +160,19 @@ int WorkerChannelPostStep(int value, int channel, DWORD object);
 // case and by engine/gamemain_gui.cpp's WorkerStepDispatch on its a3 <= 0
 // path.
 void WorkerStepApply(int index, DWORD object, double time);
+
+// int GuiMistSpriteRefresh(int value, int object, int mode)   (sub_19E25B0,
+// 0x19E25C0 - 0x19E260D)
+// -- refresh an already-live mist-instance record: the deferred / direct twin
+// of KoreFinishMistInstance (sub_19E2610) that engine/gamemain_gui.cpp's
+// GuiMistSpriteCreate pairs with.  mode > 0 posts the worker command 5
+// ("update an existing record") through WorkerChannelPostUpdate with
+// value = value / channel = mode / dispatch object = object and returns the
+// command-word pointer (0 when the channel does not exist); mode <= 0 runs
+// WorkerWaitAndFlush(), the module-static WorkerStepRetime(value, object,
+// -1.0) retime (the opcode-5 element dispatch, sub_19D5CF0) and
+// WorkerCommit().  49 call sites; the GUI sites all take the mode = 1 form.
+int GuiMistSpriteRefresh(int value, int object, int mode);
 
 // int g_unk_20B685C;  (0x20B685C) -- the two region cells -- the table base pointer
 // (shared with gamemain_gui.cpp's +0xE4 container-walk release step).

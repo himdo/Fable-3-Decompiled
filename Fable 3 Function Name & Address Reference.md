@@ -2484,6 +2484,10 @@ Functions the code has named (the project’s own decompilation names). Sorted b
 
 | `PrimitiveInstanceRegister` | `sub_19D1AC0` | `0x19D1AC0 - 0x19D1BAD` | `Fable 3/engine/luavm.cpp:18496` |
 
+| `GuiMistSpriteRefresh` | `sub_19E25B0` | `0x19E25C0 - 0x19E260D` | `Fable 3/engine/luavm.cpp:19593`<br>`WorkerStepRetime` (sub_19D5CF0, 0x19D5D00 - 0x19D5D82) -> `Fable 3/engine/luavm.cpp:19541` (module-static; its other caller is the channel executor's opcode-5 case at 0x19D6A43) |
+
+| `WorkerStepRetime` | `sub_19D5CF0` | `0x19D5D00 - 0x19D5D82` | `Fable 3/engine/luavm.cpp:19541` |
+
 | `PrimitiveTableResize` | `sub_1_42D590` | `0x42D5A0 - 0x42D611` | `Fable 3/engine/luavm.cpp:18354` |
 
 | `DwordListPushBack` | `sub_1_42D1B0` | `0x42D1C0 - 0x42D23B` | `Fable 3/engine/luavm.cpp:18412` |

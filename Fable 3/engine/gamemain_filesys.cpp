@@ -6478,7 +6478,7 @@ static __declspec(naked) int CLegacyMemoryFileAddCounter(void *obj)
 //  the body is the original's exact instruction sequence (cmp [ecx+8],0 /
 //  jz / mov eax,[ecx+0Ch] / retn / xor eax,eax / retn), emitted as naked
 //  asm so it matches the original 13 bytes exactly.
-static __declspec(naked) int CLegacyMemoryFileGetCounter(void *obj)
+int CLegacyMemoryFileGetCounter(void *obj)
 {
     __asm
     {

@@ -16028,6 +16028,68 @@ int WorkerChannelPostStep(int value, int channel, DWORD object)
     return (int)result;
 }
 
+//  WorkerChannelPostUpdate  (sub_19D0D50, 0x19D0D50 - 0x19D0DBC, 109 B)  --
+//  post the worker command **5** ("update an existing record") onto worker
+//  command channel `channel` (usercall in the original: the payload word and
+//  the channel index on the stack, the vt[3] dispatch object in EDI).
+//  Sole caller: GuiMistSpriteRefresh (sub_19E25B0, defined further down) on
+//  its mode > 0 path -- the deferred half of the record refresh, which the
+//  engine/gamemain_gui.cpp GUI sites drive with channel 1.
+//
+//  int WorkerChannelPostUpdate(int value, int channel, DWORD object)
+//
+//  The emitter body is the direct sibling of WorkerChannelPostStep above, and
+//  the two functions are byte-for-byte identical apart from two immediates
+//  (the opcode constant and the vtable slot of the inline-half dispatch):
+//    - ch[+0x38] (the record cursor) is stamped with the current write cursor;
+//    - the first ring word is the opcode 5;
+//    - ch[+0x3C] (the command-word pointer) is the second ring word;
+//    - the third ring word is `value` -- for the refresh caller this is the
+//      record's own handle (WorkerChannelPostPooledSlot pops one off the pool
+//      instead, and posts a *fourth* word as well);
+//    - the vt[3] thiscall dispatch (offset 0x0C -- not the vt[2] slot the
+//      opcode-6 emitter uses) runs on `object` (this = object, the single
+//      argument = the channel object) -- the emitter's inline half, run before
+//      the closing stamps;
+//    - the command word (+0x3C) is stamped with the final write cursor and
+//      ch[+0x38] is stamped again, leaving the command-word pointer in EAX.
+//  The channel executor's opcode-5 case (0x19D6A50, inside sub_1_19D63E0's
+//  25-case switch at 0x19D655D) reads the ring words back and walks the record.
+//  [NOT byte-identical] placement-dependent (the E8 calls to
+//  WorkerChannelAlloc / the vt[3] dispatch) and the absolute dword_20B6BB8 base
+//  at 0x20B6BB8; and the channel handle is null-guarded exactly as
+//  WorkerChannelPostRelease / WorkerChannelPostStep document -- this build never
+//  creates the channels (g_dword_20B6BB8 is all zero, the original's BSS
+//  poison), so the post degrades to a no-op returning 0.
+//  IDA renamed sub_19D0D50 (WorkerCommit_0) -> WorkerChannelPostUpdate.
+int WorkerChannelPostUpdate(int value, int channel, DWORD object)
+{
+    char *ch = (char *)g_dword_20B6BB8[channel];
+    if (ch == 0)
+        return 0;                                    // no channel created in this build
+
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor
+
+    int *opcode = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (opcode != 0)
+        *opcode = 5;                                 // the command opcode
+
+    int **commandWord = (int **)(ch + 0x3C);
+    *commandWord = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+
+    int *arg = (int *)WorkerChannelAlloc((int)ch, 4, 4);
+    if (arg != 0)
+        *arg = value;                                // the record handle being updated
+
+    // The emitter's inline half: object->vt[3](object, channel).
+    (*(void (__thiscall **)(DWORD, char *))(*(DWORD *)object + 0x0C))(object, ch);
+
+    int *result = *commandWord;                      // read it back after the dispatch
+    *result = *(int *)(ch + 0x30);                   // stamp the command word
+    *(int *)(ch + 0x38) = *(int *)(ch + 0x30);       // stamp the record cursor again
+    return (int)result;
+}
+
 // 0x20B681C / 0x20B6820: the worker-step table pair -- the two cells the
 // SetSharedSlot(0x20B681C, ..., -1) block (sub_1A4E930) publishes, the same
 // base/end shape as g_unk_20B685C / g_unk_20B6860 above.  The element count is
@@ -19127,6 +19189,8 @@ typedef void (__thiscall *KoreRecordChannelDispatchFn)(char *, char *);
 //  WorkerChannelPostStep (opcode 6) and the whole sub_19D0620..sub_19D1150
 //  family, differing in the opcode constant, the extra fourth payload word and
 //  the handle pop that feeds it.
+//  Exported through luavm.h so engine/gamemain_gui.cpp's GuiMistSpriteCreate
+//  (the sub_19E2610 a3 = 1 wrapper) can post the same command.
 //  [NOT byte-identical] placement-dependent (the E8 calls to the four
 //  WorkerChannelAlloc / KoreHandlePoolRefill calls and the two vtable
 //  dispatches, plus the absolute dword_20B6BB8 base at 0x20B6BB8).
@@ -19138,7 +19202,7 @@ typedef void (__thiscall *KoreRecordChannelDispatchFn)(char *, char *);
 //  stays empty and the original's unconditional begin[count-1] read would run
 //  off the front of the (null) buffer, so an empty pool keeps the -1 sentinel.
 //  IDA renamed sub_19D19C0 -> WorkerChannelPostPooledSlot.
-static int WorkerChannelPostPooledSlot(int poolIndex, int buffer, int value)
+int WorkerChannelPostPooledSlot(int poolIndex, int buffer, int value)
 {
     char *buf  = (char *)buffer;
     int   slot = -1;
@@ -19442,6 +19506,97 @@ static int KoreFinishMistInstance(void *buffer, int a2, int a3)
     int v4 = PrimitiveInstanceRegister((char *)buffer, g_unk_20B6848[a2], -1, 0, g_unk_1E2E7C0);  // the store path
     WorkerCommit();                              // the commit
     return v4;
+}
+
+//  WorkerStepRetime  (sub_19D5CF0, 0x19D5D00 - 0x19D5D82, 130 B)  -- run a
+//  worker-step record's retime inline against the worker-step table: the
+//  opcode-5 / direct-form sibling of WorkerStepApply (sub_19D5C50) above.  The
+//  ABI differs from its twin in three ways and both are kept: the step index
+//  rides in EAX (not ECX) with the step object handed over as the *stack*
+//  argument (not in EAX), the element dispatch is vtable slot 5 (offset 0x14)
+//  rather than slot 4 (offset 0x10), and the owner chain is gated by the
+//  element's +0x3C flag alone -- WorkerStepApply additionally asks the step
+//  object's vt[1] for its completion state (1 / 2 / 3 / 5 / 6 / 9) first.
+//  2 callers: the channel executor's opcode-5 case (0x19D6A43, inside
+//  sub_19D63E0's 25-case switch -- the "update an existing record" command
+//  WorkerChannelPostUpdate posts) and GuiMistSpriteRefresh's mode <= 0 path.
+//
+//  void WorkerStepRetime(int index, int object, double time)
+//
+//  time == -1.0 is the same "now" sentinel WorkerStepApply documents (the x87
+//  fld / fld st / fld const / fxch / fucomip / lahf / test ah,44h / jp dance --
+//  GetEngineTime() replaces the incoming value).  Then, when 0 <= index < the
+//  table's element count ((g_dword_20B6820 - g_dword_20B681C) >> 2) and the
+//  element is non-null:
+//    - element->vt[5](element, object, time) -- the retime itself (vtable slot
+//      5, offset 0x14, a thiscall carrying the object and the double);
+//    - when element[+0x3C] is set the owner chain runs unconditionally:
+//      sub_1959690(owner + 0x51C, element) [remaining stub] then
+//      WorkerOwnerTrackElement(owner + 0x52C, element) with
+//      owner = element[+0x14].
+//  [NOT byte-identical] placement-dependent (the E8 calls to GetEngineTime /
+//  sub_1959690 (a remaining stub) / WorkerOwnerTrackElement, the x87 flag dance
+//  for the sentinel test) and the high-VA worker-step table globals.
+//  IDA renamed sub_19D5CF0 -> WorkerStepRetime.
+static void WorkerStepRetime(int index, int object, double time)
+{
+    if (time == -1.0)
+        time = GetEngineTime();                      // the "now" sentinel
+
+    if (index < 0)                                   // test esi, esi / jl exit
+        return;
+
+    int count = (g_dword_20B6820 - g_dword_20B681C) >> 2;   // the element count
+    if (index < count)
+    {
+        char *element = (char *)g_dword_20B681C[index];
+        if (element != 0)
+        {
+            // element->vt[5](element, object, time)
+            (*(void (__thiscall **)(char *, int, double))(*(DWORD *)element + 0x14))
+                (element, object, time);
+
+            if (*(DWORD *)(element + 0x3C) != 0)
+            {
+                char *owner = *(char **)(element + 0x14);
+                sub_1959690((int)(owner + 0x51C), (int)element);
+                WorkerOwnerTrackElement((int)(owner + 0x52C), (int)element);
+            }
+        }
+    }
+}
+
+//  GuiMistSpriteRefresh  (sub_19E25B0, 0x19E25C0 - 0x19E260D, 77 B) -- refresh
+//  an already-live mist-instance record: the deferred / direct twin of
+//  KoreFinishMistInstance (sub_19E2610) above, and the function
+//  engine/gamemain_gui.cpp's GuiMistSpriteCreate pairs with.  49 call sites,
+//  VM-internal; cdecl (value, object, mode).
+//
+//  mode > 0 (the deferred form; 32 of the 49 sites pass the literal 1 and the
+//  rest a register holding the same channel index): the WorkerChannelPostUpdate
+//  emitter (sub_19D0D50) runs with value = a1, channel = mode and the vt[3]
+//  dispatch object = a2 -- in the original the object rides in EDI and the two
+//  words are pushed (a3 first, then a1) -- and the command-word pointer it
+//  leaves in EAX is returned.  The record handle is left untouched: the GUI
+//  caller discards the result.
+//
+//  mode <= 0 (the direct form; the seven sub_ED1280 sites pass 0): the
+//  WorkerWaitAndFlush() wait/flush step, then WorkerStepRetime(a1, a2, -1.0)
+//  -- the 0x1BF9438 -1.0 "now" sentinel, the step index in EAX and the record
+//  on the stack, exactly the opcode-5 executor's shape -- and WorkerCommit()'s
+//  result.  (WorkerStepDispatch's sibling sub_19E24E0 takes the same fork with
+//  WorkerChannelPostStep / WorkerStepApply instead.)
+//
+//  [NOT byte-identical] placement-dependent (the four E8 calls and the
+//  usercall-to-cdecl parameter reshuffle: the original keeps the object in EDI
+//  for the emitter and re-pushes it for the retime path).
+int GuiMistSpriteRefresh(int value, int object, int mode)
+{
+    if (mode > 0)
+        return WorkerChannelPostUpdate(value, mode, object);   // value / channel / object
+    WorkerWaitAndFlush();                              // the wait/flush step
+    WorkerStepRetime(value, object, -1.0);             // the direct retime path
+    return WorkerCommit();                             // the commit
 }
 // 0x19E19B0 (0x19E19B0 - 0x19E19B7) -- 7-byte thiscall that installs the
 // NEngineInterface::CEnginePrimitive vftable (0x1AEEBAC) at [this+0].

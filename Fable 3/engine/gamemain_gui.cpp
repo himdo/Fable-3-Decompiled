@@ -627,10 +627,12 @@ static void SendFullPauseMenuStatusPacket(char *obj)
     CApplicationPacketDtor((void *)packet);                        // the vftable reset
 }
 
-//  Placeholder for the CNetGUIPlaySoundPacket vftable (original VA
-//  0x1AF1F80-ish, slot 0 = the packet-constructor thunk).  Written into the
-//  packet's +0x00 by CGuiPauseDebugSer2 before the packet-constructor thunk
-//  call; zeroed like the other placeholder vtables in this build.
+//  Placeholder for the CNetGUIPlaySoundPacket (the 0x21D / 541 packet) vftable
+//  (original VA 0x1AF1FA8 -- the ??_7CNetGUIPlaySoundPacket@@6B@ table: the
+//  0x6B4C40 vftable[0] fill thunk, the 0x6AC4F0 / 0x6B1380 packet accessors and
+//  the 0x9EDB50 / 0x9EDB60 packet-dtor slots).  Written into the packet's +0x00
+//  by CGuiPauseDebugSer2 over the sub_9EDBB0 base ctor's store; zeroed like the
+//  other placeholder vtables in this build.
 static void *g_CNetGUIPlaySoundPacketVtable[16] = { 0 };
 
 //  Placeholder for the CNetRefreshGamerTags vftable (original VA
@@ -869,43 +871,57 @@ static int CGuiPauseDebugRecv2(int a1, int a2)
     return result;
 }
 
-//  CGuiPauseDebugSer2  (sub_6B3780, 0x6B3780 - 0x6B3881) -- the serialize handler
-//  for the +0x21D-registered pause-debug menu-status packet (541 / 0x21D): build the
-//  CNetGUIPlaySoundPacket on the stack (the first word the packet vftable; two
-//  shared slots), then iterate the sorted 20-byte entry list for the 541 id over
-//  the two binary searches.  [NOT byte-identical] placement-dependent (relative
-//  E8 calls to sub_651F70 / sub_651F00 / PauseDebugSharedNodeRelease / CApplicationPacketDtor /
-//  InitSharedSlot / ReleaseSharedSlot / the packet vftable call, plus the high-VA
-//  CNetGUIPlaySoundPacket vftable).
+//  CGuiPauseDebugSer2  (sub_6B3780, 0x6B3780 - 0x6B3881, 257 B) -- the serialize
+//  handler for the +0x21D-registered pause-debug play-sound packet (541 / 0x21D),
+//  the serialize twin of CGuiPauseDebugRecv2 (the PauseDebugPlaySound wrapper):
+//  build the 12-byte CNetGUIPlaySoundPacket { vftable, +4 shared slot, +8 shared
+//  slot } on the stack (the sub_9EDBB0 CApplicationPacket base ctor, immediately
+//  overwritten with the 0x1AF1FA8 derived vftable, then the packet's own two
+//  shared string slots null-constructed in place through InitSharedSlot -- the
+//  v11 / v12 locals IDA splits the object into), dispatch the packet's vftable[0]
+//  fill thunk over it, then bracket the 541 id with the two PauseDebugSer519LowerSearch /
+//  -UpperSearch binary searches and walk the packet-state object's sorted 20-byte
+//  entry list from upperSearch[1] (the found entry) to lowerSearch[1] (the list
+//  end) -- the CGuiPauseDebugSer1 / PauseDebugSer519 / PauseDebugSer520 idiom --
+//  finishing with the two ReleaseSharedSlot releases (+8 first, then +4) and the
+//  CApplicationPacketDtor vftable reset.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to sub_9EDBB0 /
+//  sub_651F70 / sub_651F00 / PauseDebugSharedNodeRelease / InitSharedSlot /
+//  ReleaseSharedSlot / CApplicationPacketDtor, the two indirect dispatches -- the
+//  packet's vftable[0] fill thunk and the per-entry serialize slot -- the
+//  push ebx/esi/edi + __security_cookie prologue and the high-VA 0x1AF1FA8
+//  CNetGUIPlaySoundPacket vftable, routed through the zeroed
+//  g_CNetGUIPlaySoundPacketVtable placeholder).
 //
 //  a1 = unused (the placeholder leading arg); a2 = the outer object handed to the
-//  packet-constructor thunk (the CNetGUIPlaySoundPacket vftable[0] call); a3 = the
-//  object whose +0xAC byte gates the loop; a4 = the packet-state object (the
-//  sorted 20-byte entry list at +8..+0xC, the entry's first WORD holding the
-//  packet id, the +0xAC byte read by the loop tail).
+//  packet's vftable[0] fill thunk; a3 = the object whose +0xAC byte gates the
+//  loop; a4 = the packet-state object (the sorted 20-byte entry list at
+//  +8..+0xC, the entry's first WORD holding the packet id, the +0xAC byte read
+//  by the loop tail).
 static void CGuiPauseDebugSer2(int a1, int a2, int a3, int *a4)
 {
     (void)a1;
-    BYTE packet[16];
-    memset(packet, 0, sizeof(packet));
+    char packet[12];                  // { vftable, +4 shared slot, +8 shared slot }
 
-    // The packet (the v10 local): the first word is the CNetGUIPlaySoundPacket
-    // vftable.  (The original sub_9EDBB0 thunk first writes &CApplicationPacket::vftable,
-    // which is immediately overwritten with the CNetGUIPlaySoundPacket vftable --
-    // only the packet vftable matters, mirroring the 519 / Ser1 handlers.)
+    // The 12-byte CNetGUIPlaySoundPacket on the stack: the sub_9EDBB0
+    // CApplicationPacket base ctor installs the base vftable, which the next
+    // store overwrites with the 0x1AF1FA8 CNetGUIPlaySoundPacket vftable (the
+    // v10 local), and the packet's two shared string slots (+0x04 / +0x08 --
+    // the v11 / v12 locals IDA splits the object into) are null-constructed in
+    // place through InitSharedSlot.
+    sub_9EDBB0((void *)packet);
     *(DWORD *)(packet + 0) = (DWORD)g_CNetGUIPlaySoundPacketVtable;
+    InitSharedSlot((F3SharedBuffer **)(packet + 4));
+    InitSharedSlot((F3SharedBuffer **)(packet + 8));
 
-    // The two shared slots (v11 / v12) -- the null-ctor pair at fixed locals.
-    F3SharedBuffer *slot1 = (F3SharedBuffer *)0;
-    F3SharedBuffer *slot2 = (F3SharedBuffer *)0;
-    InitSharedSlot(&slot1);
-    InitSharedSlot(&slot2);
-
-    // The packet-filling callee (the CNetGUIPlaySoundPacket vftable[0] call,
-    // thiscall: the packet pointer in ECX, outer object a2 on the stack -- the
-    // thunk reads the outer object's vftable and calls it with the packet
-    // arguments).  [STUB] -- documented no-op, mirroring CGuiPauseDebugSer1 /
-    // PauseDebugSer519: the handler is never called in this build (the packet
+    // The packet's own vftable[0] fill thunk (the 0x1AF1FA8 slot 0 = 0x6B4C40,
+    // 35 B): a thiscall over the packet with the outer object a2 on the stack,
+    // whose body is sub_1_67FFB0(a2, packet + 4) then sub_1_67FFB0(a2,
+    // packet + 8) -- the two shared-string-slot serializations into the outer
+    // object (sub_1_67FFB0 = 0x67FFC0, 6297 B, itself a [remaining stub]: the
+    // same builder the 519 packet's fill thunk reaches, see PauseDebugSer519).
+    // [STUB] -- documented no-op, mirroring CGuiPauseDebugSer1 / PauseDebugSer519 /
+    // PauseDebugSer520: the handler is never called in this build (the packet
     // manager is 0) -- only its address is registered -- so the observable
     // behavior is unchanged.
     (void)a2;
@@ -951,14 +967,12 @@ static void CGuiPauseDebugSer2(int a1, int a2, int a3, int *a4)
         } while (v4 != endEntry);
     }
 
-    // The shared-slot destructors (slot2 released first, then slot1 -- the
-    // original's release order in the epilogue).
-    ReleaseSharedSlot(&slot2);
-    ReleaseSharedSlot(&slot1);
-
-    // The packet vftable reset (CApplicationPacketDtor: the first word back to the
-    // CApplicationPacket vftable).
-    *(DWORD *)(packet + 0) = (DWORD)g_CApplicationPacketVtable;
+    // The two shared-slot releases -- the packet's +0x08 slot first, then the
+    // +0x04 one (the original's epilogue order) -- and the CApplicationPacketDtor
+    // vftable reset (the first word back to the CApplicationPacket vftable).
+    ReleaseSharedSlot((F3SharedBuffer **)(packet + 8));
+    ReleaseSharedSlot((F3SharedBuffer **)(packet + 4));
+    CApplicationPacketDtor((void *)packet);
 }
 
 //  The Recv3 worker chain's forward declarations (the helpers live in the
@@ -1742,7 +1756,7 @@ static int CGuiPauseDebugRecv3(int a1, int a2)
     return PauseDebugRecv3Worker(a1);
 }
 
-//  CGuiPauseDebugSer3  (sub_6B3890, 0x6B3890 - 0x6B3971) -- the serialize handler
+//  CGuiPauseDebugSer3  (sub_6B3890, 0x6B3890 - 0x6B397B, 235 B) -- the serialize handler
 //  for the +0x1ED-registered pause-debug menu-status packet (493 / 0x1ED): build the
 //  CNetRefreshGamerTags on the stack (the first word the packet vftable; the CHeroUniqueID
 //  member; a dead local whose only effect is the wide-string slot ctor), then
@@ -2547,16 +2561,275 @@ static int CGuiUiPanelSlotPublishQuad(int obj)
     return found != 0;
 }
 
-//  sub_1_DA89A0  (CounterKeyedEntriesFlagSet's sibling callback, 0xDA89B0 - 0xDA89BF, 15 B)
-//  -- the packet-0x17B receive callback (`mov eax,[arg_0]; mov ecx,[arg_4];
-//  push eax; call sub_1_DA87A0; retn`); [remaining stub].
-static void CGuiUiPanelPauseDebugRecv(int a1, int a2) { (void)a1; (void)a2; }
+//  Forward declarations for the packet-0x17B receive chain below: both
+//  callees are defined further down this module (SecondsToMMSSWideFormat with
+//  the timer cluster, SimValueResultNameApply with the SimValue result-name
+//  cluster), so the chain needs the prototypes here.
+static F3SharedBuffer **SecondsToMMSSWideFormat(F3SharedBuffer **out, int seconds);
+static int SimValueResultNameApply(int res, int owner, int target);
 
-//  sub_1_DA89B0  (0xDA89C0 - 0xDA8AAA, 234 B) -- the packet-0x17B serialise
-//  callback (the CNetCrimeTimerPacket block + the sub_1_9EDBA0 / sub_9EDB30
-//  pair + the two PauseDebugSer519 searches over the 20-byte record array);
-//  [remaining stub].
-static void CGuiUiPanelPauseDebugSer(int a1, int a2, int a3) { (void)a1; (void)a2; (void)a3; }
+//  NumberResultNameApply  (sub_1_DA8600, 0xDA8610 - 0xDA865E, 78 B) -- the
+//  "+0x0C result-name <- number" publish of the pause-debug SimValue-result
+//  family (thiscall + `retn 4` in the original -- the object in ECX, the int on
+//  the stack, the callee pops it; declared as a plain free function per the
+//  project convention).
+//
+//  When the object's +0x0C SimValue result handle is non-null: open a wide
+//  slot (InitSharedSlotWide), format the int into it with the 0x1BF7F18
+//  L"%d" literal (FormatSharedSlotWide), hand the slot's ADDRESS to
+//  SimValueResultNameApply over the reloaded *GetCGuiPauseDebugSub() owner and
+//  the handle, then ReleaseSharedSlotWide the scratch.  A null handle is a
+//  no-op -- the slot is never even opened.
+//
+//  Three call sites: the two sub_1_10FF840 pause-debug HUD number publishes
+//  (0x10FF97E / 0x10FFA55), both over GetCGuiPauseDebugSub() + 0x6C -- the
+//  PauseDebugPacketCallbackBlockCtor block, whose +0x0C handle the ctor leaves
+//  at 0, so those two calls no-op in this build -- and
+//  CGuiUiPanelPauseDebugPacketApply below (0xDA87C2), over the panel object's
+//  own +0x0C handle (the CGuiUiPanelPauseDebugBind 0x1DD4AA0 resolve).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  FormatSharedSlotWide / GetCGuiPauseDebugSub / SimValueResultNameApply /
+//  ReleaseSharedSlotWide plus the high-VA 0x1BF7F18 L"%d" literal).
+//  IDA: sub_1_DA8600 -> NumberResultNameApply (new).
+static void NumberResultNameApply(int obj, int number)
+{
+    int handle = *(int *)(obj + 0x0C);
+
+    if (handle == 0)
+        return;
+
+    F3SharedBuffer *slot = 0;
+    InitSharedSlotWide(&slot);
+    FormatSharedSlotWide(&slot, L"%d", number);
+    SimValueResultNameApply(handle, *(int *)GetCGuiPauseDebugSub(), (int)&slot);
+    ReleaseSharedSlotWide(&slot);
+}
+
+//  CGuiUiPanelPauseDebugPacketApply  (sub_1_DA87A0, 0xDA87B0 - 0xDA8835,
+//  133 B) -- the packet-0x17B (379, the CNetCrimeTimerPacket) receive applier
+//  over the CGuiUiPanelPauseDebugBind panel object (thiscall + `retn 4` in the
+//  original -- the panel in ECX, the packet on the stack, the callee pops it;
+//  a plain free function here per the project convention).
+//
+//  Panel layout (written by CGuiUiPanelPauseDebugBind): +0x00 the 1 / 2
+//  publish state (latched to 1 by the bind), +0x04 / +0x08 / +0x0C the three
+//  SimValue result handles resolved from the 0x1DD4A9C / 0x1DD4AA4 /
+//  0x1DD4AA0 keys.
+//
+//  Packet layout: +0x04 the number, +0x08 the seconds count, +0x0C the
+//  "armed" flag byte.
+//
+//    flag clear -> the "back to idle" arm: return immediately when the panel
+//      is ALREADY in state 1, else latch +0x00 = 1 and run the publish tail.
+//    flag set   -> NumberResultNameApply(obj, packet+4) paints the number
+//      through the +0x0C handle, then -- only when the +0x08 handle is
+//      non-null -- SecondsToMMSSWideFormat turns packet+8 into the "mm:ss"
+//      wide text which SimValueResultNameApply applies to the +0x08 handle
+//      (the original reuses its own incoming packet stack slot as the wide
+//      out-slot and releases it in the same branch), then return immediately
+//      when the panel is ALREADY in state 2, else latch +0x00 = 2.
+//
+//  Publish tail (shared by both arms, reached only after an actual state
+//  change): when the +0x04 handle is non-null, AttributePublish it over the
+//  reloaded *GetCGuiPauseDebugSub() owner with the freshly latched state -- the
+//  same attribute / owner / state triple PauseDebugPacketStateFlip drives over
+//  the +0x6C packet-callback block.
+//
+//  The handler is never called in this build (the packet manager is 0, so
+//  CGuiUiPanelPauseDebugBind only registers its address); it is implemented so
+//  the registered callback chain is real.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  NumberResultNameApply / GetCGuiPauseDebugSub / SecondsToMMSSWideFormat /
+//  SimValueResultNameApply / ReleaseSharedSlotWide / AttributePublish, plus the
+//  short-conditional merge of the two publish tails).
+//  IDA: sub_1_DA87A0 -> CGuiUiPanelPauseDebugPacketApply (new).
+static void CGuiUiPanelPauseDebugPacketApply(int obj, int pkt)
+{
+    char *panel = (char *)obj;
+    char *packet = (char *)pkt;
+
+    if (packet[0x0C] == 0)                       // the armed-flag clear arm
+    {
+        if (*(int *)panel == 1)
+            return;                              // already idle -- nothing to republish
+        *(int *)panel = 1;
+    }
+    else
+    {
+        NumberResultNameApply(obj, *(int *)(packet + 0x04));
+
+        if (*(int *)(panel + 0x08) != 0)
+        {
+            F3SharedBuffer *timeSlot = 0;
+            (void)SecondsToMMSSWideFormat(&timeSlot, *(int *)(packet + 0x08));
+            SimValueResultNameApply(*(int *)(panel + 0x08),
+                                    *(int *)GetCGuiPauseDebugSub(), (int)&timeSlot);
+            ReleaseSharedSlotWide(&timeSlot);
+        }
+
+        if (*(int *)panel == 2)
+            return;                              // already armed -- nothing to republish
+        *(int *)panel = 2;
+    }
+
+    if (*(int *)(panel + 0x04) != 0)             // the shared publish tail
+        AttributePublish(*(int *)(panel + 0x04), *(int *)GetCGuiPauseDebugSub(),
+                         *(int *)panel);
+}
+
+//  CGuiUiPanelPauseDebugRecv  (0xDA89B0 - 0xDA89BF, 15 B) -- the packet-0x17B
+//  (379) RECEIVE callback CGuiUiPanelPauseDebugBind registers on the net
+//  packet manager beside CGuiUiPanelPauseDebugSer.
+//
+//  The dispatch convention is the (pkt, obj) pair every other registered
+//  receive handler in this build takes (PauseDebugRecv519 / PauseDebugRecv520
+//  in engine/gamemain_net.cpp): the packet first, the owning object second.
+//  The thunk thiscall-ifies that pair -- `mov eax,[esp+4]` / `mov
+//  ecx,[esp+8]` / `push eax` / `call CGuiUiPanelPauseDebugPacketApply` /
+//  `retn` -- handing the panel to ECX and the packet as the applier's single
+//  stack argument, exactly like the 9-byte PauseDebugRecv520 tail-jump twin.
+//  [NOT byte-identical] placement-dependent: the body IS the original's exact
+//  15-byte instruction sequence and is emitted as naked asm, but the 5-byte
+//  E8 rel32 to the applier resolves to this build's placement rather than the
+//  original's 0xDA87B0 (the other 10 bytes -- 8B 44 24 04 / 8B 4C 24 08 / 50 /
+//  C3 -- match exactly).  IDA: already named CGuiUiPanelPauseDebugRecv.
+static __declspec(naked) void CGuiUiPanelPauseDebugRecv(void *pkt, void *obj)
+{
+    (void)pkt;
+    (void)obj;
+    __asm
+    {
+        mov     eax, [esp+4]             // pkt -- the applier's stack argument
+        mov     ecx, [esp+8]             // obj -- the panel, the thiscall's ECX
+        push    eax
+        call    CGuiUiPanelPauseDebugPacketApply
+        retn
+    }
+}
+
+// Placeholder for the CNetCrimeTimerPacket vftable (original VA 0x1B2C624 --
+// ??_7CNetCrimeTimerPacket@@6B@: slot 0 = sub_1_DA8580 (0xDA8590, the
+// packet-filling callee), slot 1 = sub_1_DA8570 (0xDA8580), slot 2 =
+// sub_1_DA8980 (0xDA8990), slots 3 / 4 = the 0x9EDB50 / 0x9EDB60
+// CApplicationPacket dtor pair).  Written into the packet's +0x00 by
+// CGuiUiPanelPauseDebugSer over the sub_9EDBB0 base ctor's store; zeroed like
+// the other placeholder vtables in this build.
+static void *g_CNetCrimeTimerPacketVtable[6] = { 0 };
+
+//  CGuiUiPanelPauseDebugSer  (0xDA89C0 - 0xDA8AAA, 234 B) -- the packet-0x17B
+//  (379, the CNetCrimeTimerPacket) SERIALISE callback CGuiUiPanelPauseDebugBind
+//  registers on the net packet manager beside CGuiUiPanelPauseDebugRecv -- the
+//  send half of that pair, and the serialize twin of the CGuiPauseDebugSer1 /
+//  CGuiPauseDebugSer2 / PauseDebugSer519 / PauseDebugSer520 handlers.
+//
+//  Build the 16-byte CNetCrimeTimerPacket on the stack -- sub_9EDBB0
+//  (CApplicationPacketCtor, 0x9EDBB0) installs the CApplicationPacket vftable,
+//  which the next store immediately overwrites with the 0x1B2C624
+//  CNetCrimeTimerPacket vftable -- then zero the packet's +0x04 / +0x08 words
+//  and its +0x0C flag byte (the original's three dword stores plus one byte
+//  store; the packet's own fields are filled by the vftable[0] callee below).
+//  Dispatch that vftable[0] (sub_1_DA8580, 0xDA8590, thiscall over the packet
+//  with a2 on the stack): it reads the outer object's vftable and calls
+//  vt[0x2C] (slot 11) over packet+4 and packet+8 and returns vt[0x40] (slot
+//  16) over packet+12 -- the same three-dispatch shape the CGUIFullPauseMenu
+//  Status packet's fill thunk (sub_6AC410) has.
+//
+//  Then bracket the 379 id with the two PauseDebugSer519LowerSearch /
+//  PauseDebugSer519UpperSearch binary searches (sub_651F70 / sub_651F00) over
+//  the packet-state object's sorted 20-byte entry list and walk it from
+//  upperSearch[1] (the found entry) to lowerSearch[1] (the list end) -- the
+//  CGuiPauseDebugSer1 / PauseDebugSer519 idiom: each live entry's +0x10
+//  serialise slot is thiscalled over the packet with *(**holder + 8), a dead
+//  entry's node goes through PauseDebugSharedNodeRelease, and the a3+0xAC flag
+//  byte's bit 1 gates the loop tail.  The scope ends with the
+//  CApplicationPacketDtor (0x9EDB40) vftable reset -- no shared-slot releases,
+//  unlike the 541 handler (this packet has no string slots).
+//
+//  a1 = unused (the placeholder leading arg); a2 = the outer object handed to
+//  the packet's vftable[0] fill thunk; a3 = the object whose +0xAC byte gates
+//  the loop; a4 = the packet-state object (the sorted 20-byte entry list at
+//  +8..+0xC, the entry's first WORD holding the packet id).
+//
+//  The handler is never called in this build (the packet manager is 0, so
+//  CGuiUiPanelPauseDebugBind only registers its address); it is implemented so
+//  the registered chain is real.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  sub_9EDBB0 / PauseDebugSer519LowerSearch / PauseDebugSer519UpperSearch /
+//  PauseDebugSharedNodeRelease / CApplicationPacketDtor, the two indirect
+//  dispatches -- the packet's vftable[0] fill thunk and the per-entry
+//  serialise slot -- the push ebx/esi/edi + __security_cookie prologue and the
+//  high-VA 0x1B2C624 CNetCrimeTimerPacket vftable, routed through the zeroed
+//  g_CNetCrimeTimerPacketVtable placeholder).
+static void CGuiUiPanelPauseDebugSer(int a1, int a2, int a3, int *a4)
+{
+    (void)a1;
+    char packet[16];              // { vftable, +4, +8, +0xC flag }
+
+    // The 16-byte CNetCrimeTimerPacket on the stack: the sub_9EDBB0 base ctor
+    // installs the CApplicationPacket vftable, which the next store replaces
+    // with the 0x1B2C624 CNetCrimeTimerPacket vftable, then the packet's three
+    // payload words / flag byte are cleared in place.
+    sub_9EDBB0((void *)packet);
+    *(DWORD *)(packet + 0) = (DWORD)g_CNetCrimeTimerPacketVtable;
+    *(DWORD *)(packet + 4) = 0;
+    *(DWORD *)(packet + 8) = 0;
+    packet[12] = 0;
+
+    // The packet's own vftable[0] fill thunk (the 0x1B2C624 slot 0 = 0xDA8590,
+    // sub_1_DA8580): a thiscall over the packet with the outer object a2 on the
+    // stack, whose body dispatches a2's vftable slot 11 (0x2C) over packet+4 and
+    // packet+8 and returns its vftable slot 16 (0x40) over packet+12.
+    // [STUB] -- documented no-op, mirroring CGuiPauseDebugSer1 /
+    // CGuiPauseDebugSer2 / PauseDebugSer519: the handler is never called in this
+    // build (the packet manager is 0) -- only its address is registered -- so the
+    // observable behavior is unchanged.
+    (void)a2;
+
+    // The two binary searches for the 379 id (sub_651F70 lower-bound +
+    // sub_651F00 upper-bound -- together bracketed over the sorted entry list).
+    DWORD lowerSearch[2];
+    DWORD upperSearch[2];
+    unsigned short target = 379;
+    PauseDebugSer519LowerSearch((DWORD *)a4, (int *)lowerSearch, &target);
+    PauseDebugSer519UpperSearch((DWORD *)a4, (int *)upperSearch, &target);
+
+    // Iterate the entries from the upper-bound entry to the lower-bound entry.
+    DWORD foundEntry = upperSearch[1];
+    DWORD endEntry = lowerSearch[1];
+    if (foundEntry != endEntry)
+    {
+        DWORD v6 = foundEntry + 8;
+        DWORD v4 = foundEntry;
+        do
+        {
+            DWORD *holder = (DWORD *)*(DWORD **)v6;
+            if (*(DWORD *)v6 != 0)
+            {
+                if (holder != 0 && *holder != 0)
+                {
+                    int v8 = *holder;
+                    if (v8 != 0)
+                    {
+                        (*(void (__cdecl **)(char **, DWORD))(v6 + 8))(
+                            (char **)packet, *(DWORD *)(v8 + 8));
+                    }
+                }
+                else
+                {
+                    PauseDebugSharedNodeRelease((DWORD *)(v6 - 4));
+                }
+            }
+            if (a3 != 0 && (*(unsigned char *)((char *)a3 + 172) & 2) == 0)
+                break;
+            v4 += 20;
+            v6 += 20;
+        } while (v4 != endEntry);
+    }
+
+    // The CApplicationPacketDtor vftable reset (the first word back to the
+    // CApplicationPacket vftable).
+    CApplicationPacketDtor((void *)packet);
+}
 
 //  CGuiUiPanelPauseDebugBind  (sub_1_DA88A0, 0xDA88B0 - 0xDA8989, 217 B) --
 //  thiscall over the +0x6C UI-panel packet object: self-bind it at +0x18,
@@ -8484,7 +8757,7 @@ static void CouchPlayerSubAttrApplyReset(int obj) { (void)obj; }
 //  element sub-attribute step, then republishes the new mode onto whichever
 //  player's AttributeCheck still disagrees (AttributePublish over the pause-debug
 //  sub's +0 owner).  Called with mode 1 by CGuiInputCallbackClose and mode 2 by
-//  the init sibling sub_D832C0 (0xD832C0 - 0xD83358, itself a [remaining stub]).
+//  the init sibling DpadInitPublish (0xD832C0 - 0xD83358).
 //  [NOT byte-identical] placement-dependent (the relative E8 calls to
 //  RefSharedSlot / SimValueResolveOwnerKey / GetCGuiPauseDebugSub /
 //  AttributeCheck / AttributePublish / the two element steps, the retn-4
@@ -8727,12 +9000,15 @@ static int ContextSensitiveSoundPublish(int promptSlot, int uiSlot)
 
 //  CGuiInputCallbackClose  (sub_D827F0, 0xD827F0 - 0xD828C5, 213 B)  -- thiscall
 //  (obj): the NGUIInputCallback::CGUIInputCallback element's "DPAD close"
-//  transition -- the twin of the init sibling sub_D832C0 (which latches +0x20 =
-//  1 and publishes "SE_CONTEXT_SENSITIVE_DPAD_INIT").  Four steps:
+//  transition -- the twin of the init sibling DpadInitPublish (sub_1_D832B0,
+//  which latches +0x20 = 1 and publishes "SE_CONTEXT_SENSITIVE_DPAD_INIT").
+//  Four steps:
 //    1. the state latch -- the element's +0x20 state word = 3 (the closed state;
 //       sub_D82A90 / sub_D82AD0 treat 1 / 2 as the open states) and the +0x24
-//       timer float = 0.1f (the 0x1D1512C .rdata constant -- sub_D832C0 latches
-//       the same 0.1f from 0x1D15128);
+//       timer float = 0.1f (the 0x1D1512C .rdata constant -- DpadInitPublish
+//       latches +0x24 from 0x1D150E8 instead, the 0x1B2AEF8 "happy.tex" overlay
+//       string pointer, whose ~0 float bit pattern expires the init hold at
+//       once);
 //    2. CouchPlayerPauseAttrPublish(obj, 1) -- the couch-player attribute
 //       publish in close mode (the init sibling runs it with mode 2);
 //    3. the "UI" / "SE_CONTEXT_SENSITIVE_DPAD_CLOSE" shared-slot pair publish
@@ -8810,24 +9086,596 @@ static void OwnedChildBlockInvalidate(int obj) { (void)obj; }
 //  [remaining stub] -- the sub_1_1133AB0 chain is out of scope here.
 static void OwnedChildBlockSync(int obj) { (void)obj; }
 
+// ================================================================
+//  CGuiInputCallbackChangeStep's closure -- the state-2 action's helpers:
+//  the owned-child drop, the context gate, the 40-byte descriptor-pair
+//  builder, the slot-apply / every-entry-live / vector-differs tests and the
+//  "SE_CONTEXT_SENSITIVE_DPAD_CHANGE" publish.  These were the [remaining
+//  stub] closure the CGuiInputCallbackChangeStep row documents; they are
+//  implemented here so the state-2 action runs for real.  The deepest leaves
+//  (the 7086 B sub_1_1133BD0 owned-child block rebuild, the 1280 B
+//  PauseDebugCallbackBlockCtor_0, the 451 B / 2547 B slot-apply inventory
+//  steps, the 120 B sub_1_80B2F0 rehash and the 137 B vector-too-long throw)
+//  stay [remaining stubs].  Every one of these is [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the __security_cookie /
+//  push-prologue shapes); they reuse the already-implemented inner-slot
+//  vector cluster, the record-chain resolvers and the VM-core accessors.
+// ================================================================
+
+//  Forward declarations for the cluster's dependencies defined further down
+//  this file (the 40-byte-entry inner-slot vector helpers, the record-chain
+//  resolvers, the owned-child pair reset and the VM-core field accessor).
+static void *InnerSlotEntryCtor(void *obj);
+static void InnerSlotEntryVecRelease(int vec);
+static void GuiInnerSlotRelease(void *obj);
+static void GuiInnerSlotStep(void *obj);
+static void InnerSlotEntryFillCount(int dest, unsigned int count, int src);
+static void InnerSlotPairReset(int obj);
+static int PauseDebugSlot6TypeGate(int obj);
+static int NetSessionIsLocalPlayer(void);
+static int *RecordWordPairGet(int obj, int *out);
+static int TypeNameResolve(int chain, const char *name);
+int VmCoreField2C_1(int obj);
+
+//  0x1D5FC6C -- the core-value baseline OwnedChildBlockDrop subtracts from
+//  CGuiMaybeCoreValue() before comparing it against the child's +0x04 owner
+//  word ([remaining stub] unknown original value).
+static DWORD g_dword_1D5FC6C = 0;
+
+//  OwnedChildBlockDropBig  (sub_1_1133BD0, 0x13A6DF0 -> 7086 B) -- thiscall
+//  over the child's +0x3C inner-slot pair with the child's +0x00 holder word
+//  on the stack: the full owned-child callback-block rebuild.  [remaining
+//  stub] -- the body is far too large for this cluster.
+static void OwnedChildBlockDropBig(int obj, int a2) { (void)obj; (void)a2; }
+
+//  PauseDebugCallbackBlockCtorBig  (sub_1_D82AE0 ... 0xD82C90, 1280 B) --
+//  thiscall over the element and the descriptor vector: the per-couch pause
+//  attribute rebuild the DPAD_INIT / DPAD_CHANGE publishes drive.  [remaining
+//  stub] -- out of this cluster's scope.
+static void PauseDebugCallbackBlockCtorBig(int obj, int vec) { (void)obj; (void)vec; }
+
+//  SlotApplyInventory  (sub_1_91ECF0, 0x91ED00, 451 B) -- thiscall over the
+//  resolved field object with the descriptor vector on the stack: the
+//  *this == 2 slot-apply inventory step.  [remaining stub].
+static void SlotApplyInventory(int obj, int a2) { (void)obj; (void)a2; }
+
+//  SlotApplyEntry  (sub_1_91E1F0, 0x91E200, 2547 B) -- thiscall over the
+//  resolved field object with the descriptor vector and the armed flag on the
+//  stack: the *this == 1 slot-apply entry step.  [remaining stub].
+static void SlotApplyEntry(int obj, int a2, int flag) { (void)obj; (void)a2; (void)flag; }
+
+//  InnerSlotAssignRehash  (sub_1_80B2F0, 0x80B300, 120 B) -- thiscall over
+//  the inner slot's tag with the slot on the stack: the assign-step rehash.
+//  [remaining stub].
+static void InnerSlotAssignRehash(int obj, int a2) { (void)obj; (void)a2; }
+
+//  ThrowLengthError  (sub_1_93B380, 0x93B390, 137 B) -- the vector-too-long
+//  std::length_error throw.  [remaining stub] -- never hit for the small
+//  per-element entry counts.
+static void ThrowLengthError(void) { }
+
+//  InnerSlotNothingPending  (sub_1_1133600, 0x1133610 - 0x1133634, 36 B) --
+//  thiscall over a 40-byte entry: the "nothing pending" test.  Kind 1 tests
+//  the entry's +0x04 word; kinds outside {2,3,4} are trivially pending; the
+//  2 / 3 / 4 kinds test the +0x14 record word pair.  [NOT byte-identical].
+static int InnerSlotNothingPending(int obj)
+{
+    int *o = (int *)obj;
+    if (o[0] == 1)
+        return o[1] == 0;
+    if ((unsigned int)(o[0] - 2) > 2)
+        return 1;
+    return o[5] == 0;
+}
+
+//  ChildSlotTypeCheck  (sub_1_C7A1F0, 0xC7A200 - 0xC7A209, 9 B) -- thiscall:
+//  the +0x34 word is positive.  [NOT byte-identical].
+static int ChildSlotTypeCheck(int obj)
+{
+    return *(int *)((char *)obj + 0x34) > 0;
+}
+
+//  InnerSlotAssign  (sub_1_79F200, 0x79F210 - 0x79F24E, 62 B) -- thiscall +
+//  `retn 4` over (dest, src): release dest's +0x00 inner slot, copy the
+//  16-byte src inner slot into dest and, when the (now src) tag is live,
+//  rehash through sub_1_80B2F0.  [NOT byte-identical].
+static int InnerSlotAssign(int dest, int src)
+{
+    if (dest == src)
+        return dest;
+    int *d = (int *)dest;
+    const int *s = (const int *)src;
+    if (d[0] != 0)
+        GuiInnerSlotStep((void *)dest);
+    d[0] = s[0];
+    d[1] = s[1];
+    int tag = d[0];
+    d[2] = s[2];
+    d[3] = s[3];
+    if (tag != 0)
+        InnerSlotAssignRehash(tag, dest);
+    return dest;
+}
+
+//  InnerSlotCopy  (sub_1_8F9E80, 0x8F9E90 - 0x8F9ECB, 60 B) -- thiscall +
+//  `retn 4` over (dest, src): the whole 40-byte entry copy -- the +0x00 tag,
+//  the +0x04 inner slot through InnerSlotAssign and the +0x14 / +0x18 /
+//  +0x1C / +0x20 words and the +0x24 flag byte.  [NOT byte-identical].
+static int InnerSlotCopy(int dest, int src)
+{
+    int *d = (int *)dest;
+    const int *s = (const int *)src;
+    d[0] = s[0];
+    InnerSlotAssign(dest + 4, src + 4);
+    d[5] = s[5];
+    d[6] = s[6];
+    d[7] = s[7];
+    d[8] = s[8];
+    ((unsigned char *)d)[0x24] = ((const unsigned char *)s)[0x24];
+    return dest;
+}
+
+//  FindVmCoreEntry  (sub_1_6AC740, 0x6AC750 - 0x6AC77E, 47 B) -- stdcall:
+//  when the VM is live, ListEntryFind the VM core's +0x40 list for key
+//  (localPlayer == 0 ? 2 : 1); the GetPlayerEntityEntry key-1 getter is the
+//  a1 != 0 case.  [NOT byte-identical].
+static int FindVmCoreEntry(int a1)
+{
+    if (VMStateByte() == 0)
+        return 0;
+    return (int)ListEntryFind(VmCoreSlot40(KoreGetVMCore()), (a1 == 0) + 1);
+}
+
+//  InnerSlotVecAlloc  (sub_1_929E30, 0x929E40 - 0x929EB0, 112 B) -- cdecl:
+//  LHAlloc(40 * count) with the 32-bit overflow std::bad_alloc guard (never
+//  hit for the small entry counts).  [NOT byte-identical].
+static int InnerSlotVecAlloc(unsigned int count)
+{
+    if (count != 0 && (0xFFFFFFFFu / count) < 0x28u)
+        ThrowLengthError();
+    return (int)LHAlloc(40 * count);
+}
+
+//  InnerSlotVecAllocInit  (sub_1_93CF50, 0x93CF60 - 0x93CFB0, 80 B) --
+//  thiscall + `retn 4` over (vector, count): clear the vector triple, then
+//  reserve `count` 40-byte slots (begin == end, capacity-end past them) and
+//  report 1.  [NOT byte-identical].
+static int InnerSlotVecAllocInit(int vec, unsigned int count)
+{
+    int *v = (int *)vec;
+    v[3] = 0;
+    v[4] = 0;
+    v[5] = 0;
+    if (count == 0)
+        return 0;
+    if (count > 0x6666666u)
+    {
+        ThrowLengthError();
+        return 1;
+    }
+    int alloc = InnerSlotVecAlloc(count);
+    v[3] = alloc;
+    v[4] = alloc;
+    v[5] = alloc + 40 * (int)count;
+    return 1;
+}
+
+//  DescriptorCountPublish  (sub_1_940D50, 0x940D60 - 0x940DBE, 95 B) --
+//  thiscall + `retn 8` over (vector, count, descriptor): the 40-byte
+//  descriptor-vector ctor -- allocate the 4-byte self-tag cell (cell holds the
+//  vector, the vector's +0x00 holds the cell), reserve `count` slots and fill
+//  them with copies of the descriptor through InnerSlotEntryFillCount.  The
+//  CGuiInputCallbackChangeStep / CGuiInputCallbackInitStep descriptor-pair
+//  builder.  [NOT byte-identical].
+static int DescriptorCountPublish(int vec, int count, int descriptor)
+{
+    int *v = (int *)vec;
+    int *cell = (int *)LHAlloc(4);
+    if (cell != 0)
+        *cell = vec;
+    else
+        cell = 0;
+    v[0] = (int)cell;
+    if (InnerSlotVecAllocInit(vec, (unsigned int)count) != 0)
+    {
+        int begin = v[3];
+        InnerSlotEntryFillCount(begin, (unsigned int)count, descriptor);
+        v[4] = begin + 40 * count;
+    }
+    return vec;
+}
+
+//  RecordWordGet  (sub_1_11339B0, 0x11339C0 - 0x1133A2A, 107 B) -- thiscall
+//  over a 40-byte entry: resolve the entry's chain type name.  Kind 1 runs the
+//  +0x04 inner slot's RecordWordPairGet pair through RecordSlotValueWord +
+//  TypeNameResolve("InventoryItemComponent"); kinds 2 / 3 return the +0x18
+//  record slot value word; kind 4 resolves it through TypeNameResolve.  The
+//  VectorDiffers entry comparator.  [NOT byte-identical].
+static int RecordWordGet(int entry)
+{
+    int *e = (int *)entry;
+    switch (e[0])
+    {
+    case 1:
+        if (e[1] == 0)
+            return 0;
+        {
+            int pair[2];
+            int *pr = RecordWordPairGet((int)(e + 1), pair);
+            return TypeNameResolve(RecordSlotValueWord((int)pr), "InventoryItemComponent");
+        }
+    case 2:
+    case 3:
+        return RecordSlotValueWord((int)(e + 5));
+    case 4:
+        if (e[5] == 0)
+            return 0;
+        return TypeNameResolve(RecordSlotValueWord((int)(e + 5)), "InventoryItemComponent");
+    default:
+        return 0;
+    }
+}
+
+//  ContextGate  (sub_1_D81E10, 0xD81E20 - 0xD81E6D, 78 B) -- thiscall:
+//  the element's +0x35 "local player" byte selects the VM-core player entry
+//  (FindVmCoreEntry); when that entry resolves (and the element is the local
+//  player, or the session is local) and its shared node carries the +0xAC bit
+//  1 flag, the gate is open.  [NOT byte-identical].
+static int ContextGate(int obj)
+{
+    char *o = (char *)obj;
+    int entry = FindVmCoreEntry(*(unsigned char *)(o + 0x35) == 0);
+    if (entry != 0 && (*(unsigned char *)(o + 0x35) == 0 || NetSessionIsLocalPlayer() != 0))
+    {
+        int node = ListEntryGetRelease(entry);
+        if (node != 0 && (*(unsigned char *)(node + 0xAC) & 2) != 0)
+            return 1;
+    }
+    return 0;
+}
+
+//  SlotApply  (sub_1_D82AE0, 0xD82AF0 - 0xD82C8D, 413 B) -- thiscall +
+//  `retn 4` over (element, descriptorVector): the GUI-input callback's
+//  "apply the descriptor pair to the live entity" step.  It gates on the
+//  entity sub-object's vtable-1 == 6 (plus the +0x34 / core-value%5 pair),
+//  the same FindVmCoreEntry / shared-node +0xAC bit-1 / +0x2C bit-5 triple the
+//  ContextGate runs, then resolves the +0x25 field object through EntityFieldAt
+//  and dispatches: *element == 1 runs the armed-flag slot-apply entry step
+//  (SlotApplyEntry, the flag being "the VM core's vtable-6 reports no VM"),
+//  *element == 2 runs the inventory slot-apply step (SlotApplyInventory).
+//  Returns 1 on either dispatch, 0 on every gate / fall-through.  [NOT
+//  byte-identical].
+static int SlotApply(int obj, int a2)
+{
+    char *o = (char *)obj;
+    int ent = EntitySubObject((void *)VmCoreField2C_1(KoreGetVMCore()));
+    int *vtable = *(int **)ent;
+    if (((int (*)(int))vtable[1])(ent) != 6 ||
+        (*(unsigned char *)(o + 0x34) == 0 && (CGuiMaybeCoreValue() % 5) != 0))
+        return 0;
+    int entry = FindVmCoreEntry(*(unsigned char *)(o + 0x35) == 0);
+    if (entry == 0 || (*(unsigned char *)(o + 0x35) != 0 && NetSessionIsLocalPlayer() == 0))
+        return 0;
+    int node = ListEntryGetRelease(entry);
+    if (node == 0 || (*(unsigned char *)(node + 0xAC) & 2) == 0 ||
+        (*(int *)(node + 0x2C) & 0x20) == 0)
+        return 0;
+    int fieldObj = (int)EntityFieldAt((char *)node, 0x25);
+    int target = fieldObj != 0 ? *(int *)(fieldObj + 4) : 0;
+    if (*(int *)o == 1)
+    {
+        int flag = 1;
+        if (VMStateByte() != 0)
+        {
+            int c = KoreGetVMCore();
+            int *vt = *(int **)c;
+            flag = (((int (*)(int))vt[6])(c) == 0);
+        }
+        SlotApplyEntry(target, a2, flag);
+        return 1;
+    }
+    if (*(int *)o == 2)
+    {
+        SlotApplyInventory(target, a2);
+        return 1;
+    }
+    return 0;
+}
+
+//  EveryEntryLive  (sub_1_D81F60, 0xD81F70 - 0xD81FDA, 107 B) -- stdcall over
+//  the descriptor vector: 0 when the vector is empty; otherwise walks the
+//  40-byte entries and returns 1 as soon as one is NOT "nothing pending"
+//  (InnerSlotNothingPending), 0 when every entry is pending (the counter
+//  reaches the entry count first).  [NOT byte-identical].
+static int EveryEntryLive(int vec)
+{
+    int begin = *(int *)(vec + 0xC);
+    int end = *(int *)(vec + 0x10);
+    int count = (end - begin) / 40;
+    int seen = 0;
+    if (count == 0)
+        return 0;
+    for (int i = 0; InnerSlotNothingPending(i + begin) != 0; i += 40)
+    {
+        if (++seen >= count)
+            return 0;
+    }
+    return 1;
+}
+
+//  VectorDiffers  (sub_1_D81E90, 0xD81EA0 - 0xD81F6A, 202 B) -- thiscall over
+//  (element, descriptorVector): 1 when the element's +0x10 / +0x14 entry
+//  vector and the descriptor vector differ in count or in any entry's
+//  RecordWordGet type name, 0 when they match.  [NOT byte-identical].
+static int VectorDiffers(int obj, int a2)
+{
+    int *o = (int *)obj;
+    int newCount = (*(int *)(a2 + 0x10) - *(int *)(a2 + 0xC)) / 40;
+    int oldCount = (o[5] - o[4]) / 40;
+    if (newCount != oldCount)
+        return 1;
+    int seen = 0;
+    if (newCount == 0)
+        return 0;
+    for (int i = 0; ; i += 40)
+    {
+        int newEntry = i + *(int *)(a2 + 0xC);
+        if (seen >= oldCount)
+            F3InvalidParam();
+        int oldType = RecordWordGet(i + o[4]);
+        if (RecordWordGet(newEntry) != oldType)
+            break;
+        if (++seen >= newCount)
+            return 0;
+    }
+    return 1;
+}
+
+//  DpadChangePublish  (sub_1_D83350, 0xD83360 - 0xD833B9, 89 B) -- thiscall +
+//  `retn 4` over (element, descriptorVector): the "SE_CONTEXT_SENSITIVE_DPAD_CHANGE"
+//  publish -- the CGuiInputCallbackClose twin.  It rebuilds the pause-debug
+//  callback block over the descriptor vector (PauseDebugCallbackBlockCtorBig),
+//  clears the element's +0x1C sticky byte, then runs the "UI" /
+//  "SE_CONTEXT_SENSITIVE_DPAD_CHANGE" shared-slot pair through
+//  ContextSensitiveSoundPublish and releases both slots.  [NOT byte-identical].
+static int DpadChangePublish(int obj, int descriptorVec)
+{
+    F3SharedBuffer *uiSlot = 0;
+    F3SharedBuffer *changeSlot = 0;
+
+    PauseDebugCallbackBlockCtorBig(obj, descriptorVec);
+    *(unsigned char *)(obj + 0x1C) = 0;
+
+    (void)SetSharedSlot(&uiSlot, "UI", -1);
+    (void)SetSharedSlot(&changeSlot, "SE_CONTEXT_SENSITIVE_DPAD_CHANGE", -1);
+    (void)ContextSensitiveSoundPublish((int)changeSlot, (int)uiSlot);
+    ReleaseSharedSlot(&changeSlot);
+    ReleaseSharedSlot(&uiSlot);
+    return 0;
+}
+
+//  OwnedChildBlockDrop  (sub_1_13A6DE0, 0x13A6DF0 - 0x13A6E7E, 143 B) --
+//  thiscall over the element's +0x4C owned child callback block: while its
+//  +0x04 owner word is a live (non -1) owner no further than
+//  CGuiMaybeCoreValue() - g_dword_1D5FC6C ahead, and its +0x3C inner slot is
+//  nothing-pending with the CGUI's +0x98 byte clear, the slot-6 type gate shut
+//  and the +0x1C holder's +0x1C child type check clear, latch the +0x08 bound
+//  byte, rebuild the child block (OwnedChildBlockDropBig) and copy the +0x3C
+//  inner slot into the +0x14 holder; then reset the +0x04 owner to -1 and run
+//  the +0x3C inner-slot pair reset.  [NOT byte-identical].
+static void OwnedChildBlockDrop(int child)
+{
+    char *c = (char *)child;
+    if (*(int *)(c + 4) == -1)
+        return;
+    if (CGuiMaybeCoreValue() - (int)g_dword_1D5FC6C < *(int *)(c + 4))
+        return;
+    int cg = (int)GetCGuiThisObject();
+    if (InnerSlotNothingPending((int)(c + 0x3C)) == 0 &&
+        *(unsigned char *)(cg + 0x98) == 0 &&
+        PauseDebugSlot6TypeGate(cg) == 0 &&
+        ChildSlotTypeCheck(*(int *)(*(int *)(cg + 0x1C) + 0x1C)) == 0)
+    {
+        *(int *)(c + 8) = 1;
+        OwnedChildBlockDropBig((int)(c + 0x3C), *(int *)c);
+        InnerSlotCopy((int)(c + 0x14), (int)(c + 0x3C));
+    }
+    *(int *)(c + 4) = -1;
+    InnerSlotPairReset((int)(c + 0x3C));
+}
+
 //  CGuiInputCallbackChangeStep  (sub_1_D833B0, 0xD833C0 - 0xD834C4, 260 B)
 //  -- thiscall (obj): the CGUIInputCallback element's state-2 action, the step
 //  CGuiInputCallbackUpdate runs once the state-1 "DPAD init hold" timer has
-//  expired.  It drops the +0x4C owned child through sub_1_13A6DE0 while it is
-//  live, then -- when the sub_D81E20 context gate is shut or the
-//  [CGuiThisObject + 0x44]+0x18 pair block vetoes it (the +0x18 child's +0x18
-//  set and its +0x40 not 1) -- runs CGuiInputCallbackClose; builds the
-//  40-byte-per-entry descriptor pair over the element's +0x10 / +0x14 entry
-//  vector (the sub_1_11332F0 descriptor init + the sub_940D60 count publish)
-//  and releases the +0x0C inner slot; then, when the sub_D82AF0 slot-apply
-//  step and the sub_D81F70 "every entry live" test both pass, either the
-//  sub_D81EA0 vector-differs test or the element's +0x1C sticky byte latches
-//  the sub_D83360 "SE_CONTEXT_SENSITIVE_DPAD_CHANGE" publish (the CGuiInputCallbackClose
-//  twin that sets +0x20 = 3 and arms the 0.1f close-hold timer), and finally
-//  releases the entry vector and frees the descriptor block.  [remaining stub]
-//  -- the sub_1_13A6DE0 / sub_1_D81E20 / sub_940D60 / sub_1_D82AF0 /
-//  sub_1_D81F70 / sub_1_D81EA0 / sub_1_D83360 closure is out of scope here.
-static void CGuiInputCallbackChangeStep(int obj) { (void)obj; }
+//  expired.  It drops the +0x4C owned child through OwnedChildBlockDrop while
+//  it is live, then -- when the ContextGate is shut or the [CGuiThisObject
+//  + 0x44]+0x18 pair block vetoes it (the +0x18 child's +0x18 set and its +0x40
+//  not 1) -- runs CGuiInputCallbackClose; builds the 40-byte-per-entry
+//  descriptor pair over the element's +0x10 / +0x14 entry vector (the
+//  InnerSlotEntryCtor descriptor init + the DescriptorCountPublish count
+//  publish) and releases the descriptor's +0x04 inner slot; then, when the
+//  SlotApply step and the EveryEntryLive test both pass, either the VectorDiffers
+//  test or the element's +0x1C sticky byte latches the DpadChangePublish
+//  "SE_CONTEXT_SENSITIVE_DPAD_CHANGE" publish, and finally releases the entry
+//  vector and frees the descriptor cell.  The original leaves the final LHFree's
+//  EAX behind as its result and CGuiInputCallbackUpdate discards it.  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls to the closure
+//  helpers + the __security_cookie prologue).  IDA renamed sub_1_D833B0 ->
+//  CGuiInputCallbackChangeStep.
+static int CGuiInputCallbackChangeStep(int obj)
+{
+    char *o = (char *)obj;
+
+    //  1. the owned-child drop (the +0x4C child while it is live)
+    int child = *(int *)(o + 0x4C);
+    if (child != 0)
+        OwnedChildBlockDrop(child);
+
+    //  2. the context gate / close fallback
+    int pairBlock = *(int *)(GetCGuiThisObject() + 0x44);
+    if (ContextGate((int)o) == 0 ||
+        (*(int *)(pairBlock + 0x18) != 0 && *(int *)(pairBlock + 0x40) != 1))
+        CGuiInputCallbackClose((int)o);
+
+    //  3. the 40-byte-per-entry descriptor pair over the +0x10 / +0x14 vector
+    int count = (*(int *)(o + 0x14) - *(int *)(o + 0x10)) / 40;
+    int descriptor[10];
+    InnerSlotEntryCtor(descriptor);
+    int vector[6];
+    DescriptorCountPublish((int)vector, count, (int)descriptor);
+    GuiInnerSlotRelease((char *)descriptor + 4);
+
+    //  4. the slot-apply / every-entry-live / DPAD-change dispatch
+    if (SlotApply((int)o, (int)vector) != 0)
+    {
+        if (EveryEntryLive((int)vector) != 0)
+        {
+            if (*(unsigned char *)(o + 0x1C) != 0 ||
+                VectorDiffers((int)o, (int)vector) != 0)
+                DpadChangePublish((int)o, (int)vector);
+        }
+        else
+        {
+            CGuiInputCallbackClose((int)o);
+        }
+    }
+
+    //  5. the cleanup -- release the entry vector, free the descriptor cell
+    InnerSlotEntryVecRelease((int)vector);
+    LHFree((void *)vector[0]);
+    return 0;
+}
+
+//  The state-0 action's remaining closure -- the "SE_CONTEXT_SENSITIVE_DPAD_INIT"
+//  publish and the two DPAD-suggestion-mode packet helpers it runs -- plus the
+//  globals they need (the module's usual convention: the CGuiInputCallbackActive
+//  forward declaration, and the two statics whose definitions used to sit
+//  further down this file -- the C++ build takes no tentative definitions).
+static int CGuiInputCallbackActive(int obj);            // sub_1_D81C30, defined below
+
+//  dword_1DBCFE0  (0x1DBCFE0, .data) -- the second game-state counter the
+//  NetSaveGamePublish gate compares (its (value - 22) unsigned <= 6 bail;
+//  the sibling of the g_dword_1DBD020 enum gate above).  DpadInitPublish's
+//  game-state gate reads it here (the == 9 bail); it stays 0 in this build.
+static int   g_dword_1DBCFE0 = 0;
+
+//  CGUISetDPadSuggestionModePacket (309) packet vftable (0x1B2B1E8,
+//  ??_7CGUISetDPadSuggestionModePacket@@6B@ -- the 0xD814E0 vftable[0] fill
+//  thunk, the 0xD814D0 `mov eax,135h / retn` packet-type-id getter, the
+//  0xD83910 scalar deleting dtor (the CApplicationPacketDtor + conditional
+//  LHFree) and the 0x9EDB50 / 0x9EDB60 packet-dtor slots, with the
+//  ??_R4CGUISetDPadSuggestionModePacket@@6B@ RTTI word at 0x1B2B1E4 and the
+//  0x135 (309) packet-id word at 0x1B2B1E0 preceding it), zeroed like the
+//  other packet vftable placeholders in this build: the ser / send paths only
+//  store the pointer into the packet, never dispatch through it (the net
+//  manager's packet manager is null in this build, so the ser handlers and the
+//  packet sends stay undispatched).
+static void *g_CGUISetDPadSuggestionModePacketVtable[1] = { 0 };
+
+//  g_str_1B2AEF8  (0x1B2AEF8) -- the "happy" DPAD hint map-overlay texture
+//  string DpadInitPublish latches into the element's +0x24 word
+//  (dword_4_1D150E8; the veryunhappy / unhappy pair the element ctor latches
+//  into +0x28 / +0x2C is g_str_1B2AE94 / g_str_1B2AEB8 further down).
+static const char g_str_1B2AEF8[] = "Art\\GUI\\mapoverlays\\happy.tex";   // 0x1B2AEF8
+
+//  SendDPadSuggestionModePacket  (sub_1_D81A40, 0xD81A50 - 0xD81A9E, 78 B)
+//  -- thiscall (obj): build the 8-byte CGUISetDPadSuggestionModePacket on the
+//  stack -- the sub_9EDBB0 CApplicationPacket ctor's vftable install immediately
+//  overwritten with the 0x1B2B1E8 CGUISetDPadSuggestionModePacket vftable (the
+//  same packet SetDPadSuggestionModeRecv / SetDPadSuggestionModeSer register
+//  for), its +4 payload word seeded from the element's +0x00 DPAD-suggestion
+//  mode word -- send it through NetManagerSendPacket and reset the vftable
+//  through CApplicationPacketDtor.  Its other two callers: the unported
+//  sub_1_6AD150 (0x6AD1A5) and CouchPlayerSubAttrApplyInit_0 (0xD81FE0, the
+//  `*this = 1` mode-1 latch + send).  [NOT byte-identical] placement-dependent
+//  (the relative E8 calls + the __security_cookie prologue + the high-VA
+//  0x1B2B1E8 vftable immediate, routed through the zeroed
+//  g_CGUISetDPadSuggestionModePacketVtable placeholder).
+static void SendDPadSuggestionModePacket(int obj)
+{
+    char packet[8];                                // {vftable, +4 payload word}
+    sub_9EDBB0((void *)packet);                    // the CApplicationPacket ctor
+    *(DWORD *)packet = (DWORD)g_CGUISetDPadSuggestionModePacketVtable;
+    *(int *)(packet + 4) = *(int *)obj;            // the element's +0x00 mode word
+    (void)NetManagerSendPacket((int)packet);       // the net-manager packet send
+    CApplicationPacketDtor((void *)packet);        // the vftable reset
+}
+
+//  SetDPadSuggestionMode  (sub_1_D81BF0, 0xD81C00 - 0xD81C0E, 14 B) -- thiscall
+//  + `retn 4` over (element, mode): latch the element's +0x00 DPAD-suggestion
+//  mode word and republish it through SendDPadSuggestionModePacket.  The
+//  original leaves the send chain's stale EAX behind as its result -- on the
+//  send path that is the write-stream position the packet-309 serialization
+//  leaves (the 2-byte packet-type word + the 1-byte empty CNetEntityUniqueID
+//  mask + the 2-byte payload = 5), and on the packet-manager gate-fail path
+//  the NetManagerSlot10 session pointer -- never 2, which is what
+//  DpadInitPublish's gate disjunct compares against, so that disjunct is dead
+//  and the result is modelled 0.  Its other caller: the unported sub_1_EB6E00
+//  "SetHUDSuggestionMode" Lua entry (0xEB6E2D, registered by sub_1_EBD5F0's
+//  script table).  [NOT byte-identical] placement-dependent (the relative E8
+//  call to SendDPadSuggestionModePacket + the retn-4 cleanup).
+//  IDA renamed sub_1_D81BF0 -> SetDPadSuggestionMode.
+static int SetDPadSuggestionMode(int obj, int mode)
+{
+    *(int *)obj = mode;
+    SendDPadSuggestionModePacket(obj);
+    return 0;
+}
+
+//  DpadInitPublish  (sub_1_D832B0, 0xD832C0 - 0xD83358, 152 B) -- thiscall +
+//  `retn 4` over (element, descriptorVector): the "SE_CONTEXT_SENSITIVE_DPAD_INIT"
+//  publish -- the init twin of DpadChangePublish and the sole call of
+//  CGuiInputCallbackInitStep.  Gated on the g_dword_1DBCFE0 game-state counter
+//  not being 9 and on the CGuiInputCallbackActive context gate; when the gate
+//  is shut the original still runs SetDPadSuggestionMode(element, count) -- the
+//  mode word being the caller's stale ESI slot, which at the single call site
+//  is CGuiInputCallbackInitStep's descriptor-entry count -- but its stale
+//  result (never 2, see SetDPadSuggestionMode) never opens the gate, so the
+//  body runs only on the Active pass.  On the pass: latch the element's +0x24
+//  word to the 0x1B2AEF8 "happy.tex" map-overlay string pointer
+//  (dword_4_1D150E8 -- the ~0 float bit pattern is what the +0x24 countdown
+//  then reads), latch +0x20 = 1 (the state-1 init-hold re-arm), rebuild the
+//  pause-debug callback block over the descriptor vector
+//  (PauseDebugCallbackBlockCtorBig), run CouchPlayerPauseAttrPublish(obj, 2)
+//  and the "UI" / "SE_CONTEXT_SENSITIVE_DPAD_INIT" shared-slot pair through
+//  ContextSensitiveSoundPublish, releasing both slots.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the push ecx/esi prologue +
+//  the high-VA g_dword_1DBCFE0 / dword_4_1D150E8 / g_str_1B2AEF8 refs).
+//  IDA renamed sub_1_D832B0 -> DpadInitPublish.
+static void DpadInitPublish(int obj, int descriptorVec)
+{
+    if (g_dword_1DBCFE0 == 9)
+        return;
+
+    int gate = CGuiInputCallbackActive(obj);
+    if (gate == 0)
+    {
+        //  the original passes the caller's stale ESI slot -- the
+        //  CGuiInputCallbackInitStep descriptor-entry count -- as the mode;
+        //  the element's +0x10 / +0x14 vector is untouched at this point, so
+        //  recomputing it here is the same value.  The stale result is never
+        //  2 (see SetDPadSuggestionMode), so this never opens the gate.
+        int count = (*(int *)(obj + 0x14) - *(int *)(obj + 0x10)) / 40;
+        gate = (SetDPadSuggestionMode(obj, count) == 2);
+    }
+    if (gate == 0)
+        return;
+
+    char *o = (char *)obj;
+    *(int *)(o + 0x24) = (int)g_str_1B2AEF8;        // the "happy.tex" overlay latch (dword_4_1D150E8)
+    *(int *)(o + 0x20) = 1;                          // the state-1 init-hold re-arm
+
+    PauseDebugCallbackBlockCtorBig(obj, descriptorVec);
+    CouchPlayerPauseAttrPublish(obj, 2);
+
+    F3SharedBuffer *uiSlot = 0;
+    F3SharedBuffer *initSlot = 0;
+    (void)SetSharedSlot(&uiSlot, "UI", -1);
+    (void)SetSharedSlot(&initSlot, "SE_CONTEXT_SENSITIVE_DPAD_INIT", -1);
+    (void)ContextSensitiveSoundPublish((int)initSlot, (int)uiSlot);
+    ReleaseSharedSlot(&initSlot);
+    ReleaseSharedSlot(&uiSlot);
+}
 
 //  CGuiInputCallbackInitStep  (sub_1_D834C0, 0xD834D0 - 0xD83569, 153 B)
 //  -- thiscall (obj): the CGUIInputCallback element's state-0 action, the step
@@ -8835,14 +9683,38 @@ static void CGuiInputCallbackChangeStep(int obj) { (void)obj; }
 //  (CGuiInputCallbackClose's 0.1f) has expired.  The trimmed twin of
 //  CGuiInputCallbackChangeStep with no owned-child drop, no context gate and no
 //  close fallback: it builds the same 40-byte-per-entry descriptor pair over the
-//  +0x10 / +0x14 entry vector, releases the +0x0C inner slot, and -- when the
-//  sub_D82AF0 slot-apply step and the sub_D81F70 "every entry live" test both
-//  pass -- runs the sub_D832C0 "SE_CONTEXT_SENSITIVE_DPAD_INIT" publish (which
+//  +0x10 / +0x14 entry vector (the InnerSlotEntryCtor descriptor init + the
+//  DescriptorCountPublish count publish), releases the descriptor's +0x04 inner
+//  slot, and -- when the SlotApply step and the EveryEntryLive test both pass --
+//  runs the DpadInitPublish "SE_CONTEXT_SENSITIVE_DPAD_INIT" publish (which
 //  re-latches +0x20 = 1 and re-arms the state-1 init-hold timer under the
-//  sub_D81C00 / CGuiInputCallbackActive gate), then releases the entry vector
-//  and frees the descriptor block.  [remaining stub] -- the sub_1_940D60 /
-//  sub_1_D82AF0 / sub_1_D81F70 / sub_D832C0 closure is out of scope here.
-static void CGuiInputCallbackInitStep(int obj) { (void)obj; }
+//  SetDPadSuggestionMode / CGuiInputCallbackActive gate), then releases the
+//  entry vector and frees the descriptor cell.  The original leaves the final
+//  LHFree's EAX behind as its result and CGuiInputCallbackUpdate discards it.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to the
+//  descriptor-pair helpers + the __security_cookie prologue).  IDA renamed
+//  sub_1_D834D0 -> CGuiInputCallbackInitStep.
+static void CGuiInputCallbackInitStep(int obj)
+{
+    char *o = (char *)obj;
+
+    //  the 40-byte-per-entry descriptor pair over the +0x10 / +0x14 vector
+    int count = (*(int *)(o + 0x14) - *(int *)(o + 0x10)) / 40;
+    int descriptor[10];
+    InnerSlotEntryCtor(descriptor);
+    int vector[6];
+    DescriptorCountPublish((int)vector, count, (int)descriptor);
+    GuiInnerSlotRelease((char *)descriptor + 4);
+
+    //  the slot-apply / every-entry-live / DPAD-init dispatch
+    if (SlotApply((int)o, (int)vector) != 0 &&
+        EveryEntryLive((int)vector) != 0)
+        DpadInitPublish((int)o, (int)vector);
+
+    //  the cleanup -- release the entry vector, free the descriptor cell
+    InnerSlotEntryVecRelease((int)vector);
+    LHFree((void *)vector[0]);
+}
 
 //  CGuiInputCallbackTimerStep  -- the element's +0x24 countdown, the body
 //  CGuiInputCallbackUpdate inlines for both of its timer states.  It subtracts
@@ -8884,7 +9756,7 @@ static void CGuiInputCallbackTimerStep(char *obj, int nextState)
 //       (CGuiInputCallbackTimerStep -> state 2), case 3 the "DPAD close hold"
 //       timer CGuiInputCallbackClose arms with 0.1f (-> state 0), case 0 the
 //       CGuiInputCallbackInitStep and case 2 the CGuiInputCallbackChangeStep
-//       ([remaining stubs] above);
+//       (both above);
 //    2. the owned-child reset gate -- PauseDebugPairHasEntry over the
 //       [CGuiThisObject + 0x18]+0x34 pause-debug pair (the original's dead
 //       `add eax, 8` / `mov eax, [eax+0x10]` pair is that single +0x18 load) --
@@ -10340,10 +11212,9 @@ int EngineSlot28(int obj)
 static int NetClientSideActive(void);
 static int NetHostSideActive(void);
 
-//  dword_1DBCFE0  (0x1DBCFE0, .data) -- the second game-state counter the
-//  NetSaveGamePublish gate compares (its (value - 22) unsigned <= 6 bail;
-//  the sibling of the g_dword_1DBD020 enum gate above).
-static int   g_dword_1DBCFE0 = 0;
+//  (dword_1DBCFE0  (0x1DBCFE0, .data) -- the game-state counter the
+//  NetSaveGamePublish gate compares -- is defined up in the
+//  CGuiInputCallbackInitStep / DpadInitPublish cluster, which reads it too.)
 
 //  dword_1DBD030  (0x1DBD030, .data) -- the client-side name-source object
 //  pointer SaveGameNameBuild refs through (its +4 count word; the
@@ -10875,23 +11746,376 @@ static int EntityPairPartnerOf(int obj, int match)
     return 0;
 }
 
-//  EntityComponentSync  (sub_1_6C0EF0, 0x6C0F00 - 0x6C1508, 1544 B)  -- the
-//  entity component sync (retn 8; a1 = the entity, a2 = the {vtable word, node}
-//  pair): the EntityInteractionGate-gated SwitchEntityPacket send (the
-//  sub_9EDBA0 packet ctor + NetManagerSendUniqueID + CApplicationPacketDtor),
-//  the a1[8] / a1[9] pair store, the a1 + 0x2C bit-17 gated field-145
-//  component resolve (the EntityFieldAt descriptor path / the
-//  VectorLowerBoundKeyed fallback + the sub_8C0A40 / sub_8C0AE0 / sub_8C0AF0
-//  reads), the CECAge / CECMorph / CECGraphicAppearance* /
-//  CECActionManagerSimple / CECPlayerAbility / CECPlayerControl /
-//  CECAnimationManager component-refresh chain (sub_8276F0 / sub_826B00 /
-//  sub_8C0B00 / sub_8C0CB0 / sub_863B10) and the field-25 appearance-slot
-//  refresh.  [remaining stub]: unimplemented -- TrackedPairRefresh's use of
-//  it is flag-gated and its result word is dead for HeroCleanupWalk.  IDA
-//  renamed sub_1_6C0EF0 -> EntityComponentSync.
-static int EntityComponentSync(int a1, DWORD *pair)
+// ---- the EntityComponentSync dependency cluster --------------------------
+//
+//  The leaves EntityComponentSync is built on.  The eight small ones are
+//  implemented from their IDA decompiles; the nine heavier ones (the
+//  CECGender / graphic-appearance hand-hold trio, the mode publish, the two
+//  player-mode ctors and the two pair-entry leaves) stay [remaining stubs],
+//  per the project's stub convention -- none of their results feeds
+//  EntityComponentSync's control flow.
+
+//  Forward decls for the callees this block reaches (the project's
+//  section-local convention -- the definitions live elsewhere in the module).
+static int   EntityInteractionGate(int entity);                           // 0x825100
+static void  NetManagerSendUniqueID(int packet, int entity);              // 0x6A8640
+static int   NamedComponentRefresh(int self, const char *name, int flag); // 0x827700
+static int   HasMode(int obj, int modeType);                              // 0x8606A0
+static int   FieldObjKindWord(int obj);                                   // 0xC0B410
+static int   FieldNodeTagQuery(int obj, int tag);                         // 0x9134F0
+static int   EntityFieldKeyNodeSync(int obj, int key);                    // 0x826B10
+static float FieldFloatCGet(int obj);                                     // 0x8C0AF0
+static int   FieldFloatTier(int obj);                                     // 0x8C0A50
+static int   sub_908090(int obj, int a2);                                 // 0x908090
+static int   sub_BBE630(int obj, int a2);                                 // 0xBBE630
+static int   OwnerPairIdGet(int pair, int *lowOut);                       // 0x77DC00
+static void  PacketManagerSendPacket(void *mgr, void *pkt, int flag, int idA, int idB);
+static int   FieldElementChildNotifyAll(int obj);                         // 0x9694D0
+static int   ResolveTrackedEntity(int obj);                               // 0xDB8DA0
+static int   TrackedEntityOwnerRegister(int obj, int entity);             // 0x6C3830
+static int   sub_6CD560_stub(int self, int a2);                           // 0x6CD570
+static int   sub_9153B0_stub(int self, int a2, int a3);                   // 0x9153C0
+
+//  the two packet vftable placeholders of this cluster (zeroed like the other
+//  placeholder vtables in this build): CNetSwitchEntityPacket's 0x1AEF980 and
+//  CNetSendAgePacket's 0x1AEFF38.
+static void *g_SwitchEntityPacketVtable[6] = { 0 };   // 0x1AEF980
+static void *g_SendAgePacketVtable[6]      = { 0 };   // 0x1AEFF38
+
+//  FieldFloat10Get  (sub_1_8C0AF0, 0x8C0B00 - 0x8C0B03, 4 B)  -- thiscall:
+//  `fld [ecx + 0x10]; retn` -- the +0x10 float getter that pairs with
+//  FieldFloatCGet's +0xC read.  EntityComponentSync reads both words off the
+//  entity's field-145 (age) object to seed the CECAge quantity pair.  [NOT
+//  byte-identical] the project keeps the trivial getters as plain C++.
+static float FieldFloat10Get(int obj)
 {
-    (void)a1; (void)pair;
+    return *(float *)((char *)obj + 0x10);
+}
+
+//  FieldQuantityMaxSet  (sub_1_8C0B00, 0x8C0B10 - 0x8C0B2E, 30 B)  --
+//  thiscall + retn 4 (a2 float): the +0x10 quantity-max setter --
+//  *(this + 0x10) = min(70.0f, a2), the bound being the 0x1B01D50 constant.
+//  EntityComponentSync clamps the CECAge component's max with the field-145
+//  object's +0x10 word (or the 70.0f default).
+//  [NOT byte-identical] placement-dependent.
+static int FieldQuantityMaxSet(int obj, float value)
+{
+    const float kMax = 70.0f;                      // 0x1B01D50 (the 0x8C0B10 bound)
+    *(float *)((char *)obj + 0x10) = (kMax < value) ? value : kMax;
+    return 0;
+}
+
+//  AgePacketSend  (sub_1_8C0C10, 0x8C0C20 - 0x8C0CAE, 145 B)  -- thiscall: the
+//  CECAge component's SendAgePacket publish -- behind the EntityInteractionGate
+//  gate over the component's +4 entity, the CApplicationPacket base ctor plus
+//  the 0x1AEFF38 derived vftable over the {the component's +0xC quantity,
+//  +0x10 max} word pair, the (idA, idB) pair from OwnerPairIdGet over the
+//  entity's +0x18 owner pair, then the NetManagerSlot10(GetNetManager())
+//  PacketManagerSendPacket(mgr, pkt, 1, idA, idB) and the CApplicationPacketDtor.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  high-VA vftable / GetNetManager refs).
+static int AgePacketSend(int obj)
+{
+    int entity = *(int *)(obj + 4);
+    if (EntityInteractionGate(entity) != 0)
+    {
+        int pkt[3];                                // +0 vftable, +4 quantity, +8 max
+        int ownerLow;
+        CApplicationPacketCtor((int)pkt);
+        pkt[1] = *(int *)(obj + 0xC);
+        pkt[2] = *(int *)(obj + 0x10);
+        pkt[0] = (int)g_SendAgePacketVtable;
+        OwnerPairIdGet(entity + 0x18, &ownerLow);
+        PacketManagerSendPacket((void *)NetManagerSlot10(GetNetManager()), (void *)pkt,
+                                1, *(int *)(entity + 0x1C), ownerLow);
+        CApplicationPacketDtor((void *)pkt);
+    }
+    return 0;
+}
+
+//  FieldQuantityClampSet  (sub_1_8C0CB0, 0x8C0CC0 - 0x8C0CED, 48 B)  --
+//  thiscall + retn 4 (a2 float): the +0xC quantity clamp-set --
+//  v = (a2 < 0) ? 0 : a2;  *(this + 0xC) = (max > v) ? max : v  over the
+//  +0x10 max word (the original's first +0xC store of the raw a2 is dead --
+//  both branch paths overwrite it) -- then the AgePacketSend publish.
+//  [NOT byte-identical] placement-dependent.
+static int FieldQuantityClampSet(int obj, float value)
+{
+    float max = *(float *)((char *)obj + 0x10);
+    float v = (value < 0.0f) ? 0.0f : value;
+    *(float *)((char *)obj + 0xC) = (max > v) ? max : v;
+    AgePacketSend(obj);
+    return 0;
+}
+
+//  FieldTargetWordGet  (sub_1_DC1C30, 0xDC1C40 - 0xDC1C43, 4 B)  -- thiscall:
+//  `mov eax,[ecx + 0x18]; retn` -- the field object's +0x18 word.  The one
+//  read EntityComponentSync takes over the entity's field-157 object to pick
+//  between the two field-18 hand-hold steps.  [NOT byte-identical] the project
+//  keeps the trivial getters as plain C++.
+static int FieldTargetWordGet(int obj)
+{
+    return *(int *)(obj + 0x18);
+}
+
+//  FieldNodeTagStep  (sub_1_9134D0, 0x9134E0 - 0x9134EF, 15 B)  -- thiscall +
+//  retn 4 (a2 tag): the VM-core entity field-node tag step over the field
+//  object's +0x14 VM-entity word -- when that word is live, tail-jmp
+//  sub_BBE630(it, a2), else return.  The sibling of sub_1_9134C0 (0x9134D0,
+//  the sub_9134C0_stub in the HandHoldIKPublish section) which tail-jumps the
+//  0xBBE5D0 variant instead.  [NOT byte-identical] placement-dependent.
+static int FieldNodeTagStep(int obj, int tag)
+{
+    int vmEntity = *(int *)(obj + 0x14);
+    if (vmEntity == 0)
+        return 0;
+    return sub_BBE630(vmEntity, tag);
+}
+
+//  GraphicAppearanceFlagsSet  (sub_1_9697F0, 0x969800 - 0x96984D, 77 B)  --
+//  thiscall + retn 4 (a2 flags): the graphic-appearance flag-word setter --
+//  FieldElementChildNotifyAll when the 0x400 flag is newly set, the OR into
+//  the +0xA4 flag word, and the TrackedEntityOwnerRegister(ResolveTrackedEntity,
+//  +4) first-owner registration when the previous flag word was empty; returns
+//  whether it was.  EntityComponentSync publishes the field-3 object with the
+//  full 0x1FFFF mask.  [NOT byte-identical] placement-dependent.
+static int GraphicAppearanceFlagsSet(int obj, int flags)
+{
+    int old = *(int *)(obj + 0xA4);
+    if ((flags & 0x400) != 0 && (old & 0x400) == 0)
+        FieldElementChildNotifyAll(obj);
+    *(int *)(obj + 0xA4) |= flags;
+    if (old == 0)
+    {
+        TrackedEntityOwnerRegister(ResolveTrackedEntity(obj), *(int *)(obj + 4));
+        return 1;
+    }
+    return 0;
+}
+
+//  EntityComponentSync's still-unimplemented callees -- the project's stub
+//  convention (the IDA name + _stub, the flattened address in the trailing
+//  comment).  All nine are out of scope for this one function and none of
+//  their results feeds EntityComponentSync's control flow.
+static int sub_863B10_stub(int self)
+{ (void)self; return 0; }                                       // 0x863B20 -- sub_1_863B10: the 5-byte `jmp sub_1_863910` (0x863920) thunk -- the CECGraphicAppearance-mode / field-112 reset (thiscall: the component or mode manager in ECX)
+static int sub_862F80_stub(int self, int a2)
+{ (void)self; (void)a2; return 0; }                               // 0x862F90 -- sub_1_862F80: the CECEntityModeManager mode re-assert (thiscall + retn 4: the manager in ECX, the mode type on the stack; FindModeEntry over the mode chain + the mode-record rebuild + the sub_1_862570 re-assert)
+static int sub_8E41C0_stub(int self, int a2)
+{ (void)self; (void)a2; return 0; }                               // 0x8E41D0 -- sub_1_8E41C0: the field-18 hand-hold pair erase-by-kind step (thiscall + retn 4: the field-18 object in ECX, the pair kind (11 / 12) on the stack; walks the +0x14..+0x18 96-byte entry list, erases the matching entry and posts the 47 event)
+static int sub_8E4B90_stub(int self)
+{ (void)self; return 0; }                                       // 0x8E4BA0 -- sub_1_8E4B90: the field-18 hand-hold pair detach-all step (thiscall: the field-18 object in ECX; drains the +0x14..+0x18 entry list through sub_1_8DF590 / sub_1_8F2DA0, then the +0x28..+0x2C list through sub_1_8E40F0 / sub_1_8DEFA0 under the +0x72 / +0x73 flags)
+static int sub_8E5170_stub(int self)
+{ (void)self; return 0; }                                       // 0x8E5180 -- sub_1_8E5170: the field-18 hand-hold pair release-all step (thiscall: the field-18 object in ECX; the +0x28..+0x2C list release under the +0x72 / +0x73 flags, then sub_1_8E2C40 / sub_1_8E2020 / sub_1_8E3CB0)
+static int sub_8E0CC0_stub(int self)
+{ (void)self; return 0; }                                       // 0x8E0CD0 -- sub_1_8E0CC0: the pair-entry name-slot release (thiscall: the 96-byte entry in ECX; the +0x10 / +0x14 slot teardown behind the owner's +0x28 bit-17 gate)
+static int sub_8E0B80_stub(int self)
+{ (void)self; return 0; }                                       // 0x8E0B90 -- sub_1_8E0B80: the pair-entry ragdoll-handle build (thiscall: the 96-byte entry in ECX; the record-name probe + the NPhysics::CRagdollComponentHandle alloc behind the owner's +0x28 bit-17 gate)
+static int sub_DBE270_stub(int self, int a2)
+{ (void)a2; return self; }                               // 0xDBE280 -- sub_1_DBE270: the CPlayerModeControlEntitySimple ctor (thiscall + retn 4: the new object in ECX, the owner entity on the stack; the sub_1_13C2950 base ctor + the vftable + the +0x28 zero; returns this)
+static int sub_DBE310_stub(int self, int a2)
+{ (void)a2; return self; }                               // 0xDBE320 -- sub_1_DBE310: the CPlayerModeControlEntitySimpleStrafe ctor (thiscall + retn 4: the new object in ECX, the owner entity on the stack; the sub_1_13C2950 base ctor + the two vftables + the +0x2C..+0x6C field init with the GetTickRate-derived +0x48 / +0x50 timers; returns this)
+
+//  EntityPairEntryNotifyAll  (sub_1_8E1130, 0x8E1140 - 0x8E116B, 43 B)  --
+//  thiscall: walk the [this + 0x14, this + 0x18) 96-byte entry list calling
+//  the two pair-entry leaves (sub_1_8E0CC0 then sub_1_8E0B80) on every entry,
+//  returning the last one's word.  EntityComponentSync runs it over the
+//  entity's field-18 object after the hand-hold detach / release step.  [NOT
+//  byte-identical] placement-dependent.
+static int EntityPairEntryNotifyAll(int obj)
+{
+    int result = 0;
+    for (int entry = *(int *)(obj + 0x14); entry != *(int *)(obj + 0x18); entry += 96)
+    {
+        sub_8E0CC0_stub(entry);
+        result = sub_8E0B80_stub(entry);
+    }
+    return result;
+}
+
+//  EntityComponentSync  (sub_1_6C0EF0, 0x6C0F00 - 0x6C1508, 1544 B)  -- the
+//  entity component sync (thiscall + retn 8; the entity in ECX / a1, the
+//  {vtable word, node} pair as a2).  Eight phases:
+//  (1) the pair[0] null bail, then the EntityInteractionGate-gated
+//      CNetSwitchEntityPacket send (the 0x9EDBB0 CApplicationPacket base ctor
+//      + the 0x1AEF980 derived vftable + pair[0] as the payload, through
+//      NetManagerSendUniqueID(pkt, entity) and CApplicationPacketDtor), then
+//      the pair store into the entity's +0x20 / +0x24 slots.
+//  (2) the field-145 (age) quantity pair: the entity's +0x38 bit-17 gate picks
+//      the field-145 object's +0xC / +0x10 words (FieldFloatCGet /
+//      FieldFloat10Get) and its FieldFloatTier tier over the 18.0f / 70.0f
+//      defaults and the tier 4.
+//  (3) the CECAge refresh (NamedComponentRefresh): when the component is live,
+//      FieldQuantityClampSet runs when the two FieldFloatTier tiers agree on
+//      being 1, FieldQuantityMaxSet always runs, and the component's own tier
+//      then selects the CECMorph refresh (tier >= 2) or the field-140 key-node
+//      sync with the low-morph flag latched (tier < 2).
+//  (4) the three CECGraphicAppearance* refreshes and the entity's +0x28 bit-25
+//      gated field-25 appearance-slot reset (sub_1_863B10).
+//  (5) the CECActionManagerSimple / CECPlayerAbility / CECPlayerControl /
+//      CECAnimationManager / CECPhysicsRagdollComponentManager / CECStance /
+//      CECSound / CECTalk refreshes with the field-121 key-node sync between
+//      CECPlayerControl and CECAnimationManager, then the
+//      CECEntityModeManager mode-2 re-assert (the sub_1_863B10 reset only when
+//      the manager is live and HasMode(2) is clear; the sub_1_862F80 publish
+//      runs unconditionally).
+//  (6) the entity's +0x28 bit-18 gated field-18 hand-hold block: the CECGender
+//      refresh (its FieldObjKindWord == 1 driving the two sub_1_8E41C0 pair
+//      erases, kinds 11 and 12), then the sub_1_8E4B90 detach vs the
+//      sub_1_8E5170 release -- the detach when the low-morph flag is latched
+//      or the entity's +0x38 bit-29 gate finds the field-157 object's +0x18
+//      word set -- then EntityPairEntryNotifyAll.
+//  (7) the CECFootSteps / CECFootStepAudio / CECLook / CECParticleAttacher
+//      refreshes, then the entity's +0x2C bit-5 gated field-37 hand-hold mode
+//      control: the FieldNodeTagQuery(0x15) leader branch (the
+//      sub_1_9134D0 tag step + the LHAlloc(0x2C) sub_1_DBE270 ctor) or the
+//      FieldNodeTagQuery(0x16) strafe branch (the LHAlloc(0x70) sub_1_DBE310
+//      ctor), then the sub_1_6CD560 / sub_1_9153B0 shared-node holder attach
+//      over the field-37 object.
+//  (8) the entity's +0x38 bit-12 gated field-140 readiness step (sub_908090),
+//      else its +0x28 bit-3 gated field-3 GraphicAppearanceFlagsSet(0x1FFFF)
+//      publish.
+//  The original leaves EAX indeterminate at every epilogue (the callers only
+//  ever stash it), so this returns 0.  [NOT byte-identical] placement-dependent
+//  (the 40-odd relative E8 calls + the __security_cookie prologue + the
+//  high-VA 0x1AEF980 vftable and the 0x1AF270C / 0x1AF2710 float constants).
+//  Replaces the EntityComponentSync stub in this file.  IDA renamed
+//  sub_1_6C0EF0 -> EntityComponentSync.
+static int EntityComponentSync(int entity, DWORD *pair)
+{
+    if (pair[0] == 0)
+        return 0;
+
+    //  (1) the SwitchEntityPacket publish + the entity's +0x20 / +0x24 pair store.
+    if (EntityInteractionGate(entity) != 0)
+    {
+        int pkt[2];                                // +0 vftable, +4 the entity id
+        CApplicationPacketCtor((int)pkt);
+        pkt[0] = (int)g_SwitchEntityPacketVtable;
+        pkt[1] = (int)pair[0];
+        NetManagerSendUniqueID((int)pkt, entity);
+        CApplicationPacketDtor((void *)pkt);
+    }
+    *(int *)(entity + 0x20) = (int)pair[0];
+    *(int *)(entity + 0x24) = (int)pair[1];
+
+    //  (2) the field-145 (age) quantity pair and its tier.
+    float quantity = 18.0f;                        // 0x1AF2710 (the 0x6C0F5E default)
+    float maxQuantity = 70.0f;                     // 0x1AF270C (the 0x6C0F7D default)
+    int quantityTier = 4;
+    int morphPending = 0;
+    if (((*(DWORD *)(entity + 0x38) >> 17) & 1) != 0)
+    {
+        int ageField = (int)EntityFieldAt((char *)entity, 145);
+        quantityTier = FieldFloatTier(ageField);
+        quantity = FieldFloatCGet(ageField);
+        maxQuantity = FieldFloat10Get(ageField);
+    }
+
+    //  (3) the CECAge / CECMorph refresh chain.
+    int age = NamedComponentRefresh(entity, "CECAge", 1);
+    if (age != 0)
+    {
+        int ageTier = FieldFloatTier(age);
+        if ((quantityTier == 1) == (ageTier == 1))
+            FieldQuantityClampSet(age, quantity);
+        FieldQuantityMaxSet(age, maxQuantity);
+        if (FieldFloatTier(age) < 2)
+        {
+            morphPending = 1;
+            EntityFieldKeyNodeSync(entity, 140);
+        }
+        else
+            NamedComponentRefresh(entity, "CECMorph", 1);
+    }
+
+    //  (4) the graphic-appearance refreshes + the field-25 slot reset.
+    NamedComponentRefresh(entity, "CECGraphicAppearanceAnimatedMesh", 1);
+    NamedComponentRefresh(entity, "CECGraphicAppearanceEyes", 1);
+    NamedComponentRefresh(entity, "CECGraphicAppearanceMorph", 1);
+    if (((*(DWORD *)(entity + 0x28) >> 25) & 1) != 0)
+        sub_863B10_stub((int)EntityFieldAt((char *)entity, 25));
+
+    //  (5) the action / ability / control / animation / ragdoll / stance /
+    //  sound / talk refreshes with the field-121 key-node sync, then the
+    //  CECEntityModeManager mode-2 re-assert.
+    NamedComponentRefresh(entity, "CECActionManagerSimple", 1);
+    NamedComponentRefresh(entity, "CECPlayerAbility", 1);
+    NamedComponentRefresh(entity, "CECPlayerControl", 1);
+    EntityFieldKeyNodeSync(entity, 121);
+    NamedComponentRefresh(entity, "CECAnimationManager", 1);
+    NamedComponentRefresh(entity, "CECPhysicsRagdollComponentManager", 1);
+    NamedComponentRefresh(entity, "CECStance", 1);
+    NamedComponentRefresh(entity, "CECSound", 1);
+    NamedComponentRefresh(entity, "CECTalk", 1);
+    int modeManager = NamedComponentRefresh(entity, "CECEntityModeManager", 1);
+    if (modeManager != 0 && HasMode(modeManager, 2) == 0)
+        sub_863B10_stub(modeManager);
+    sub_862F80_stub(modeManager, 2);
+
+    //  (6) the field-18 hand-hold block (the entity's +0x28 bit-18 gate).
+    if (((*(DWORD *)(entity + 0x28) >> 18) & 1) != 0)
+    {
+        int genderField = (int)EntityFieldAt((char *)entity, 18);
+        int gender = NamedComponentRefresh(entity, "CECGender", 1);
+        if (gender != 0 && FieldObjKindWord(gender) == 1)
+        {
+            sub_8E41C0_stub(genderField, 11);
+            sub_8E41C0_stub(genderField, 12);
+        }
+        int detach = morphPending;
+        if (((*(DWORD *)(entity + 0x38) >> 29) & 1) != 0
+            && FieldTargetWordGet((int)EntityFieldAt((char *)entity, 157)) != 0)
+            detach = 1;
+        if (detach != 0)
+            sub_8E4B90_stub(genderField);
+        else
+            sub_8E5170_stub(genderField);
+        EntityPairEntryNotifyAll(genderField);
+    }
+
+    //  (7) the movement refreshes + the field-37 hand-hold mode control
+    //  (the entity's +0x2C bit-5 gate).
+    NamedComponentRefresh(entity, "CECFootSteps", 1);
+    NamedComponentRefresh(entity, "CECFootStepAudio", 1);
+    NamedComponentRefresh(entity, "CECLook", 1);
+    NamedComponentRefresh(entity, "CECParticleAttacher", 1);
+    if (((*(DWORD *)(entity + 0x2C) >> 5) & 1) != 0)
+    {
+        int field37 = (int)EntityFieldAt((char *)entity, 37);
+        int newobj = 0;
+        int haveNew = 0;
+        if (FieldNodeTagQuery(field37, 0x15) != 0)
+        {
+            FieldNodeTagStep(field37, 0x15);
+            int alloc = (int)LHAlloc(0x2C);
+            newobj = (alloc != 0) ? sub_DBE270_stub(alloc, entity) : 0;
+            haveNew = 1;
+        }
+        else if (FieldNodeTagQuery(field37, 0x16) != 0)
+        {
+            FieldNodeTagStep(field37, 0x16);
+            int alloc = (int)LHAlloc(0x70);
+            newobj = (alloc != 0) ? sub_DBE310_stub(alloc, entity) : 0;
+            haveNew = 1;
+        }
+        if (haveNew != 0)
+        {
+            int holder[2];
+            holder[0] = 0;
+            holder[1] = 0;
+            sub_6CD560_stub((int)holder, newobj);
+            sub_9153B0_stub(field37, holder[0], holder[1]);
+        }
+    }
+
+    //  (8) the field-140 readiness step, else the field-3 graphic-appearance
+    //  scale publish.
+    if (((*(DWORD *)(entity + 0x38) >> 12) & 1) != 0)
+        sub_908090((int)EntityFieldAt((char *)entity, 140), 1);
+    else if (((*(DWORD *)(entity + 0x28) >> 3) & 1) != 0)
+        GraphicAppearanceFlagsSet((int)EntityFieldAt((char *)entity, 3), 0x1FFFF);
+
     return 0;
 }
 
@@ -12940,18 +14164,214 @@ static int NetSaveGameHeroSaveSend(int obj, F3SharedBuffer **nameSlot,
     return 1;
 }
 
-//  ChapterSaveCheck  (sub_1_74C400, 0x74C410 - 0x74C5B4, 435 B) -- the
+//  Forward decls for the version-save-info chain below (the LHSFS memory-file
+//  open-setup / flush / commit trio is defined further down as well).
+static void LegacyFileOpenSetup(void *file, F3SharedBuffer **slot, int mode, int a4);
+static void MemoryFileFlush(void *file);
+static int  MemoryFileCommit(void *file);
+
+//  GameVersionTableVersion1  (CGameVersionCompare_0, sub_1_760FB0, 0x760FB0 -
+//  0x760FB7, 7 B) -- the version-table version-1 accessor (thiscall, plain
+//  retn): returns the table's +0xBC (188) word -- the embedded CGameVersion
+//  sub-object the engine version table's first version lives at.  Used by
+//  VersionSaveInfoBuild to copy the live version into the save struct.
+//  [NOT byte-identical] placement-dependent.  IDA renamed sub_1_760FB0 ->
+//  GameVersionTableVersion1.
+static char *GameVersionTableVersion1(void *tbl)
+{
+    return (char *)tbl + 188;
+}
+
+//  0x1DBDA38 -- the game-engine build-version name slot (sub_1_619AA0 returns
+//  &dword_1DBDA38).  Not-yet-populated in this build (GetSlotString reads it
+//  as the empty string); declared null here the way the other save-name slots
+//  are.
+static F3SharedBuffer *g_dword_1DBDA38 = 0;
+
+//  GameEngineBuildVersionSlot  (sub_1_619AA0, 0x619AB0 - 0x619AB6, 6 B) -- the
+//  build-version slot getter (cdecl, plain retn): returns &g_dword_1DBDA38.
+//  [NOT byte-identical] placement-dependent (the high-VA global).  IDA
+//  renamed sub_1_619AA0 -> GameEngineBuildVersionSlot.
+static F3SharedBuffer **GameEngineBuildVersionSlot(void)
+{
+    return &g_dword_1DBDA38;
+}
+
+//  VersionSaveInfoBuild  (sub_1_747730, 0x747740 - 0x7477FF, 193 B) -- the
+//  version-save-info builder (thiscall + retn 4; the stack arg is dead): fills
+//  the +0x5C..+0x6C save-info tail of a version struct -- CGameVersionCopyFrom
+//  the engine version table's version-1 sub-object in, FNV-1a-hashes the
+//  build-version slot string into +0x5C, and reads the signed-in user's
+//  XUserGetSigninInfo(0, 2) record into +0x60/+0x64 (+0x68 flag = 1).  Always
+//  returns 1.  [NOT byte-identical] placement-dependent (the relative E8 calls
+//  + the __security_cookie prologue).  IDA renamed sub_1_747730 ->
+//  VersionSaveInfoBuild.
+static int VersionSaveInfoBuild(void *obj, int a2)
+{
+    char *o = (char *)obj;
+    (void)a2;                            // the dead retn-4 stack argument
+
+    CGameVersionCopyFrom(o, GameVersionTableVersion1(
+                            GetGameEngineVersionTable(GetGameEngine())));
+
+    {
+        const unsigned char *p = (const unsigned char *)
+                                GetSlotString(GameEngineBuildVersionSlot());
+        unsigned h = 0x811C9DC5u;
+        while (*p != 0)
+        {
+            h = h * 0x01000193u ^ (unsigned)(unsigned char)*p;
+            ++p;
+        }
+        *(DWORD *)(o + 0x5C) = h;
+    }
+
+    __int64 buf[5];
+    buf[0] = 0; buf[1] = 0; buf[2] = 0; buf[3] = 0; buf[4] = 0;
+    int r = XUserGetSigninInfo(0, 2, (void *)buf);
+    *(BYTE *)(o + 0x68) = 1;
+    if (r >= 0)
+    {
+        *(DWORD *)(o + 0x60) = (DWORD)buf[0];
+        *(DWORD *)(o + 0x64) = (DWORD)buf[1];
+    }
+    return 1;
+}
+
+//  VersionXmlWriteSaveInfo  (sub_1_747960, 0x747970 - 0x7479F5, 134 B) -- the
+//  version-struct "SaveInfo" XML writer (thiscall + retn 4; this = the version
+//  struct, the arg = the write stream): the stream vtable[1] "SaveInfo" open,
+//  then the "BuildVersion" (+0x5C) / "PlayerID" (+0x60) value writes and the
+//  vtable[3] close.  [remaining stub]: its XML-stream leaves (sub_1_72E640 /
+//  sub_1_18F6530) are unimplemented, so the writes are dropped; returns 0.
+//  IDA renamed sub_1_747960 -> VersionXmlWriteSaveInfo.
+static int VersionXmlWriteSaveInfo(void *obj, F3XmlStream *stream)
+{
+    (void)obj; (void)stream;
+    return 0;
+}
+
+//  VersionXmlWritePlayerId  (sub_1_18F5F00, 0x18F5F10 - 0x18F5F94, 133 B) --
+//  the write-stream's PlayerID block writer (cdecl, two args: the stream and
+//  the memory file): the CXMLDocumentParser buffer build over the stream's
+//  current name, the two vt[4] writes and the teardown.  [remaining stub]: its
+//  XML-document leaves are unimplemented, so the write is dropped; returns 0.
+//  IDA renamed sub_1_18F5F00 -> VersionXmlWritePlayerId.
+static int VersionXmlWritePlayerId(F3XmlStream *stream, void *file)
+{
+    (void)stream; (void)file;
+    return 0;
+}
+
+//  VersionXmlWrite  (sub_1_7479F0, 0x747A00 - 0x747A55, 87 B) -- the
+//  version-struct XML serializer (thiscall + retn 4; this = the version
+//  struct, the arg = the memory file): opens an XML write stream, runs the
+//  SaveInfo + PlayerID writers, closes the stream.  Always returns 1.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls + the
+//  __security_cookie prologue).  IDA renamed sub_1_7479F0 -> VersionXmlWrite.
+static int VersionXmlWrite(void *obj, void *file)
+{
+    F3XmlStream stream;
+    CXMLWriteStreamCtor(&stream);
+    VersionXmlWriteSaveInfo(obj, &stream);
+    VersionXmlWritePlayerId(&stream, file);
+    CXMLWriteStreamDtor(&stream);
+    return 1;
+}
+
+//  VersionSaveInfoDtor  (sub_1_71D760, 0x71D770 - 0x71D7B6, 70 B) -- the
+//  version-struct destructor (thiscall, plain retn): F3EntryArrayDtor + LHFree
+//  of the +0x40 / +0x24 / +0x08 entry-array sections (the CGameVersion node
+//  lists CGameVersionCtor / CGameVersionCopyFrom built).  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls).  IDA renamed sub_1_71D760 ->
+//  VersionSaveInfoDtor.
+static void VersionSaveInfoDtor(void *obj)
+{
+    char *o = (char *)obj;
+    F3EntryArrayDtor(o + 0x40);
+    LHFree(*(void **)(o + 0x40));
+    F3EntryArrayDtor(o + 0x24);
+    LHFree(*(void **)(o + 0x24));
+    F3EntryArrayDtor(o + 0x08);
+    LHFree(*(void **)(o + 0x08));
+}
+
+//  ChapterSaveCheck  (sub_1_74C400, 0x74C410 - 0x74C5C3, 435 B) -- the
 //  chapter-save validation (thiscall + retn 8, dead thiscall this; a2 = the
-//  <name>_ChapterSave slot, a3 = the list-entry key): ListEntryFind + the
-//  +0xA8 bit-15 gate, the memory-file read (sub_1_17FE470 / sub_1_17FE8E0)
-//  and the sub_1_747730 / sub_1_7479F0 version-check chain -- non-zero when
-//  the chapter save is OK (or the entry / flag is absent), 0 on a failed
-//  write.  [remaining stub]: returns 1 (OK).  IDA renamed sub_1_74C3F0 ->
-//  ChapterSaveCheck.
+//  <name>_ChapterSave slot, a3 = the list-entry key): the VM-core +0x40 list
+//  ListEntryFind (absent -> OK), the entry's +0xA8 bit-15 gate (clear -> OK),
+//  the record's version-index resolve, then -- when the <name>_ChapterSave
+//  memory file has content -- the CGameVersion build + VersionSaveInfoBuild /
+//  VersionXmlWrite / MemoryFileFlush / MemoryFileCommit write chain.  Non-zero
+//  when the chapter save is OK (or the entry / flag is absent), 0 on a failed
+//  write.  [NOT byte-identical] placement-dependent (the relative E8 calls +
+//  the __security_cookie prologue + the high-VA global refs).  IDA renamed
+//  sub_1_74C3F0 -> ChapterSaveCheck.
 static int ChapterSaveCheck(F3SharedBuffer **chapterSlot, int entryObj)
 {
-    (void)chapterSlot; (void)entryObj;
-    return 1;
+    //  the VM-core +0x40 list entry + its +0xA8 bit-15 gate
+    int entry = (int)ListEntryFind(VmCoreSlot40(KoreGetVMCore()), entryObj);
+    if (entry == 0)
+        return 1;
+    int rec = ListEntryGetRelease(entry);            // sub_1_BBE8C0
+    if ((*(DWORD *)((char *)rec + 0x28) & 0x8000) == 0)
+        return 1;
+
+    //  the record's version-index word (the +0xA8 descriptor or the +0x50
+    //  8-byte array lower-bound over key 15)
+    int desc = *(int *)((char *)rec + 0xA8);
+    int versionKey;
+    if (desc != 0)
+    {
+        int base = *(int *)((char *)rec + 0x58);
+        int idx = (unsigned char)*(unsigned char *)((char *)desc + 0x0F);
+        versionKey = *(int *)(base + 8 * idx + 4);
+    }
+    else
+    {
+        int lb[2];
+        FieldArray8LowerBoundTwin((int *)((char *)rec + 0x50), lb, 15);
+        int *node = (int *)lb[1];
+        int *end = *(int **)((char *)rec + 0x5C);
+        if (node == end || *node > 15)
+            node = end;
+        versionKey = node[1];
+    }
+
+    //  the <name>_ChapterSave wide path + the memory file
+    F3SharedBuffer *pathWide = 0;
+    SaveFileWidePathBuild(&pathWide, chapterSlot);
+    DWORD file[4];
+    CLegacyMemoryFileCtorInit(file);
+    LegacyFileOpenSetup(file, &pathWide, 4, 2);
+    if (CLegacyMemoryFileGetLength(file) != 0)
+    {
+        char versionBuf[120];                 // CGameVersion (92) + save-info tail
+        CGameVersionCtor(versionBuf);
+        *(DWORD *)(versionBuf + 0x5C) = 0;
+        *(DWORD *)(versionBuf + 0x60) = 0;
+        *(DWORD *)(versionBuf + 0x64) = 0;
+        *(BYTE  *)(versionBuf + 0x68) = 0;
+        *(DWORD *)(versionBuf + 0x6C) = 0;
+        *(BYTE  *)(versionBuf + 0x70) = 0;
+        if (VersionSaveInfoBuild(versionBuf, versionKey) != 0
+            && VersionXmlWrite(versionBuf, file) != 0)
+        {
+            MemoryFileFlush(file);
+            if (MemoryFileCommit(file) != 0)
+            {
+                CLegacyMemoryFileGetCounter(file);
+                VersionSaveInfoDtor(versionBuf);
+                ReleaseLegacyMemoryFile(file);
+                ReleaseSharedSlotWide(&pathWide);
+                return 1;
+            }
+        }
+        VersionSaveInfoDtor(versionBuf);
+    }
+    ReleaseLegacyMemoryFile(file);
+    ReleaseSharedSlotWide(&pathWide);
+    return 0;
 }
 
 //  LeaderboardStatsSaveCheck  (sub_1_74C5C0, 0x74C5D0 - 0x74C754, 395 B) --
@@ -12968,15 +14388,55 @@ static int LeaderboardStatsSaveCheck(F3SharedBuffer **statsSlot, int entryObj)
     return 1;
 }
 
+//  Forward decls: the LHSFS::CLegacyMemoryFile open-setup variant
+//  (sub_1_17FE470), the memory-file flush / commit pair (sub_1_74A670 /
+//  sub_1_17FE8E0) and the net entity-id counter peek (sub_1_6BC0B0) that
+//  EntityUIDSaveWrite / NetSaveFileDoubleWrite drive; the first three remain
+//  unimplemented stubs (the open-setup's disassembly is a 429 B cwd /
+//  prefix-check chain, the flush the buffer-resize write-back and the commit
+//  the global-file-system write-back).  NetEntityIdPeek is defined beside
+//  NetEntityIdNext far below.
+static void LegacyFileOpenSetup(void *file, F3SharedBuffer **slot, int mode, int a4);
+static void MemoryFileFlush(void *file);
+static int  MemoryFileCommit(void *file);
+static int  NetEntityIdPeek(void);
+
 //  EntityUIDSaveWrite  (sub_1_74A9C0, 0x74A9D0 - 0x74AA85, 181 B) -- the
 //  entity-UID file write (thiscall + retn 4, dead thiscall this; a2 = the
-//  <name>_EntityUID slot): the memory-file open/write chain
-//  (sub_1_17FE470 mode 4, the vt[4] 4-byte write of the sub_1_6BC0B0 value,
-//  sub_1_74A670 / sub_1_17FE8E0).  [remaining stub]: no-op.  IDA renamed
-//  sub_1_74A9B0 -> EntityUIDSaveWrite.
-static void EntityUIDSaveWrite(int obj, F3SharedBuffer **entityUidSlot)
+//  <name>_EntityUID slot): SaveFileWidePathBuild the <xuid dir>\<path>.bin wide
+//  path, the CLegacyMemoryFileCtorInit / LegacyFileOpenSetup(4, 2) open, and --
+//  when CLegacyMemoryFileReleaseInnerStream reports the file open -- the vt[4]
+//  4-byte CLegacyMemoryFileWrite of the NetEntityIdPeek counter value (the
+//  original stages the VM core's VmCoreSlot1C -> SubObjSlot4 sub-object in ECX
+//  first; that read is ignored, kept for shape), then the MemoryFileFlush /
+//  MemoryFileCommit write-back and the ReleaseLegacyMemoryFile close, returning
+//  the ReleaseSharedSlotWide result.  NetSaveGameHostSend runs it on the
+//  <name>_EntityUID file to persist the entity-id counter.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls + the __security_cookie prologue +
+//  the dead thiscall this).  IDA renamed sub_1_74A9B0 -> EntityUIDSaveWrite.
+static long EntityUIDSaveWrite(int obj, F3SharedBuffer **entityUidSlot)
 {
-    (void)obj; (void)entityUidSlot;
+    (void)obj;                          // the dead thiscall this
+    F3SharedBuffer *pathWide = 0;
+    SaveFileWidePathBuild(&pathWide, entityUidSlot);
+    DWORD file[4];                      // the 16-byte CLegacyMemoryFile
+    CLegacyMemoryFileCtorInit(file);
+    LegacyFileOpenSetup(file, &pathWide, 4, 2);
+    if (CLegacyMemoryFileReleaseInnerStream(file) != 0)
+    {
+        //  the original stages the VM core's VmCoreSlot1C -> SubObjSlot4
+        //  sub-object in ECX before the call; NetEntityIdPeek ignores it (it
+        //  reads the counter global directly), so the read is kept for shape.
+        int subObj = SubObjSlot4(VmCoreSlot1C(KoreGetVMCore()));
+        (void)subObj;
+        int value = NetEntityIdPeek();
+        ((void (__thiscall *)(void *, void *, int, int))F3_VT((void *)file)[4])
+            ((void *)file, &value, 4, 0);       // vt[4] 4-byte write
+        MemoryFileFlush(file);
+        MemoryFileCommit(file);
+    }
+    ReleaseLegacyMemoryFile(file);
+    return ReleaseSharedSlotWide(&pathWide);
 }
 
 //  UserSaveFileWrite  (sub_1_74AB20, 0x74AB30 - 0x74AC13, 227 B) -- the user
@@ -13000,16 +14460,6 @@ static void ScreenParamsUserRefresh(int obj, int userId, int entryObj)
 {
     (void)obj; (void)userId; (void)entryObj;
 }
-
-//  Forward decls: the LHSFS::CLegacyMemoryFile open-setup variant
-//  (sub_1_17FE470) and the memory-file flush / commit pair (sub_1_74A670 /
-//  sub_1_17FE8E0) that NetSaveFileDoubleWrite drives; all three remain
-//  unimplemented stubs (the open-setup's disassembly is a 429 B cwd /
-//  prefix-check chain, the flush the buffer-resize write-back and the commit
-//  the global-file-system write-back).
-static void LegacyFileOpenSetup(void *file, F3SharedBuffer **slot, int mode, int a4);
-static void MemoryFileFlush(void *file);
-static void MemoryFileCommit(void *file);
 
 //  LegacyFileOpenSetup  (sub_1_17FE470, 0x17FE480 - 0x17FE62D, 429 B) --
 //  the CLegacyMemoryFile open-setup variant (thiscall + retn 0Ch; the path
@@ -13035,12 +14485,16 @@ static void MemoryFileFlush(void *file)
 }
 
 //  MemoryFileCommit  (sub_1_17FE8E0, 0x17FE8F0 - 0x17FEA85, 405 B) -- the
-//  memory-file commit (thiscall): the global file-system wrapper build /
-//  atexit registration and the vt[5] write-back of the +4 path slot's file.
-//  [remaining stub]: no-op.  IDA renamed sub_1_17FE8D0 -> MemoryFileCommit.
-static void MemoryFileCommit(void *file)
+//  memory-file commit (thiscall, returns a bool): the global file-system
+//  wrapper build / atexit registration and the vt[5] write-back of the +4 path
+//  slot's file, returning whether the write succeeded (false when the file
+//  lookup misses).  [remaining stub]: the write-back is unimplemented, so the
+//  commit reports success (1); ChapterSaveCheck reads this to decide whether
+//  the chapter save committed.  IDA renamed sub_1_17FE8D0 -> MemoryFileCommit.
+static int MemoryFileCommit(void *file)
 {
     (void)file;
+    return 1;
 }
 
 //  NetSaveFileDoubleWrite  (sub_1_74AA80, 0x74AA90 - 0x74AB2D, 151 B) --
@@ -13585,9 +15039,9 @@ static int *NetSaveMapTreeNodeErase(int *map, int *out, int owner, int node_)
     if (head[0] == (int)node)                     // node was the leftmost
         head[0] = (*(unsigned char *)((char *)(repl) + 0x19) != 0) ? (int)par
                         : (int)NetSaveMapTreeLeftmost(repl);
-    if (head[8] == (int)node)                    // node was the rightmost
-        head[8] = (*(unsigned char *)((char *)(repl) + 0x19) != 0) ? (int)par
-                        : (int)NetSaveMapTreeRightmost(repl);
+    if (head[2] == (int)node)                    // node was the rightmost
+        head[2] = (*(unsigned char *)((char *)(repl) + 0x19) != 0) ? (int)par
+                        : (int)NetSaveMapTreeRightmost(repl);   // (the +0x08 link; head[2])
 
     //  the delete rebalance (the 0x623B54 block; the original's register flow
     //  mirrored: EDI = the fix node, ESI = the parent, EAX / EDX as locals).
@@ -14190,6 +15644,120 @@ static int HeapManagerBucketLoad(int arr, int bucket, PauseDebugStatusRecord *re
     *(int *)(arr + 0x20) = result;
     PauseDebugRecordAssign((PauseDebugStatusRecord *)(arr + 0x24 + 72 * bucket), rec);
     return result;
+}
+
+//  HeapManagerBucketRepark  (sub_1_18F9170, 0x18F9180 - 0x18F934F, 463 B) --
+//  the heap manager's bucket re-park step (plain void __thiscall over the
+//  +0x20 bucket block -- NOT the manager object, and no `retn N`): the whole
+//  "which bucket should be current now" rebuild.
+//    0. the +0x224 global pending byte short-circuits the entire step.
+//    1. for every bucket 0..6: drain a pending +0x21C load through
+//       HeapManagerBucketLoad (the original also carries a dead `bucket < 7`
+//       guard here, always true for this loop), then unload the bucket entry
+//       through its vt[2].
+//    2. pick the re-park target: scan buckets 0..6 (remapping 3 / 4 / 5 onto
+//       bucket 6 while the +0x223 flag is set) and take the first entry that
+//       is live (vt[1]) and whose vt[11] state is neither 4 nor 5; when none
+//       qualifies the target stays 7 ("parked").
+//    3. the bucket-6 idle unload: when buckets 3 / 5 / 6 all hold entries and
+//       the +0x223 flag is clear, and bucket 6 is live with a vt[11] state of
+//       1 while either bucket 5 or bucket 3 is live with a state of 1, clear
+//       the bucket-6 +0x222 pending byte or dispatch vt[4](0, 200) -- and,
+//       when bucket 6 is the +0x1C current one, park it at 7 and re-run this
+//       step recursively.
+//    4. release everything that is no longer wanted -- the cached release
+//       (HeapManagerBucketReleaseCached) at the target bucket, the forced
+//       release (HeapManagerBucketReleaseForce) above it, nothing at or below
+//       it -- then write the target into +0x1C.  The whole pass is skipped
+//       when the target is 6 with the +0x223 flag clear, or when it already
+//       equals +0x1C.
+//  Callers: HeapManagerBucketRelease below (the current-bucket park), itself
+//  (the recursive bucket-6 re-park), plus the four still-unimplemented
+//  sub_1_18F9340 (0x18F9350) / sub_1_18FA540 (0x18FA550) /
+//  sub_1_18FB130 (0x18FB140) sites and the unanalysed 0x18F90A0 tail.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls, the
+//  `__security_cookie`-free push-ebx/ebp/edi schedule and the register
+//  allocation across the vt[] dispatches).  IDA renamed sub_1_18F9170 ->
+//  HeapManagerBucketRepark.
+static void HeapManagerBucketRepark(int arr)
+{
+    if (*(BYTE *)(arr + 0x224) != 0)
+        return;
+
+    //  1. drain the pending per-bucket loads, then unload every entry.
+    for (int bucket = 0; bucket <= 6; ++bucket)
+    {
+        if (*(BYTE *)(arr + 0x21C + bucket) != 0)
+            HeapManagerBucketLoad(arr, bucket,
+                                  (PauseDebugStatusRecord *)(arr + 0x24 + 72 * bucket));
+        int entry = *(int *)(arr + 4 * bucket);
+        if (entry != 0)
+            (*(void (__thiscall *)(int))(*(int *)entry + 8))(entry);   // vt[2]
+    }
+
+    //  2. pick the re-park target.
+    int target = 7;
+    for (int bucket = 0; bucket <= 6; ++bucket)
+    {
+        int pick = bucket;
+        if (*(BYTE *)(arr + 0x223) != 0 && (bucket == 3 || bucket == 4 || bucket == 5))
+            pick = 6;
+        int entry = *(int *)(arr + 4 * pick);
+        if (entry == 0)
+            continue;
+        if ((*(unsigned char (__thiscall *)(int))(*(int *)entry + 4))(entry) == 0)
+            continue;                                                  // vt[1]
+        int state = (*(int (__thiscall *)(int))(*(int *)entry + 0x2C))(entry);  // vt[11]
+        if (state != 4 && state != 5)
+        {
+            target = pick;
+            break;
+        }
+    }
+
+    //  3. the bucket-6 idle unload (buckets 3 / 5 / 6 all live, +0x223 clear).
+    int obj3 = *(int *)(arr + 0x0C);
+    int obj5 = *(int *)(arr + 0x14);
+    int obj6 = *(int *)(arr + 0x18);
+    if (obj5 != 0 && obj3 != 0 && obj6 != 0 && *(BYTE *)(arr + 0x223) == 0)
+    {
+        int b6live = (*(unsigned char (__thiscall *)(int))(*(int *)obj6 + 4))(obj6) != 0;
+        int b6one  = (*(int (__thiscall *)(int))(*(int *)obj6 + 0x2C))(obj6) == 1;
+        int take = 0;
+        if (b6live && b6one &&
+            (*(unsigned char (__thiscall *)(int))(*(int *)obj5 + 4))(obj5) != 0 &&
+            (*(int (__thiscall *)(int))(*(int *)obj5 + 0x2C))(obj5) == 1)
+            take = 1;
+        else if (b6live && b6one &&
+                 (*(unsigned char (__thiscall *)(int))(*(int *)obj3 + 4))(obj3) != 0 &&
+                 (*(int (__thiscall *)(int))(*(int *)obj3 + 0x2C))(obj3) == 1)
+            take = 1;
+        if (take)
+        {
+            if (*(BYTE *)(arr + 0x222) != 0)
+                *(BYTE *)(arr + 0x222) = 0;
+            else
+                (*(void (__thiscall *)(int, int, int))(*(int *)obj6 + 0x10))(obj6, 0, 200);
+            if (*(int *)(arr + 0x1C) == 6)
+            {
+                *(int *)(arr + 0x1C) = 7;
+                HeapManagerBucketRepark(arr);
+            }
+        }
+    }
+
+    //  4. release down to the target and re-point the +0x1C current word.
+    if ((target != 6 || *(BYTE *)(arr + 0x223) != 0) && target != *(int *)(arr + 0x1C))
+    {
+        for (int bucket = 0; bucket <= 6; ++bucket)
+        {
+            if (bucket == target)
+                HeapManagerBucketReleaseCached(bucket, arr);
+            else if (bucket > target)
+                HeapManagerBucketReleaseForce(bucket, arr);
+        }
+        *(int *)(arr + 0x1C) = target;
+    }
 }
 
 //  HeapManagerBucketAcquireKeyed  (sub_1_18FB620, 0x18FB630 - 0x18FB6AA,
@@ -15387,15 +16955,42 @@ int VmCorePauseManager_1(int core)
     return EngineSlotA0(*(int *)(core + 8));
 }
 
-//  EntitySubModeNotify  (sub_1_BB1280, 0xBB1290 - 0xBB12D5, 68 B) -- the
-//  entity-sub-object mode-switch notify (thiscall: the sub-object, the new
-//  mode): when the arg matches the sub-object's +0x28 mode word, latches
-//  +0x28 to 1 / +0x2C to 0 and plays the sub_1_DD8B7C sound through
-//  GetCGuiThisObject's PauseDebugPlaySoundOwn.  [remaining stub]: no-op.
+//  0x1DD8BBC (IDA dword_4_1DD8B7C) -- the entity mode-switch notify sound name
+//  slot (image-initialised to -1 like the other 0x1DD8Bxx sound slots).
+static F3SharedBuffer *g_slot_1DD8BBC = (F3SharedBuffer *)-1;
+
+//  EntitySubModeNotify  (sub_1_BB1280, 0xBB1290 - 0xBB12D4, 68 B) -- the
+//  entity-sub-object mode-switch notify (thiscall + `retn 4`: the +0x28-mode
+//  sub-object in ECX, the mode word on the stack): when the arg matches the
+//  sub-object's +0x28 mode word, it latches +0x28 to 1 / +0x2C to 0 and plays
+//  the g_slot_1DD8BBC sound over the CGui with the 8-byte
+//  { record, dispatch handle } out-buffer, then releases the returned handle
+//  through its own vtable slot 1 (offset 0x04) when non-null -- the same
+//  play-then-release idiom ManagerSubClose / RefPairClear use, except that the
+//  buffer's first word is left alone (this is not RefPairClear).  Its single
+//  call site is the 0x7D5829 MessageScreenDispatch mode-1 arm, which feeds it
+//  the +0x28 word itself (so the guard always holds there) and discards the
+//  result.  The mismatch path and the null-handle path both leave EAX as the
+//  incoming mode word / PauseDebugPlaySoundOwn's own return value (the buffer
+//  address), so the result is modelled faithfully below.  [NOT byte-identical]
+//  placement-dependent (the relative E8 calls to GetCGuiThisObject /
+//  PauseDebugPlaySoundOwn + the high-VA g_slot_1DD8BBC ref).
 static int EntitySubModeNotify(int obj, int mode)
 {
-    (void)obj; (void)mode;
-    return 0;
+    int result = mode;
+    if (mode == *(int *)(obj + 0x28))
+    {
+        *(int *)(obj + 0x28) = 1;
+        *(int *)(obj + 0x2C) = 0;
+
+        int buffer[2];
+        result = PauseDebugPlaySoundOwn((void *)GetCGuiThisObject(), buffer,
+                                        &g_slot_1DD8BBC);
+        int handle = buffer[1];
+        if (handle != 0)
+            result = (*(int (__thiscall **)(int))(*(DWORD *)handle + 4))(handle);
+    }
+    return result;
 }
 
 //  MessageScreenBoxShow  (sub_1_BB22E0, 0xBB22F0 - 0xBB251A, 570 B) -- the
@@ -15436,15 +17031,50 @@ static int MessageBoxButtonSet(int obj, F3SharedBuffer **buttonSlot, int a3, int
 }
 
 //  CountedRefPairAssignNode  (sub_1_697E50, 0x697E60 - 0x697ECF, 110 B) --
-//  the counted-ref pair assign with a release node (thiscall: the {0,0} pair,
-//  the value): drops the pair's old ref block (InterlockedDecrement + the
-//  vt[1] dtor + LHFree) and, when the new value is non-null, LHAlloc(12)s a
-//  {1, NuiBoxNodeRelease, value} node into pair[1].  [remaining stub]: no-op
-//  (NuiBoxNodeRelease stays unimplemented in this build).
-static int CountedRefPairAssignNode(int *pair, int value)
+//  the counted-ref pair assign with a release node (thiscall + `retn 4`: the
+//  pair in ECX, the new value on the stack).  Drops the pair's old ref block
+//  (InterlockedDecrement, and at zero the block's +4 release hook over its +8
+//  arg plus LHFree), stores the value into pair[0] and zeroes pair[1]; then,
+//  when the value is non-null, LHAlloc(12)s the {refcount 1, NuiBoxNodeRelease,
+//  value} node and hands it to pair[1].  Returns the new node -- 0 for a null
+//  value or an allocation failure (the alloc-failure path re-zeroes pair[1],
+//  which the zeroing above already left clear).  The assign half of
+//  CountedRefPairRelease; the node-building sibling of CountedPairInit (which
+//  returns the pair instead of the node and stores CountedPairNodeRef).
+//  Call sites: MessageScreenDispatch's 0x7D5902 CMessageBox path (plus the
+//  sub_1_684B9C / sub_1_BBD9B0 / sub_1_EB908A ... families).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHFree /
+//  LHAlloc, the __imp_InterlockedDecrement IAT slot at 0x01AD52FC and the
+//  pushed-ESI frame the original uses to keep the pair across the calls).
+//  IDA renamed sub_1_697E50 -> CountedRefPairAssignNode.
+static int *CountedRefPairAssignNode(int *pair, int value)
 {
-    (void)pair; (void)value;
-    return 0;
+    int block = pair[1];
+    if (block != 0)
+    {
+        if (InterlockedDecrement((volatile LONG *)block) == 0)
+        {
+            ((void (__cdecl *)(int))((int *)block)[1])(((int *)block)[2]);
+            LHFree((void *)block);
+        }
+    }
+
+    pair[0] = value;
+    pair[1] = 0;
+    if (value == 0)
+        return 0;
+
+    int *node = (int *)LHAlloc(12);
+    if (node == 0)
+    {
+        pair[1] = 0;
+        return 0;
+    }
+    node[0] = 1;
+    node[1] = (int)NuiBoxNodeRelease;
+    node[2] = value;
+    pair[1] = (int)node;
+    return node;
 }
 
 //  CountedRefPairRelease  (sub_1_697E10, 0x697E20 - 0x697E5C, 60 B) -- the
@@ -18831,26 +20461,28 @@ struct GuiSpriteRecord
     int   data3;          // +0x3C  the entry's +0x1C word
 };
 
-//  GuiMistSpriteCreate  (sub_19E2610 -> sub_19D19C0) -- finish the mist instance
-//  over the descriptor through the a3 = 1 update path, the second argument being
-//  the caller's KoreEngineStateQuery(core->vt[5](core)) result.  The deep store
-//  chain (sub_19D19C0 = WorkerChannelPostPooledSlot, luavm.cpp) is implemented,
-//  but its 0x20B6A24 record-handle pool refill (sub_1A38600) is still a
-//  [remaining stub] and this build never creates the worker channels, so the
-//  fresh handle stays -1 and a dead entry re-creates its sprite on every pass.
+//  GuiMistSpriteCreate  (sub_19E2610's a3 = 1 path -> sub_19D19C0) -- finish the
+//  mist instance over a staged engine-primitive descriptor: create its record on
+//  worker command channel 1 and answer with the new record handle.  The original
+//  call is the 3-argument KoreFinishMistInstance(buffer, state, a3), and every
+//  one of the five GUI call sites below reaches it with a3 = 1 -- three as an
+//  explicit `push 1` (sub_D7A540 / sub_D9AFF0 / sub_D9B380) and two as the
+//  leftover slot of the preceding vt[5](core, 1) argument push (sub_10D6160 /
+//  sub_10DD0B0), so the pool / channel index is hard-wired to 1 here and the
+//  a3 <= 0 store path (WorkerWaitAndFlush + PrimitiveInstanceRegister +
+//  WorkerCommit, the path EngineTestAddMistInstance takes) is never reached.
+//  a3 > 0 runs WorkerChannelPostPooledSlot(1, recordBuf, state) (luavm.cpp,
+//  sub_19D19C0): the descriptor's vt[4] query gates a handle pop off the
+//  0x20B6A24 pool entry 1, the ring words are { opcode 3, command word, handle,
+//  state } and the descriptor's vt[3] dispatch is the emitter's inline half.
+//  [NOT byte-identical] placement-dependent (the single E8 call and the
+//  usercall-to-cdecl parameter reshuffle).  The handle stays -1 in this build --
+//  the pool refill (sub_1A38600, KoreHandlePoolRefill) is still a [remaining
+//  stub] and no worker channel is ever created -- so a dead entry still
+//  re-creates its sprite on every pass.
 static int GuiMistSpriteCreate(int recordBuf, int state)
 {
-    (void)recordBuf; (void)state;
-    return -1;
-}
-
-//  GuiMistSpriteRefresh  (sub_19E25C0) -- the same a3 = 1 update path over an
-//  already-live handle.  Same [remaining stub] chain; the caller discards the
-//  result, so the handle is left untouched either way.
-static int GuiMistSpriteRefresh(int handle, int recordBuf)
-{
-    (void)handle; (void)recordBuf;
-    return 0;
+    return WorkerChannelPostPooledSlot(1, recordBuf, state);   // sub_19D19C0, channel 1
 }
 
 static void ResolutionGet(int *out);   // the display-resolution getter (sub_18F02C0)
@@ -18948,7 +20580,10 @@ static void GuiPersistentTargetSpriteUpdate(int entry, int slotIndex)
     }
     else
     {
-        GuiMistSpriteRefresh(*handleSlot, (int)&rec);
+        //  the live-handle form of the mist-instance finish: sub_19E25B0 with
+        //  mode 1, i.e. WorkerChannelPostUpdate(handle, 1, &rec) -- the record
+        //  handle is left untouched (the original's result is discarded here).
+        GuiMistSpriteRefresh(*handleSlot, (int)&rec, 1);
     }
 
     *(int *)&rec = 0x1AEEBAC;                              // KoreCommitRecordBuffer
@@ -20211,9 +21846,12 @@ static int ManagerTickA(int obj)
 // ================================================================
 
 //  GuiTextSlotProbe  (sub_1_434050, 0x434060 - 0x4340B0, 80 B) -- forward
-//  decl: the [remaining stub] definition lives further down this file; the
-//  truncate helper below releases the dropped element range through it.
-static void GuiTextSlotProbe(int a1, void *addr, int a3, int a4);
+//  decl: the definition lives further down this file; the truncate helper below
+//  releases the dropped element range through it.  The callee reads only the
+//  first two stack words (the walk cursor and the range limit); every call site
+//  in the original also pushes two more words it never reads (see the
+//  definition's note).
+static void GuiTextSlotProbe(F3SharedBuffer **slot, F3SharedBuffer **slotEnd);
 
 //  PairVecTooLongThrow  (sub_1_138A8F0, 0x138A900 - 0x138A989, 137 B) --
 //  the pair-vector growth chain's length_error throw: builds the
@@ -21050,9 +22688,9 @@ static char *SharedSlotRangeShift(char *from, char *to, char *dst)
 //  the keep end on the stack).  Validates the cut / keep positions against
 //  the vector's {begin, end}; reports {vec[0], cutAt} through the out-buffer;
 //  when cutAt != keepEnd it ref-shifts the [keepEnd, end) range down to
-//  cutAt, releases the dropped tail through GuiTextSlotProbe (the original's
-//  fourth stack word is the function's stack scratch, unused by the callee)
-//  and re-points vec->end.  GuiRootSlotVecClearA/B drive it with
+//  cutAt, releases the dropped tail through GuiTextSlotProbe (the original
+//  also pushes the vec + 8 address's neighbour word and a stack scratch slot,
+//  both unused by the callee) and re-points vec->end.  GuiRootSlotVecClearA/B drive it with
 //  (cutAt, keepEnd) = (begin, end) -- the full clear.
 //  [NOT byte-identical] placement-dependent (the relative E8 calls + the
 //  stack-alignment prologue).
@@ -21083,7 +22721,8 @@ static int *SharedSlotVecTruncate(F3SharedSlotVec *vec, int *out,
     {
         int newEnd = (int)SharedSlotRangeShift((char *)keepEnd,
                                                (char *)vec->end, (char *)cutAt);
-        GuiTextSlotProbe(newEnd, (void *)((char *)vec + 8), (int)vec->end, 0);
+        GuiTextSlotProbe((F3SharedBuffer **)(char *)newEnd,
+                         (F3SharedBuffer **)((char *)vec + 8));
         vec->end = (F3SharedBuffer **)(char *)newEnd;
     }
     return out;
@@ -21222,9 +22861,161 @@ static int ManagerTickB(int obj)
     return 0;
 }
 
-//  sub_D89260  (0xD89260 - 0xD893F8) -- the GUI element's +0xA8 sub-tick;
-//  [remaining stub]: its deep chain is unimplemented.
-static int GuiElementTick(int obj) { (void)obj; return 0; }
+// ============================================================
+//  Forward declarations for the GuiElementTick cluster below -- the VM-side
+//  flag byte, the input-device drain and the mini-game-bar publish guard are
+//  all defined further down this module.
+// ============================================================
+static char VmSideFlagByte(void);
+static void InputDeviceIdleWaitDrain(int obj);
+static int MiniGameBarEnabledPublishGuarded(int bar, char enabled);
+
+//  0x1DD4754 -- the "PCIconEnable" FNV tag word the GUI element tick
+//  republishes the counter collection with: the startup hash init
+//  sub_1_1A79950 (0x1A79960, the 0x811C9DC5 / 0x1000193 loop over the
+//  "PCIconEnable" literal) assigns it and is a [remaining stub] here, so the
+//  .data 0xFFFFFFFF seed stays (the same convention as g_dword_1DD37C8).
+//  IDA's stale auto name reads dword_4_1DD4714.
+static int g_dword_1DD4754 = -1;
+
+//  GuiElementModePublish  (sub_1_D73780, 0xD73790 - 0xD73BBF, 1071 B) --
+//  thiscall + `retn 4` (the CGUI +0x44 GUI-element object in ECX, the VM-side
+//  mode flag on the stack, the callee cleans): the mode-dependent element
+//  string / asset publish.  Gated on the object's +0x18 word and its +0 word,
+//  it runs the 14-entry GetSlotString / KorePushString string table
+//  (sub_1_D73220, itself gated on +0x8C), overwrites the six mode-selected
+//  path-key slots (the 0x1DD42A4 / AC / B0 / B4 / B8 / BC "1\\1_"-family keys
+//  against their 0x1DD42C4 / CC / D0 / D4 / D8 / DC "base.tex" / "highlight.tex"
+//  variants) through sub_1_D76DB0, runs the 1..4 "%d" attribute publish loop
+//  (SerialisationSlotFormat + SharedSlotConcat over 0x1DD4248 +
+//  SimValueResolvePath / AttributePublish + the three sub_1_D70130 key
+//  publishes), then the GetCGuiPauseDebugSub +0x24 vector-range guard and
+//  CounterIdValueSet(0x1DD42E0, 2 * (mode != 0) + 1) plus the sub_1_D76920 /
+//  LHFree tail.  Four call sites: GuiElementTick, sub_1_BEEAF0 (0xBEEAF0),
+//  sub_1_119BF10 (0x119BF20) and sub_1_119C140 (0x119C150) -- all discard the
+//  result.  [remaining stub]: its sub_1_D73220 / sub_1_D75D80 /
+//  sub_1_D76DB0 / sub_1_D75BA0 / sub_1_D74A20 / sub_1_D751C0 / sub_1_D77FD0 /
+//  sub_1_448B70 / sub_1_1328300 / sub_1_D76920 leaf chain is unimplemented.
+//  IDA renamed sub_1_D73780 -> GuiElementModePublish.
+static void GuiElementModePublish(int obj, char mode)
+{
+    (void)obj; (void)mode;
+}
+
+//  CGUIInputCallbackEntryRebuild  (sub_1_C15A10, 0xC15A20 - 0xC15AB2,
+//  146 B) -- thiscall, plain `retn` (the GUI input-callback block in ECX): the
+//  "rebuild the input-callback element list from the first active callback
+//  entry" step.  It takes the first non-null entry of the block's [+0x50,
+//  +0x54) list (CGUIInputCallbackKeyHandler_0 sub_1_C13C50, 72 B -- the
+//  sub_1_C13C60 walk over each entry's [+8, +0xC] vector, answering the last
+//  non-null slot), renders that entry's name through its +0x8 object's vt[1]
+//  into a wide slot, latches the BankSubNodeTreeHasEntry_0 (sub_71F5C0, 133 B)
+//  "the bank carries this id" answer of the entry's +4 id (over
+//  VmCorePauseManager_1(KoreGetVMCore()), staged through SeedWordStore) into a
+//  flag byte, and hands { flag, manager, entry, out slot } to
+//  CGUIInputCallbackBlockCtor_0 (sub_1_C156C0, 575 B -- the element-vector
+//  build + CounterKeyedEntriesElementApply), then releases the wide slot and
+//  returns that result; 0 when the block carries no active entry.  Four call
+//  sites: GuiElementTick, sub_1_6ADA80 (0x6ADA90), the 0x6ACD50 site and
+//  CGuiContainerWalk_0 (sub_1_C28100's neighbour).
+//  [remaining stub]: its CGUIInputCallbackKeyHandler_0 / CsGuardAcquire /
+//  BankSubNodeTreeHasEntry_0 / CGUIInputCallbackBlockCtor_0 chain is
+//  unimplemented.  IDA renamed sub_1_C15A10 ->
+//  CGUIInputCallbackEntryRebuild.
+static int CGUIInputCallbackEntryRebuild(int block)
+{
+    (void)block;
+    return 0;
+}
+
+//  GuiElementTick  (sub_1_D89250, 0xD89260 - 0xD893F8, 408 B) -- thiscall +
+//  plain `retn`: the per-tick GUI element step.  The entity's +0xA8
+//  GUI-element descriptor rides in ECX but the body never reads it -- all five
+//  call sites (GuiInputManagerUpdate's +0x44 slot-6 latch, sub_1_6AD080,
+//  sub_1_119BF10's tail jmp, sub_1_135A230 and sub_1_D893F0) load
+//  `entity->+0xA8` and, except the last two, discard the result.  It:
+//    1. republishes the GUI counter collection -- the
+//       GetCGuiPauseDebugSub +0x24 vector's +0x20 block chain, the single
+//       (end-begin)>>2 <= 9 range check (F3InvalidParam on the exit; the
+//       single-pass sibling of GuiCounterCollection(9, 0x24), which keeps
+//       walking the +0x20 chain instead), then CounterEntryRepublish over
+//       *(*(p+0xC)+0x24) with the "PCIconEnable" tag (g_dword_1DD4754) and the
+//       VM-side flag;
+//    2. runs the CGUI +0x44 element object's mode publish
+//       (GuiElementModePublish) with that flag;
+//    3. latches the flag into the engine's +0xA0 bank-manager slot at +0xEC
+//       (EngineSlotA0(GetGameEngine()));
+//    4. rebuilds the input-callback element list over the pause-debug sub's
+//       +0x4C block (CGUIInputCallbackEntryRebuild);
+//    5. when the VM-side flag is clear, the VM is live and the core's
+//       SubObjSlotGetRelease(SubObjSlot4(VmCoreSlot1C(KoreGetVMCore())))
+//       entity is live (+0xAC bit 1) and carries the +0x2C bit-5 flag, re-resolves
+//       that entity through the VM core (exactly like the original) and --
+//       when its bit-5 flag still holds -- drains the input devices over the
+//       entity's field-37 object (the shared EntityFieldAt +0xA8 descriptor /
+//       FieldArray8LowerBoundTwin(37) idiom, the same record VMPauseCoreStep
+//       drives InputDeviceIdleWaitDrain over);
+//    6. the tail: when the CGUI +0x44 element object's +0x1C mini-game bar is
+//       set, re-publishes its enabled state through
+//       MiniGameBarEnabledPublishGuarded and returns that result, else returns
+//       the element object itself.
+//  [NOT byte-identical] placement-dependent (the ~14 relative E8 calls, the
+//  push esi / push ebx prologue and the __security_cookie epilogue).
+//  Replaces the sub_D89260 stub in engine/gamemain_gui.cpp; the
+//  GuiInputManagerUpdate +0x44 slot-6 latch and the four other call sites now
+//  run the real tick.  IDA renamed sub_1_D89250 -> GuiElementTick.
+static int GuiElementTick(int obj)
+{
+    (void)obj;
+
+    //  1. the GUI counter collection republish (the single-pass range guard).
+    {
+        int gui = GetCGuiPauseDebugSub();
+        char *p = (char *)(*(int *)(gui + 0x24));
+        int n = (*(int *)(p + 0x30) - *(int *)(p + 0x2C)) >> 2;
+
+        p += 0x20;
+        if ((unsigned int)n <= 9u)
+            F3InvalidParam();
+        CounterEntryRepublish(*(int *)(*(int *)(p + 0x0C) + 0x24),
+                              g_dword_1DD4754, (char)(VmSideFlagByte() == 0));
+    }
+
+    //  2. the +0x44 element object's mode publish, then 3. the engine +0xA0
+    //  slot's +0xEC flag latch (the original re-reads the global for each of
+    //  the two stores).
+    GuiElementModePublish(*(int *)(GetCGuiThisObject() + 0x44),
+                          (char)(VmSideFlagByte() == 0));
+    *(unsigned char *)(EngineSlotA0((int)GetGameEngine()) + 0xEC) =
+        (unsigned char)(VmSideFlagByte() == 0);
+
+    //  4. the input-callback element rebuild.
+    (void)CGUIInputCallbackEntryRebuild(*(int *)(GetCGuiPauseDebugSub() + 0x4C));
+
+    //  5. the VM-side field-37 input-device drain.
+    if (VmSideFlagByte() == 0 && VMStateByte() != 0)
+    {
+        int entity = SubObjSlotGetRelease(SubObjSlot4(VmCoreSlot1C(KoreGetVMCore())));
+
+        if (entity != 0 && (*(unsigned char *)(entity + 0xAC) & 2) != 0)
+        {
+            entity = SubObjSlotGetRelease(SubObjSlot4(VmCoreSlot1C(KoreGetVMCore())));
+            if (((*(int *)(entity + 0x2C) >> 5) & 1) != 0)
+                InputDeviceIdleWaitDrain((int)EntityFieldAt((char *)entity, 37));
+        }
+    }
+
+    //  6. the tail: the +0x1C mini-game bar's enabled publish.
+    {
+        int element = *(int *)(GetCGuiThisObject() + 0x44);
+        int bar = *(int *)(element + 0x1C);
+
+        if (bar != 0)
+            return MiniGameBarEnabledPublishGuarded(bar,
+                                                    (char)(VmSideFlagByte() == 0));
+        return element;
+    }
+}
 
 // ============================================================
 //  Forward declarations for the +0x3C pad sub-object cluster below -- the
@@ -22082,28 +23873,83 @@ static void MenuSlotElementRelease(int obj, int id)
     t[id + 2] = 0;
 }
 
-//  sub_18FAAE0  (0x18FAAF0 - 0x18FBB52) -- the heap manager's named-slot
-//  acquire (__stdcall: the out slot + the source string): the
-//  stru_20FC8AC critical section around SetSoundHWND(&temp) +
-//  ApplyMasteringProfile(&temp, source, 1) + the nullsub_124 leave; returns
-//  the out slot.  [remaining stub]: the ApplyMasteringProfile (0x1473AB0)
-//  staging chain.
-static int HeapManagerNamedSlotAcquire(int *out, const char *source)
+//  HeapManagerNamedSlotAcquire  (sub_18FAAF0, 0x18FAAF0 - 0x18FAB52, 98 B) --
+//  the heap manager's named-slot acquire (plain stdcall + `retn 8`: the out
+//  slot and the source path on the stack; every call site first runs
+//  GetHeapManager with the out slot pushed, so the manager lands in ECX and is
+//  ignored -- the same decompiler mis-attribution sub_18FA3E0 has):
+//
+//  int HeapManagerNamedSlotAcquire(F3SharedBuffer **out, const char *source)
+//
+//  Under the stru_20FC8AC (MgrCs) critical section it takes the address of the
+//  compiler-generated 4-byte temp slot (the identity ctor sub_145D7C0
+//  `mov eax, ecx; retn` writes nothing) and runs ApplyMasteringProfile
+//  (0x145D890) over (temp, source, 1): that copy-constructs the global
+//  GAME-path slot (dword_1DDC81C) into the caller's OUT slot through
+//  RefSharedSlot, stages the CApplyMasteringProfile command into the
+//  audio-comms pool and re-publishes `source` as the new global path.  The
+//  temp is then dropped through the nullsub_124 (0x145D7D0 -- a bare `retn`)
+//  empty dtor, so the block reference ApplyMasteringProfile took is never
+//  released (unlike LoadApplyMasteringProfile, sub_18FB930, which decrements
+//  and frees it).  Returns the OUT slot pointer.  Four call sites:
+//  sub_1_BB1090's second entry at 0xBB10A0 (the "PAUSE_GAME" 0x1B1A674 slot
+//  copied into the CGUI +0x64 save-game slot), PausePairMenuCloseStep
+//  (0xBB22BF, the "GAME" 0x1B1A680 re-acquire), sub_1_D48350 (0xD48377, the
+//  record-name slot string) and GuiInputManagerFlush below.  Only the last one
+//  has a live call site in this port.  [NOT byte-identical]
+//  placement-dependent (the four relative E8 calls to the identity ctor /
+//  ApplyMasteringProfile / nullsub_124 / __security_check_cookie + the
+//  high-VA stru_20FC8AC operand).  IDA renamed sub_18FAAF0 ->
+//  HeapManagerNamedSlotAcquire.
+static int HeapManagerNamedSlotAcquire(F3SharedBuffer **out, const char *source)
 {
-    (void)out; (void)source;
+    F3CsGuard guard;
+    F3SharedBuffer *tmp;
+
+    CsGuardAcquire(&guard, MgrCs(), 0);
+    tmp = 0;                      // the identity ctor writes nothing
+    ApplyMasteringProfile(&tmp, source, 1);
+    //  nullsub_124 (0x145D7D0): the empty local dtor -- no release, so the
+    //  reference ApplyMasteringProfile took stays on the dead temp.
+    CsGuardRelease(&guard);
     return (int)out;
 }
 
-//  sub_18FB5B0  (0x18FB5B0 - 0x18FB62D) -- the heap manager bucket release
-//  (thiscall over the manager + two ints): the stru_20FC8AC critical section
-//  around the +0x20 bucket array; for a bucket < 7 holding a live entry it
-//  clears the per-bucket +0x21C pending byte (or dispatches the entry's
-//  vt[4] with (a3, 2500)) and, when that bucket is the +0x1C current one,
-//  parks it at 7 and runs the sub_18F9170 repark.  [remaining stub]: the
-//  sub_18F9170 repark chain.
+//  HeapManagerBucketRelease  (sub_18FB5B0, 0x18FB5B0 - 0x18FB62D, 125 B) --
+//  the heap manager bucket release (thiscall over the manager + retn 8): the
+//  stru_20FC8AC critical section around the +0x20 bucket array; for a bucket
+//  below 7 holding a non-null entry it clears the per-bucket +0x21C pending
+//  byte (or, when no load is pending, dispatches the entry's vt[4] with
+//  (a3, 2500)) and, when that bucket is the +0x1C current one, parks it at 7
+//  and runs the HeapManagerBucketRepark rebuild.  The whole body is skipped
+//  when the +0x20 array is down.  Thirteen callers, among them
+//  TargetStateSweep (the +0x1D0 MUSIC_LOAD_SCREEN cache drop) and
+//  GuiInputManagerFlush below (the +0x68 heap block drop).  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls + the high-VA
+//  stru_20FC8AC operand).  IDA renamed sub_18FB5B0 ->
+//  HeapManagerBucketRelease.
 static void HeapManagerBucketRelease(void *heap, int bucket, int a3)
 {
-    (void)heap; (void)bucket; (void)a3;
+    F3CsGuard guard;
+    CsGuardAcquire(&guard, MgrCs(), 0);
+    int arr = *(int *)((char *)heap + 0x20);
+    if (arr != 0 && bucket < 7)
+    {
+        int entry = *(int *)(arr + 4 * bucket);
+        if (entry != 0)
+        {
+            if (*(BYTE *)(arr + 0x21C + bucket) != 0)
+                *(BYTE *)(arr + 0x21C + bucket) = 0;
+            else
+                (*(void (__thiscall *)(int, int, int))(*(int *)entry + 0x10))(entry, a3, 2500);
+            if (bucket == *(int *)(arr + 0x1C))
+            {
+                *(int *)(arr + 0x1C) = 7;
+                HeapManagerBucketRepark(arr);
+            }
+        }
+    }
+    CsGuardRelease(&guard);
 }
 
 //  GuiInputManagerFlush  (0xBB15D0 - 0xBB17BD) -- see the cluster header above.
@@ -22181,9 +24027,9 @@ static void GuiInputManagerFlush(int obj)
     //  re-acquire the "GAME" shared slot and reset the +0x64 save-game slot.
     if (*(int *)(obj + 0x64) != 0 && *(int *)(*(int *)(obj + 0x64) + 4) > 0)
     {
-        int shared = 0;
+        F3SharedBuffer *shared = 0;
         HeapManagerNamedSlotAcquire(&shared, "GAME");     // 0x1B1A680
-        ReleaseSharedSlot((F3SharedBuffer **)&shared);
+        ReleaseSharedSlot(&shared);
         SetSaveGamePath((F3SharedBuffer **)(obj + 0x64), "");   // 0x1BCE523
     }
 
@@ -25368,26 +27214,628 @@ static void PairCollectionLowerBound(int self, int *out, int key1, int key2)
     out[1] = node;
 }
 
-//  CollTreeEntryBlock  (sub_1_10AB760, 0x10AB770 - 0x10AB866)  -- the
-//  resolve-or-insert of a collection tree's entry block for `*a2`: the
-//  single-key descent, the sub_1_10AB5C0 insert on a miss, returning the found
-//  node's +0x10 value block.  [remaining stub]: only reachable from
-//  PairCollectionDescPurge's never-taken "span non-empty" branch (the span's
-//  cap stays 0, so DescSpanPushBack always takes its drop path), so the stub
-//  returns 0.
-static int CollTreeEntryBlock(int coll, int *tag)
+// ---- the collection-tree (obj+4) insert cluster ----------------------------
+//
+//  The single-key twin of the pair-map cluster: the same MSVC _Rb_tree insert
+//  templates recompiled over the 40-byte collection node -- the {left, parent,
+//  right} links at +0x00 / +0x04 / +0x08, the unsigned key at +0x0C, the
+//  node's own 20-byte descriptor span at +0x10 ({?, ?, begin, end, cap-end},
+//  the DescSpan window words below), the colour byte at +0x24 and the
+//  nil/sentinel flag at +0x25.  The tree object's +0x00 is its head lane,
+//  +0x18 its header (sentinel) node and +0x1C the live node count.
+
+//  DescSpanTooLongThrow  (sub_1_10AAA10, 0x10AAA20 - 0x10AAAAA, 138 B)  --
+//  noreturn.  The original builds the std::length_error("myvector<T> too long")
+//  record over the CRT source-string machinery (the __debugbreak + the
+//  F3AStringAssign + the report hook + the vftable dtor + std::_Throw); a plain
+//  throw is functionally equivalent (the GuiMapTreeTooLong pattern above).
+static __declspec(noreturn) void DescSpanTooLongThrow(void)
 {
-    (void)coll; (void)tag;
-    return 0;
+    throw std::length_error("myvector<T> too long");
 }
 
-//  DescSpanAssign  (sub_1_10AAE70, 0x10AAE80 - 0x10AAF67)  -- assign `dst`
-//  the {+0x08, +0x0C} span of `src` (the in-place memmove / regrow paths).
-//  [remaining stub]: likewise only reachable from the same never-taken
-//  branch, so the stub is a no-op returning `dst`.
+//  DescSpanAllocBuffer  (sub_1_10A9140, 0x10A9150 - 0x10A91BE, 110 B)  -- the
+//  span family's shared 4-byte-element buffer allocator: LHAlloc(4 * count)
+//  behind the 0xFFFFFFFF / count < 4 stdext::bad_alloc overflow guard.  A zero
+//  count skips the guard and allocates 0 bytes.
+static void *DescSpanAllocBuffer(unsigned int count)
+{
+    if (count != 0u && (0xFFFFFFFFu / count) < 4u)
+        throw std::bad_alloc();             // the original throws stdext::bad_alloc
+    return LHAlloc(4u * count);
+}
+
+//  DescSpanCopyRange  (sub_1_10A9E50, 0x10A9E60 - 0x10A9E99, 57 B)  -- copy
+//  [first, last) onto `dest`, skipping null dest lanes, and return the new dest
+//  end.  stdcall over five words: the original's checked-iterator argument
+//  carries two unused int lanes (a1 / a3).
+static int *DescSpanCopyRange(int a1, int *first, int a3, int *last, int *dest)
+{
+    (void)a1; (void)a3;
+    for (; first != last; ++dest)
+    {
+        if (dest != 0)
+            *dest = *first;
+        ++first;
+    }
+    return dest;
+}
+
+//  DescSpanReserve  (sub_1_10AAC10, 0x10AAC20 - 0x10AAC6F, 79 B)  -- the span's
+//  window allocation: zero the {+0x08 begin, +0x0C end, +0x10 cap-end} words,
+//  report false for a zero count, throw the "myvector<T> too long"
+//  length_error above 0x3FFFFFFF, else allocate the 4 * count buffer and report
+//  true.  thiscall + retn 4.
+static int DescSpanReserve(int *span, unsigned int count)
+{
+    int *buffer;
+
+    span[2] = 0;
+    span[3] = 0;
+    span[4] = 0;
+    if (count == 0)
+        return 0;
+    if (count > 0x3FFFFFFFu)
+        DescSpanTooLongThrow();                 // does not return
+    buffer = (int *)DescSpanAllocBuffer(count);
+    span[2] = (int)buffer;
+    span[3] = (int)buffer;
+    span[4] = (int)(buffer + count);            // buffer + 4 * count
+    return 1;
+}
+
+//  CollTreeSlotEqual  (sub_1_852300, 0x852310 - 0x852339, 41 B)  -- do two
+//  {head, node} slot pairs name the same tree?  The debug assert keeps the left
+//  lane non-zero and shared by both pairs; the answer is the node-lane
+//  comparison.  thiscall + retn 4.
+static int CollTreeSlotEqual(int *slotA, int *slotB)
+{
+    if (slotA[0] == 0 || slotA[0] != slotB[0])
+        F3InvalidParam();
+    return slotA[1] == slotB[1];
+}
+
+//  CollTreeSlotNext  (sub_1_10A8ED0, 0x10A8EF0 - 0x10A8F79, 137 B)  -- step a
+//  {head, node} slot pair to its in-order successor: the 0x10A8EF0 twin of
+//  PairTreeSlotNext (0x10A8FB0) -- the same shape over the 40-byte node's
+//  +0x25 nil marker.
+//
+//  void CollTreeSlotNext(int *pair)   -- thiscall, plain retn
+static void CollTreeSlotNext(int *pair)
+{
+    int node;
+    int left;
+
+    if (pair[0] == 0)
+        F3InvalidParam();
+
+    node = pair[1];
+    if (*(BYTE *)(node + 0x25) != 0)
+    {
+        int right = *(int *)(node + 8);
+
+        pair[1] = right;
+        if (*(BYTE *)(right + 0x25) != 0)
+            F3InvalidParam();
+        return;
+    }
+
+    left = *(int *)node;                           // node->left
+    if (*(BYTE *)(left + 0x25) != 0)
+    {
+        int i;
+
+        for (i = *(int *)(node + 4); *(BYTE *)(i + 0x25) == 0;
+             i = *(int *)(i + 4))
+        {
+            if (pair[1] != *(int *)i)
+                break;
+            pair[1] = i;
+        }
+        if (*(BYTE *)(pair[1] + 0x25) != 0)
+        {
+            F3InvalidParam();
+            return;
+        }
+        pair[1] = i;
+    }
+    else
+    {
+        int j;
+
+        for (j = *(int *)(left + 8); *(BYTE *)(j + 0x25) == 0;
+             j = *(int *)(j + 8))
+            left = j;
+        pair[1] = left;
+    }
+}
+
+//  CollTreeNodeInit  (sub_1_10AB110, 0x10AB170 - 0x10AB1DB, 107 B)  -- build a
+//  fresh collection node: the three links, the key, the node's own descriptor
+//  span (DescSpanReserve for the source span's element count, then the copy of
+//  the source's window when the reserve reports room) and the {+0x24 colour,
+//  +0x25 nil = 0} byte pair.  `src` is the source node's +0x0C key lane, so
+//  the source span starts at src[3].  thiscall + retn 0x14.
+static void *CollTreeNodeInit(char *node, char *sentinel, char *parent,
+                              char *sentinelRight, int *src,
+                              unsigned char colour)
+{
+    int *span;
+    int count;
+
+    *(char **)node = sentinel;
+    *(char **)(node + 4) = parent;
+    *(char **)(node + 8) = sentinelRight;
+    *(int *)(node + 0xC) = *src;
+
+    span = (int *)(node + 0x10);
+    count = (src[4] - src[3]) >> 2;
+    if (DescSpanReserve(span, (unsigned int)count))
+        span[3] = (int)DescSpanCopyRange(0, (int *)src[3], 0, (int *)src[4],
+                                         (int *)span[2]);
+
+    *(BYTE *)(node + 0x24) = colour;
+    *(BYTE *)(node + 0x25) = 0;
+    return node;
+}
+
+//  CollTreeAttachNode  (sub_1_10AB290, 0x10AB2A0 - 0x10AB4E4, 580 B)  -- the
+//  collection node build + link + red-black insert fix-up.  Another compilation
+//  of the MSVC _Rb_tree insert template already present as PairTreeAttachNode
+//  (0x10AA7D0): CollTreeNodeInit does the field work over the 40-byte node,
+//  the count guard is the original's >= 0xAAAAAA9 (GuiMapTreeTooLong throws the
+//  same "map/set<T> too long" std::length_error, so it is reused) and the
+//  rotations are CollTreeRotateLeft / CollTreeRotateRight.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to LHAlloc /
+//  CollTreeAttachNode's helpers / GuiMapTreeTooLong).
+//
+//  void *CollTreeAttachNode(void *obj, void *out, int side, void *parent,
+//                           int *keySlot)   -- thiscall + retn 0x10
+static void *CollTreeAttachNode(char *obj, int *out, int side, char *parent,
+                                int *keySlot)
+{
+    char *sentinel = *(char **)(obj + 0x18);
+    char *node;
+
+    if (*(DWORD *)(obj + 0x1C) >= 0xAAAAAA9u)
+        GuiMapTreeTooLong();                             // does not return
+
+    node = (char *)LHAlloc(40);
+    if (node != 0)
+        CollTreeNodeInit(node, sentinel, parent, sentinel, keySlot, 0);
+    *(DWORD *)(obj + 0x1C) += 1;                         // the count bump
+
+    if (parent == (void *)sentinel)
+    {
+        *(char **)(sentinel + 4) = node;               // the new root
+        *(char **)sentinel = node;                     // the new leftmost
+        *(char **)(sentinel + 8) = node;               // the new rightmost
+    }
+    else if (side != 0)
+    {
+        *(char **)parent = node;                       // parent->left = node
+        if (parent == *(void **)sentinel)              // parent was the leftmost
+            *(char **)sentinel = node;
+    }
+    else
+    {
+        *(char **)(parent + 8) = node;                 // parent->right = node
+        if (parent == *(char **)(sentinel + 8))        // parent was the rightmost
+            *(char **)(sentinel + 8) = node;
+    }
+
+    // The MSVC insert fix-up: climb while the parent is red.  `i` tracks the
+    // (possibly re-rotated) child; the original keeps the child's parent slot
+    // address in a register and re-reads it through i+4 after each rotation.
+    {
+        char *i = node;
+        for (;;)
+        {
+            char *P = *(char **)(i + 4);               // the parent
+            char *G, *U;
+            if (*(BYTE *)(P + 0x24) != 0)              // black (or the sentinel)
+                break;
+            G = *(char **)(P + 4);                     // the grandparent
+            if (P == *(char **)G)                      // P == G->left
+            {
+                U = *(char **)(G + 8);                 // the uncle
+                if (*(BYTE *)(U + 0x24) != 0)          // the uncle is black
+                {
+                    if (i == *(char **)(P + 8))        // the right-left case
+                    {
+                        i = P;
+                        CollTreeRotateLeft(obj, P);
+                    }
+                    *(BYTE *)(*(char **)(i + 4) + 0x24) = 1;
+                    *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x24) = 0;
+                    CollTreeRotateRight(obj,
+                                        *(char **)(*(char **)(i + 4) + 4));
+                    continue;
+                }
+            }
+            else                                       // P == G->right
+            {
+                U = *(char **)G;                       // G->left = the uncle
+                if (*(BYTE *)(U + 0x24) != 0)          // the uncle is black
+                {
+                    if (i == *(char **)P)              // the left-right case
+                    {
+                        i = P;
+                        CollTreeRotateRight(obj, P);
+                    }
+                    *(BYTE *)(*(char **)(i + 4) + 0x24) = 1;
+                    *(BYTE *)(*(char **)(*(char **)(i + 4) + 4) + 0x24) = 0;
+                    CollTreeRotateLeft(obj,
+                                       *(char **)(*(char **)(i + 4) + 4));
+                    continue;
+                }
+            }
+            // The all-red-uncle case: recolor and climb to the grandparent.
+            *(BYTE *)(P + 0x24) = 1;
+            *(BYTE *)(U + 0x24) = 1;
+            *(BYTE *)(G + 0x24) = 0;
+            i = G;
+        }
+        *(BYTE *)(*(char **)(sentinel + 4) + 0x24) = 1;    // the root goes black
+    }
+
+    *(int *)((char *)out + 4) = (int)node;             // out[1] = the node
+    out[0] = *(int *)obj;                              // out[0] = the head
+    return out;
+}
+
+//  CollTreeInsertSlot  (sub_1_10AB4E0, 0x10AB4F0 - 0x10AB5C8, 216 B)  -- the
+//  collection tree's insert-position resolver: descends the ordered tree for
+//  the single unsigned key (the same key-asc rule as CollTreeEntryBlock's own
+//  descent, except that this one tracks the last visited node as the attach
+//  hint), then either reports the found node (out = {head, node, flag 0}) or
+//  resolves the attach slot for a fresh node (CollTreeAttachNode, flag 1).  A
+//  left descent that lands on the tree's leftmost lane attaches straight away
+//  with side 1; a left descent landing elsewhere first steps the {head, node}
+//  slot pair through CollTreeSlotNext and runs the found / attach comparison
+//  over the advanced node -- while the attach itself still uses the descent's
+//  own hint.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls and the
+//  __security_cookie prologue).
+//
+//  void *CollTreeInsertSlot(void *obj, void *out, int *key)  -- thiscall +
+//  retn 8.  `out` receives {head, node, inserted}.
+static void *CollTreeInsertSlot(char *obj, int *out, int *key)
+{
+    char *sentinel = *(char **)(obj + 0x18);
+    char *node = *(char **)(sentinel + 4);           // the root
+    char *parent = sentinel;
+    char *slotNode;
+    int wentLeft = 1;
+
+    while (*(BYTE *)(node + 0x25) == 0)
+    {
+        parent = node;
+        wentLeft = ((unsigned int)*key < (unsigned int)*(int *)(node + 0xC));
+        node = wentLeft ? *(char **)node : *(char **)(node + 8);
+    }
+
+    slotNode = parent;
+
+    {
+        int head = *(int *)obj;
+
+        if (wentLeft)
+        {
+            if (head == 0)
+                F3InvalidParam();
+
+            if (parent == *(char **)sentinel)        // the leftmost: a fresh lane
+            {
+                int tmp[2];
+
+                CollTreeAttachNode(obj, tmp, 1, parent, key);
+                out[0] = tmp[0];
+                out[1] = tmp[1];
+                out[2] = 1;
+                return out;
+            }
+            {
+                int slot[2];
+
+                slot[0] = head;
+                slot[1] = (int)parent;
+                CollTreeSlotNext(slot);
+                slotNode = (char *)slot[1];
+            }
+            if ((unsigned int)*(int *)(slotNode + 0xC) < (unsigned int)*key)
+            {
+                int tmp[2];
+
+                CollTreeAttachNode(obj, tmp, wentLeft, parent, key);
+                out[0] = tmp[0];
+                out[1] = tmp[1];
+                out[2] = 1;
+                return out;
+            }
+        }
+
+        out[0] = head;
+        out[1] = (int)slotNode;
+        out[2] = 0;
+    }
+    return out;
+}
+
+//  CollTreeInsertEntry  (sub_1_10AB5C0, 0x10AB5D0 - 0x10AB765, 405 B)  -- the
+//  collection tree's hint-based insert: given the descent's {head, parent}
+//  hint and the key, it decides whether the parent lane already IS the attach
+//  point (the tree's leftmost / rightmost / an interior node whose key is
+//  below the search key) and attaches there with CollTreeAttachNode, or falls
+//  back to the CollTreeInsertSlot resolver.  Both debug asserts over the head
+//  lane are kept.  `keyp` is the source key lane the new node copies its span
+//  from (CollTreeNodeInit's `src`).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls, the
+//  __security_cookie prologue).
+//
+//  void *CollTreeInsertEntry(void *coll, void *out, int head, int parent,
+//                            int *keyp)   -- thiscall + retn 0x10
+static void *CollTreeInsertEntry(int *coll, int *out, int head, int parent,
+                                 int *keyp)
+{
+    int header = *(int *)(coll + 0x18);
+
+    if (*(int *)(coll + 0x1C) == 0)                  // the empty tree
+    {
+        CollTreeAttachNode((char *)coll, out, 1, (char *)header, keyp);
+        return (void *)out;
+    }
+
+    if (head == 0 || head != *coll)
+        F3InvalidParam();
+    if (parent == *(int *)header)                    // the tree's leftmost
+    {
+        if ((unsigned int)*keyp < (unsigned int)*(int *)(parent + 0xC))
+        {
+            CollTreeAttachNode((char *)coll, out, 1, (char *)parent, keyp);
+            return (void *)out;
+        }
+        goto insertSlot;
+    }
+
+    if (head == 0 || head != *coll)
+        F3InvalidParam();
+    if (parent == header)
+        goto headerRightmost;
+
+    // An interior hint: when the search key sorts ABOVE the parent's key the
+    // parent is stepped to its in-order successor first.
+    if ((unsigned int)*(int *)(parent + 0xC) > (unsigned int)*keyp)
+    {
+        int slot[2];
+        int succ;
+
+        slot[0] = head;
+        slot[1] = parent;
+        CollTreeSlotNext(slot);
+        succ = slot[1];
+        if ((unsigned int)*(int *)(succ + 0xC) < (unsigned int)*keyp)
+        {
+            if (*(BYTE *)(*(int *)(succ + 8) + 0x25) == 0)
+            {
+                CollTreeAttachNode((char *)coll, out, 1, (char *)parent, keyp);
+                return (void *)out;
+            }
+            CollTreeAttachNode((char *)coll, out, 0, (char *)succ, keyp);
+            return (void *)out;
+        }
+    }
+
+    if ((unsigned int)*(int *)(parent + 0xC) >= (unsigned int)*keyp)
+        goto insertSlot;
+
+    // The key still sorts above the (stepped) parent's key: walk the slot on
+    // and compare it against the {head, header} pair before attaching.
+    {
+        int slot[2], before[2];
+        int advanced;
+
+        slot[0] = *coll;
+        slot[1] = parent;
+        before[0] = *coll;
+        before[1] = header;
+        CollTreeIterNext(slot);
+        advanced = slot[1];
+        if (!CollTreeSlotEqual(slot, before) &&
+            (unsigned int)*keyp >= (unsigned int)*(int *)(advanced + 0xC))
+            goto insertSlot;
+        if (*(BYTE *)(*(int *)(parent + 8) + 0x25) == 0)
+        {
+            CollTreeAttachNode((char *)coll, out, 1, (char *)advanced, keyp);
+            return (void *)out;
+        }
+        parent = header;                             // the tail merges into the
+    }                                               // header-rightmost path
+
+headerRightmost:
+    {
+        int rightmost = *(int *)(header + 8);
+
+        if ((unsigned int)*(int *)(rightmost + 0xC) >= (unsigned int)*keyp)
+            goto insertSlot;
+        CollTreeAttachNode((char *)coll, out, 0, (char *)rightmost, keyp);
+        return (void *)out;
+    }
+
+insertSlot:
+    {
+        int tmp[2];
+
+        CollTreeInsertSlot((char *)coll, tmp, keyp);
+        out[0] = tmp[0];
+        out[1] = tmp[1];
+    }
+    return (void *)out;
+}
+
+//  CollTreeEntryBlock  (sub_1_10AB760, 0x10AB770 - 0x10AB866, 246 B)  -- the
+//  resolve-or-insert of a collection tree's entry block for `*tag`: the
+//  single-key lower-bound descent, the CollTreeInsertEntry insert on a miss
+//  (over a zero-capacity DescSpan window whose reserve always reports false),
+//  and the found node's +0x10 value block as the result.  The two debug
+//  asserts (the head lane non-zero, the node lane unequal to [head][0x18]) are
+//  kept.  Only reachable from PairCollectionDescPurge's never-taken
+//  "span non-empty" branch (the span's cap stays 0, so DescSpanPushBack always
+//  takes its drop path).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls and the
+//  __security_cookie prologue).
+//
+//  int CollTreeEntryBlock(int coll, int *tag)   -- thiscall + retn 4
+static int CollTreeEntryBlock(int coll, int *tag)
+{
+    int header = *(int *)(coll + 0x18);
+    int parent = header;
+    int node = *(int *)(header + 4);
+    int head;
+    int key = *tag;
+
+    if (*(BYTE *)(node + 0x25) == 0)
+    {
+        do
+        {
+            if ((unsigned int)*(int *)(node + 0xC) >= (unsigned int)key)
+            {
+                parent = node;
+                node = *(int *)node;                 // the left child
+            }
+            else
+                node = *(int *)(node + 8);           // the right child
+        }
+        while (*(BYTE *)(node + 0x25) == 0);
+    }
+
+    head = *(int *)coll;
+    if (head == 0)
+        F3InvalidParam();
+
+    if (parent != header ||
+        (unsigned int)key < (unsigned int)*(int *)(parent + 0xC))
+    {
+        int out[2];
+        int span[5];                                 // {?, ?, begin, end, cap}
+
+        if (DescSpanReserve(span, 0))                // the cap-0 path: false
+            span[3] = (int)DescSpanCopyRange(0, 0, 0, 0, (int *)span[2]);
+        CollTreeInsertEntry((int *)coll, out, head, parent, &key);
+        head = out[0];
+        node = out[1];
+        if (span[2] != 0)
+            LHFree((void *)span[2]);
+    }
+
+    head = *(int *)head;
+    if (node == *(int *)(head + 0x18))
+        F3InvalidParam();
+
+    return node + 0x10;
+}
+
+//  DescSpanClear  (sub_1_10A9DC0, 0x10A9DD0 - 0x10A9E07, 55 B)  -- drop every
+//  element of the span in place: the +0x0C end word goes back to the +0x08
+//  begin word while the buffer and the +0x10 cap-end stay.  The original
+//  computes its copy count as `end - end` (always 0), so its memmove_s is dead
+//  code, and an already-empty span skips the store entirely.
+//  thiscall, plain retn.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  _memmove_s and the push / pop frame).
+static void DescSpanClear(int *span)
+{
+    if (span[3] != span[2])
+        span[3] = span[2];
+}
+
+//  DescSpanCopyBlock  (sub_1_10A98D0, 0x10A98E0 - 0x10A9912, 50 B)  --
+//  memmove_s the 4-byte elements of [first, last) onto `dest` and return
+//  dest + count.  A signed count (the original's `jle`) skips the copy.  The
+//  cdecl twin of DescSpanCopyBlockEnd: the caller pops the three words.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  _memmove_s and the push / pop frame).
+static int *DescSpanCopyBlock(int *first, int *last, int *dest)
+{
+    int count = ((int)last - (int)first) >> 2;
+    int *end = dest + count;
+
+    if (count > 0)
+        memmove_s(dest, 4 * count, first, 4 * count);
+    return end;
+}
+
+//  DescSpanCopyBlockEnd  (sub_1_10A9910, 0x10A9920 - 0x10A9954, 52 B)  -- the
+//  stdcall twin of DescSpanCopyBlock (the callee pops the three words,
+//  `retn 0Ch`) whose returned lane the caller stores as the span's new +0x0C
+//  end.  The copy test is the zero flag only (`jbe`), so unlike its twin it
+//  keeps a negative count.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  _memmove_s and the push / pop frame).
+static int *DescSpanCopyBlockEnd(int *first, int *last, int *dest)
+{
+    int count = ((int)last - (int)first) >> 2;
+    int *end = dest + count;
+
+    if (count != 0)
+        memmove_s(dest, 4 * count, first, 4 * count);
+    return end;
+}
+
+//  DescSpanAssign  (sub_1_10AAE70, 0x10AAE80 - 0x10AAF67)  -- assign the
+//  {+0x08 begin, +0x0C end} span of `src` over `dst`, keeping dst's own
+//  +0x10 cap-end lane: a self-assign is a no-op, an empty src clears dst in
+//  place (DescSpanClear), a src that fits in dst's live elements overwrites
+//  that prefix (DescSpanCopyBlock) and re-points the end, a src that fits in
+//  dst's capacity overwrites the live prefix and appends the tail at the old
+//  end (DescSpanCopyBlockEnd supplies the new end), and anything larger frees
+//  the old buffer, re-reserves through DescSpanReserve and copies the whole
+//  block.  Returns `dst` (thiscall + `retn 4`).
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  DescSpanClear / DescSpanCopyBlock / DescSpanCopyBlockEnd / DescSpanReserve
+//  / LHFree plus the ebx / ebp / edi push-pop frame).
 static int DescSpanAssign(int dst, int *src)
 {
-    (void)src;
+    int *d = (int *)dst;
+    int *srcBegin, *srcEnd, *dstBegin;
+    int srcCount, dstCount, capCount;
+
+    if (dst == (int)src)
+        return dst;
+
+    srcEnd = (int *)src[3];
+    srcBegin = (int *)src[2];
+    srcCount = ((int)srcEnd - (int)srcBegin) >> 2;
+    if (srcCount == 0)
+    {
+        DescSpanClear(d);
+        return dst;
+    }
+
+    dstBegin = (int *)d[2];
+    dstCount = ((int)d[3] - (int)dstBegin) >> 2;
+    if ((unsigned int)srcCount <= (unsigned int)dstCount)
+    {
+        DescSpanCopyBlock(srcBegin, srcEnd, dstBegin);
+        d[3] = (int)(dstBegin + srcCount);
+        return dst;
+    }
+
+    capCount = dstBegin != 0 ? (((int)d[4] - (int)dstBegin) >> 2) : 0;
+    if ((unsigned int)srcCount <= (unsigned int)capCount)
+    {
+        int *tail = srcBegin + dstCount;             // the first dstCount are overwritten
+
+        DescSpanCopyBlock(srcBegin, tail, dstBegin);
+        d[3] = (int)DescSpanCopyBlockEnd(tail, srcEnd, (int *)d[3]);
+        return dst;
+    }
+
+    if (dstBegin != 0)
+        LHFree((void *)dstBegin);
+    if (DescSpanReserve(d, (unsigned int)srcCount))
+        d[3] = (int)DescSpanCopyBlockEnd(srcBegin, srcEnd, (int *)d[2]);
+
     return dst;
 }
 
@@ -29722,8 +32170,9 @@ static void InteractingLockNodeErase(int ctrl, int **out, int *cursorHandle, int
 //  the walk continues from the returned {cursor, next} pair.  The MSVC
 //  debug-iterator guards ride along exactly as the original inlines
 //  them (LockCursorGuard + the cursor-slot / sub-cursor-slot re-reads).
-//  The other caller is sub_1_D4A9B0 (0xD4A9B0 -- the
-//  CApproveInteractingEntityLockPacket handler), a [remaining stub].
+//  The other caller is sub_1_D4A9B0 (0xD4A9C0 -- the 0xD4AC90 twin, IDA
+//  `RequestInteractingEntityLock_0`, the CApproveInteractingEntityLockPacket
+//  handler at 0xD4ABC7), a [remaining stub].
 //  [NOT byte-identical] placement-dependent (the relative E8 calls +
 //  the __security_cookie prologue).
 static void InteractingLockEntryPrune(int obj, int entity, int key)
@@ -41015,12 +43464,15 @@ static void MiniGameBarColorPublish(int bar, DWORD *color)
 //  the enabled publish (thiscall + retn 4: the bar, the enabled flag):
 //  builds prefix + (true|false) + suffix through the two SharedSlotConcat
 //  chains over the g_slot_1DD2E3C / E40 / E44 / E48 name-key slots and
-//  invokes the resulting method slot on the bar's +0 owner.
-static void MiniGameBarEnabledPublish(int bar, char enabled)
+//  invokes the resulting method slot on the bar's +0 owner.  Returns the
+//  ReleaseSharedSlot result over the prefix slot (the original's tail returns
+//  it; MiniGameBarEnabledPublishGuarded forwards it) or the null owner.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls).
+static int MiniGameBarEnabledPublish(int bar, char enabled)
 {
     int owner = *(int *)bar;
     if (owner == 0)
-        return;
+        return 0;
     F3SharedBuffer *mid = 0;
     SharedSlotConcat(&mid, &g_slot_1DD2E3C,
                      enabled ? &g_slot_1DD2E40 : &g_slot_1DD2E44);
@@ -41028,7 +43480,27 @@ static void MiniGameBarEnabledPublish(int bar, char enabled)
     SharedSlotConcat(&call, &mid, &g_slot_1DD2E48);
     (void)SlotMethodInvoke(&call, owner);
     ReleaseSharedSlot(&call);
-    ReleaseSharedSlot(&mid);
+    return ReleaseSharedSlot(&mid);
+}
+
+//  MiniGameBarEnabledPublishGuarded  (sub_1_B81930, 0xB81940 - 0xB81954,
+//  20 B) -- thiscall + `retn 4` (the bar, the enabled flag): the guarded
+//  wrapper MiniGameBarEnabledPublish's only other caller drives -- it runs the
+//  publish over the bar's +0 owner only when the bar's +8 byte is set and that
+//  owner is non-null, tail-jumping into sub_1_B81780 with the flag still on
+//  the stack; otherwise it returns straight away (leaving EAX as the null
+//  owner).  Sole call site: GuiElementTick's +0x1C tail.
+//  [NOT byte-identical] placement-dependent (the short-conditional-only body
+//  ends in a placement-relative `jmp`, and the project's MiniGameBarEnabledPublish
+//  is a C++ call rather than the original's tail jump).
+//  IDA renamed sub_1_B81930 -> MiniGameBarEnabledPublishGuarded.
+static int MiniGameBarEnabledPublishGuarded(int bar, char enabled)
+{
+    int owner = *(int *)bar;
+
+    if (((unsigned char *)bar)[8] == 0 || owner == 0)
+        return 0;
+    return MiniGameBarEnabledPublish(owner, enabled);
 }
 
 //  MiniGameBarPipColorLetter  (sub_1_B81950, 0xB81960 - 0xB81A27, 199 B) --
@@ -46552,9 +49024,11 @@ static int TimedEntityWidgetBlockUpdate(int self, float a2);
 //  +0x08 the helper slot, +0x0C the formatted number and the +0x10
 //  NPacketCallback::CNetPacketCallback base with the 0x1AEE610 vftable), the
 //  same object PauseDebugPacketStateFlip (sub_DA8840) flips at 0x84A1C2 and the
-//  whole 0xDA86xx / 0xDA87xx member cluster runs over (sub_DA8600 the "%d"
-//  publish, sub_DA8650 / sub_DA8690 / sub_DA8740 / sub_DA8770 the state and
-//  count setters, sub_DA87A0 the packet-driven setter).
+//  whole 0xDA86xx / 0xDA87xx member cluster runs over (sub_DA8600 -- now
+//  `NumberResultNameApply`, defined above -- the "%d" publish, sub_DA8650 /
+//  sub_DA8690 / sub_DA8740 / sub_DA8770 the state and count setters, sub_DA87A0
+//  -- now `CGuiUiPanelPauseDebugPacketApply`, defined above -- the
+//  packet-driven setter).
 //
 //  This empty member is the cluster's per-frame tick slot: the single call site
 //  (0x84A2A3, `mov ecx, [esi + 0x6C]` + `call`) sits in PauseDebugSubUpdate's
@@ -48657,15 +51131,55 @@ static int InputDeviceTypeTwoFind(void *obj)
     }
 }
 
+//  The statically linked CRT's type_info data layout (the ??_7type_info@@6B@
+//  (0x1B74A5C) vftable pointer, the spare dword and the mangled name at +8) --
+//  the layout the CRT's __RTDynamicCast (0x1528B31) walks: FindCompleteObject
+//  (0x15287C2) + the SI / MI / VI target-type-instance walks (0x15287D8 /
+//  0x15288D3 / 0x15289DB, the PMDtoOffset 0x152884F pointer-then-strcmp type
+//  match).  VS2008's headers never declare __RTDynamicCast, so the extern "C"
+//  prototype lives here -- it must match the compiler's built-in declaration
+//  exactly (void *(void *, long, void *, void *, int), the long isreference);
+//  the /MT CRT library supplies the definition.
+struct F3RTTITypeInfo
+{
+    void *vf;
+    int spare;
+    const char *name;
+};
+
+extern "C" void *__RTDynamicCast(void *src, long isreference,
+                                 void *from, void *to,
+                                 int is_inaccurate_np);
+
+//  ??_R0?AVCKeyboard@NInput@@@8 (0x1DBCE7C) and ??_R0?AVCKeyboardDX@NInput@@@8
+//  (0x1DBCE9C) in the original: the two NInput type descriptors the keyboard
+//  downcast compares against.  The emitted copies below carry the original
+//  mangled names, which drive the CRT's pointer-then-strcmp type match, so
+//  they stand in for the unlinked originals.
+static const char g_rttiNameCKeyboard[]   = ".?AVCKeyboard@NInput@@";
+static const char g_rttiNameCKeyboardDX[] = ".?AVCKeyboardDX@NInput@@";
+static const void *g_rttiTypeInfoVftable[7];
+static const F3RTTITypeInfo g_typeInfoCKeyboard   =
+    { (void *)g_rttiTypeInfoVftable, 0, g_rttiNameCKeyboard };
+static const F3RTTITypeInfo g_typeInfoCKeyboardDX =
+    { (void *)g_rttiTypeInfoVftable, 0, g_rttiNameCKeyboardDX };
+
 //  InputDeviceKeyboardCast  (the __RTDynamicCast call inside sub_1_BC8400,
-//  0xBC8456) -- __RTDynamicCast(device, 0, ??_R0?AVCKeyboard@NInput@@@8
-//  (0x1DBCE7C), ??_R0?AVCKeyboardDX@NInput@@@8 (0x1DBCE9C), 0): the NInput
-//  keyboard downcast.  [remaining stub]: returns the device as-is -- the two
-//  NInput type descriptors are not linked into this module and the caller's
-//  probe never yields a device here, so the cast is unreachable in this build.
+//  0xBC8456 -> the CRT's __RTDynamicCast at 0x1528B31) --
+//  __RTDynamicCast(device, 0, ??_R0?AVCKeyboard@NInput@@@8,
+//  ??_R0?AVCKeyboardDX@NInput@@@8, 0): the NInput CKeyboard -> CKeyboardDX
+//  downcast.  Delegates to the statically linked CRT's __RTDynamicCast against
+//  the two emitted NInput type descriptors above; a null device (or a device
+//  outside the NInput keyboard hierarchy) casts to null.  In this build the
+//  caller's probe never yields a device (the device-list ctors stay stubs), so
+//  the cast is unreachable at runtime but now behaves like the original.
+//  [NOT byte-identical] placement-dependent (the CRT call target + the high-VA
+//  g_typeInfoCKeyboard / g_typeInfoCKeyboardDX statics).
 static int InputDeviceKeyboardCast(int device)
 {
-    return device;
+    return (int)__RTDynamicCast((void *)device, 0,
+                                (void *)&g_typeInfoCKeyboard,
+                                (void *)&g_typeInfoCKeyboardDX, 0);
 }
 
 //  KeyboardSymbolLookup  (sub_1_188E7E0, 0x188E7F0 - 0x188E8A9, 185 B) --
@@ -51091,22 +53605,333 @@ static int DisposeObjectWithFlagOne(int arg)
     return ((int (*)(void *, int))vt[0])((void *)arg, 1);
 }
 
-//  CountedPairVectorInsertShift  (sub_57DBC0, 0x57DBC0 - 0x57DDDA)  -- the
-//  pair vector's real insert: bump the pair's counted block, then either
-//  memmove the tail up one 8-byte slot and construct the pair in place, or --
-//  when used + 1 exceeds the capacity -- allocate a bigger buffer, copy the old
-//  pairs across, destroy the old buffer and re-point the descriptor.  The
-//  insert position is the last parameter (a4 in the original).
-//  [remaining stub]: the 538-byte body and its sub_57DDD0 / sub_5801A0 /
-//  sub_5813F0 / sub_5807C0 / sub_580820 / sub_580100 / sub_580CB0 callee chain
-//  are not reimplemented here (none of those helpers exist in this build yet).
+//  Forward declarations of the counted-pair cluster helpers defined further
+//  down this module (the 0x5801B0 buffer allocator and the 0x5807D0 pair-range
+//  release); the CountedPairVectorInsertShift chain below calls them.
+static void *CountedPairVectorBufferAlloc(unsigned count);
+static void CountedPairRangeRelease(void *begin, void *end);
+
+//  CountedPairVectorTooLongThrow  (sub_1_57DDD0, 0x57DDE0 - 0x57DE40, 96 B) --
+//  the pair vector's length guard: when the used-pair count reaches
+//  0x1FFFFFFF the vector cannot grow any further, and the original builds a
+//  std::length_error("myvector<T> too long") record over the F3AStringAssign /
+//  "unknown" logic_error base + the dword_1DDCF88 hook + the vftable-slot-8
+//  stub + std::_Throw chain and throws it.  Modelled with the project's plain
+//  `throw std::length_error` convention (the same shape as the
+//  "map/set<T> too long" / "list<T> too long" guards).  Reached from
+//  CountedPairVectorInsertShift's grow check and (in the original image) from
+//  the 0x57CDB0 reserve helper and CountedPairVectorClone's count guard.
+//  cdecl in the original (no arguments, plain `retn` -- never actually
+//  returns); declared as a plain free function.
+//  [NOT byte-identical] placement-dependent (the string-assign calls + the
+//  _Throw chain).
+static void CountedPairVectorTooLongThrow(void)
+{
+    throw std::length_error("myvector<T> too long");
+}
+
+//  CountedPairRangeShiftAssign  (sub_1_582770, 0x582780 - 0x5827ED, 109 B) --
+//  backward shifted pair-range assign: walks [srcBegin, srcEnd) downward and
+//  refcount-assigns each source pair [s-8, s) onto the destination pair one
+//  slot above it [d-8, d) -- with the destination top one slot above srcEnd
+//  (the CountedPairVectorInsertShift splice's configuration) the pass copies
+//  buf[s-8] into buf[s], the insert's tail-up shift: each destination slot
+//  whose counted block differs from the source's has its old block
+//  InterlockedDecrement'ed (the {handler, arg} record at +4 / +8 dispatched
+//  and the block freed through the [dword_2075AE4 + 0x10] heap-table slot at
+//  zero), the pair words overwritten and the new block incremented.  Returns
+//  the final destination cursor (the insert chain's callers discard it).
+//  usercall hybrid in the original (the destination top in EAX, the range
+//  {begin, end} on the stack, plain `retn`); declared as a plain free
+//  function.
+//  [NOT byte-identical] placement-dependent (the relative calls + the
+//  Interlocked IAT slots + the high-VA heap table).
+static void *CountedPairRangeShiftAssign(void *dstTop, void *srcBegin, void *srcEnd)
+{
+    char *d = (char *)dstTop;
+    char *s = (char *)srcEnd;
+
+    while (s != (char *)srcBegin)
+    {
+        void *srcObj   = *(void **)(s - 8);
+        void *srcBlock = *(void **)(s - 4);
+
+        s -= 8;
+        d -= 8;
+        if (*(void **)(d + 4) != srcBlock)
+        {
+            void *old = *(void **)(d + 4);
+            if (old != 0 && InterlockedDecrement((volatile LONG *)old) == 0)
+            {
+                ((int (*)(int))*(void **)((char *)old + 4))((int)*(DWORD *)((char *)old + 8));
+                LHFreeCore(old);                           // [dword_2075AE4+0x10]
+            }
+            *(void **)d = srcObj;
+            *(void **)(d + 4) = srcBlock;
+            if (srcBlock != 0)
+                InterlockedIncrement((volatile LONG *)srcBlock);
+        }
+    }
+    return d;
+}
+
+//  CountedPairShiftAssignUp  (sub_1_580150, 0x580160 - 0x5801A5, 69 B) --
+//  the CountedPairVectorInsertShift splice branch's shift worker: forwards
+//  CountedPairRangeShiftAssign with the destination top taken from the
+//  caller's EDI (the hidden register argument), the range end from thiscall
+//  ECX and the range begin from the single stack argument, then computes
+//  `dstTop - 16 * ((srcEnd - srcBegin) >> 3)` -- the original's iterator
+//  arithmetic, whose result the sole caller discards.
+//  thiscall + hidden-EDI hybrid in the original (the range end in ECX, the
+//  range begin on the stack, the destination top in EDI, plain `retn`);
+//  declared as a plain free function with the hidden registers as the first
+//  parameters, matching the project convention.
+//  [NOT byte-identical] placement-dependent (the relative call).
+static int CountedPairShiftAssignUp(void *dstTop, int srcEnd, int srcBegin)
+{
+    CountedPairRangeShiftAssign(dstTop, (void *)srcBegin, (void *)srcEnd);
+    return (int)dstTop - 16 * ((srcEnd - srcBegin) >> 3);
+}
+
+//  CountedPairRangeConstruct  (sub_1_5813F0, 0x581400 - 0x58143C, 60 B) --
+//  copy-construct the [srcBegin, srcEnd) 8-byte {object, counted block} pairs
+//  into the raw destination slots (no release of the destination's prior
+//  contents -- fresh buffer space), incrementing each copied pair's counted
+//  block, and return the final destination cursor.  A null destination cursor
+//  skips the writes but still advances.  The sibling of CountedPairRangeCopy
+//  (0x581C30) under a different register convention: the destination cursor
+//  comes in EAX, the source cursor in ECX and the source end on the stack.
+//  usercall hybrid in the original (the destination in EAX, the source in
+//  ECX, the source end on the stack, plain `retn`); declared as a plain free
+//  function.
+//  [NOT byte-identical] placement-dependent (the relative call + the
+//  InterlockedIncrement IAT slot).
+static void *CountedPairRangeConstruct(void *dstCursor, void *srcBegin, void *srcEnd)
+{
+    char *dst = (char *)dstCursor;
+    char *src = (char *)srcBegin;
+
+    while (src != (char *)srcEnd)
+    {
+        if (dst != 0)
+        {
+            void *block = *(void **)(src + 4);
+            *(void **)dst = *(void **)src;
+            *(void **)(dst + 4) = block;
+            if (block != 0)
+                InterlockedIncrement((volatile LONG *)block);
+        }
+        src += 8;
+        dst += 8;
+    }
+    return dst;
+}
+
+//  CountedPairRangeFill  (sub_1_580820, 0x580830 - 0x580868, 56 B) --
+//  fill `count` consecutive destination slots with copies of the same source
+//  pair (the source cursor never advances): each destination slot receives the
+//  pair's {object, counted block} words and the counted block is
+//  InterlockedIncrement'ed; a null destination cursor skips the writes but
+//  still counts down.  Unsigned count -- zero is a no-op.
+//  usercall hybrid in the original (the count in EAX, the destination cursor
+//  in ECX, the source pair on the stack, plain `retn`); declared as a plain
+//  free function.
+//  [NOT byte-identical] placement-dependent (the relative call + the
+//  InterlockedIncrement IAT slot).
+static void CountedPairRangeFill(unsigned count, void *dstCursor, void *pair)
+{
+    char *d = (char *)dstCursor;
+    char *s = (char *)pair;
+
+    while (count > 0)
+    {
+        if (d != 0)
+        {
+            void *block = *(void **)(s + 4);
+            *(void **)d = *(void **)s;
+            *(void **)(d + 4) = block;
+            if (block != 0)
+                InterlockedIncrement((volatile LONG *)block);
+        }
+        count--;
+        d += 8;
+    }
+}
+
+//  CountedPairRangeConstructTo  (sub_1_580100, 0x580110 - 0x580132, 34 B) --
+//  the CountedPairVectorInsertShift splice's thin forwarder onto
+//  CountedPairRangeConstruct: the range begin is the first stack argument, the
+//  destination cursor the second stack argument and the range end the caller's
+//  EDX (the hidden register argument -- both insert-branch callers hold the
+//  vector cursor there); forwards and returns the construct result.
+//  stdcall + hidden-EDX hybrid in the original (two stack arguments, the range
+//  end in EDX, callee cleans via `retn 8`); declared as a plain free function.
+//  [NOT byte-identical] placement-dependent (the relative call).
+static void *CountedPairRangeConstructTo(void *srcBegin, void *dstCursor, void *srcEnd)
+{
+    return CountedPairRangeConstruct(dstCursor, srcBegin, srcEnd);
+}
+
+//  CountedPairRangeAssign  (sub_1_580CB0, 0x580CC0 - 0x580D28, 104 B) --
+//  refcount-assign the same source pair {object, counted block} across the
+//  [slotBegin, slotEnd) 8-byte destination slot range: each slot whose
+//  counted block differs from the source's has its old block
+//  InterlockedDecrement'ed (the {handler, arg} record dispatched and the block
+//  freed through the [dword_2075AE4 + 0x10] heap-table slot at zero), the pair
+//  words overwritten and the source block incremented.  The
+//  CountedPairVectorInsertShift splice ends with the single-slot form
+//  (slotEnd = slotBegin + 8) that constructs the inserted pair in place.  The
+//  original also opens with a slot-vs-pair pointer compare whose exit is never
+//  taken in practice (the two pointers never alias) and is not modelled.
+//  usercall hybrid in the original (the slot cursor in EAX, the range end on
+//  the stack first, the source pair second, plain `retn`); declared as a plain
+//  free function.
+//  [NOT byte-identical] placement-dependent (the relative calls + the
+//  Interlocked IAT slots + the high-VA heap table).
+static void CountedPairRangeAssign(void *slotBegin, void *slotEnd, void *pair)
+{
+    char *i   = (char *)slotBegin;
+    char *end = (char *)slotEnd;
+    char *s   = (char *)pair;
+
+    while (i != end)
+    {
+        void *srcObj   = *(void **)s;
+        void *srcBlock = *(void **)(s + 4);
+
+        if (*(void **)(i + 4) != srcBlock)
+        {
+            void *old = *(void **)(i + 4);
+            if (old != 0 && InterlockedDecrement((volatile LONG *)old) == 0)
+            {
+                ((int (*)(int))*(void **)((char *)old + 4))((int)*(DWORD *)((char *)old + 8));
+                LHFreeCore(old);                           // [dword_2075AE4+0x10]
+            }
+            *(void **)i = srcObj;
+            *(void **)(i + 4) = srcBlock;
+            if (srcBlock != 0)
+                InterlockedIncrement((volatile LONG *)srcBlock);
+        }
+        i += 8;
+    }
+}
+
+//  CountedPairVectorInsertShift  (sub_57DBC0, 0x57DBC0 - 0x57DDDA, 538 B) --
+//  the pair vector's real insert: save the input pair's {object, counted
+//  block} words and borrow the counted block (InterlockedIncrement), then --
+//  past the 0x1FFFFFFF used-count length guard (CountedPairVectorTooLongThrow)
+//  -- either splice the pair in at `position` when the capacity
+//  ((end - first) / 8) covers used + 1, or grow: allocate a
+//  max(capacity + capacity/2, used + 1)-sized buffer (the capacity-and-a-half
+//  growth with the 0x1FFFFFFF overflow clamp), copy the [first, position)
+//  prefix and the [position, cursor) suffix across the constructed pair
+//  (CountedPairRangeConstruct + CountedPairRangeFill), release the old buffer's
+//  pairs (CountedPairRangeRelease) and free it (the
+//  [dword_2075AE4 + 0x10] heap-table slot), then re-point the {first, cursor,
+//  end} triple.  The splice itself splits on whether pairs follow the insert
+//  position: when they do, the tail shifts up one slot (the last pair is
+//  copied past the used end by CountedPairRangeConstructTo and
+//  CountedPairShiftAssignUp refcount-assigns buf[s-8] into buf[s] over
+//  [position+8, cursor)); when the position is the used end, the pair is
+//  constructed in place and the cursor advanced.  Both ends finish with the
+//  single-slot CountedPairRangeAssign that constructs the saved input pair at
+//  `position`, and the epilogue drops the borrowed counted-block reference
+//  (handler + heap-table free at zero).  The middle stack argument (a3) is
+//  never read and the return register is unobserved (the sole caller
+//  CountedPairVectorInsert discards it); it is modelled as the new capacity
+//  end on the grow path and 0 elsewhere.  The insert position is the last
+//  parameter (a4 in the original).
 //  thiscall + stdcall hybrid in the original (the descriptor in ECX, the
 //  {pair, 0, position} triple on the stack, callee cleans via `retn 0Ch`);
 //  declared as a plain free function.
+//  [NOT byte-identical] placement-dependent (the relative calls down the
+//  chain + the __security_cookie prologue + the Interlocked IAT slots + the
+//  high-VA heap table).
 static int CountedPairVectorInsertShift(void *desc, void *pair, int a3, void *position)
 {
-    (void)desc; (void)pair; (void)a3; (void)position;
-    return 0;
+    (void)a3;
+    char *first  = *(char **)((char *)desc + 8);     // the buffer begin
+    char *cursor = *(char **)((char *)desc + 12);    // the used end
+    char *last   = *(char **)((char *)desc + 16);    // the capacity end
+    unsigned capacity = (first != 0) ? ((unsigned)(last - first) >> 3) : 0u;
+    int   used      = ((int)cursor - (int)first) >> 3;
+    void *pairObj   = *(void **)pair;                // the input pair's words
+    void *pairBlock = *(void **)((char *)pair + 4);  // (saved at the entry --
+    int   result    = 0;                             //  the buffer may move)
+
+    if (pairBlock != 0)
+        InterlockedIncrement((volatile LONG *)pairBlock);   // the borrow
+
+    if ((unsigned)(0x1FFFFFFF - used) < 1u)              // used >= 0x1FFFFFFF
+        CountedPairVectorTooLongThrow();                 // never returns
+
+    if (capacity >= (unsigned)(used + 1))
+    {
+        // -- splice: the capacity already covers the new pair
+        void *held[2];
+
+        held[0] = pairObj;
+        held[1] = pairBlock;
+        if (((int)cursor - (int)position) >> 3 >= 1)     // pairs follow the position
+        {
+            char *dstTop = cursor;                       // the pre-shift cursor
+
+            // duplicate the last pair past the used end, then shift
+            // [position+8, cursor) up over [position, cursor-8)
+            cursor = (char *)CountedPairRangeConstructTo(cursor - 8, cursor, cursor);
+            CountedPairShiftAssignUp(dstTop, (int)(dstTop - 8), (int)position);
+        }
+        else                                             // the position is the used end
+        {
+            // the empty [position, cursor) shift is a no-op; construct the
+            // pair at the cursor and advance the used end
+            CountedPairRangeConstructTo(position, (char *)position + 8, cursor);
+            CountedPairRangeFill(1u - ((unsigned)((int)cursor - (int)position) >> 3),
+                                 cursor, held);
+            cursor += 8;
+            *(char **)((char *)desc + 12) = cursor;
+        }
+        CountedPairRangeAssign(position, (char *)position + 8, held);
+    }
+    else
+    {
+        // -- grow: max(capacity + capacity/2, used + 1) slots (the 0x1FFFFFFF
+        // overflow clamp drops the growth to used + 1)
+        unsigned half   = capacity >> 1;
+        unsigned newcap = (0x1FFFFFFFu - half >= capacity) ? (capacity + half) : 0u;
+        void *held[2];
+        char *newbuf;
+        char *prefixEnd;
+
+        if (newcap < (unsigned)(used + 1))
+            newcap = (unsigned)(used + 1);
+        newbuf = (char *)CountedPairVectorBufferAlloc(newcap);
+        held[0] = pairObj;
+        held[1] = pairBlock;
+        prefixEnd = (char *)CountedPairRangeConstruct(newbuf, first, position);
+        CountedPairRangeFill(1u, prefixEnd, held);       // the inserted pair
+        CountedPairRangeConstruct(prefixEnd + 8, position, cursor);
+        if (first != 0)
+        {
+            CountedPairRangeRelease(first, cursor);      // the old buffer's pairs
+            LHFreeCore(first);
+        }
+        *(char **)((char *)desc + 8)  = newbuf;
+        *(char **)((char *)desc + 12) = newbuf + 8 * (used + 1);
+        *(char **)((char *)desc + 16) = newbuf + 8 * (int)newcap;
+        result = (int)(newbuf + 8 * (int)newcap);
+    }
+
+    if (pairBlock != 0)                                  // drop the borrow
+    {
+        result = InterlockedDecrement((volatile LONG *)pairBlock);
+        if (result == 0)
+        {
+            ((int (*)(int))*(void **)((char *)pairBlock + 4))((int)*(DWORD *)((char *)pairBlock + 8));
+            LHFreeCore(pairBlock);                       // [dword_2075AE4+0x10]
+        }
+    }
+    return result;
 }
 
 //  CountedPairVectorInsert  (sub_57CCE0, 0x57CCE0 - 0x57CD49)  -- the append's
@@ -51467,8 +54292,8 @@ static void RecordSlotCopyConstruct(void *dst, int count, void *src)
 //  [remaining stub]: the 574-byte body and its sub_1_5803A0 / sub_1_5803F0 /
 //  sub_1_5804A0 / sub_1_581050 / sub_1_57BE00 / sub_1_582D60 / sub_1_57F9E0 /
 //  sub_1_57DFE0 / sub_1_580D90 callee chain are not reimplemented here (none
-//  of those helpers exist in this build yet -- the same situation as the
-//  sibling CountedPairVectorInsertShift stub).
+//  of those helpers exist in this build yet -- the sibling
+//  CountedPairVectorInsertShift is now fully implemented).
 //  stdcall in the original (the {descriptor, block, 0, cursor} quadruple on
 //  the stack, callee cleans via `retn 10h`); declared as a plain free function.
 static int CountedRecordVectorInsertShift(void *desc, void *block, int a3, void *cursor)
@@ -58489,30 +61314,339 @@ static void ElementMapIterNext(int *pair)
     }
 }
 
-//  ElementMapTreeNodeErase [remaining stub]  (sub_1_D77890, 0xD778A0 -
-//  0xD77BD1, 833 B) -- the element map's node erase (thiscall + `retn 0Ch`;
-//  the 2-word out pair, the owner lane and the node): the marked-node
-//  out_of_range throw (the "invalid map/set<T> iterator" pair), the
-//  ElementMapIterNext driven successor capture, the parent/child unlink with
-//  the H leftmost (+0x00) / root (+0x04) / rightmost (+0x08) fixups, the
-//  red-black rebalance loop over the sub_1_D74CA0 / sub_1_D744A0 rotate pair
-//  (the +0x24 colour bytes) with the sub_1_D74620 / sub_1_D74600
-//  leftmost / rightmost refreshes, the node's +0x18 owned-word release with
-//  the +0x18 / +0x1C / +0x20 triple clear, the node's LHFree and the +0x1C
-//  count decrement; the out pair is { owner, successor }.  The 833-B sibling
-//  of PanelMapTreeNodeErase (sub_1_850900, 855 B) / EntryMapTreeNodeErase
-//  (sub_1_84E840, 806 B).  [remaining stub]: the whole rebalance chain is
-//  unimplemented.  Sole call site: ElementMapTreeRangeErase's generic path
-//  (0xD77FB4) -- never reached in this build, since every call site passes
-//  the whole range.  The stub returns the {head, node} pair (the no-op erase
-//  keeps the cursor) so the walk still terminates.
-static int *ElementMapTreeNodeErase(int *block, int *out, int head, int node)
+//  ElementMapEraseThrow  (the 0xD778C3 std::out_of_range build of
+//  sub_1_D77890) -- noreturn.  The original builds the "invalid map/set<T>
+//  iterator" record over the CRT source-string machinery (F3AStringAssign +
+//  the report hook + the vftable dtor + std::_Throw); the leaf-node erase it
+//  guards never fires in this build, so a plain std::out_of_range throw is
+//  functionally equivalent (same pattern as OwnerKeyEraseThrow).
+static __declspec(noreturn) void ElementMapEraseThrow(void)
 {
-    (void)block; (void)out; (void)head; (void)node;
-    static int pair[2];
-    pair[0] = head;
-    pair[1] = node;
-    return pair;
+    throw std::out_of_range("invalid map/set<T> iterator");
+}
+
+//  ElementMapTreeLeftmost  (sub_1_D74620, 0xD74630 - 0xD7464B, 28 B) -- cdecl:
+//  the leftmost (minimum) node of the subtree rooted at a1: the left descent
+//  while the current node's +0x25 sentinel is clear; a sentinel argument
+//  returns itself.  The +0x25 twin of OwnerTreeLeftmost / NetSaveMapTree-
+//  Leftmost.  The ElementMapTreeNodeErase head[+0x00] fixup uses it (the
+//  0xD779FB call site).
+//  [NOT byte-identical] placement-dependent.
+static int *ElementMapTreeLeftmost(int *node)
+{
+    int *result = node;
+    int *v2 = (int *)*node;
+    if (*(unsigned char *)((char *)(v2) + 0x25) == 0)
+    {
+        do
+        {
+            result = v2;
+            v2 = (int *)*v2;
+        } while (*(unsigned char *)((char *)(v2) + 0x25) == 0);
+    }
+    return result;
+}
+
+//  ElementMapTreeRightmost  (sub_1_D74600, 0xD74610 - 0xD7462C, 28 B) -- cdecl:
+//  the rightmost (maximum) node of the subtree rooted at a1: the right descent
+//  while the current node's +0x25 sentinel is clear (the mirror twin of
+//  ElementMapTreeLeftmost above).  The ElementMapTreeNodeErase head[+0x08]
+//  fixup uses it (the 0xD77A1F call site).
+//  [NOT byte-identical] placement-dependent.
+static int *ElementMapTreeRightmost(int *node)
+{
+    int *result = node;
+    int *i = (int *)node[2];
+    while (*(unsigned char *)((char *)(i) + 0x25) == 0)
+    {
+        result = i;
+        i = (int *)i[2];
+    }
+    return result;
+}
+
+//  ElementMapTreeRotateLeft  (sub_1_D74CA0, 0xD74CB0 - 0xD74CFE, 78 B) --
+//  thiscall + `retn 4` (the map, the node): the red-black rotate-left --
+//  y = x->right takes x's place (including the head's root slot, the map's
+//  +0x18 H word) and x becomes y's left child; returns y.  The +0x25 twin of
+//  OwnerTreeRotateLeft / NetSaveMapTreeRotateLeft, and -- unlike those two --
+//  shared with the element map's own insert / range helpers (0xD777C3).
+//  [NOT byte-identical] placement-dependent.
+static int *ElementMapTreeRotateLeft(int *map, int *x)
+{
+    int *y = (int *)x[2];                  // y = x->right
+    x[2] = (int)*y;                        // x->right = y->left
+    if (*(unsigned char *)((char *)(*y) + 0x25) == 0)
+        *(int *)(*y + 4) = (int)x;         // y->left->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        *y = (int)x;                       // y->left = x
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *par = (int *)x[1];
+        if (x == (int *)par[0]) par[0] = (int)y;
+        else par[2] = (int)y;
+        *y = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  ElementMapTreeRotateRight  (sub_1_D744A0, 0xD744B0 - 0xD74502, 82 B) --
+//  thiscall + `retn 4`: the mirror rotate-right (the +0x25 twin of
+//  OwnerTreeRotateRight).  Also shared with the element map's insert helper.
+//  [NOT byte-identical] placement-dependent.
+static int *ElementMapTreeRotateRight(int *map, int *x)
+{
+    int *y = (int *)*x;                    // y = x->left
+    x[0] = (int)y[2];                      // x->left = y->right
+    if (*(unsigned char *)((char *)(y[2]) + 0x25) == 0)
+        *(int *)(y[2] + 4) = (int)x;       // y->right->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *par = (int *)x[1];
+        if (x == (int *)par[2]) par[2] = (int)y;
+        else par[0] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  ElementMapTreeNodeErase  (sub_1_D77890, 0xD778A0 - 0xD77BE1, 833 B) --
+//  thiscall + `retn 0Ch` (the map, the out pair, the owner lane and the
+//  node): the red-black node erase over the 40-byte +0x25-sentinel node the
+//  ElementMapTreeFreeAll row documents -- the 833-B compilation of
+//  OwnerTreeNodeErase (sub_1_534100, 847 B) / NetSaveMapTreeNodeErase
+//  (sub_1_623950, 806 B) with the +0x11 / +0x19 leaf flag moved to +0x25 and
+//  the +0x10 / +0x18 colour byte moved to +0x24, and the node free extended
+//  by the +0x18 owned-word release.
+//
+//  The node must be internal (the ElementMapEraseThrow guard on the +0x25
+//  sentinel); the {owner, node} iterator pair -- the two parameter slots -- is
+//  advanced in place by ElementMapIterNext and the successor lands in the out
+//  pair's second word.  The splice has two arms.  Leaf arm (0xD7799C): with a
+//  leaf child the other child takes the node's place, the H's root (+0x04) /
+//  leftmost (+0x00) / rightmost (+0x08) links are re-pointed and the
+//  leftmost / rightmost fixups fall back to the parent when the replacement is
+//  a leaf (otherwise ElementMapTreeLeftmost / ElementMapTreeRightmost).  The
+//  successor arm (0xD779B7, two internal children): the in-order successor
+//  replaces the node, is unlinked from its own parent's link (its right child
+//  taking its place) and the two colour bytes swap -- that arm re-points only
+//  the root / parent links, never the leftmost / rightmost ones.
+//  Then -- when the erased node's +0x24 colour is 1 -- the delete-rebalance
+//  loop (the 0xD77A94 block: the uncle / sibling recolor, the
+//  ElementMapTreeRotateLeft / ElementMapTreeRotateRight pair and the parent
+//  climb, with the original's stale-EDX reads mirrored); every exit latches the
+//  fix node to colour 1.  Finally the node's +0x18 owned word is freed when
+//  live with the +0x18 / +0x1C / +0x20 triple clear, the node itself goes
+//  through LHFree, the map's +0x1C count drops (unsigned guard) and the out
+//  pair becomes {map[+0x00], the successor}.
+//
+//  Sole call site: ElementMapTreeRangeErase's generic path (0xD77FB4) -- never
+//  reached in this build, since every ElementMapTreeRangeErase call site
+//  passes the whole range.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  F3AStringAssign / AStringAssignRange / std::_Throw / ElementMapIterNext /
+//  ElementMapTreeLeftmost / ElementMapTreeRightmost / the rotate pair / LHFree
+//  + the retn 0Ch epilogue).
+static int *ElementMapTreeNodeErase(int *map, int *out, int owner, int node_)
+{
+    int *node = (int *)node_;
+    if (*(unsigned char *)((char *)(node) + 0x25) != 0)
+        ElementMapEraseThrow();
+
+    //  the local {owner, node} iterator advance -- the successor lands in the
+    //  out pair's second word (the original passes the pair through the two
+    //  parameter slots and ElementMapIterNext rewrites slot 1 in place).
+    int pair[2];
+    pair[0] = owner;
+    pair[1] = (int)node;
+    ElementMapIterNext(pair);
+    int succ = pair[1];
+
+    //  the splice.  The original carries the rebalance's fix node in EDI and
+    //  its parent in ESI across both splice arms, so both are computed here:
+    //  on the leaf arm EDI = the replacement child and ESI = the node's parent
+    //  (the 0xD779A5 / 0xD779C9 sites); on the successor arm EDI = suc->right
+    //  and ESI = the successor or its parent (the 0xD779BB / 0xD77A39 /
+    //  0xD77A41 sites -- EDI is never rewritten on that arm).
+    int *left = (int *)*node;
+    int *right = (int *)node[2];
+    int *par = (int *)node[1];
+    int *suc = (int *)succ;
+    int *fix;                                   // EDI
+    int *par2;                                  // ESI
+
+    if (*(unsigned char *)((char *)(left) + 0x25) != 0)
+    {
+        fix = right;                            // node->left is a leaf
+        goto elem_leaf_splice;
+    }
+    if (*(unsigned char *)((char *)(right) + 0x25) != 0)
+    {
+        fix = left;                             // node->right is a leaf
+        goto elem_leaf_splice;
+    }
+
+    //  two internal children (the 0xD779B7 arm): the in-order successor takes
+    //  the node's slot and is unlinked from its own parent's link, its right
+    //  child taking its place; the two colour bytes then swap.
+    fix = (int *)suc[2];                        // EDI: suc->right
+    left[1] = (int)suc;                         // node->left->parent = suc
+    suc[0] = (int)left;                         // suc->left = node->left
+    if (suc == right)
+    {
+        par2 = suc;                             // the 0xD77A39 ESI = suc
+        goto elem_internal_relink;
+    }
+    par2 = (int *)suc[1];                       // the 0xD77A41 ESI = suc->parent
+    fix[1] = (int)par2;                         // suc->right->parent = suc->parent
+    par2[0] = (int)fix;                         // suc->parent->left = suc->right
+    suc[2] = (int)right;                        // suc->right = node->right
+    right[1] = (int)suc;                        // node->right->parent = suc
+elem_internal_relink:
+    {
+        int *head = (int *)map[6];
+        if (head[1] == (int)node) head[1] = (int)suc;      // node was the root
+        else if (par[0] == (int)node) par[0] = (int)suc;   // node was a left child
+        else par[2] = (int)suc;                           // node was a right child
+    }
+    suc[1] = (int)par;                          // suc->parent = node->parent
+    if (suc != node)                            // the 0xD77A77 colour swap
+    {
+        unsigned char c = *(unsigned char *)((char *)node + 0x24);
+        *(unsigned char *)((char *)node + 0x24) = *(unsigned char *)((char *)suc + 0x24);
+        *(unsigned char *)((char *)suc + 0x24) = c;
+    }
+    goto elem_rebalance;
+
+elem_leaf_splice:
+    if (*(unsigned char *)((char *)(fix) + 0x25) == 0)
+        fix[1] = (int)par;                      // the replacement's parent
+    {
+        int *head = (int *)map[6];
+        if (head[1] == (int)node) head[1] = (int)fix;      // node was the root
+        else if (par[0] == (int)node) par[0] = (int)fix;   // node was a left child
+        else par[2] = (int)fix;                           // node was a right child
+    }
+    {
+        int *head = (int *)map[6];
+        if (head[0] == (int)node)               // node was the leftmost
+            head[0] = (*(unsigned char *)((char *)(fix) + 0x25) != 0) ? (int)par
+                            : (int)ElementMapTreeLeftmost(fix);
+        if (head[8] == (int)node)               // node was the rightmost
+            head[8] = (*(unsigned char *)((char *)(fix) + 0x25) != 0) ? (int)par
+                            : (int)ElementMapTreeRightmost(fix);
+    }
+
+elem_rebalance:
+    //  the delete rebalance (the 0xD77A94 block; the original's register flow
+    //  mirrored: EDI = the fix node, ESI = the parent, EAX / EDX as locals).
+    if (*(unsigned char *)((char *)(node) + 0x24) == 1)
+    {
+        int *ea = 0;                            // EAX mirror
+        int *ed = 0;                            // EDX mirror
+        int *head2 = (int *)map[6];
+        ed = head2;                             // the 0xD77A98 EDX = head word
+        if (fix != (int *)head2[1])
+        {
+            for (;;)                            // 0xD77AA4: the colour check
+            {
+                if (*(unsigned char *)((char *)(fix) + 0x24) != 1)
+                    break;
+                ea = (int *)par2[0];            // 0xD77AAD
+                if (fix == ea)
+                {
+                    //  A: fix is par2's left child (0xD77AB3).
+                    ea = (int *)par2[2];        // the uncle
+                    if (*(unsigned char *)((char *)(ea) + 0x24) == 0)
+                        *(unsigned char *)((char *)(ea) + 0x24) = 1;
+                    *(unsigned char *)((char *)(par2) + 0x24) = 0;
+                    ElementMapTreeRotateLeft(map, par2);
+                    ea = (int *)par2[2];        // x
+                    if (*(unsigned char *)((char *)(ea) + 0x25) != 0)
+                        goto elem_head;         // x is a leaf: the stale EDX
+                    ed = (int *)ea[0];          // xl
+                    if (*(unsigned char *)((char *)(ed) + 0x24) == 1)
+                    {
+                        ed = (int *)ea[2];      // xr
+                        if (*(unsigned char *)((char *)(ed) + 0x24) == 1)
+                        {
+                            //  both children black: x = black + the head reload
+                            *(unsigned char *)((char *)(ea) + 0x24) = 0;
+                            goto elem_head;     // 0xD77B4C
+                        }
+                        goto elem_a_tail;       // xr is black
+                    }
+                    ed = (int *)ea[2];          // xr (xl is red)
+                    if (*(unsigned char *)((char *)(ed) + 0x24) == 1)
+                    {
+                        //  xl red / xr black: xl = black, x = black, rotate
+                        *(unsigned char *)((char *)(ea[0]) + 0x24) = 1;
+                        *(unsigned char *)((char *)(ea) + 0x24) = 0;
+                        ElementMapTreeRotateRight(map, ea);
+                        ea = (int *)par2[2];    // the 0xD77AFC reload
+                    }
+elem_a_tail:                       // 0xD77B03: the tail rotate pair
+                    *(unsigned char *)((char *)(ea) + 0x24) = *(unsigned char *)((char *)(par2) + 0x24);
+                    *(unsigned char *)((char *)(par2) + 0x24) = 1;
+                    ea = (int *)ea[2];          // xr
+                    *(unsigned char *)((char *)(ea) + 0x24) = 1;
+                    ElementMapTreeRotateLeft(map, par2);
+                    *(unsigned char *)((char *)(fix) + 0x24) = 1;    // 0xD77B90
+                    goto elem_reb_done;
+                }
+                //  B: fix is par2's right child (0xD77B1A; ea = the sibling).
+                if (*(unsigned char *)((char *)(ea) + 0x24) == 0)
+                    *(unsigned char *)((char *)(ea) + 0x24) = 1;
+                *(unsigned char *)((char *)(par2) + 0x24) = 0;
+                ElementMapTreeRotateRight(map, par2);
+                ea = (int *)par2[0];            // s2
+                if (*(unsigned char *)((char *)(ea) + 0x25) == 0)
+                    ed = (int *)ea[2];          // s2->right (the stale EDX on a leaf)
+elem_head:                         // 0xD77B4C: the head reload
+                ea = (int *)map[6];             // the 0xD77B4C head reload
+elem_walk:                         // 0xD77B4F: the parent climb
+                fix = par2;
+                par2 = (int *)par2[1];
+                if (fix != (int *)ea[1])
+                    continue;                   // 0xD77AA4: the colour check
+                break;
+            }
+        }
+        *(unsigned char *)((char *)(fix) + 0x24) = 1;     // 0xD77B90
+    }
+elem_reb_done:
+
+    //  the +0x18 owned-word release + the node free + the count drop + the out
+    //  pair (the 0xD77B93 block -- the element map's own addition over the
+    //  Owner / NetSaveMap twins).
+    if (node[6] != 0)                                  // the +0x18 owned word
+        LHFree((void *)node[6]);
+    node[6] = 0;
+    node[7] = 0;
+    node[8] = 0;
+    LHFree((void *)node);
+    unsigned int cnt = (unsigned int)map[7];
+    if (cnt != 0)
+        map[7] = (int)(cnt - 1);
+    out[1] = succ;
+    out[0] = map[0];
+    return out;
 }
 
 //  ElementMapTreeRangeErase  (sub_1_D77EE0, 0xD77EF0 - 0xD77FD3, 227 B) --
@@ -58525,8 +61659,8 @@ static int *ElementMapTreeNodeErase(int *block, int *out, int head, int node)
 //  sub_1_84F4A0 / GuiNetMapTreeRangeErase sub_1_84F590 / GuiMapEraseRange
 //  sub_1_6B4610) over the 40-byte +0x25-sentinel node the
 //  ElementMapTreeFreeAll row documents, with ElementMapIterNext (0xD74F20)
-//  for the advance, ElementMapTreeNodeErase (0xD778A0 -- [remaining stub])
-//  for the per-node erase and ElementMapTreeFreeAll (0xD77BF0) for the
+//  for the advance, ElementMapTreeNodeErase (0xD778A0) for the per-node erase
+//  and ElementMapTreeFreeAll (0xD77BF0) for the
 //  whole-range free.
 //
 //  void *ElementMapTreeRangeErase(int *block, int *out, int head, int node,
@@ -58543,8 +61677,8 @@ static int *ElementMapTreeNodeErase(int *block, int *out, int head, int node)
 //  count -- note the second owner lane is checked *before* the end compare,
 //  exactly as the twin.  Generic path otherwise: every pass advances the
 //  spilled { head, cursor } iterator through ElementMapIterNext and erases
-//  the *pre-advance* node through ElementMapTreeNodeErase [remaining stub],
-//  until the cursor reaches `end`.  Either way the out pair is { the map's
+//  the *pre-advance* node through ElementMapTreeNodeErase, until the cursor
+//  reaches `end`.  Either way the out pair is { the map's
 //  +0x00 owner word, the node the erase stopped on } (the H itself on the
 //  fast path) and the out is returned.
 //
@@ -58644,23 +61778,305 @@ static void EntryMapTreeFreeAll(int *node)
     }
 }
 
-//  EntryMapTreeNodeErase [remaining stub]  (sub_1_84E840, 0x84E850 -
-//  0x84EB76, 806 B) -- the entry map's node erase (thiscall; a2 = the
-//  2-word out pair, a3 = the owner lane, a4 = the node): the marked-node
-//  out_of_range throw (the "invalid map/set<T> iterator" / std::out_of_range
-//  pair), the EntryMapIterNext-driven successor capture, the parent/child
-//  unlink with the H leftmost (+0x00) / root (+0x04) / rightmost (+0x08)
-//  fixups (the sub_1_84BEA0 / sub_1_84BE80 leftmost / rightmost helper
-//  pair), the red-black rebalance loop over the sub_1_84CB10 / sub_1_84BEE0
-//  rotate pair (the +0x1C colour bytes), the node's LHFree and the +0x1C
-//  count decrement; the out pair is {owner, successor}.  The 806-B twin of
-//  NetSaveMapTreeNodeErase (sub_1_623950).  [remaining stub]: the whole
-//  rebalance chain is unimplemented.  Sole call site: EntryMapTreeRangeErase's
-//  generic path (0x84F574) -- never reached in this build, since all ten
-//  EntryMapTreeRangeErase call sites pass the whole range.
-static void EntryMapTreeNodeErase(int *block, int *out, int head, int node)
+//  EntryMapTreeLeftmost  (sub_1_84BEA0, 0x84BEB0 - 0x84BECB, 27 B) -- cdecl:
+//  the leftmost (minimum) node of the subtree rooted at a1: the left descent
+//  while the current node is internal; a leaf argument returns itself.  The
+//  27-B twin of NetSaveMapTreeLeftmost (sub_1_61EDF0) /
+//  OwnerTreeLeftmost (sub_1_534640) over this family's +0x1D sentinel flag.
+//  Sole call site: the EntryMapTreeNodeErase head[+0x00] fixup (0x84E9AB).
+//  [NOT byte-identical] placement-dependent (a plain-C++ reimplementation of
+//  the original's register schedule).
+static int *EntryMapTreeLeftmost(int *node)
 {
-    (void)block; (void)out; (void)head; (void)node;
+    int *result = node;
+    int *v2 = (int *)*node;
+    if (*(unsigned char *)((char *)(v2) + 0x1D) == 0)
+    {
+        do
+        {
+            result = v2;
+            v2 = (int *)*v2;
+        } while (*(unsigned char *)((char *)(v2) + 0x1D) == 0);
+    }
+    return result;
+}
+
+//  EntryMapTreeRightmost  (sub_1_84BE80, 0x84BE90 - 0x84BEAC, 28 B) -- cdecl:
+//  the rightmost (maximum) node of the subtree rooted at a1: the right descent
+//  while the current node is internal.  The 28-B twin of
+//  NetSaveMapTreeRightmost (sub_1_61EDD0) / OwnerTreeRightmost (sub_1_5300C0)
+//  over the +0x1D sentinel.  Sole call site: the EntryMapTreeNodeErase
+//  head[+0x08] fixup (0x84E9CF).
+//  [NOT byte-identical] placement-dependent.
+static int *EntryMapTreeRightmost(int *node)
+{
+    int *result = node;
+    int *i = (int *)node[2];
+    while (*(unsigned char *)((char *)(i) + 0x1D) == 0)
+    {
+        result = i;
+        i = (int *)i[2];
+    }
+    return result;
+}
+
+//  EntryMapTreeRotateLeft  (sub_1_84CB10, 0x84CB20 - 0x84CB6E, 78 B) --
+//  thiscall + `retn 4` (the map in ECX, the node on the stack): the red-black
+//  rotate-left -- y = x->right takes x's place (including the H's root slot
+//  at +0x04) and x becomes y's left child; returns y.  The 78-B twin of
+//  NetSaveMapTreeRotateLeft (sub_1_620A00) over the +0x1D sentinel / +0x1C
+//  colour bytes.  Call sites: the EntryMapTreeNodeErase rebalance (0x84EA74 /
+//  0x84EAC3 / 0x84EB21) and the sub_1_10DA440 insert rebalance (0x10DA5D2).
+//  [NOT byte-identical] placement-dependent (a plain-C++ reimplementation of
+//  the original's register schedule).
+static int *EntryMapTreeRotateLeft(int *map, int *x)
+{
+    int *y = (int *)x[2];                  // y = x->right
+    x[2] = (int)*y;                        // x->right = y->left
+    if (*(unsigned char *)((char *)(*y) + 0x1D) == 0)
+        *(int *)(*y + 4) = (int)x;         // y->left->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        *y = (int)x;                       // y->left = x
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *par = (int *)x[1];
+        if (x == (int *)par[0]) par[0] = (int)y;
+        else par[2] = (int)y;
+        *y = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  EntryMapTreeRotateRight  (sub_1_84BEE0, 0x84BEF0 - 0x84BF42, 82 B) --
+//  thiscall + `retn 4`: the mirror rotate-right (the +0x1D-sentinel twin of
+//  NetSaveMapTreeRotateRight, sub_1_61EE30).  Call sites: the
+//  EntryMapTreeNodeErase rebalance (0x84EAA7 / 0x84EAD8 / 0x84EB3B) and the
+//  sub_1_10DA440 insert rebalance (0x10DA5F0 / 0x10DA61E).
+//  [NOT byte-identical] placement-dependent.
+static int *EntryMapTreeRotateRight(int *map, int *x)
+{
+    int *y = (int *)*x;                    // y = x->left
+    x[0] = (int)y[2];                      // x->left = y->right
+    if (*(unsigned char *)((char *)(y[2]) + 0x1D) == 0)
+        *(int *)(y[2] + 4) = (int)x;       // y->right->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *par = (int *)x[1];
+        if (x == (int *)par[2]) par[2] = (int)y;
+        else par[0] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  EntryMapTreeNodeErase  (sub_1_84E840, 0x84E850 - 0x84EB76, 806 B) --
+//  thiscall + `retn 0Ch` (the map, the 2-word out pair, the owner lane, the
+//  node): the red-black node erase -- the +0x1D-sentinel / +0x1C-colour twin
+//  of NetSaveMapTreeNodeErase (sub_1_623950) and OwnerTreeNodeErase
+//  (sub_1_534110).
+//
+//  The node must be internal (the OwnerKeyEraseThrow guard -- the same
+//  "invalid map/set<T> iterator" std::out_of_range build the 0x534134 block
+//  emits).  A local {owner, node} pair is then advanced in place through
+//  EntryMapIterNext (0x84E947 passes the two stack args themselves as the
+//  pair), so the node slot ends up holding the in-order successor -- the out
+//  pair's second word.
+//
+//  The splice: with a leaf child the other child takes the node's place (the
+//  two-internal-children case splices the right child -- the original's dead
+//  successor-search block at 0x84E9DC never runs, its `cmp node, node` being
+//  always equal); a non-leaf replacement inherits the node's parent; and the
+//  H's root (+0x04) / leftmost (+0x00) / rightmost (+0x08) links are
+//  re-pointed, the leftmost / rightmost fixups falling back to the parent when
+//  the replacement is a leaf.
+//
+//  Then -- when the erased node is colour 1 -- the delete-rebalance loop:
+//  the red-uncle recolour + rotate, the both-nephews-black recolour and the
+//  nephew rotate pair, every exit latching the fix node to colour 1.  Note
+//  this compilation's difference from the twin: a *leaf* nephew after the
+//  uncle rotation jumps straight to the parent climb (0x84EA84 / 0x84EAE7 ->
+//  0x84EAFC), skipping the both-children-black check the twin's shared C block
+//  still runs over its stale nephew word.  The colour convention is 0 = red /
+//  1 = black (the uncle-black guard tests colour 0), so the nephew checks
+//  test colour != 1 for "a red nephew" and colour == 1 for the swap case
+//  (the 0x84EA88 / 0x84EAEC / 0x84EB11 byte sequence -- corrected here from
+//  the earlier inverted reading).
+//
+//  Finally the node is freed through the direct LHFree call (0x84EB44), the
+//  +0x1C count drops (unsigned guard) and the out pair becomes
+//  {map[+0x00], the successor}; the out pair is returned.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  EntryMapIterNext / the four leaf helpers / LHFree + the retn 0Ch
+//  epilogue).
+//  Sole call site: EntryMapTreeRangeErase's generic path (0x84F574) -- never
+//  reached in this build, since all ten EntryMapTreeRangeErase call sites pass
+//  the whole range.
+static int *EntryMapTreeNodeErase(int *map, int *out, int owner, int node_)
+{
+    int *node = (int *)node_;
+    if (*(unsigned char *)((char *)(node) + 0x1D) != 0)
+        OwnerKeyEraseThrow();
+
+    //  the local {owner, node} iterator advance -- the successor lands in the
+    //  out pair's second word (0x84E93F).
+    int pair[2];
+    pair[0] = owner;
+    pair[1] = (int)node;
+    EntryMapIterNext(pair);
+    int succ = pair[1];
+
+    //  the splice: the replacement child + the parent/H re-links (0x84E94C).
+    int *left = (int *)*node;
+    int *right = (int *)node[2];
+    int *repl;
+    if (*(unsigned char *)((char *)(left) + 0x1D) != 0)
+        repl = right;                          // left is a leaf (0x84E955)
+    else if (*(unsigned char *)((char *)(right) + 0x1D) != 0)
+        repl = left;                           // right is a leaf (0x84E963)
+    else
+        repl = right;                          // both internal: the right child
+    int *par = (int *)node[1];
+    if (*(unsigned char *)((char *)(repl) + 0x1D) == 0)
+        repl[1] = (int)par;                    // repl->parent = node->parent
+    int *head = (int *)map[6];
+    if (head[1] == (int)node) head[1] = (int)repl;      // node was the root
+    else if (par[0] == (int)node) par[0] = (int)repl;   // node was a left child
+    else par[2] = (int)repl;                           // node was a right child
+    if (head[0] == (int)node)                          // node was the leftmost
+        head[0] = (*(unsigned char *)((char *)(repl) + 0x1D) != 0) ? (int)par
+                        : (int)EntryMapTreeLeftmost(repl);
+    if (head[2] == (int)node)                          // node was the rightmost
+        head[2] = (*(unsigned char *)((char *)(repl) + 0x1D) != 0) ? (int)par
+                        : (int)EntryMapTreeRightmost(repl);
+
+    //  the delete rebalance (the 0x84EA44 block; the original's register flow
+    //  mirrored: EDI = the fix node, ESI = the parent, EAX / EDX as locals).
+    if (*(unsigned char *)((char *)(node) + 0x1C) == 1)
+    {
+        int *fix = repl;                        // EDI
+        int *par2 = par;                        // ESI
+        int *head2 = (int *)map[6];
+        if (fix != (int *)head2[1] &&
+            *(unsigned char *)((char *)(fix) + 0x1C) == 1)
+        {
+            for (;;)                            // 0x84EA5D: the colour check
+            {
+                int *ea = (int *)par2[0];       // 0x84EA5D: par2->left
+                int *ed = 0;
+                if (fix == ea)
+                {
+                    //  A: fix is par2's left child (0x84EA63).
+                    ea = (int *)par2[2];        // the uncle
+                    if (*(unsigned char *)((char *)(ea) + 0x1C) == 0)
+                    {
+                        *(unsigned char *)((char *)(ea) + 0x1C) = 1;
+                        *(unsigned char *)((char *)(par2) + 0x1C) = 0;
+                        EntryMapTreeRotateLeft(map, par2);
+                        ea = (int *)par2[2];    // x (0x84EA79)
+                    }
+                    if (*(unsigned char *)((char *)(ea) + 0x1D) != 0)
+                        goto emt_climb;         // x is a leaf (0x84EA84)
+                    ed = (int *)ea[0];          // x->left (0x84EA86)
+                    if (*(unsigned char *)((char *)(ed) + 0x1C) != 1)
+                        goto emt_a_nephew;      // x->left is red (0x84EA8B)
+                    ed = (int *)ea[2];          // x->right (0x84EA8D)
+                    if (*(unsigned char *)((char *)(ed) + 0x1C) != 1)
+                        goto emt_a_nephew;      // x->right is red (0x84EA93)
+                    *(unsigned char *)((char *)(ea) + 0x1C) = 0;   // both black
+                    goto emt_climb;
+emt_a_nephew:                   // 0x84EA95
+                    ed = (int *)ea[2];          // x->right
+                    if (*(unsigned char *)((char *)(ed) + 0x1C) == 1)
+                    {
+                        //  x->right is black: the red x->left takes its colour
+                        ed = (int *)ea[0];      // x->left (0x84EA9D)
+                        *(unsigned char *)((char *)(ed) + 0x1C) = 1;
+                        *(unsigned char *)((char *)(ea) + 0x1C) = 0;
+                        EntryMapTreeRotateRight(map, ea);
+                        ea = (int *)par2[2];    // the 0x84EAAC reload
+                    }
+                    //  0x84EAB3: the tail rotate pair
+                    *(unsigned char *)((char *)(ea) + 0x1C)
+                        = *(unsigned char *)((char *)(par2) + 0x1C);
+                    *(unsigned char *)((char *)(par2) + 0x1C) = 1;
+                    ea = (int *)ea[2];          // x->right
+                    *(unsigned char *)((char *)(ea) + 0x1C) = 1;
+                    EntryMapTreeRotateLeft(map, par2);
+                    break;                      // 0x84EAC8 -> the exit latch
+                }
+                //  B: fix is par2's right child (0x84EACA; ea = the sibling).
+                if (*(unsigned char *)((char *)(ea) + 0x1C) == 0)
+                {
+                    *(unsigned char *)((char *)(ea) + 0x1C) = 1;
+                    *(unsigned char *)((char *)(par2) + 0x1C) = 0;
+                    EntryMapTreeRotateRight(map, par2);
+                    ea = (int *)*par2;          // x = par2->left (0x84EADD)
+                }
+                if (*(unsigned char *)((char *)(ea) + 0x1D) != 0)
+                    goto emt_climb;             // x is a leaf (0x84EAE7)
+                ed = (int *)ea[2];              // x->right (0x84EAE9)
+                if (*(unsigned char *)((char *)(ed) + 0x1C) != 1)
+                    goto emt_b_nephew;          // x->right is red (0x84EAEF)
+                ed = (int *)ea[0];              // x->left (0x84EAF1)
+                if (*(unsigned char *)((char *)(ed) + 0x1C) != 1)
+                    goto emt_b_nephew;          // x->left is red (0x84EAF6)
+                *(unsigned char *)((char *)(ea) + 0x1C) = 0;       // both black
+                goto emt_climb;
+emt_b_nephew:                   // 0x84EB0F
+                ed = (int *)ea[0];              // x->left
+                if (*(unsigned char *)((char *)(ed) + 0x1C) == 1)
+                {
+                    //  x->left is black: the red x->right takes its colour
+                    ed = (int *)ea[2];          // x->right (0x84EB16)
+                    *(unsigned char *)((char *)(ed) + 0x1C) = 1;
+                    *(unsigned char *)((char *)(ea) + 0x1C) = 0;
+                    EntryMapTreeRotateLeft(map, ea);
+                    ea = (int *)*par2;          // the 0x84EB26 reload
+                }
+                *(unsigned char *)((char *)(ea) + 0x1C)
+                    = *(unsigned char *)((char *)(par2) + 0x1C);
+                *(unsigned char *)((char *)(par2) + 0x1C) = 1;
+                ea = (int *)*ea;                // x->left
+                *(unsigned char *)((char *)(ea) + 0x1C) = 1;
+                EntryMapTreeRotateRight(map, par2);
+                break;                          // -> the exit latch
+emt_climb:                      // 0x84EAFC: the parent climb
+                head2 = (int *)map[6];
+                fix = par2;
+                par2 = (int *)par2[1];
+                if (fix == (int *)head2[1])
+                    break;                      // 0x84EB0D -> the exit latch
+                if (*(unsigned char *)((char *)(fix) + 0x1C) != 1)
+                    break;                      // 0x84EA57 -> the exit latch
+            }
+        }
+        *(unsigned char *)((char *)(fix) + 0x1C) = 1;     // 0x84EB40
+    }
+
+    //  the node free + the count drop + the out pair (0x84EB43).
+    LHFree(node);
+    unsigned int cnt = (unsigned int)map[7];
+    if (cnt != 0)
+        map[7] = (int)(cnt - 1);
+    out[1] = succ;
+    out[0] = map[0];
+    return out;
 }
 
 //  EntryMapTreeRangeErase  (sub_1_84F4A0, 0x84F4B0 - 0x84F593, 227 B) --
@@ -58672,7 +62088,7 @@ static void EntryMapTreeNodeErase(int *block, int *out, int head, int node)
 //  tree shape GuiMapEraseRange documents -- but the walk and the teardown
 //  run over the entry-map node cluster the PauseEntryFadeTickAll row
 //  documents: EntryMapIterNext (sub_1_84C280, 0x84C290) for the advance,
-//  EntryMapTreeNodeErase (sub_1_84E840, 0x84E850 -- [remaining stub]) for
+//  EntryMapTreeNodeErase (sub_1_84E840, 0x84E850) for
 //  the per-node erase and EntryMapTreeFreeAll (sub_1_84D330, 0x84D340) for
 //  the whole-range free.
 //
@@ -58690,7 +62106,7 @@ static void EntryMapTreeNodeErase(int *block, int *out, int head, int node)
 //  count -- note the second owner lane is checked *before* the end compare,
 //  exactly as the twin.  Generic path otherwise: every pass advances the
 //  spilled { head, cursor } iterator through EntryMapIterNext and erases the
-//  *pre-advance* node through EntryMapTreeNodeErase [remaining stub], until
+//  *pre-advance* node through EntryMapTreeNodeErase, until
 //  the cursor reaches `end`.  Either way the out pair is { the map's +0x00
 //  owner word, the node the erase stopped on } (the H itself on the fast
 //  path) and the out is returned.
@@ -59332,32 +62748,585 @@ static void GuiNetWideMapIterNext(int *pair)
     }
 }
 
-//  GuiNetMapTreeNodeErase [remaining stub]  (sub_1_84EB70, 0x84EB80 -
-//  0x84EEA6, 806 B) -- the 24-byte-node map's node erase (thiscall;
-//  a2 = the 2-word out pair, a3 = the lane, a4 = the node): the
-//  marked-node out_of_range throw (the "invalid map/set<T> iterator" /
-//  std::out_of_range pair), the GuiNetMapIterNext-driven successor
-//  capture, the parent/child unlink with the H leftmost / root / rightmost
-//  fixups, the red-black rebalance loop over the rotate pair (the +0x14
-//  colour bytes), the node's LHFree and the +0x1C count decrement; the
-//  out pair is {lane, successor}.  The 806-B twin of
-//  EntryMapTreeNodeErase (sub_1_84E840).  [remaining stub]: the whole
-//  rebalance chain is unimplemented.  Sole call site:
-//  GuiNetMapTreeRangeErase's generic path (0x84F664) -- never reached in
-//  this build, since every ported call site passes the whole range.
-static void GuiNetMapTreeNodeErase(int *block, int *out, int lane, int node)
+//  GuiNetMapTreeRightmost  (sub_1_84BF60, 0x84BF70 - 0x84BF8C, 28 B) -- cdecl:
+//  the rightmost (maximum) node of the subtree rooted at a1: the right descent
+//  while the current node is internal.  The 28-B twin of
+//  EntryMapTreeRightmost (sub_1_84BE80) over this family's +0x15 sentinel
+//  flag.  Sole call site: the GuiNetMapTreeNodeErase head[+0x08] fixup
+//  (0x84ECFF).
+//  [NOT byte-identical] placement-dependent.
+static int *GuiNetMapTreeRightmost(int *node)
 {
-    (void)block; (void)out; (void)lane; (void)node;
+    int *result = node;
+    int *i = (int *)node[2];
+    while (*(unsigned char *)((char *)(i) + 0x15) == 0)
+    {
+        result = i;
+        i = (int *)i[2];
+    }
+    return result;
 }
 
-//  GuiNetWideMapTreeNodeErase [remaining stub]  (sub_1_84EEA0,
-//  0x84EEB0 - 0x84F1D6, 806 B) -- the 28-byte-node map's node erase (the
-//  byte-identical twin of GuiNetMapTreeNodeErase over the +0x18 colour /
-//  +0x1C count words).  [remaining stub] for the same reason; sole call
-//  site: GuiNetWideMapTreeRangeErase's generic path (0x84F754).
-static void GuiNetWideMapTreeNodeErase(int *block, int *out, int lane, int node)
+//  GuiNetMapTreeLeftmost  (sub_1_84BF80, 0x84BF90 - 0x84BFA B, 27 B) -- cdecl:
+//  the leftmost (minimum) node of the subtree rooted at a1: the left descent
+//  while the current node is internal; a leaf argument returns itself.  The
+//  27-B twin of EntryMapTreeLeftmost (sub_1_84BEA0) over the +0x15 sentinel.
+//  Sole call site: the GuiNetMapTreeNodeErase head[+0x00] fixup (0x84ECDB).
+//  [NOT byte-identical] placement-dependent.
+static int *GuiNetMapTreeLeftmost(int *node)
 {
-    (void)block; (void)out; (void)lane; (void)node;
+    int *result = node;
+    int *v2 = (int *)*node;
+    if (*(unsigned char *)((char *)(v2) + 0x15) == 0)
+    {
+        do
+        {
+            result = v2;
+            v2 = (int *)*v2;
+        } while (*(unsigned char *)((char *)(v2) + 0x15) == 0);
+    }
+    return result;
+}
+
+//  GuiNetMapTreeRotateLeft  (sub_1_84CB70, 0x84CB80 - 0x84CBCE, 78 B) --
+//  thiscall + `retn 4` (the map in ECX, the node on the stack): the red-black
+//  rotate-left -- y = x->right takes x's place (including the H's root slot
+//  at +0x04) and x becomes y's left child; returns y.  The 78-B twin of
+//  EntryMapTreeRotateLeft (sub_1_84CB10) over the +0x15 sentinel / +0x14
+//  colour bytes.  Call sites: the GuiNetMapTreeNodeErase rebalance
+//  (0x84EDA4 / 0x84EDF3 / 0x84EE51) and the sub_1_89D010 insert rebalance
+//  (0x89D19B).
+//  [NOT byte-identical] placement-dependent.
+static int *GuiNetMapTreeRotateLeft(int *map, int *x)
+{
+    int *y = (int *)x[2];                  // y = x->right
+    x[2] = (int)*y;                        // x->right = y->left
+    if (*(unsigned char *)((char *)(*y) + 0x15) == 0)
+        *(int *)(*y + 4) = (int)x;         // y->left->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        *y = (int)x;                       // y->left = x
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *par = (int *)x[1];
+        if (x == (int *)par[0]) par[0] = (int)y;
+        else par[2] = (int)y;
+        *y = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  GuiNetMapTreeRotateRight  (sub_1_84BFC0, 0x84BFD0 - 0x84C022, 82 B) --
+//  thiscall + `retn 4`: the mirror rotate-right (the +0x15-sentinel twin of
+//  EntryMapTreeRotateRight, sub_1_84BEE0).  Call sites: the
+//  GuiNetMapTreeNodeErase rebalance (0x84EDD7 / 0x84EE08 / 0x84EE6B) and the
+//  sub_1_89D010 insert rebalance (0x89D1B9 / 0x89D1E7).
+//  [NOT byte-identical] placement-dependent.
+static int *GuiNetMapTreeRotateRight(int *map, int *x)
+{
+    int *y = (int *)*x;                    // y = x->left
+    x[0] = (int)y[2];                      // x->left = y->right
+    if (*(unsigned char *)((char *)(y[2]) + 0x15) == 0)
+        *(int *)(y[2] + 4) = (int)x;       // y->right->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *par = (int *)x[1];
+        if (x == (int *)par[2]) par[2] = (int)y;
+        else par[0] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  GuiNetMapTreeNodeErase  (sub_1_84EB70, 0x84EB80 - 0x84EEA6, 806 B) --
+//  thiscall + `retn 0Ch` (the map, the 2-word out pair, the owner lane, the
+//  node): the red-black node erase -- the +0x15-sentinel / +0x14-colour twin
+//  of EntryMapTreeNodeErase (sub_1_84E840).
+//
+//  The node must be internal (the OwnerKeyEraseThrow guard -- the same
+//  "invalid map/set<T> iterator" std::out_of_range build the 0x534134 block
+//  emits).  A local {owner, node} pair is then advanced in place through
+//  GuiNetMapIterNext, so the node slot ends up holding the in-order
+//  successor -- the out pair's second word.
+//
+//  The splice: with a leaf child the other child takes the node's place (the
+//  two-internal-children case splices the right child -- the original's dead
+//  successor-search block never runs, its `cmp node, node` being always
+//  equal); a non-leaf replacement inherits the node's parent; and the H's
+//  root (+0x04) / leftmost (+0x00) / rightmost (+0x08) links are re-pointed,
+//  the leftmost / rightmost fixups falling back to the parent when the
+//  replacement is a leaf.
+//
+//  Then -- when the erased node is colour 1 -- the delete-rebalance loop:
+//  the red-uncle recolour + rotate, the both-nephews-black recolour and the
+//  nephew rotate pair, every exit latching the fix node to colour 1 (the
+//  structure EntryMapTreeNodeErase documents, offset for offset).
+//
+//  Finally the node is freed through the direct LHFree call, the +0x1C count
+//  drops (unsigned guard) and the out pair becomes {map[+0x00], the
+//  successor}; the out pair is returned.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  GuiNetMapIterNext / the four leaf helpers / LHFree + the retn 0Ch
+//  epilogue).
+//  Call sites: GuiNetMapTreeRangeErase's generic path (0x84F664) -- never
+//  reached in this build, since every ported call site passes the whole
+//  range -- and the two unported erase-by-key wrappers sub_1_A74360
+//  (0xA743B9) / sub_1_11D6670 (0x11D66CA) that find the node through
+//  sub_1_A5C200 first.
+static int *GuiNetMapTreeNodeErase(int *map, int *out, int owner, int node_)
+{
+    int *node = (int *)node_;
+    if (*(unsigned char *)((char *)(node) + 0x15) != 0)
+        OwnerKeyEraseThrow();
+
+    //  the local {owner, node} iterator advance -- the successor lands in the
+    //  out pair's second word.
+    int pair[2];
+    pair[0] = owner;
+    pair[1] = (int)node;
+    GuiNetMapIterNext(pair);
+    int succ = pair[1];
+
+    //  the splice: the replacement child + the parent/H re-links.
+    int *left = (int *)*node;
+    int *right = (int *)node[2];
+    int *repl;
+    if (*(unsigned char *)((char *)(left) + 0x15) != 0)
+        repl = right;                          // left is a leaf
+    else if (*(unsigned char *)((char *)(right) + 0x15) != 0)
+        repl = left;                           // right is a leaf
+    else
+        repl = right;                          // both internal: the right child
+    int *par = (int *)node[1];
+    if (*(unsigned char *)((char *)(repl) + 0x15) == 0)
+        repl[1] = (int)par;                    // repl->parent = node->parent
+    int *head = (int *)map[6];
+    if (head[1] == (int)node) head[1] = (int)repl;      // node was the root
+    else if (par[0] == (int)node) par[0] = (int)repl;   // node was a left child
+    else par[2] = (int)repl;                           // node was a right child
+    if (head[0] == (int)node)                          // node was the leftmost
+        head[0] = (*(unsigned char *)((char *)(repl) + 0x15) != 0) ? (int)par
+                        : (int)GuiNetMapTreeLeftmost(repl);
+    if (head[2] == (int)node)                          // node was the rightmost
+        head[2] = (*(unsigned char *)((char *)(repl) + 0x15) != 0) ? (int)par
+                        : (int)GuiNetMapTreeRightmost(repl);
+
+    //  the delete rebalance (the register flow mirrored: the fix node, the
+    //  parent and the nephew locals, exactly as the EntryMap twin).
+    if (*(unsigned char *)((char *)(node) + 0x14) == 1)
+    {
+        int *fix = repl;
+        int *par2 = par;
+        int *head2 = (int *)map[6];
+        if (fix != (int *)head2[1] &&
+            *(unsigned char *)((char *)(fix) + 0x14) == 1)
+        {
+            for (;;)
+            {
+                int *ea = (int *)par2[0];       // par2->left
+                int *ed = 0;
+                if (fix == ea)
+                {
+                    //  A: fix is par2's left child.
+                    ea = (int *)par2[2];        // the uncle
+                    if (*(unsigned char *)((char *)(ea) + 0x14) == 0)
+                    {
+                        *(unsigned char *)((char *)(ea) + 0x14) = 1;
+                        *(unsigned char *)((char *)(par2) + 0x14) = 0;
+                        GuiNetMapTreeRotateLeft(map, par2);
+                        ea = (int *)par2[2];
+                    }
+                    if (*(unsigned char *)((char *)(ea) + 0x15) != 0)
+                        goto gnm_climb;         // x is a leaf
+                    ed = (int *)ea[0];          // x->left
+                    if (*(unsigned char *)((char *)(ed) + 0x14) != 1)
+                        goto gnm_a_nephew;      // x->left is red (colour 0)
+                    ed = (int *)ea[2];          // x->right
+                    if (*(unsigned char *)((char *)(ed) + 0x14) != 1)
+                        goto gnm_a_nephew;      // x->right is red (colour 0)
+                    *(unsigned char *)((char *)(ea) + 0x14) = 0;   // both black
+                    goto gnm_climb;
+gnm_a_nephew:
+                    ed = (int *)ea[2];          // x->right
+                    if (*(unsigned char *)((char *)(ed) + 0x14) == 1)
+                    {
+                        //  x->right is black: the red x->left takes its colour
+                        ed = (int *)ea[0];      // x->left
+                        *(unsigned char *)((char *)(ed) + 0x14) = 1;
+                        *(unsigned char *)((char *)(ea) + 0x14) = 0;
+                        GuiNetMapTreeRotateRight(map, ea);
+                        ea = (int *)par2[2];    // the reload
+                    }
+                    //  the tail rotate pair
+                    *(unsigned char *)((char *)(ea) + 0x14)
+                        = *(unsigned char *)((char *)(par2) + 0x14);
+                    *(unsigned char *)((char *)(par2) + 0x14) = 1;
+                    ea = (int *)ea[2];          // x->right
+                    *(unsigned char *)((char *)(ea) + 0x14) = 1;
+                    GuiNetMapTreeRotateLeft(map, par2);
+                    break;                      // -> the exit latch
+                }
+                //  B: fix is par2's right child (ea = the sibling).
+                if (*(unsigned char *)((char *)(ea) + 0x14) == 0)
+                {
+                    *(unsigned char *)((char *)(ea) + 0x14) = 1;
+                    *(unsigned char *)((char *)(par2) + 0x14) = 0;
+                    GuiNetMapTreeRotateRight(map, par2);
+                    ea = (int *)*par2;          // x = par2->left
+                }
+                if (*(unsigned char *)((char *)(ea) + 0x15) != 0)
+                    goto gnm_climb;             // x is a leaf
+                ed = (int *)ea[2];              // x->right
+                if (*(unsigned char *)((char *)(ed) + 0x14) != 1)
+                    goto gnm_b_nephew;          // x->right is red (colour 0)
+                ed = (int *)ea[0];              // x->left
+                if (*(unsigned char *)((char *)(ed) + 0x14) != 1)
+                    goto gnm_b_nephew;          // x->left is red (colour 0)
+                *(unsigned char *)((char *)(ea) + 0x14) = 0;       // both black
+                goto gnm_climb;
+gnm_b_nephew:
+                ed = (int *)ea[0];              // x->left
+                if (*(unsigned char *)((char *)(ed) + 0x14) == 1)
+                {
+                    //  x->left is black: the red x->right takes its colour
+                    ed = (int *)ea[2];          // x->right
+                    *(unsigned char *)((char *)(ed) + 0x14) = 1;
+                    *(unsigned char *)((char *)(ea) + 0x14) = 0;
+                    GuiNetMapTreeRotateLeft(map, ea);
+                    ea = (int *)*par2;          // the reload
+                }
+                *(unsigned char *)((char *)(ea) + 0x14)
+                    = *(unsigned char *)((char *)(par2) + 0x14);
+                *(unsigned char *)((char *)(par2) + 0x14) = 1;
+                ea = (int *)*ea;                // x->left
+                *(unsigned char *)((char *)(ea) + 0x14) = 1;
+                GuiNetMapTreeRotateRight(map, par2);
+                break;                          // -> the exit latch
+gnm_climb:
+                head2 = (int *)map[6];
+                fix = par2;
+                par2 = (int *)par2[1];
+                if (fix == (int *)head2[1])
+                    break;                      // -> the exit latch
+                if (*(unsigned char *)((char *)(fix) + 0x14) != 1)
+                    break;                      // -> the exit latch
+            }
+        }
+        *(unsigned char *)((char *)(fix) + 0x14) = 1;
+    }
+
+    //  the node free + the count drop + the out pair.
+    LHFree(node);
+    unsigned int cnt = (unsigned int)map[7];
+    if (cnt != 0)
+        map[7] = (int)(cnt - 1);
+    out[1] = succ;
+    out[0] = map[0];
+    return out;
+}
+
+//  GuiNetWideMapTreeRightmost  (sub_1_84C040, 0x84C050 - 0x84C06C, 28 B) --
+//  cdecl: the rightmost (maximum) node of the subtree rooted at a1: the
+//  right descent while the current node is internal.  The 28-B twin of
+//  GuiNetMapTreeRightmost (sub_1_84BF60) over the 28-byte-node map's +0x19
+//  sentinel flag.
+//  Sole call site: the GuiNetWideMapTreeNodeErase head[+0x08] fixup
+//  (0x84F02F).
+//  [NOT byte-identical] placement-dependent.
+static int *GuiNetWideMapTreeRightmost(int *node)
+{
+    int *result = node;
+    int *i = (int *)node[2];
+    while (*(unsigned char *)((char *)(i) + 0x19) == 0)
+    {
+        result = i;
+        i = (int *)i[2];
+    }
+    return result;
+}
+
+//  GuiNetWideMapTreeLeftmost  (sub_1_84C060, 0x84C070 - 0x84C08B, 27 B) --
+//  cdecl: the leftmost (minimum) node of the subtree rooted at a1: the left
+//  descent while the current node is internal; a leaf argument returns
+//  itself.  The 27-B twin of GuiNetMapTreeLeftmost (sub_1_84BF80) over the
+//  +0x19 sentinel.
+//  Sole call site: the GuiNetWideMapTreeNodeErase head[+0x00] fixup
+//  (0x84F00B).
+//  [NOT byte-identical] placement-dependent.
+static int *GuiNetWideMapTreeLeftmost(int *node)
+{
+    int *result = node;
+    int *v2 = (int *)*node;
+    if (*(unsigned char *)((char *)(v2) + 0x19) == 0)
+    {
+        do
+        {
+            result = v2;
+            v2 = (int *)*v2;
+        } while (*(unsigned char *)((char *)(v2) + 0x19) == 0);
+    }
+    return result;
+}
+
+//  GuiNetWideMapTreeRotateLeft  (sub_1_84CBD0, 0x84CBE0 - 0x84CC2E, 78 B) --
+//  thiscall + `retn 4` (the map in ECX, the node on the stack): the
+//  red-black rotate-left -- y = x->right takes x's place (including the H's
+//  root slot at +0x04) and x becomes y's left child; returns y.  The 78-B
+//  twin of GuiNetMapTreeRotateLeft (sub_1_84CB70) over the +0x19 sentinel /
+//  +0x18 colour bytes.
+//  Call sites: the GuiNetWideMapTreeNodeErase rebalance (0x84F0D4 /
+//  0x84F123 / 0x84F181) and the sub_1_C299F0 insert rebalance (0xC29B7E).
+//  [NOT byte-identical] placement-dependent.
+static int *GuiNetWideMapTreeRotateLeft(int *map, int *x)
+{
+    int *y = (int *)x[2];                  // y = x->right
+    x[2] = (int)*y;                        // x->right = y->left
+    if (*(unsigned char *)((char *)(*y) + 0x19) == 0)
+        *(int *)(*y + 4) = (int)x;         // y->left->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        *y = (int)x;                       // y->left = x
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *par = (int *)x[1];
+        if (x == (int *)par[0]) par[0] = (int)y;
+        else par[2] = (int)y;
+        *y = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  GuiNetWideMapTreeRotateRight  (sub_1_84C0A0, 0x84C0B0 - 0x84C102, 82 B) --
+//  thiscall + `retn 4`: the mirror rotate-right (the +0x19-sentinel twin of
+//  GuiNetMapTreeRotateRight, sub_1_84BFC0).
+//  Call sites: the GuiNetWideMapTreeNodeErase rebalance (0x84F107 /
+//  0x84F138 / 0x84F19B) and the sub_1_C299F0 insert rebalance
+//  (0xC29B9C / 0xC29BCA).
+//  [NOT byte-identical] placement-dependent.
+static int *GuiNetWideMapTreeRotateRight(int *map, int *x)
+{
+    int *y = (int *)*x;                    // y = x->left
+    x[0] = (int)y[2];                      // x->left = y->right
+    if (*(unsigned char *)((char *)(y[2]) + 0x19) == 0)
+        *(int *)(y[2] + 4) = (int)x;       // y->right->parent = x
+    y[1] = x[1];                           // y->parent = x->parent
+    int *head = (int *)map[6];
+    if (x == (int *)head[1])               // x was the root
+    {
+        head[1] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    else
+    {
+        int *par = (int *)x[1];
+        if (x == (int *)par[2]) par[2] = (int)y;
+        else par[0] = (int)y;
+        y[2] = (int)x;
+        x[1] = (int)y;
+    }
+    return y;
+}
+
+//  GuiNetWideMapTreeNodeErase  (sub_1_84EEA0, 0x84EEB0 - 0x84F1D6, 806 B) --
+//  thiscall + `retn 0Ch` (the map, the 2-word out pair, the owner lane, the
+//  node): the red-black node erase of the 0x19-sentinel 28-byte-node
+//  (8-byte value) map -- the byte-identical twin of GuiNetMapTreeNodeErase
+//  (sub_1_84EB70) over the +0x18 colour / +0x19 sentinel node pair and the
+//  GuiNetWideMapTree{Leftmost,Rightmost,RotateLeft,RotateRight} leaf
+//  cluster.  Offset for offset the same routine:
+//
+//  the node must be internal (the OwnerKeyEraseThrow guard -- the same
+//  "invalid map/set<T> iterator" std::out_of_range build); a local
+//  {owner, node} pair is advanced in place through GuiNetWideMapIterNext so
+//  the node slot ends up holding the in-order successor -- the out pair's
+//  second word; the leaf-child splice (the two-internal-children case
+//  splices the right child, the original's dead successor-search block never
+//  running) re-parents a non-leaf replacement and re-points the H's root
+//  (+0x04) / leftmost (+0x00) / rightmost (+0x08) links, the leftmost /
+//  rightmost fixups falling back to the parent when the replacement is a
+//  leaf; the colour-1 delete rebalance runs the red-uncle recolour + rotate,
+//  the both-nephews-black recolour and the nephew rotate pair, every exit
+//  latching the fix node to colour 1; then the node is freed through the
+//  direct LHFree call, the +0x1C count drops (unsigned guard) and the out
+//  pair becomes {map[+0x00], the successor} and is returned.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  GuiNetWideMapIterNext / the four leaf helpers / LHFree + the retn 0Ch
+//  epilogue).
+//  Call sites: GuiNetWideMapTreeRangeErase's generic path (0x84F754) --
+//  never reached in this build, since every ported call site passes the
+//  whole range.
+static int *GuiNetWideMapTreeNodeErase(int *map, int *out, int owner, int node_)
+{
+    int *node = (int *)node_;
+    if (*(unsigned char *)((char *)(node) + 0x19) != 0)
+        OwnerKeyEraseThrow();
+
+    //  the local {owner, node} iterator advance -- the successor lands in the
+    //  out pair's second word.
+    int pair[2];
+    pair[0] = owner;
+    pair[1] = (int)node;
+    GuiNetWideMapIterNext(pair);
+    int succ = pair[1];
+
+    //  the splice: the replacement child + the parent/H re-links.
+    int *left = (int *)*node;
+    int *right = (int *)node[2];
+    int *repl;
+    if (*(unsigned char *)((char *)(left) + 0x19) != 0)
+        repl = right;                          // left is a leaf
+    else if (*(unsigned char *)((char *)(right) + 0x19) != 0)
+        repl = left;                           // right is a leaf
+    else
+        repl = right;                          // both internal: the right child
+    int *par = (int *)node[1];
+    if (*(unsigned char *)((char *)(repl) + 0x19) == 0)
+        repl[1] = (int)par;                    // repl->parent = node->parent
+    int *head = (int *)map[6];
+    if (head[1] == (int)node) head[1] = (int)repl;      // node was the root
+    else if (par[0] == (int)node) par[0] = (int)repl;   // node was a left child
+    else par[2] = (int)repl;                           // node was a right child
+    if (head[0] == (int)node)                          // node was the leftmost
+        head[0] = (*(unsigned char *)((char *)(repl) + 0x19) != 0) ? (int)par
+                        : (int)GuiNetWideMapTreeLeftmost(repl);
+    if (head[2] == (int)node)                          // node was the rightmost
+        head[2] = (*(unsigned char *)((char *)(repl) + 0x19) != 0) ? (int)par
+                        : (int)GuiNetWideMapTreeRightmost(repl);
+
+    //  the delete rebalance (the register flow mirrored: the fix node, the
+    //  parent and the nephew locals, exactly as the GuiNetMap twin).
+    if (*(unsigned char *)((char *)(node) + 0x18) == 1)
+    {
+        int *fix = repl;
+        int *par2 = par;
+        int *head2 = (int *)map[6];
+        if (fix != (int *)head2[1] &&
+            *(unsigned char *)((char *)(fix) + 0x18) == 1)
+        {
+            for (;;)
+            {
+                int *ea = (int *)par2[0];       // par2->left
+                int *ed = 0;
+                if (fix == ea)
+                {
+                    //  A: fix is par2's left child.
+                    ea = (int *)par2[2];        // the uncle
+                    if (*(unsigned char *)((char *)(ea) + 0x18) == 0)
+                    {
+                        *(unsigned char *)((char *)(ea) + 0x18) = 1;
+                        *(unsigned char *)((char *)(par2) + 0x18) = 0;
+                        GuiNetWideMapTreeRotateLeft(map, par2);
+                        ea = (int *)par2[2];
+                    }
+                    if (*(unsigned char *)((char *)(ea) + 0x19) != 0)
+                        goto gnw_climb;         // x is a leaf
+                    ed = (int *)ea[0];          // x->left
+                    if (*(unsigned char *)((char *)(ed) + 0x18) != 1)
+                        goto gnw_a_nephew;      // x->left is red (colour 0)
+                    ed = (int *)ea[2];          // x->right
+                    if (*(unsigned char *)((char *)(ed) + 0x18) != 1)
+                        goto gnw_a_nephew;      // x->right is red (colour 0)
+                    *(unsigned char *)((char *)(ea) + 0x18) = 0;   // both black
+                    goto gnw_climb;
+gnw_a_nephew:
+                    ed = (int *)ea[2];          // x->right
+                    if (*(unsigned char *)((char *)(ed) + 0x18) == 1)
+                    {
+                        //  x->right is black: the red x->left takes its colour
+                        ed = (int *)ea[0];      // x->left
+                        *(unsigned char *)((char *)(ed) + 0x18) = 1;
+                        *(unsigned char *)((char *)(ea) + 0x18) = 0;
+                        GuiNetWideMapTreeRotateRight(map, ea);
+                        ea = (int *)par2[2];    // the reload
+                    }
+                    //  the tail rotate pair
+                    *(unsigned char *)((char *)(ea) + 0x18)
+                        = *(unsigned char *)((char *)(par2) + 0x18);
+                    *(unsigned char *)((char *)(par2) + 0x18) = 1;
+                    ea = (int *)ea[2];          // x->right
+                    *(unsigned char *)((char *)(ea) + 0x18) = 1;
+                    GuiNetWideMapTreeRotateLeft(map, par2);
+                    break;                      // -> the exit latch
+                }
+                //  B: fix is par2's right child (ea = the sibling).
+                if (*(unsigned char *)((char *)(ea) + 0x18) == 0)
+                {
+                    *(unsigned char *)((char *)(ea) + 0x18) = 1;
+                    *(unsigned char *)((char *)(par2) + 0x18) = 0;
+                    GuiNetWideMapTreeRotateRight(map, par2);
+                    ea = (int *)*par2;          // x = par2->left
+                }
+                if (*(unsigned char *)((char *)(ea) + 0x19) != 0)
+                    goto gnw_climb;             // x is a leaf
+                ed = (int *)ea[2];              // x->right
+                if (*(unsigned char *)((char *)(ed) + 0x18) != 1)
+                    goto gnw_b_nephew;          // x->right is red (colour 0)
+                ed = (int *)ea[0];              // x->left
+                if (*(unsigned char *)((char *)(ed) + 0x18) != 1)
+                    goto gnw_b_nephew;          // x->left is red (colour 0)
+                *(unsigned char *)((char *)(ea) + 0x18) = 0;       // both black
+                goto gnw_climb;
+gnw_b_nephew:
+                ed = (int *)ea[0];              // x->left
+                if (*(unsigned char *)((char *)(ed) + 0x18) == 1)
+                {
+                    //  x->left is black: the red x->right takes its colour
+                    ed = (int *)ea[2];          // x->right
+                    *(unsigned char *)((char *)(ed) + 0x18) = 1;
+                    *(unsigned char *)((char *)(ea) + 0x18) = 0;
+                    GuiNetWideMapTreeRotateLeft(map, ea);
+                    ea = (int *)*par2;          // the reload
+                }
+                *(unsigned char *)((char *)(ea) + 0x18)
+                    = *(unsigned char *)((char *)(par2) + 0x18);
+                *(unsigned char *)((char *)(par2) + 0x18) = 1;
+                ea = (int *)*ea;                // x->left
+                *(unsigned char *)((char *)(ea) + 0x18) = 1;
+                GuiNetWideMapTreeRotateRight(map, par2);
+                break;                          // -> the exit latch
+gnw_climb:
+                head2 = (int *)map[6];
+                fix = par2;
+                par2 = (int *)par2[1];
+                if (fix == (int *)head2[1])
+                    break;                      // -> the exit latch
+                if (*(unsigned char *)((char *)(fix) + 0x18) != 1)
+                    break;                      // -> the exit latch
+            }
+        }
+        *(unsigned char *)((char *)(fix) + 0x18) = 1;
+    }
+
+    //  the node free + the count drop + the out pair.
+    LHFree(node);
+    unsigned int cnt = (unsigned int)map[7];
+    if (cnt != 0)
+        map[7] = (int)(cnt - 1);
+    out[1] = succ;
+    out[0] = map[0];
+    return out;
 }
 
 //  GuiNetMapTreeRangeErase  (sub_1_84F590, 0x84F5A0 - 0x84F683, 227 B) --
@@ -59370,7 +63339,7 @@ static void GuiNetWideMapTreeNodeErase(int *block, int *out, int lane, int node)
 //  inverted lane checks (a NULL lane is the invalid case, the
 //  UintKeyMapTreeRangeErase family's shape rather than the
 //  EntryMapTreeRangeErase row's) and the GuiNetMapIterNext /
-//  GuiNetMapTreeNodeErase [remaining stub] / GuiNetMapTreeFreeAll leaf
+//  GuiNetMapTreeNodeErase / GuiNetMapTreeFreeAll leaf
 //  cluster.
 //
 //  void *GuiNetMapTreeRangeErase(int *block, int *out, int lane, int node,
@@ -59460,7 +63429,7 @@ static void *GuiNetMapTreeRangeErase(int *block, int *out, int lane, int node,
 //  over the sub_1_C295A0 map shape -- the same {+0x00 owner/back-pointer,
 //  +0x18 H, +0x1C count} container with the +0x18 colour / +0x19 sentinel
 //  node pair -- over the GuiNetWideMapIterNext / GuiNetWideMapTreeNodeErase
-//  [remaining stub] / GuiNetWideMapTreeFreeAll leaf cluster).  Four call
+//  / GuiNetWideMapTreeFreeAll leaf cluster).  Four call
 //  sites, all whole-range: the GuiNetPacketBlockRelease +0x68 map teardown
 //  step (0x85030C) and the three container-detach wrappers sub_1_84F9F0
 //  (0x84FA00) / sub_1_84FD10 (0x84FD20) / sub_1_850040 (0x850050).
@@ -60630,8 +64599,9 @@ static int GuardedValueGet(int obj)
 //  GuiExpandableBoxCreate  (sub_1_D9AFF0, 0xD9B000 - 0xD9B330)  -- the mode-2
 //  pending apply: lazily create the CHUDExpandableBox GUIQuad primitive and
 //  store its mist handle at the deferred-handle block's +0x0C (the -1 sentinel
-//  GuiDeferredHandleBlockCtor seeds; the guard re-creates while the stubbed
-//  GuiMistSpriteCreate keeps returning -1).  Stages the 0x20A-byte record on
+//  GuiDeferredHandleBlockCtor seeds; the guard re-creates while GuiMistSpriteCreate
+//  keeps answering -1 -- its handle pop is empty until KoreHandlePoolRefill
+//  (sub_1A38600) leaves the [remaining stub]).  Stages the 0x20A-byte record on
 //  the stack (GuiQuadRecordInit seeds it), then: +0x00 = 0x40, +0x04 = 0x44554843
 //  ("CHUD" -- the first dword of the "CHUDExpandableBox@NUI@@" string at
 //  0x1D174EC, the original's movss-load), the four 0x40 corner blocks filled
@@ -63626,26 +67596,39 @@ static void GuiVtableSlotRelease(char *obj, int offset)
 //  226/227-byte copies of the same routine: sub_1_497790 (0x4977A0, 226 B),
 //  sub_1_43CCA0 (0x43CCB0, 226 B), sub_1_BA7930 (0xBA7940, 227 B),
 //  sub_1_BA67E0 (0xBA67F0, 227 B) and sub_1_D7B4C0 (0xD7B4D0, 227 B)).
-//  thiscall over the container + cdecl(out, a2, a3, a4, a5): validate the
-//  {head, sentinel} pair against the tree head (F3InvalidParam on a null /
-//  foreign tag), rebuild the head block H as the empty self-linked sentinel and
-//  write the {owner, H} out block when the range is already empty, otherwise
-//  walk it with SlotTreeIterNext / sub_1_498980.  [remaining stub]: the walk
-//  leaves stay unimplemented and the out block keeps the caller's seed.
-static void *GuiSlotTreeClear(void *obj, void *out, int a2, int a3, int a4, int a5)
-{
-    (void)obj; (void)a2; (void)a3; (void)a4; (void)a5;
-    return out;
-}
+//  Now implemented in engine/gamemain_banks.cpp with the slot-tree family and
+//  exported through gamemain_internal.h -- the call sites below resolve to it
+//  (the whole-range fast path frees the +0x04 root subtree through the new
+//  SlotTreeDestroySubtree sub_1_499A40, 0x499A50, and resets the H; the
+//  dormant generic path runs SlotTreeIterNext over SlotTreeEraseNode
+//  sub_1_498980, itself a [remaining stub] like the NameTableTreeNodeErase /
+//  SortedMapNodeErase twins -- no ported call site reaches it).
 
 //  GuiInnerSlotStep  (sub_1_80AF40, 0x80AF50 - 0x80AF68, 24 B) -- thiscall +
-//  `retn 4` over (obj, obj): the +0x38 sub-object's inner release step
-//  (sub_1_80D9E0, 0x80D960, 131 B, over the &arg block).  [remaining stub].
-static void GuiInnerSlotStep(void *obj) { (void)obj; }
+//  `retn 4`: the inner-slot owner-list release step.  The original's ECX is
+//  the slot's +0x00 owner word (every ported call site loads it from the slot
+//  before the call) and its stack argument is the slot itself; the body adds
+//  0x38 to ECX and tail-calls sub_1_80D9E0 (0x80D9F0, 172 B) -- the
+//  instruction-for-instruction twin of ListEraseByKey -- over the owner's
+//  +0x38 { key, head, count } pair block with the slot's own address as the
+//  key word, so every node registered against this slot (the
+//  GuiInnerSlotRegister / GuiInnerSlotListPush push) is unlinked and freed.
+//  The ported call sites pass the slot base once (the owner word is read from
+//  slot + 0); the one unported original call site (sub_1_79F480) passes the
+//  same pointer for both, which the +0 dereference would misread -- flagged
+//  here for when that site is ported.  [NOT byte-identical]
+//  placement-dependent (the relative E8 call to ListEraseByKey).
+static void GuiInnerSlotStep(void *obj)
+{
+    int *owner = *(int **)obj;              // the slot's +0x00 owner word -- the original's ECX
+    int  key   = (int)obj;                  // the original's stack argument (the slot itself)
+    ListEraseByKey((void *)((char *)owner + 0x38), &key);
+}
 
 //  GuiInnerSlotRelease  (sub_1_79EFE0, 0x79EFF0 - 0x79F007, 23 B) -- the
-//  two-word inner-slot release: when this + 0 is set, run sub_1_80AF40 over
-//  (this, this), then clear this + 0.  The +0x28 / +0x68 fields of
+//  two-word inner-slot release: when this + 0 is set, run GuiInnerSlotStep
+//  over the slot (the original loads this + 0 into ECX and pushes the slot),
+//  then clear this + 0.  The +0x28 / +0x68 fields of
 //  CGuiSubObjectTeardown call it once over (block + 4) and once over the block
 //  itself before freeing it.
 static void GuiInnerSlotRelease(void *obj)
@@ -64076,27 +68059,74 @@ static void GuiDeferredHandleRelease(char *obj)
     }
 }
 
-//  GuiTextSlotProbe  (sub_1_434050, 0x434060 - 0x4340B0, 80 B) -- the
-//  four-word text-slot probe (ecx = the +0x10 word, edx = the +0x08 address,
-//  the +0x0C word and one stack word pushed).  [remaining stub].
-static void GuiTextSlotProbe(int a1, void *addr, int a3, int a4)
+//  GuiTextSlotProbe  (sub_1_434050, 0x434060 - 0x4340B0, 80 B) -- release a
+//  [slot, slotEnd) range of (ANSI) shared slots: per element, drop the block's
+//  refcount (at +12), SharedBufferFree it at zero, null the slot and drop the
+//  global live-slot count g_Addend (0x02075C48).  cdecl; the two pointer
+//  parameters are the walk cursor and the range limit -- the callee compares
+//  them directly (`for (; cursor != limit; ++cursor)`) and touches nothing
+//  else.  Every one of the original's eight call sites also pushes two further
+//  stack words (a neighbouring object word and a stack scratch slot) which the
+//  callee never reads, so they are dropped here; the callers still clean the
+//  full quad (`add esp, 0x14`).
+//
+//  This is the range / vector form of ReleaseSharedSlot (0x1A01320, implemented
+//  in common/common.cpp): the same per-element body minus the return value.
+//  [NOT byte-identical] placement-dependent (the relative E8 call to
+//  SharedBufferFree and the `call ebx` through the InterlockedDecrement IAT
+//  slot) plus the high-VA g_Addend global (0x02075C48) not present here.
+//
+//  Original body (80 bytes):
+//      55                    push ebp
+//      8B 6C 24 0C           mov  ebp, [esp+0Ch]     ; limit  (arg 2)
+//      57                    push edi
+//      8B 7C 24 0C           mov  edi, [esp+0Ch]     ; cursor (arg 1)
+//      3B FD / 74 3F         cmp  edi, ebp; jz L_pop
+//      53 / 8B 1D FC 52 AD 01 push ebx; mov ebx, InterlockedDecrement
+//      56                    push esi
+//      L_loop:
+//      8B 07 / 85 C0 / 74 1B mov  eax, [edi]; test eax, eax; jz L_globdec
+//      83 C0 0C / 50 / FF D3 add  eax, 0Ch; push eax; call ebx
+//      85 C0 / 7F 0B         test eax, eax; jg L_null
+//      8B 37 / 85 F6 / 74 05 mov  esi, [edi]; test esi, esi; jz L_null
+//      E8 8F F7 FC FF        call SharedBufferFree   (0x403820)
+//      L_null:
+//      C7 07 00 00 00 00     mov  dword ptr [edi], 0
+//      L_globdec:
+//      68 48 5C 07 02        push 02075C48h          ; g_Addend
+//      FF D3                 call ebx
+//      C7 07 00 00 00 00     mov  dword ptr [edi], 0
+//      83 C7 04 / 3B FD / 75 CB  add edi, 4; cmp edi, ebp; jnz L_loop
+//      L_pop: 5E 5B 5F 5D C3 pop esi; pop ebx; pop edi; pop ebp; retn
+static void GuiTextSlotProbe(F3SharedBuffer **slot, F3SharedBuffer **slotEnd)
 {
-    (void)a1; (void)addr; (void)a3; (void)a4;
+    for (F3SharedBuffer **walk = slot; walk != slotEnd; ++walk)
+    {
+        if (*walk != 0)
+        {
+            if (InterlockedDecrement(&(*walk)->refcount) <= 0 && *walk != 0)
+                SharedBufferFree(*walk);
+            *walk = 0;
+        }
+        InterlockedDecrement(&g_Addend);
+        *walk = 0;
+    }
 }
 
 //  GuiRootSlotTextRelease  (sub_1_489540, 0x489550 - 0x489599, 71 B) -- the
 //  root-slot text-holder release (the two 64-byte shared-slot containers built
 //  by sub_D9B690 at the +0x18 field's +0x10 / +0x28 sub-offsets): when this +
-//  0xC is set, run sub_1_434050 over the (this + 0xC, this + 8, this + 0x10,
-//  stack) quad, free the +0xC word through the heap table's
-//  [dword_2075AE4 + 0x10] free slot (the LHFreeCore idiom), then zero the
-//  +0xC / +0x10 / +0x14 triple.
+//  0xC is set, run GuiTextSlotProbe over (the +0xC word, the address of the
+//  +0x08 word) -- the original pushes the +0x10 word and a stack scratch slot
+//  alongside them, both unread by the callee -- then free the +0xC word through
+//  the heap table's [dword_2075AE4 + 0x10] free slot (the LHFreeCore idiom),
+//  then zero the +0xC / +0x10 / +0x14 triple.
 static void GuiRootSlotTextRelease(char *obj)
 {
     DWORD p = *(DWORD *)(obj + 0x0C);
     if (p != 0)
     {
-        GuiTextSlotProbe((int)p, (void *)(obj + 8), *(DWORD *)(obj + 0x10), 0);
+        GuiTextSlotProbe((F3SharedBuffer **)p, (F3SharedBuffer **)(obj + 8));
         LHFreeCore((void *)p);
         *(DWORD *)(obj + 0x0C) = 0;
         *(DWORD *)(obj + 0x10) = 0;
@@ -64264,20 +68294,217 @@ static void GuiKingsScheduleBlockRelease(char *obj)
     PauseDebugSubRelease(obj + 0x04);      // 0x6B4BB7: the tail jump
 }
 
-//  GuiQueueStep  (sub_1_D7A2F0, 0xD7A300 - 0xD7A474, 372 B) -- thiscall over
-//  the pending-queue block's head: the queue's per-entry step chain.  [remaining stub].
-static void GuiQueueStep(void *obj) { (void)obj; }
+//  GuiTreeNodeChainDestroy  (sub_1_D7ACF0, 0xD7AD00 - 0xD7AD89, 137 B) -- the
+//  recursive sorted-tree node-chain destroy (thiscall + `retn 4`: the tree
+//  container in ECX -- it is only ever forwarded untouched to the recursive
+//  call, never read -- and the node to destroy from on the stack): while the
+//  node is not the 0x29-flagged sentinel, recurse over the node's +0x08 right
+//  child, release the node's +0x18 atlas header through AtlasRecordRelease and
+//  LHFree the node, then step to the +0x00 left child (the link word is read
+//  before the free, exactly like the original).  Two call sites, both staging
+//  `mov ecx,[esi+18h]; mov edx,[ecx+4]; mov ecx,esi; call` -- the container in
+//  ECX and the +0x18 sentinel's +0x04 word as the node: GuiPendingQueueBlockReset's
+//  tail (0xD7A444) and GuiSlotTreeClear's empty-range branch (sub_1_D7B4C0 at
+//  0xD7B528).  [NOT byte-identical] placement-dependent (the relative E8 calls
+//  to AtlasRecordRelease / LHFree / itself + the __security_cookie prologue).
+//  IDA renamed sub_1_D7ACF0 -> GuiTreeNodeChainDestroy.
+static void GuiTreeNodeChainDestroy(void *obj, void *node)
+{
+    DWORD *n = (DWORD *)node;
 
-//  GuiQueueLoaderStep  (sub_1_76AFF0, 0x76B000 - 0x76B048, 72 B) -- thiscall
-//  over the block's +0x20 loader: `mov eax,[ecx]; push eax; call sub_1282C8?
-//  ; pop ecx; retn` -- the loader's resolve step.  [remaining stub].
-static void GuiQueueLoaderStep(void *obj) { (void)obj; }
+    while (((BYTE *)n)[0x29] == 0)            // 0xD7AD15: the sentinel flag
+    {
+        GuiTreeNodeChainDestroy(obj, (void *)n[2]);   // 0xD7AD26: the right subtree
+
+        DWORD *next  = (DWORD *)n[0];         // 0xD7AD2E: the left child, read before the free
+        AtlasRecordRelease((int *)(n + 6));   // 0xD7AD2B: the +0x18 header refcount / vt[1] release
+        LHFree((void *)n);                    // 0xD7AD65
+        n = next;
+    }
+}
+
+//  GuiPendingQueueBlockReset  (sub_1_D7A2F0, 0xD7A300 - 0xD7A474, 372 B) --
+//  thiscall over the 120-byte pending-queue / gamerpic-cache block (the
+//  GuiPendingQueueBlockCtor / sub_1_D7AAE0 object; the same block
+//  GamerpicCacheUpdate ticks) resetting it to a fresh state -- the block
+//  itself stays alive, its caller GuiPendingQueueBlockRelease (0xD7A4B0) frees
+//  the rest of the fields around it.  Four phases:
+//    1. 0xD7A313 -- the outstanding XUser request field: when +0x5C holds 997
+//       (the same "done / cancelled" sentinel GamerpicCacheUpdate gates on)
+//       cancel the overlapped request through XCancelOverlapped over the
+//       field's own address.  (The original's `mov ecx,[esi+5Ch]` is a dead
+//       load -- XCancelOverlapped is the stdcall@4 xlive import.)
+//    2. 0xD7A328 -- the pending-queue entry-list drain over the +0x34 / +0x38
+//       { head sentinel, live entry count } pair (the +0x20 loader's +0x14 /
+//       +0x18, installed by GuiPendingQueueBlockCtor): capture the head and
+//       the first node, unlink the whole chain (head->next = head->prev =
+//       head, the count = 0), then walk the saved chain LHFree-ing each 16-byte
+//       { next, prev } node -- the GuiQueueLoaderListRelease shape MINUS the
+//       fused tail (that release, run later at 0xD7A4ED over the same loader,
+//       frees the head sentinel itself; the two passes never double-free).
+//    3. 0xD7A353 -- the atlas-tree release walk over the +0x00 back-box /
+//       +0x18 sentinel / +0x1C count triple (the TreeNextNode iterator pair
+//       { *obj, *sentinel }, the same shape GamerpicCacheUpdate's shared tail
+//       uses, MSVC debug-iterator validation preserved): for every node, while
+//       an exception is in flight (__uncaught_exception) queue the node's +0x20
+//       handle onto the published CGUI's deferred-release list
+//       (CGuiQueueDeferredRelease over GetCGuiThisObject()), then stamp the
+//       handle to -1 (the "already released" sentinel) and release the +0x18
+//       atlas header through AtlasRecordRelease (+ the original's redundant
+//       second slot store at 0xD7A417), and TreeNextNode advances.
+//    4. 0xD7A43B -- the tail: GuiTreeNodeChainDestroy over the container with
+//       the sentinel's +0x04 word, then reset the sentinel's three links to
+//       self (+0x00 / +0x04 / +0x08) and zero the +0x1C node count -- the
+//       identical reset GuiSlotTreeClear's empty-range branch runs (0xD7B52E).
+//  Sole call site: GuiPendingQueueBlockRelease at 0xD7A4C8.  [NOT
+//  byte-identical] placement-dependent (the relative E8 calls + the
+//  __security_cookie prologue).  Replaces the `GuiQueueStep` no-op stub.
+//  IDA renamed sub_1_D7A2F0 -> GuiPendingQueueBlockReset.
+static void GuiPendingQueueBlockReset(void *obj)
+{
+    char *o = (char *)obj;
+
+    //  phase 1: the outstanding request (0xD7A313).
+    if (*(DWORD *)(o + 0x5C) == 997)
+        XCancelOverlapped(o + 0x5C);
+
+    //  phase 2: the +0x34 / +0x38 pending-queue entry-list drain (0xD7A328).
+    DWORD *head = *(DWORD **)(o + 0x34);
+    DWORD *node = (DWORD *)head[0];
+    head[0] = (DWORD)head;                    // 0xD7A32D: head->next = head
+    head[1] = (DWORD)head;                    // 0xD7A332: head->prev = head
+    *(DWORD *)(o + 0x38) = 0;                 // 0xD7A335: the entry count = 0
+    if (node != head)                         // 0xD7A33C: the empty-list guard
+    {
+        do
+        {
+            DWORD *next = (DWORD *)node[0];   // 0xD7A341
+            LHFree((void *)node);             // 0xD7A344
+            node = next;                      // 0xD7A34C
+        } while (node != head);               // 0xD7A34E / 0xD7A350
+    }
+
+    //  phase 3: the atlas-tree release walk (0xD7A353).
+    DWORD *sentinel = *(DWORD **)(o + 0x18);
+    DWORD  iter[2];
+    iter[0] = *(DWORD *)o;                    // the +0x00 back-box (the iterator's owner)
+    iter[1] = *(DWORD *)sentinel;             // the leftmost node
+    for (;;)
+    {
+        DWORD *n = (DWORD *)iter[1];
+        if (iter[0] == 0 || iter[0] != *(DWORD *)o)
+            F3InvalidParam();
+        if (n == sentinel)
+            break;                            // 0xD7A376: the end
+
+        DWORD *b0 = 0;
+        if (iter[0] != 0)
+            b0 = (DWORD *)*(DWORD *)iter[0];  // block[0] -- back to the container
+        else
+            F3InvalidParam();
+        if ((int)n == *(int *)(b0 + 0x18))    // b0 = 0 -> reads VA 0x18
+            F3InvalidParam();
+
+        if (__uncaught_exception())           // 0xD7A37C: only while unwinding
+        {
+            if (iter[0] != 0)
+                b0 = (DWORD *)*(DWORD *)iter[0];
+            else
+                F3InvalidParam();
+            if ((int)n == *(int *)(b0 + 0x18))
+                F3InvalidParam();
+            CGuiQueueDeferredRelease((void *)GetCGuiThisObject(),
+                                     *(int *)(n + 8));      // 0xD7A3A9: the +0x20 handle
+        }
+
+        if (iter[0] != 0)
+            b0 = (DWORD *)*(DWORD *)iter[0];
+        else
+            F3InvalidParam();
+        if ((int)n == *(int *)(b0 + 0x18))
+            F3InvalidParam();
+        *(DWORD *)(n + 8) = -1;               // 0xD7A3C5: the handle "already released"
+
+        if (iter[0] != 0)
+            b0 = (DWORD *)*(DWORD *)iter[0];
+        else
+            F3InvalidParam();
+        if ((int)n == *(int *)(b0 + 0x18))
+            F3InvalidParam();
+        AtlasRecordRelease((int *)(n + 6));   // 0xD7A3E1: the +0x18 atlas header release
+        *(DWORD *)(n + 6) = 0;                // 0xD7A417: the redundant second store
+
+        TreeNextNode(iter);                   // 0xD7A41A: advance
+    }
+
+    //  phase 4: the tail -- destroy the node chain, then reset the sentinel
+    //  (0xD7A43B; the order is the original's: the +0x04 link, the count, the
+    //  +0x00 link, and the +0x08 link after the pops).
+    DWORD *end = *(DWORD **)(o + 0x18);
+    GuiTreeNodeChainDestroy(obj, (void *)end[1]);
+    end[1] = (DWORD)end;                      // 0xD7A450
+    *(DWORD *)(o + 0x1C) = 0;                 // 0xD7A456: the node count = 0
+    end[0] = (DWORD)end;                      // 0xD7A45D
+    end[2] = (DWORD)end;                      // 0xD7A463
+}
+
+//  GuiQueueLoaderListRelease  (sub_1_76AFF0, 0x76B000 - 0x76B048, 72 B) --
+//  thiscall over the loader sub-object's queue-entry list, no stack arguments:
+//  the { head sentinel node @+0x14, live entry count @+0x18 } pair the owning
+//  ctors install -- GuiPendingQueueBlockCtor (sub_1_D7AAE0: the pending-queue
+//  block's +0x34 / +0x38, i.e. the +0x20 loader's +0x14 / +0x18) and
+//  CPackageManagerCtor (0x767360: the manager's +0x20 / +0x24, i.e. the +0xC
+//  sub-object's +0x14 / +0x18) -- both LHAlloc(16)-ing a self-looping
+//  sentinel (next = prev = head) with the count at 0, the 16-byte
+//  { next @+0, prev @+4 } entry nodes being spliced in by the F3List family
+//  (CPackageManagerCtor's nine-entry bootstrap runs F3ListSizeAdd over the
+//  list).  Capture the head and the first node, unlink the whole chain up
+//  front (head->next = head->prev = head, count = 0), then walk the saved
+//  chain LHFree-ing each node -- the GuiHubNodeDrain shape MINUS the per-node
+//  finalize -- and then the fused GuiHubNodeListRelease tail: LHFree over the
+//  head sentinel itself and the +0x14 clear.  The original's push edi /
+//  pop edi pair brackets the walk exactly once (the 0x76B030 `jnz` re-enters
+//  at 0x76B020, past both the push and the count re-store, and the 0x76B01A
+//  `jz` leaves for the 0x76B033 tail, skipping the pop), so the do/while
+//  below reproduces it exactly.  The tail eax (LHFree(head)'s result) is dead
+//  -- every caller ignores it.  Call sites: GuiPendingQueueBlockRelease at
+//  0xD7A4ED (over the pending-queue block's +0x20 loader, followed by the
+//  free of the +0x20 owner node), the CPackageManager deleting destructor
+//  sub_1_76FD60 at 0x76FD9D (over this + 0xC, followed by the free of the
+//  +0xC owner node), the orphan twin at 0x76749D (the same dtor shape outside
+//  any function) and the orphan self-destructor thunk at 0x76BEA3 (release
+//  over this, then the free of [this]).  Replaces the `GuiQueueLoaderStep`
+//  no-op stub.
+//  [NOT byte-identical] placement-dependent (the two relative E8 calls to
+//  LHFree).  IDA renamed sub_1_76AFF0 -> GuiQueueLoaderListRelease.
+static void GuiQueueLoaderListRelease(char *obj)
+{
+    char **head = *(char ***)(obj + 0x14);
+    char *node = head[0];
+
+    //  unlink the whole chain up front, then drop the entry count.
+    head[0] = (char *)head;                    //  0x76B008: head->next = head
+    head[1] = (char *)head;                    //  0x76B00D: head->prev = head
+    *(DWORD *)(obj + 0x18) = 0;                //  0x76B010: count = 0
+
+    if (node != (char *)head) {                //  0x76B017: the empty-list guard
+        do {
+            char *next = *(char **)node;       //  0x76B020
+            LHFree(node);                      //  0x76B023
+            node = next;                       //  0x76B02B
+        } while (node != (char *)head);        //  0x76B02D / 0x76B030
+    }
+
+    LHFree(head);                              //  0x76B037: the head sentinel
+    *(DWORD *)(obj + 0x14) = 0;                //  0x76B03F
+}
 
 //  GuiPendingQueueBlockRelease  (sub_1_D7A4B0, 0xD7A4C0 - 0xD7A538, 117 B)
 //  -- the +0x48 field's 120-byte pending-queue block release (built by
-//  sub_1_D7AAE0 / GuiPendingQueueBlockCtor): sub_1_D7A2F0 over the block, the free of the
-//  +0x50 block plus the +0x50 / +0x54 / +0x58 triple clear, sub_1_76AFF0 over
-//  this + 0x20 followed by the free of that word, then the sorted-container
+//  sub_1_D7AAE0 / GuiPendingQueueBlockCtor): GuiPendingQueueBlockReset over the block, the free of the
+//  +0x50 block plus the +0x50 / +0x54 / +0x58 triple clear,
+//  `GuiQueueLoaderListRelease` (sub_1_76AFF0) over this + 0x20 followed by the
+//  free of that word, then the sorted-container
 //  clear (GuiSlotTreeClear / sub_1_D7B4C0) + the shared tail.
 //  Unlike the bank / hub / element blocks, this container's base is the BLOCK
 //  ITSELF: 0xD7A50D stages `mov ecx,esi` (not a `lea ecx,[esi+N]`), so the
@@ -64289,13 +68516,13 @@ static void GuiQueueLoaderStep(void *obj) { (void)obj; }
 //  writes -- LHAlloc does not zero -- so the tail freed stack garbage.
 static void GuiPendingQueueBlockRelease(char *obj)
 {
-    GuiQueueStep(obj);                       // 0xD7A4C8: sub_1_D7A2F0
+    GuiPendingQueueBlockReset(obj);          // 0xD7A4C8: sub_1_D7A2F0
     LHFree((void *)*(DWORD *)(obj + 0x50));
     *(DWORD *)(obj + 0x50) = 0;
     *(DWORD *)(obj + 0x54) = 0;
     *(DWORD *)(obj + 0x58) = 0;
 
-    GuiQueueLoaderStep((void *)(obj + 0x20));   // 0xD7A4ED: sub_1_76AFF0
+    GuiQueueLoaderListRelease(obj + 0x20);      // 0xD7A4ED: sub_1_76AFF0
     LHFree((void *)*(DWORD *)(obj + 0x20));
 
     //  0xD7A4FA..0xD7A526: the clear runs thiscall over the block itself with
@@ -64309,16 +68536,188 @@ static void GuiPendingQueueBlockRelease(char *obj)
     LHFree((void *)*(DWORD *)obj);
 }
 
-//  GuiHubStep / GuiHubSubStep  (sub_1_BA5190, 0xBA51A0 - 0xBA51DE, 62 B and
-//  sub_1_BA5210, 0xBA5220 - 0xBA525E, 62 B -- two 62-byte clones of the same
-//  hub step, one over the hub block and one over its +0x1C sub-block).
-//  [remaining stubs].
-static void GuiHubStep(void *obj) { (void)obj; }
-static void GuiHubSubStep(void *obj) { (void)obj; }
+//  GuiHubNodeDrain  -- the shared body behind GuiHubStep (sub_1_BA5190,
+//  0xBA51A0 - 0xBA51DE, 62 B) and GuiHubSubStep (sub_1_BA5210, 0xBA5220 -
+//  0xBA525E, 62 B).  The two originals are byte-identical clones (the ONLY
+//  differing bytes are the rel32 displacements at 0xBA51C6 / 0xBA51CC -- the
+//  two E8 call displacements, which differ because each copy sits at its own
+//  address),
+//  so one body serves both and each original address keeps a thin named
+//  wrapper -- the same shape as the OptionPairPredecessorCore cluster in
+//  gamemain_videopts.cpp.
+//
+//  The hub's node-list drain: the +0x14 / +0x18 fields are the
+//  {head sentinel node, live node count} pair the hub ctor installs
+//  (0xBA5A75 / 0xBA5977: LHAlloc(0x10), head->next = head->prev = head,
+//  obj + 0x14 = head, obj + 0x18 = 0), and every list node is a 16-byte
+//  {next (+0), prev (+4), pause-debug shared node (+8)} block -- the shape
+//  the sibling list-erase thunks at 0xBA59D0 / 0xBA5AD0 splice out one node
+//  at a time (unlink, finalise +8, LHFree, count--).
+//
+//  This is the whole-list version, and it is exactly GuiHubNodeClear
+//  (sub_1_BA4DE0) minus the per-node ReleaseSharedSlot: capture the head and
+//  the first node, unlink the entire chain up front (head->next =
+//  head->prev = head, count = 0) so the walk is immune to any re-entrant
+//  splice, then walk the saved chain: capture the node's +0 next word,
+//  PauseDebugSharedNodeFinalize over the node's +0x08 shared node, LHFree
+//  over the node itself, repeat until the walk reaches the head sentinel.
+//  The original's tail eax (LHFree's return value on the drained path, the
+//  head pointer's on the empty path) is dead -- all four callers ignore it.
+//  Control flow of the original: the 0xBA51BB `jz` leaves the loop for the
+//  0xBA51DB epilogue (skipping the `pop ebx` the loop body pushed at
+//  0xBA51BD, so the empty list is stack-clean), and the 0xBA51D8 `jnz`
+//  re-enters at 0xBA51C0 (`mov ebx,[esi]`) -- i.e. the `push ebx` / the
+//  redundant `mov edi,edi` at 0xBA51BE run once, before the loop.  A do/while
+//  below reproduces that exactly.
+//  [NOT byte-identical] placement-dependent (the two relative E8 calls to
+//  PauseDebugSharedNodeFinalize / LHFree, plus the shared body's single
+//  address for two originals).
+static void GuiHubNodeDrain(char *obj)
+{
+    char **head = *(char ***)(obj + 0x14);
+    char *node = head[0];
+
+    //  unlink the whole chain up front, then drop the node count.
+    head[0] = (char *)head;                    //  0xBA51A9: head->next = head
+    head[1] = (char *)head;                    //  0xBA51AE: head->prev = head
+    *(DWORD *)(obj + 0x18) = 0;                //  0xBA51B1: count = 0
+
+    if (node != (char *)head) {                //  0xBA51B8: the empty-list guard
+        do {
+            char *next = *(char **)node;                       //  0xBA51C0
+            PauseDebugSharedNodeFinalize((DWORD *)(node + 8)); //  0xBA51C5 (ecx = node + 8)
+            LHFree(node);                                       //  0xBA51CB
+            node = next;                                        //  0xBA51D3
+        } while (node != (char *)head);                         //  0xBA51D5 / 0xBA51D8
+    }
+}
+
+//  GuiHubStep  (sub_1_BA5190) -- the hub block's own node-list drain; called
+//  over the callback-hub block by GuiCallbackHubBlockRelease at 0xB9F979 (the
+//  teardown head) and 0xB9FAAD (the teardown tail, right before the +0x14
+//  sentinel and the +0x00 head block are freed), and by the two hub wrapper
+//  thunks GuiHubNodeListRelease (0xBA5580: `GuiHubStep(this); LHFree(this +
+//  0x14); this + 0x14 = 0`) and GuiHubBlockRelease (0xBA59A0: the same plus
+//  `LHFree(this + 0)`).
+static void GuiHubStep(char *obj) { GuiHubNodeDrain(obj); }
+
+//  GuiHubSubStep  (sub_1_BA5210) -- the byte-identical clone over the hub's
+//  +0x1C sub-block: GuiCallbackHubBlockRelease at 0xB9F983 / 0xB9FA8F and the
+//  wrapper thunks GuiHubSubNodeListRelease (0xBA5600: the drain followed by
+//  the free of the +0x14 sentinel and the +0x14 clear) and GuiHubSubBlockRelease
+//  (0xBA5AA0: the same plus the free of the +0x00 head block).
+static void GuiHubSubStep(char *obj) { GuiHubNodeDrain(obj); }
+
+//  The four hub wrapper thunks below are the drain-plus-free wrappers the
+//  GuiHubStep / GuiHubSubStep pair is called through outside
+//  GuiCallbackHubBlockRelease.  All four are plain thiscalls with no stack
+//  arguments (`push esi` / `mov esi,ecx` -- the caller's ECX *is* the hub
+//  block), and all four are DORMANT in this build: no code or data reference
+//  to any of the four addresses survives anywhere in the image, and IDA had
+//  no function over any of them -- each is 16-byte-aligned orphan code in the
+//  gap between two recognised hub helpers (0xBA5550's list-insert helper and
+//  0xBA55A0's 4-byte self-link allocator on the first pair, 0xBA5980's
+//  sentinel-initialiser tail and 0xBA59D0 / 0xBA5AD0's one-node erase thunks
+//  on the second).  They are implemented here so the hub family is complete;
+//  the observable behavior of this build is unchanged.
+
+//  GuiHubNodeListRelease  (0xBA5580, 0xBA5580 - 0xBA559D, 29 B) -- the hub
+//  block's list-release wrapper: GuiHubStep over the block, then the free of
+//  the +0x14 list-head sentinel node and the +0x14 clear.  The body is
+//  { push esi / mov esi,ecx / call GuiHubStep / mov eax,[esi+14h] / push eax /
+//  call LHFree / add esp,4 / mov dword[esi+14h],0 / pop esi / retn }.
+//  [NOT byte-identical] placement-dependent (the two relative E8 calls to
+//  GuiHubStep / LHFree).
+static void GuiHubNodeListRelease(char *obj)
+{
+    GuiHubStep(obj);                             //  0xBA5583
+    LHFree((void *)*(DWORD *)(obj + 0x14));      //  0xBA5588 / 0xBA558C
+    *(DWORD *)(obj + 0x14) = 0;                  //  0xBA5594
+}
+
+//  GuiHubSubNodeListRelease  (0xBA5600, 0xBA5600 - 0xBA561D, 29 B) -- the
+//  byte-for-byte twin over the hub's +0x1C sub-block (GuiHubSubStep instead
+//  of GuiHubStep; the 0xBA5600 copy is called with the sub-block itself in
+//  ECX, exactly like the 0xB9F983 / 0xB9FA8F call sites pass this + 0x1C).
+//  [NOT byte-identical] placement-dependent (the two relative E8 calls).
+static void GuiHubSubNodeListRelease(char *obj)
+{
+    GuiHubSubStep(obj);                          //  0xBA5603
+    LHFree((void *)*(DWORD *)(obj + 0x14));      //  0xBA5608 / 0xBA560C
+    *(DWORD *)(obj + 0x14) = 0;                  //  0xBA5614
+}
+
+//  GuiHubBlockRelease  (0xBA59A0, 0xBA59A0 - 0xBA59C5, 37 B) -- the whole
+//  hub-block release: GuiHubNodeListRelease's drain + sentinel free + clear,
+//  then the free of the block's own +0x00 head allocation (the 4-byte
+//  self-link block 0xBA55A0's allocator installs).  The original loads the
+//  +0x00 pointer into ECX and clears +0x14 between the two LHFree calls, so
+//  the sentinel free precedes the +0x14 clear and the head-block pointer is
+//  read before it -- mirrored here.
+//  [NOT byte-identical] placement-dependent (the three relative E8 calls).
+static void GuiHubBlockRelease(char *obj)
+{
+    GuiHubStep(obj);                             //  0xBA59A3
+    LHFree((void *)*(DWORD *)(obj + 0x14));      //  0xBA59A8 / 0xBA59AC
+
+    char *headBlock = *(char **)obj;             //  0xBA59B1: mov ecx,[esi]
+    *(DWORD *)(obj + 0x14) = 0;                  //  0xBA59B4
+    LHFree(headBlock);                           //  0xBA59BB
+}
+
+//  GuiHubSubBlockRelease  (0xBA5AA0, 0xBA5AA0 - 0xBA5AC5, 37 B) -- the twin
+//  over the hub's +0x1C sub-block (GuiHubSubStep instead of GuiHubStep).
+//  [NOT byte-identical] placement-dependent (the three relative E8 calls).
+static void GuiHubSubBlockRelease(char *obj)
+{
+    GuiHubSubStep(obj);                          //  0xBA5AA3
+    LHFree((void *)*(DWORD *)(obj + 0x14));      //  0xBA5AA8 / 0xBA5AAC
+
+    char *headBlock = *(char **)obj;             //  0xBA5AB1: mov ecx,[esi]
+    *(DWORD *)(obj + 0x14) = 0;                  //  0xBA5AB4
+    LHFree(headBlock);                           //  0xBA5ABB
+}
 
 //  GuiHubNodeClear  (sub_1_BA4DE0, 0xBA4DF0 - 0xBA4E38, 73 B) -- thiscall over
-//  a hub sub-block: the node-list teardown step.  [remaining stub].
-static void GuiHubNodeClear(void *obj) { (void)obj; }
+//  a hub sub-block: the node-list teardown step -- the twin of the hub step
+//  (GuiHubStep / GuiHubSubStep) with the per-node shared-slot release added.
+//  The +0x14 / +0x18 fields are the {head node, node count} pair: the head
+//  node's +0 / +4 are its next / prev links.  The whole chain is unlinked up
+//  front (head->next = head->prev = head, count = 0), then each node walked
+//  from the saved first node is torn down: capture the node's +0 next word,
+//  ReleaseSharedSlot over the node's +0x10 shared-slot pair, then
+//  PauseDebugSharedNodeFinalize over the node's +8 shared node, then LHFree
+//  over the node itself, until the walk reaches the head sentinel.  The
+//  original's eax tail result (LHFree's return value, or the head pointer on
+//  the empty list) is dead -- every caller ignores it.
+//  Three call sites: GuiCallbackHubBlockRelease's 0xB9FA71 (over the +0x38
+//  sub-block) and the two unnamed hub thunks at 0xBA5680 (the
+//  `GuiHubNodeClear(this); LHFree(this + 0x14); this + 0x14 = 0` wrapper)
+//  and 0xBA5BA3 (the 4-byte + 0x14-byte node pair allocator's failure path).
+//  Replaces the `(void)obj;` stub.  [NOT byte-identical] placement-dependent
+//  (the three relative E8 calls).  IDA already names sub_1_BA4DE0 ->
+//  GuiHubNodeClear.
+static void GuiHubNodeClear(char *obj)
+{
+    char **head = *(char ***)(obj + 0x14);
+    char *node = *head;
+
+    //  unlink the whole chain up front: head->next = head->prev = head,
+    //  then the +0x18 node count drops to zero.
+    head[0] = (char *)head;            //  0xBA4DF9: head->next = head
+    head[1] = (char *)head;            //  0xBA4DFE: head->prev = head
+    *(DWORD *)(obj + 0x18) = 0;        //  0xBA4E01: count = 0
+
+    //  0xBA4E08: the empty-list guard, then the drain loop -- each node's
+    //  +0x10 slot and +8 pause-debug node release, then the node free.
+    while (node != (char *)head) {
+        char *next = *(char **)node;                          //  0xBA4E10
+        ReleaseSharedSlot((F3SharedBuffer **)(node + 0x10));  //  0xBA4E18
+        PauseDebugSharedNodeFinalize((DWORD *)(node + 0x8));  //  0xBA4E1F
+        LHFree(node);                                         //  0xBA4E25
+        node = next;
+    }
+}
 
 //  GuiCallbackHubBlockRelease  (sub_1_B9F960, 0xB9F970 - 0xB9FAD1, 353 B) --
 //  the +0x44 field's 248-byte callback-hub block release (built by sub_BA0650 / GuiCallbackHubBlockCtor):
@@ -64367,7 +68766,7 @@ static void GuiCallbackHubBlockRelease(char *obj)
     //  the three hub sub-blocks: sub_1_BA4DE0 / sub_1_BA5210 / sub_1_BA5190
     //  each followed by the free of the +0x14 sentinel, the +0x00 head block
     //  and the +0x14 clear.
-    GuiHubNodeClear((void *)(obj + 0x38));
+    GuiHubNodeClear(obj + 0x38);
     LHFree((void *)*(DWORD *)(obj + 0x4C));
     LHFree((void *)*(DWORD *)(obj + 0x38));
     *(DWORD *)(obj + 0x4C) = 0;
@@ -65385,16 +69784,74 @@ extern __declspec(naked) void *AkArrayElementAt(void)
     }
 }
 
-//  F3NamedArrayGrow  (sub_1_4096E0 0x4096F0 / sub_1_4089F0 0x408A00 /
-//  sub_1_40AE50 0x40AE60) -- the "CArray<T>" grow helper: when the requested
-//  capacity exceeds the +36 capacity word, re-allocs the +32 data block
-//  through the AK pool and copies.  [remaining stub] -- the only call sites
-//  in this build request capacity 0 over a freshly zeroed array (+36 = 0),
-//  so the original's guard (capacity > *(arr+36)) is false and the grow is
-//  a no-op anyway; the three near-clone copies are served by one helper.
+//  0x1BE01E0: the source file the "CArray<T>" grow lane tags every
+//  allocation with (line 141 of AKArray.inl, the "gameface-4_0_5" runtime).
+static const char g_akArrayFile_1BE01E0[] =
+    "F:\\p4\\Fable3\\PCBranch\\SourceCode\\ExternalLibs\\Gameface-4_0_5"
+    "\\RuntimeSDK\\Kernel\\Include\\AKArray.inl";
+
+//  F3NamedArrayGrow  (sub_1_4096E0 0x4096F0 / sub_1_40AE50 0x40AE60) -- the
+//  "CArray<T>" grow helper (usercall: the array in ESI, the requested capacity
+//  on the stack, `retn 4`).  While capacity <= *(arr+36) it is a no-op;
+//  otherwise it runs the one-time AK pool init + atexit(AkPoolAtExit) the
+//  AkDebugAlloc / AkDebugFree / AkStringRelease paths share, pool-allocates
+//  capacity * 4 bytes tagged (the array itself, the AKArray.inl file, line
+//  141), zeroes the new block, copies the old count * 4 live elements over,
+//  re-runs the SAME guard (dead on every path -- the flag is already set),
+//  hands the old +32 block back through AkMemoryManagerFree at 4 * *(arr+36)
+//  and publishes the new { data @+32, capacity @+36 } pair.  The three
+//  near-clone template copies are served by one helper -- the third, the
+//  0x408A00 instantiation, adds the resize tail below.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  AkPoolInit / _atexit / AkPoolAlloc / _memset / _memcpy /
+//  AkMemoryManagerFree) and it refs the high-VA g_dword_4_2127278 flag and the
+//  0x2124188 manager slot absolutely.
 static void F3NamedArrayGrow(void *arr, int capacity)
 {
-    (void)arr; (void)capacity;
+    char *a = (char *)arr;
+    void *block;
+
+    if (capacity <= *(int *)(a + 36))
+        return;
+
+    if ((g_dword_4_2127278 & 1) == 0)
+    {
+        g_dword_4_2127278 |= 1;
+        AkPoolInit();
+        atexit(AkPoolAtExit);
+    }
+
+    block = AkPoolAlloc(AK_POOL_MANAGER, capacity * 4, (int)arr,
+                        (int)g_akArrayFile_1BE01E0, 141);
+    memset(block, 0, (size_t)capacity * 4);
+    memcpy(block, *(void **)(a + 32), (size_t)*(int *)(a + 40) * 4);
+
+    //  The original repeats the one-time-init guard verbatim here (always
+    //  false -- the first guard above already set the flag).
+    if ((g_dword_4_2127278 & 1) == 0)
+    {
+        g_dword_4_2127278 |= 1;
+        AkPoolInit();
+        atexit(AkPoolAtExit);
+    }
+
+    AkMemoryManagerFree(AK_POOL_MANAGER, *(void **)(a + 32), *(int *)(a + 36) * 4);
+    *(DWORD *)(a + 32) = (DWORD)block;
+    *(int *)(a + 36) = capacity;
+}
+
+//  F3NamedArrayGrow_0  (sub_1_4089F0, 0x408A00 - 0x408AC1) -- the third
+//  "CArray<T>" grow instantiation: the shared grow body above plus the resize
+//  tail (the third argument is the "also set the count" flag -- when it is
+//  non-zero the +40 count word is published as the new capacity, which is the
+//  AKArray resize path; every F3NamedArrayInit template copy calls it with 0).
+//  [NOT byte-identical] placement-dependent (same E8 calls / high-VA globals).
+static void F3NamedArrayGrow_0(void *arr, int capacity, int setCount)
+{
+    F3NamedArrayGrow(arr, capacity);
+
+    if (setCount != 0)
+        *(int *)((char *)arr + 40) = capacity;
 }
 
 //  F3NamedArrayInit  (sub_1_408870 0x408880 / sub_1_4091E0 0x4091F0 /
@@ -65415,7 +69872,7 @@ static void *F3NamedArrayInit(void *arr, float growth, const char *name)
     if (growth < 1.0f)
         *(float *)(a + 44) = 1.2f;
     _snprintf(a, 0x20u, "%s", name != 0 ? name : "CArray<T>");
-    F3NamedArrayGrow(arr, 0);
+    F3NamedArrayGrow_0(arr, 0, 0);
     return arr;
 }
 
@@ -65876,12 +70333,14 @@ static void *g_GamefaceTimerVtable[6] =
 //  vtable (0x1BE064C -- superseded by the dispatched g_GamefaceTimerVtable
 //  above in crash #54, kept only as documentation) and the two destroyed
 //  vtables (0x1BE027C / 0x1BE0378),
-//  the +0x214 word (0x1BE12D8) and the deserializer vtables (0x1BE1904 /
-//  0x1BE1920).
+//  the +0x214 data-store vtable (0x1BE12D8) and its destroyed twin
+//  (0x1BE130C -- 13 slots, all `SerialisationNullSlot` but vt[0]) plus the
+//  deserializer vtables (0x1BE1904 / 0x1BE1920).
 static void *g_off_3_1BE0408 = 0;
 static void *g_off_3_1BE0610 = 0;
 static void *g_off_3_1BE064C = 0;
 static void *g_off_3_1BE12D8 = 0;
+static void *g_off_3_1BE130C = 0;
 static void *g_off_3_1BE027C = 0;
 static void *g_off_3_1BE0378 = 0;
 static void *g_off_3_1BE1904 = 0;
@@ -66103,10 +70562,163 @@ static void CGameplanClear(void *plan)
     *(DWORD *)(o + 0x28) = 0;
 }
 
-//  GamefaceDeserializerClear  (sub_1_19F2FD0, 0x19F2FE0 - 0x19F3312) -- the
-//  deserializer word clear (the +36..+48 element-array teardown over the AK
-//  pool, then the vtable restore).  [remaining stub] -- no-op.
-static void GamefaceDeserializerClear(void *obj) { (void)obj; }
+//  CDataStoreClear  (sub_1_19F2FD0, 0x19F2FE0 - 0x19F3312, 818 bytes) -- the
+//  CGameface +0x214 AK data-store teardown (cdecl: the object arrives in one
+//  stack arg and the callee pops it -- `retn 4`; the 0x409120 vt[0] release
+//  thunk pushes `ecx` into it, then heap-frees on the flag).  Replaces the
+//  `GamefaceDeserializerClear` [remaining stub]: the +0x214 word is NOT the
+//  CBGFDeserializer (that is the +0x210 slot word).  CGamefaceCtor stores this
+//  0x1BE12D8 vtable at +0x214 and F3NamedArrayInit's the "DataStoreTables"
+//  array at +0x218, so the object is `{ vtable; CArray tables @ +0x04 }` --
+//  data +0x24 / capacity +0x28 / count +0x2C -- the same +4 skew
+//  CSceneManagerCreate uses for "SceneList".
+//
+//  The element type is the 0x70-byte `STable` (AkPoolAlloc(112,
+//  "class STable", AKDataStore.cpp:99) in sub_1_19F33D0):
+//    +0x00 an inline 8-byte string `{ char *buffer; WORD length;
+//          WORD capacity; }` -- the table name,
+//    +0x08 the name hash (HashString100),
+//    +0x0C the row count (read straight off the .akd stream),
+//    +0x10 the "DataStoreColumns" CArray (data +0x30 / capacity +0x34 /
+//          count +0x38) of 12-byte column descriptors
+//          `{ CString *name; int hash; int typeFlag; }` (typeFlag 1 = string,
+//          0 = number -- the "Invalid column index" / "Invalid type" accessors
+//          sub_1_19F2BD0 / sub_1_19F2C30 / sub_1_19F2D10), and
+//    +0x40 the "DataStoreCells" CArray (data +0x60 / capacity +0x64 /
+//          count +0x68) whose flat `[row * columnCount + column]` cells are
+//          `CString *` for the string columns and raw 4-byte numbers else.
+//
+//  Teardown order, every block back under the shared AkPoolGuardFree one-time
+//  AK pool guard over the 0x2124188 pool manager:
+//    1. restore the live 0x1BE12D8 vtable at +0x00;
+//    2. per table: walk its columns -- each column's 8-byte CString header
+//       goes back with `capacity + 1` for its buffer (then the three header
+//       words are zeroed) and 8 for the header itself -- and for every type-1
+//       (string) column walk its `rowCount` cells at
+//       `column + row * columnCount`, freeing each CString the same way;
+//       then reset both CArrays (the cells array's count word is cleared
+//       together with its data / capacity pair, the columns' count last),
+//       free the table's inline name string and return the 0x70-byte STable.
+//       (The original's column loop re-derives its end pointer from the
+//       table's +0x30 / +0x38 words on every iteration; neither word changes
+//       inside the loop, so the precomputed end is equivalent.)
+//    3. reset the table array itself (count first, then the data block at
+//       `capacity * 4`);
+//    4. swap +0x00 to the destroyed 0x1BE130C vtable.
+//  Reached from CGamefaceDtor (0x19FAA5A over `this + 133`) and from the
+//  0x1BE12D8 vtable's own vt[0] release thunk (0x409120).
+//  [NOT byte-identical] placement-dependent: the ~30 inlined one-time-init
+//  guards fold into the AkPoolGuardFree call (the relative E8 calls to
+//  AkPoolInit (0x19EB210) / _atexit / AkMemoryManagerFree (sub_1_19EAF40)),
+//  the 0x2124188 manager is reached through AK_POOL_MANAGER rather than the
+//  original's `mov ecx, 0x2124188`, and both vtable stores go through the
+//  high-VA placeholder globals.
+static void CDataStoreClear(void *obj)
+{
+    char *o = (char *)obj;
+
+    *(void **)o = g_off_3_1BE12D8;              //  restore the live vtable
+
+    char **tables = *(char ***)(o + 0x24);
+    int    count  = *(int *)(o + 0x2C);
+    char **p;
+
+    for (p = tables; p != tables + count; ++p)
+    {
+        char  *table    = *p;
+        char  *colData  = *(char **)(table + 0x30);
+        int    colCount = *(int *)(table + 0x38);
+        char  *cur;
+        char  *colEnd   = colData + colCount * 12;
+        int    col      = 0;
+
+        for (cur = colData; cur != colEnd; cur += 12, ++col)
+        {
+            char *name = *(char **)cur;          //  the column's CString *
+
+            if (name != 0)
+            {
+                char *buf = *(char **)name;
+                if (buf != 0)
+                {
+                    AkPoolGuardFree(buf, (int)(WORD *)(name + 6) + 1);
+                    *(WORD *)(name + 6) = 0;
+                    *(WORD *)(name + 4) = 0;
+                    *(DWORD *)name = 0;
+                }
+                AkPoolGuardFree(name, 8);
+            }
+
+            if (*(int *)(cur + 8) != 1)          //  1 = a string column
+                continue;
+
+            {
+                int rows = *(int *)(table + 0x0C);
+                int row;
+
+                for (row = 0; row < rows; ++row)
+                {
+                    char *cellData = *(char **)(table + 0x60);
+                    char *cell = *(char **)(cellData + (col + row * colCount) * 4);
+
+                    if (cell == 0)
+                        continue;
+                    {
+                        char *cbuf = *(char **)cell;
+                        if (cbuf != 0)
+                        {
+                            AkPoolGuardFree(cbuf, (int)(WORD *)(cell + 6) + 1);
+                            *(WORD *)(cell + 6) = 0;
+                            *(WORD *)(cell + 4) = 0;
+                            *(DWORD *)cell = 0;
+                        }
+                        AkPoolGuardFree(cell, 8);
+                    }
+                }
+            }
+        }
+
+        if (table != 0)
+        {
+            void *data;
+
+            //  the "DataStoreCells" array, then the "DataStoreColumns" one
+            //  (the original clears the cells count together with its own
+            //  data / capacity pair, the columns count last).
+            *(int *)(table + 0x68) = 0;
+            data = *(void **)(table + 0x60);
+            AkPoolGuardFree(data, *(int *)(table + 0x64) * 4);
+            *(int *)(table + 0x64) = 0;
+            *(int *)(table + 0x60) = 0;
+            *(int *)(table + 0x38) = 0;
+
+            data = *(void **)(table + 0x30);
+            AkPoolGuardFree(data, *(int *)(table + 0x34) * 12);
+            *(int *)(table + 0x34) = 0;
+            *(int *)(table + 0x30) = 0;
+
+            //  the table's inline name string.
+            if (*(char **)table != 0)
+            {
+                char *nbuf = *(char **)table;
+                AkPoolGuardFree(nbuf, (int)(WORD *)(table + 6) + 1);
+                *(WORD *)(table + 6) = 0;
+                *(WORD *)(table + 4) = 0;
+                *(DWORD *)table = 0;
+            }
+
+            AkPoolGuardFree(table, 0x70);
+        }
+    }
+
+    //  the table array reset.
+    *(int *)(o + 0x2C) = 0;
+    AkPoolGuardFree(*(void **)(o + 0x24), *(int *)(o + 0x28) * 4);
+    *(int *)(o + 0x28) = 0;
+    *(int *)(o + 0x24) = 0;
+
+    *(void **)o = g_off_3_1BE130C;              //  the destroyed vtable
+}
 
 //  AkSlotWordRelease  (sub_1_1A2A520, 0x1A2A530 - 0x1A2A584) -- the
 //  slot-word release (usercall: the word pointer in ESI): null-checks the
@@ -66157,10 +70769,51 @@ static void AkSlotWordRelease(void *word)
 }
 
 //  GamefaceSubArraysClear  (sub_1_19E82C0, 0x19E82D0 - 0x19E8381) -- the
-//  gameface +0x28 sub-array clear (usercall: the sub-block in EDI): the
-//  +32..+40 element-array release over the AK pool, then the count / data
-//  word resets.  [remaining stub] -- no-op.
-static void GamefaceSubArraysClear(void *sub) { (void)sub; }
+//  gameface +0x28 sub-array clear (usercall: the sub-block in EDI -- the
+//  CGameface +0x28 { data +0x20, size-word +0x24, element-count +0x28 }
+//  triple): for every element in [data, data + count), dispatch the
+//  non-null words' vt[0](v, 0) virtual release, RELOAD the word (the vt[0]
+//  release may clear it) and return the block to the AK pool at 0x2124188
+//  with the fixed 876-byte size word (the same one-time AkPoolInit /
+//  atexit(AkPoolAtExit) registration the other pool frees guard with).  Then
+//  clear the +0x28 count, return the data block itself to the pool at
+//  4 * the +0x24 size word, and zero the +0x24 / +0x20 words.  Reached from
+//  CGamefaceDtor (the +0x28 sub-block, after the +0x210 AkSlotWordRelease).
+//  [NOT byte-identical] placement-dependent (the E8/FF-D0 calls: the vt[0]
+//  indirect call, AkPoolInit, atexit and AkMemoryManagerFree) and it refs the
+//  high-VA g_dword_4_2127278 flag and the 0x2124188 manager slot absolutely.
+static void GamefaceSubArraysClear(void *sub)
+{
+    char **data = *(char ***)sub;              //  the +0x20 element array
+    char **end = data + *(int *)((char *)sub + 0x28);   //  the +0x28 count
+    char **p = data;
+
+    while (p != end)
+    {
+        char *v = (char *)*p;
+
+        if (v != 0)
+        {
+            //  the slot-word's vt[0](v, 0) virtual release
+            void *(*vt0)(void *, int) =
+                (void *(*)(void *, int))*(DWORD *)*(DWORD *)v;
+            vt0(v, 0);
+
+            //  the AK pool free, over the reloaded word (the vt[0] release
+            //  may have cleared it), at the fixed 876-byte size word
+            AkPoolGuardFree((char *)*p, 876);
+        }
+
+        ++p;
+    }
+
+    //  the +0x28 count clear, then the data block itself (4 * the +0x24
+    //  size word) back to the pool, then the +0x24 / +0x20 word resets.
+    *(int *)((char *)sub + 0x28) = 0;
+    AkPoolGuardFree((char *)data, *(int *)((char *)sub + 0x24) * 4);
+    *(int *)((char *)sub + 0x24) = 0;
+    *(char ***)sub = 0;
+}
 
 //  CSceneManagerDtor  (sub_1_19EDC80, 0x19EDC90 - 0x19EDD59) -- the
 //  CSceneManager dtor (the +36..+48 element-array vt[0](v, 0) + pool-free
@@ -66168,15 +70821,214 @@ static void GamefaceSubArraysClear(void *sub) { (void)sub; }
 //  stub] -- no-op.
 static void CSceneManagerDtor(void *obj) { (void)obj; }
 
-//  F2EnginePairClear / F2EnginePairMerge  (sub_1_D99AB0 0xD99AC0 / sub_1_D994D0
-//  0xD994E0) -- the CF2RenderEngine +0x38..+0x40 block-pair walk helpers (the
-//  192-byte node pair clear / merge over the shared-slot + refcount
-//  bookkeeping).  [remaining stubs] -- no-ops (both walk empty ranges over
-//  the ctor's zeroed fields).
-static void F2EnginePairClear(void *a1, void *a2, void *a3)
+//  F2EnginePair* node-list + node-payload helpers  (the CF2RenderEngine
+//  192-byte CTrackingPointer<CEntity> pair element).  F2EnginePairClear walks
+//  [src, end) copying each 192-byte element into dest; each element's +0x20
+//  node payload is copy-assigned by F2EngineNodeAssign, whose embedded +0x70
+//  node list is clear-and-rebuilt by the PairList* family below (this module's
+//  copy of the MSVC std::list<T> idiom -- the ListCountInc sibling at 0xB71180
+//  uses the 0x3FFFFFFF max, this family uses 0x07FFFFFF).
+//
+//  PairListCountAdd  (sub_1_D98530, 0xD98540 - 0xD98652, 274 B) -- the node-list
+//  element-count guard / bump (usercall: the list in ECX, the count on the
+//  stack; the original's second register arg only feeds the throw's context
+//  word): when 0x07FFFFFF - list[+0x18] < count, throw
+//  std::length_error("list<T> too long"), else add count to the +0x18 count and
+//  return count (every caller drops it).  [NOT byte-identical]
+//  placement-dependent (the original builds the throw record through
+//  F3AStringAssign / AStringAssignRange / the length_error vftable + std::_Throw;
+//  modelled as a direct std::length_error throw -- the overflow path is
+//  unreachable here).
+static unsigned PairListCountAdd(char *list, unsigned count)
 {
-    (void)a1; (void)a2; (void)a3;
+    if (0x07FFFFFFu - *(unsigned *)(list + 0x18) < count)
+        throw std::length_error("list<T> too long");
+    *(unsigned *)(list + 0x18) += count;
+    return count;
 }
+
+//  PairListInsertNode  (sub_1_D98BC0, 0xD98BD0 - 0xD98C46, 118 B) -- stdcall(a1,a2,a3)
+//  + the list threaded in ECX (a1 unused): LHAlloc(48) a node, link it after
+//  posNode (node->prev = posNode, node->next = posNode->next, posNode->next =
+//  node, posNode->next->prev = node), copy the value payload (node+0x10/+0x14
+//  floats <- value+0/+4, node+0x20/+0x28 qwords <- value+0x10/+0x18), then
+//  PairListCountAdd(list, 1); returns the old posNode->next (every caller drops
+//  it).  [NOT byte-identical] placement-dependent (the LHAlloc /
+//  PairListCountAdd E8 calls).
+static int *PairListInsertNode(char *list, int *posNode, int *value)
+{
+    int *next = (int *)posNode[1];
+    int *node = (int *)LHAlloc(48);
+
+    if (node != 0)
+    {
+        char *n = (char *)node;
+        char *v = (char *)value;
+
+        node[0] = (int)posNode;
+        node[1] = (int)next;
+        *(float *)(n + 16) = *(float *)(v + 0);
+        *(float *)(n + 20) = *(float *)(v + 4);
+        *(__int64 *)(n + 32) = *(__int64 *)(v + 16);
+        *(__int64 *)(n + 40) = *(__int64 *)(v + 24);
+        PairListCountAdd(list, 1);
+        posNode[1] = (int)node;
+        *next = (int)node;
+    }
+    return next;
+}
+
+//  PairListInsertRange  (sub_1_D99090, 0xD990A0 - 0xD99159, 185 B) -- stdcall(7 args)
+//  + the list in ECX: walk the source cursor [cur, bound), inserting a copy of
+//  each node's value payload (cur + 0x10) after posNode through
+//  PairListInsertNode, advancing cur = *cur; returns the hint (a3, every caller
+//  drops it).  The original's a1 / a5 / a7 args and its __invalid_parameter
+//  debug-iterator guards are dropped here.  [NOT byte-identical]
+//  placement-dependent (the PairListInsertNode E8 call + the security-cookie
+//  prologue + the dropped debug guards).
+static int *PairListInsertRange(char *list, int *posNode, int *hint,
+                                int *cur, int *bound)
+{
+    int *result = hint;
+
+    while (cur != bound)
+    {
+        PairListInsertNode(list, posNode, cur + 4);   // value = cur + 0x10
+        cur = (int *)*cur;
+    }
+    return result;
+}
+
+//  PairListAssign  (sub_1_D99330, 0xD99340 - 0xD993A0, 96 B) -- thiscall (the dest
+//  list in ECX) + 5 stack args: clear the dest node list (self-link the
+//  sentinel node at list[+0x14], zero the +0x18 count, LHFree each freed node),
+//  then range-rebuild it from the source through PairListInsertRange.  This is
+//  the node-list copy-assign driven by F2EngineNodeAssign.  [NOT byte-identical]
+//  placement-dependent (the LHFree / PairListInsertRange E8 calls).
+static int *PairListAssign(char *destList, int a2, int a3, int a4, int a5, int a6)
+{
+    int *sent = *(int **)(destList + 0x14);   // the sentinel node
+    int *first = (int *)*sent;                  // sent[0] (old first node)
+
+    *sent = (int)sent;                          // sent[0] = sent
+    sent[1] = (int)sent;                        // sent[1] = sent
+    *(int *)(destList + 0x18) = 0;              // size = 0
+    if (first != sent)
+    {
+        int *n = first;
+        int *next;
+        do
+        {
+            next = (int *)*n;
+            LHFree(n);
+            n = next;
+        } while (next != sent);
+    }
+    //  rebuild: sub_1_D99090(*this, *(_DWORD*)*(this+5), a2, a3, a4, a5, a4)
+    return PairListInsertRange(destList, (int *)*sent,
+                               (int *)a2, (int *)a3, (int *)a5);
+}
+
+//  F2EngineNodeAssign  (sub_1_D99840, 0xD99850 - 0xD9996C, 284 B) -- thiscall: the
+//  CF2RenderEngine element's +0x20 node-payload copy-assign (dest <- src).
+//  Copies the +0x00..+0x37 14-float block, the +0x38 dword + +0x3C..+0x41 six
+//  flag bytes (+0x42..+0x4F gap) and the +0x50..+0x6F four qwords; clear-
+//  rebuilds the +0x70 embedded node list through PairListAssign (guarded
+//  dest != src); then re-homes the +0x8C tracking-pointer shared node (the src
+//  block at +0x90 released through PauseDebugSharedNodeRelease when its node
+//  word is 0) via PauseDebugSharedNodeRef and copies the +0x94 shared slot.
+//  Returns dest.  [NOT byte-identical] placement-dependent (the memcpy /
+//  PairListAssign / PauseDebug* / CopySharedSlot E8 calls vs the original's
+//  fld / fstp / movq sequence).
+static char *F2EngineNodeAssign(char *dest, char *src)
+{
+    //  [NOT byte-identical] placement-dependent (the memcpy blocks below vs
+    //  the original's fld / fstp / movq sequence).
+    memcpy(dest, src, 56);                 //  +0x00..+0x37: 14 floats
+    memcpy(dest + 0x38, src + 0x38, 10);   //  +0x38 dword + +0x3C..+0x41 bytes
+    memcpy(dest + 0x50, src + 0x50, 32);   //  +0x50..+0x6F: 4 qwords
+
+    char *destList = dest + 0x70;
+    char *srcList  = src + 0x70;
+    if (destList != srcList)
+    {
+        int *sent = *(int **)(src + 0x84);          //  *(src+0x84)
+        PairListAssign(destList,
+                       *(int *)(src + 0x70),         //  *(src+0x70)
+                       *sent,                         //  **(src+0x84)
+                       *(int *)(src + 0x70),         //  *(src+0x70)
+                       *(int *)(src + 0x84),         //  *(src+0x84)
+                       (int)src);
+    }
+
+    int *block = *(int **)(src + 0x90);
+    int node;
+    if (block == 0)
+        node = 0;
+    else if (*block == 0)
+    {
+        PauseDebugSharedNodeRelease((DWORD *)(src + 0x8C));
+        node = 0;
+    }
+    else
+        node = *block;
+    PauseDebugSharedNodeRef((DWORD *)(dest + 0x8C), node);
+    CopySharedSlot((F3SharedBuffer **)(dest + 0x94),
+                   (F3SharedBuffer **)(src + 0x94));
+    return dest;
+}
+
+//  F2EnginePairClear  (sub_1_D99AB0, 0xD99AC0 - 0xD99B35, 117 B) -- cdecl(src, end,
+//  dest): the CF2RenderEngine +0x38..+0x40 forward block-pair walk.  Over the
+//  [src, end) range of 192-byte CTrackingPointer<CEntity> elements it copies
+//  each into dest: the element's +0x04 shared-node block is resolved (the src
+//  block released through PauseDebugSharedNodeRelease when its node word is 0),
+//  re-homed into dest through PauseDebugSharedNodeRef, the +0x08 / +0x0C dwords
+//  and +0x10 / +0x11 flag bytes copied, and the +0x20 node payload
+//  copy-assigned through F2EngineNodeAssign; returns the final dest.  The sole
+//  CF2RenderEngineDestroy caller passes an empty range (src == end).
+//  [NOT byte-identical] placement-dependent (the PauseDebug* /
+//  F2EngineNodeAssign E8 calls + the loop).
+static void *F2EnginePairClear(void *srcV, void *endV, void *destV)
+{
+    char *src = (char *)srcV;
+    char *end = (char *)endV;
+    char *dest = (char *)destV;
+
+    if (src != end)
+    {
+        do
+        {
+            int *block = *(int **)(src + 4);
+            int node;
+
+            if (block == 0)
+                node = 0;
+            else if (*block == 0)
+            {
+                PauseDebugSharedNodeRelease((DWORD *)src);
+                node = 0;
+            }
+            else
+                node = *block;
+
+            PauseDebugSharedNodeRef((DWORD *)dest, node);
+            *(int *)(dest + 8)  = *(int *)(src + 8);
+            *(int *)(dest + 12) = *(int *)(src + 12);
+            *(unsigned char *)(dest + 16) = *(unsigned char *)(src + 16);
+            *(unsigned char *)(dest + 17) = *(unsigned char *)(src + 17);
+            F2EngineNodeAssign(dest + 0x20, src + 0x20);
+            src += 0xC0;
+            dest += 0xC0;
+        } while (src != end);
+    }
+    return dest;
+}
+
+//  F2EnginePairMerge  (sub_1_D994D0, 0xD994E0 - 0xD99540, 96 B) -- the sibling
+//  forward-walk merge helper (the +0x30 sub-node release / finalize / drain over
+//  the 48-byte-stride range).  [remaining stub] -- no-op (walks empty ranges
+//  over the ctor's zeroed fields).
 static void F2EnginePairMerge(void *a1, void *a2)
 {
     (void)a1; (void)a2;
@@ -66372,7 +71224,7 @@ static void *CF2InputEngineRelease(void *obj, int freeIt)
 //  the +0x248 gameplan block clear + debug-free (CGameplanClear / AkDebugFree,
 //  both under the original's null guard on the +0x248 word), the +0x20C
 //  scene-manager vt[0](v, 0)
-//  release + debug-free, the +0x214 deserializer word clear [remaining stub],
+//  release + debug-free, the +0x214 data-store clear (CDataStoreClear),
 //  the +0x210 slot-word release (AkSlotWordRelease) and the +0x28 sub-array
 //  clear [remaining stub], then the two destroyed-vtable stores
 //  (+8 = 0x1BE027C, +0 = 0x1BE0378).
@@ -66397,7 +71249,7 @@ static void CGamefaceDtor(void *obj)
     }
     AkDebugFree(sceneMgr);
 
-    GamefaceDeserializerClear(o + 0x214);
+    CDataStoreClear(o + 0x214);
     AkSlotWordRelease(o + 0x210);
     GamefaceSubArraysClear(o + 0x28);
 
@@ -71464,18 +76316,10 @@ static __declspec(naked) int SetDPadSuggestionModeRecv(int a1, int *a2)
     }
 }
 
-//  CGUISetDPadSuggestionModePacket (309) packet vftable (0x1B2B1E8,
-//  ??_7CGUISetDPadSuggestionModePacket@@6B@ -- the 0xD814E0 vftable[0] fill
-//  thunk, the 0xD814D0 `mov eax,135h / retn` packet-type-id getter, the
-//  0xD83910 scalar deleting dtor (the CApplicationPacketDtor + conditional
-//  LHFree) and the 0x9EDB50 / 0x9EDB60 packet-dtor slots, with the
-//  ??_R4CGUISetDPadSuggestionModePacket@@6B@ RTTI word at 0x1B2B1E4 and the
-//  0x135 (309) packet-id word at 0x1B2B1E0 preceding it), zeroed like the
-//  other packet vftable placeholders in this build: the ser path only stores
-//  the pointer into the packet, never dispatches through it (the net manager's
-//  packet manager is null in this build, so the ser handlers stay
-//  undispatched).
-static void *g_CGUISetDPadSuggestionModePacketVtable[1] = { 0 };
+//  (CGUISetDPadSuggestionModePacket (309) packet vftable placeholder --
+//  0x1B2B1E8, the ser / send paths' vftable store target -- is defined up in
+//  the CGuiInputCallbackInitStep / DpadInitPublish cluster, which routes the
+//  SendDPadSuggestionModePacket vftable store through it too.)
 
 //  SetDPadSuggestionModeSer  (sub_1_D83F10, 0xD83F20 - 0xD84001, 225 B) -- the
 //  packet-309 serialize handler
@@ -78497,10 +83341,12 @@ static __declspec(naked) void *InputDeviceAttributeBlockCtor(void *obj)
 //
 //  The block is the pause-debug sub's net packet-callback holder plus its
 //  1 / 2 publish state -- the object the whole 0xDA86xx method cluster runs
-//  over (sub_1_DA8600 formats the +0x0C number as "%d" into a wide slot,
-//  sub_1_DA8650 stores a tick-derived count, sub_1_DA8730 tests
-//  `state == 2`, sub_1_DA8770 forces the state back to 1 and sub_1_DA87A0 is
-//  the packet-driven setter; sub_1_DA8830, the +0x6C update PauseDebugSubUpdate
+//  over (sub_1_DA8600 -- now `NumberResultNameApply`, defined above -- formats
+//  the +0x0C handle's number as "%d" into a wide slot, sub_1_DA8650 stores a
+//  tick-derived count, sub_1_DA8730 tests `state == 2`, sub_1_DA8770 forces the
+//  state back to 1 and sub_1_DA87A0 -- now
+//  `CGuiUiPanelPauseDebugPacketApply`, defined above -- is the packet-driven
+//  setter; sub_1_DA8830, the +0x6C update PauseDebugSubUpdate
 //  drives at 0x84A1C2, flips the state 1 <-> 2 and republishes through the +0x04
 //  attribute).  Layout: +0x00 = 1 (the state word, the ctor's only non-zero
 //  field), the +0x04 publish attribute / +0x08 helper slot / +0x0C number all
@@ -98340,6 +103186,19 @@ static int NetEntityIdNext(void)
     if ((*(unsigned char (__thiscall *)(int))(*(int *)core + 0x18))(core) != 0)
         id += 0x40000000;
     return id;
+}
+
+//  NetEntityIdPeek  (sub_1_6BC0B0, 0x6BC0C0 - 0x6BC0C6, 6 B) -- the net entity
+//  id counter peek (cdecl, plain `retn`): the read-only sibling of
+//  NetEntityIdNext -- return the current g_NetEntityIdCounter value WITHOUT
+//  post-incrementing it or stamping the client / play context bits.  Its only
+//  caller is EntityUIDSaveWrite (0x74AA2D), which writes this value into the
+//  <name>_EntityUID save file.  [NOT byte-identical] placement-dependent (the
+//  high-VA 0x1C9FAC4 global, IDA dword_4_1C9FA84).  IDA renamed sub_1_6BC0B0
+//  -> NetEntityIdPeek.
+static int NetEntityIdPeek(void)
+{
+    return g_NetEntityIdCounter;
 }
 
 //  [remaining stub] the CEntity id-pair build: sub_1_8281E0 (0x8281F0, 260 B,

@@ -11122,6 +11122,165 @@ F3SharedBuffer **SlotTreeFindOrAdd(void *obj, void *key)
 }
 
 
+// =============================================================
+//  SlotTreeDestroySubtree  (sub_1_499A40, 0x499A50 - 0x499AD1, 129 B) -- the
+//  in-order destroy of a slot-tree subtree: while the node is not the
+//  +0x15-sentinel, recurse into its right subtree (+0x08), release its +0x10
+//  F3SharedBuffer * value slot (InterlockedDecrement the refcount at +0xC;
+//  at <= 0 reload the slot and SharedBufferFree it) and null the slot, drop
+//  the node out of the global live-slot count (g_Addend) and free the node
+//  through the heap table's +0x10 slot (the LHFreeCore idiom), then advance
+//  to the node's in-order predecessor (+0x00 left) and repeat.  The original
+//  is stdcall (`retn 4`, one stack arg) and preserves ECX across the
+//  recursion.  Also called from the 0x498D20 / 0xD181E0 / 0xE4A310 /
+//  0x145E1A0 regions -- those keep their own local copies here.
+//  [NOT byte-identical] placement-dependent (the relative recursive E8 +
+//  the InterlockedDecrement / SharedBufferFree IAT-slot calls + the high-VA
+//  g_Addend / dword_4_2075AE4 refs).
+//
+//  void SlotTreeDestroySubtree(void *node)
+// =============================================================
+static void SlotTreeDestroySubtree(void *node)
+{
+    for (;;)
+    {
+        char *n = (char *)node;
+        if (*(BYTE *)(n + 0x15) != 0)          // the sentinel
+            break;
+
+        SlotTreeDestroySubtree(*(void **)(n + 8));    // the right subtree
+
+        F3SharedBuffer *value = *(F3SharedBuffer **)(n + 0x10);
+        void *next = *(void **)n;                    // node->left -- the next in order
+        if (value != 0)
+        {
+            if (InterlockedDecrement((volatile LONG *)&value->refcount) <= 0)
+            {
+                F3SharedBuffer *again = *(F3SharedBuffer **)(n + 0x10);
+                if (again != 0)
+                    SharedBufferFree(again);
+            }
+            *(void **)(n + 0x10) = 0;
+        }
+        InterlockedDecrement(&g_Addend);
+        *(void **)(n + 0x10) = 0;                    // the original's redundant re-store
+        LHFreeCore(n);                               // the [dword_4_2075AE4 + 0x10] free slot
+        node = next;
+    }
+}
+
+//  SlotTreeEraseNode  (sub_1_498980, 0x498990 - 0x498D1D, 909 B) -- the
+//  slot-tree node erase [remaining stub] -- the red-black erase leaf of the
+//  family (thiscall + retn 0xC: the tree in ECX, then (out, tag, node) on
+//  the stack).  Behaviour per IDA: throw std::out_of_range ("invalid
+//  map/set<T> iterator") when `node` is the +0x15-sentinel; capture the
+//  in-order successor by advancing the {tag, node} pair through
+//  SlotTreeIterNext (the successor is the out[1] word); unlink `node` --
+//  one-child splice (v6 = the sole child relinked into the node's slot,
+//  with the H leftmost / root / rightmost fixups using the leftmost /
+//  rightmost descents sub_1_499AE0 / sub_1_499AD0) or two-child swap with
+//  the successor (the successor relinked into the node's slot, the +0x14
+//  colour bytes swapped); run the red-black rebalance loop from the splice
+//  point (the SlotTreeRotateLeft / SlotTreeRotateRight family, recolour,
+//  climb to the root); release the erased node's +0x10 value slot
+//  (InterlockedDecrement to <= 0 -> SharedBufferFree), drop g_Addend and
+//  free the node through the heap table's +0x10 slot; decrement the +0x1C
+//  count when non-zero; write {head, successor} to the out pair and
+//  return it.  Reached only from GuiSlotTreeClear's generic path -- never
+//  from the ported call sites, which all pass the whole range (the same
+//  remaining-stub posture as NameTableTreeNodeErase / SortedMapNodeErase).
+//
+//  void *SlotTreeEraseNode(void *obj, void *out, int tag, int node)
+static void *SlotTreeEraseNode(void *obj, void *out, int tag, int node)
+{
+    (void)obj; (void)out; (void)tag; (void)node;
+    return 0;
+}
+
+//  GuiSlotTreeClear  (sub_1_497790, 0x4977A0 - 0x497882, 226 B) -- the
+//  slot-tree "clear the range" leaf: erase the in-order node range
+//  [node1, node2), or reset the whole tree when the range covers all of it.
+//  One of six near-clone compilations of the same routine (sub_1_43CCA0
+//  0x43CCB0 / sub_1_BA7930 0xBA7940 / sub_1_BA67E0 0xBA67F0 /
+//  sub_1_D7B4C0 0xD7B4D0 / sub_1_424810 0x424820 -- the GUI release cluster
+//  calls whichever the original inlined at each site); the ported code
+//  funnels them all through this one body.  The structural twin of
+//  NameTableTreeRangeErase / SortedMapEraseRange over the same
+//  {+0x00 head tag, +0x18 H, +0x1C count} tree shape.
+//  [NOT byte-identical] placement-dependent (the relative E8 calls to
+//  __invalid_parameter_noinfo / SlotTreeDestroySubtree / SlotTreeIterNext /
+//  SlotTreeEraseNode + the retn 0x14 epilogues).
+//
+//  void *GuiSlotTreeClear(void *obj, void *out, int tag1, int node1,
+//                         int tag2, int node2)
+//  Original: thiscall + retn 0x10 (obj in ECX, the 8-byte {tag, node} out
+//  scratch and the two {tag, node} bound pairs on the stack).  Non-static:
+//  the engine/gamemain_gui.cpp release cluster calls it from ten sites
+//  (declared in gamemain_internal.h).  The bounds must match the tree's
+//  +0x00 head tag (non-zero bounds must equal it; F3InvalidParam otherwise).
+//  Whole-range fast path (node1 == the H's +0x00 leftmost && node2 == the H
+//  itself): free the H's +0x04 root subtree through SlotTreeDestroySubtree,
+//  rebuild the H as the empty self-linked sentinel and zero the +0x1C count.
+//  Generic path otherwise: every pass advances the spilled {tag1, node1}
+//  iterator through SlotTreeIterNext and erases the *pre-advance* node
+//  through SlotTreeEraseNode [remaining stub], until the cursor reaches
+//  node2.  Either way the out pair is {the container's +0x00 head word, the
+//  node the erase stopped on} (the H itself on the fast path) and the out is
+//  returned.
+// =============================================================
+void *GuiSlotTreeClear(void *obj, void *out, int tag1, int node1,
+                       int tag2, int node2)
+{
+    char *m = (char *)obj;
+    char *H = *(char **)(m + 0x18);
+
+    if (tag1 != 0 && tag1 != *(int *)m)
+        F3InvalidParam();
+
+    if (node1 == *(int *)H)
+    {
+        if (tag2 != 0 && tag2 != *(int *)m)
+            F3InvalidParam();
+        if (node2 == (int)H)
+        {
+            //  the whole-range fast path: free the tree and reset the H.
+            SlotTreeDestroySubtree(*(void **)(H + 4));   // the +0x04 root subtree
+            H = *(char **)(m + 0x18);
+            *(char **)(H + 4) = H;
+            *(int *)(m + 0x1C) = 0;                      // the +0x1C element count
+            *(char **)H = H;
+            *(char **)(H + 8) = H;
+            ((int *)out)[0] = 0;
+            ((int *)out)[1] = *(int *)H;                 // == H after the reset
+            ((int *)out)[0] = *(int *)m;
+            return out;
+        }
+    }
+
+    //  the generic path: erase one node per step over [node1, node2).
+    for (;;)
+    {
+        if (tag1 != 0 && tag1 != tag2)
+            F3InvalidParam();
+        if (node1 == node2)
+            break;
+        {
+            int oldNode = node1;
+            int it[2];
+            int scratch[2];                             // the original's discarded out block
+            it[0] = tag1;
+            it[1] = node1;
+            SlotTreeIterNext(it);                       // advance the cursor in place
+            node1 = it[1];
+            SlotTreeEraseNode(m, (void *)scratch, tag1, oldNode);
+        }
+    }
+    ((int *)out)[0] = *(int *)m;
+    ((int *)out)[1] = node1;                            // == node2 at the break
+    return out;
+}
+
+
 //  RegisterAudioDocumentCommand  (sub_1_1460A00, 0x1460A10 - 0x1460AAC) -- the
 //  audio-comms RegisterAudioDocument command stage: guarded by the low byte of
 //  the g_ppv_1DDC7E8 system pointer (byte_1DDC828), it builds the 0x84-byte

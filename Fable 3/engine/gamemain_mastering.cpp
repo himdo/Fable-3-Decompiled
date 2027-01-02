@@ -211,11 +211,13 @@ static void StageApplyMasteringProfile(const char *source)
 //  (RefSharedSlot, 0x1A012C0), stage the ApplyMasteringProfile command
 //  (StageApplyMasteringProfile, 0x14611F0), and -- when a3 != 0 -- publish the
 //  source path into the global slot (dword_1DDC81C) via SetSaveGamePath
-//  (0x1A019B0).  Sole caller: LoadApplyMasteringProfile (sub_18FB930).
+//  (0x1A019B0).  Callers: LoadApplyMasteringProfile (sub_18FB930) and
+//  HeapManagerNamedSlotAcquire (sub_18FAAF0, gamemain_gui.cpp -- it exports
+//  this wrapper for that caller).
 //  [NOT byte-identical] placement-dependent (relative calls to the slot / pool
 //  / SetSaveGamePath callees) and refs the high-VA global g_dword_1DDC81C
 //  (0x01DDC81C).
-static void ApplyMasteringProfile(F3SharedBuffer **dstSlot, const char *source, int a3)
+extern void ApplyMasteringProfile(F3SharedBuffer **dstSlot, const char *source, int a3)
 {
     RefSharedSlot(dstSlot, &g_dword_1DDC81C);
     StageApplyMasteringProfile(source);
